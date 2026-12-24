@@ -104,6 +104,7 @@ def ensure_local_preindex(
     workspace: Workspace,
     *,
     progress: ProgressBar | None = None,
+    workers: int | None = None,
 ) -> PreindexResult | None:
     print("[lenslet] Scanning files...", flush=True)
     entries = scan_local_images(root)
@@ -134,7 +135,7 @@ def ensure_local_preindex(
             )
 
     progress = progress or ProgressBar()
-    build = build_preindex_rows(entries, progress=progress)
+    build = build_preindex_rows(entries, progress=progress, workers=workers)
     _print_preindex_skip_summary(len(build.skipped), build.skipped)
     if not build.rows:
         return None
@@ -210,6 +211,7 @@ def build_preindex_rows(
     entries: list[LocalImageEntry],
     *,
     progress: ProgressBar,
+    workers: int | None = None,
 ) -> PreindexBuildResult:
     total = len(entries)
     if total <= 0:
@@ -218,7 +220,7 @@ def build_preindex_rows(
     progress.update(0, total, "preindex")
     rows: list[PreindexRow | None] = [None] * total
     skipped: list[PreindexSkippedImage | None] = [None] * total
-    workers = _effective_workers(total)
+    workers = _effective_workers(total) if workers is None else min(workers, total)
 
     if workers > 1:
         with ThreadPoolExecutor(max_workers=workers) as executor:

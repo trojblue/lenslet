@@ -97,6 +97,7 @@ Options:
   --probe-dimensions           Probe missing image dimensions during table load
   --no-thumb-cache             Disable thumbnail cache when a workspace is available
   --no-og-preview              Disable dataset-based social preview image
+  --preindex-workers N          Concurrent image reads for --share directory indexing (default: auto, up to 16)
   --no-write                   Keep the source read-only; labels/caches go to ~/.local/state/lenslet/workspaces
   --trust-remote-paths         Allow remote parquet/HF tables to read local filesystem paths
   --embedding-column NAME      Embedding column name (repeatable, comma-separated allowed)

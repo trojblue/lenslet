@@ -455,7 +455,7 @@ def _prepare_dataset_workspace_or_exit(
         from ..storage.local.preindex import ensure_local_preindex
 
         try:
-            preindex_result = ensure_local_preindex(target, dataset_workspace)
+            preindex_result = ensure_local_preindex(target, dataset_workspace, workers=args.preindex_workers)
         except (OSError, RuntimeError, ValueError) as exc:
             raise BrowseCliError(f"preindex failed: {exc}") from exc
 

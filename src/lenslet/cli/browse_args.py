@@ -37,6 +37,7 @@ class BrowseCliArgs:
     verbose: bool
     share: bool
     allow_remote_writes: bool
+    preindex_workers: int | None = None
 
     @classmethod
     def from_namespace(cls, args: argparse.Namespace) -> "BrowseCliArgs":
@@ -63,6 +64,7 @@ class BrowseCliArgs:
             batch_size=int(args.batch_size),
             parquet_batch_size=int(args.parquet_batch_size),
             num_workers=int(args.num_workers),
+            preindex_workers=args.preindex_workers,
             embedding_preload=bool(args.embedding_preload),
             embedding_cache=bool(args.embedding_cache),
             embedding_cache_dir=args.embedding_cache_dir,
@@ -219,6 +221,11 @@ def _build_browse_parser() -> argparse.ArgumentParser:
         help="Rows per parquet batch when embedding (used with --embed)",
     )
     parser.add_argument(
+        "--preindex-workers",
+        type=int,
+        help="Concurrent image dimension reads for --share directory indexing (default: auto, up to 16)",
+    )
+    parser.add_argument(
         "--num-workers",
         type=int,
         default=8,
@@ -278,6 +285,9 @@ def _parse_browse_args_or_exit(argv: list[str] | None) -> BrowseCliArgs:
     if not args.directory:
         parser.print_help()
         sys.exit(1)
+
+    if args.preindex_workers is not None and args.preindex_workers < 1:
+        parser.error("--preindex-workers must be a positive integer")
 
     return BrowseCliArgs.from_namespace(args)
 

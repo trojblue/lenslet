@@ -78,3 +78,7 @@ For each proposed change, examine the existing system and redesign it into the m
 ## Additional Notes
 - You are working on a pre-release alpha version, which means no backwards compatibility for existing users is required.
 - This project is under active development. Use a hard cutover approach and never implement backward compatibility.
+
+## Internal access only
+
+Keep demos local or use company-approved internal hosting or forwarding. **Do not launch public tunnels**, even temporarily, on request, or as a fallback. This includes Cloudflare Quick Tunnels, Gradio sharing, ngrok, and equivalent services. If internal access is unavailable, keep the service local. Omit Lenslet’s `--share` flag, including in wrappers and examples.

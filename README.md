@@ -97,7 +97,7 @@ Options:
   --probe-dimensions           Probe missing image dimensions during table load
   --no-thumb-cache             Disable thumbnail cache when a workspace is available
   --no-og-preview              Disable dataset-based social preview image
-  --preindex-workers N          Concurrent image reads for --share directory indexing (default: auto, up to 16)
+  --preindex-workers N          Concurrent image reads for directory preindexing (default: auto, up to 16)
   --no-write                   Keep the source read-only; labels/caches go to ~/.local/state/lenslet/workspaces
   --trust-remote-paths         Allow remote parquet/HF tables to read local filesystem paths
   --embedding-column NAME      Embedding column name (repeatable, comma-separated allowed)
@@ -111,7 +111,7 @@ Options:
   --parquet-batch-size SIZE    Rows per parquet batch (used with --embed)
   --num-workers N              Parallel image loading workers (used with --embed)
   --reload                     Enable auto-reload for development
-  --share                      Create a public share URL via cloudflared
+  --share                      Disabled by company policy. Warns and exits.
   --allow-remote-writes        Allow anyone who can reach the server to modify workspace data
   --verbose                    Show detailed server logs
   -v, --version                Show version and exit
@@ -126,14 +126,8 @@ lenslet ~/Pictures
 # Use a custom port
 lenslet ~/Photos --port 8080
 
-# Make accessible on local network
+# On a managed pod for approved internal hosting
 lenslet ~/Images --host 0.0.0.0 --port 7070
-
-# Create a public share URL (prints a trycloudflare.com link)
-lenslet ~/Images --share
-
-# Explicitly allow anyone with the public URL to edit workspace data
-lenslet ~/Images --share --allow-remote-writes
 
 # Start from a Parquet workspace (paths can be local, s3://, or https://)
 lenslet /data/items.parquet --source-column image_path --base-dir /data
@@ -145,7 +139,7 @@ lenslet /data/items.parquet --source-column image_uri --path-column display_path
 lenslet /data/dataset --source-column image_path
 
 # Start from a Hugging Face dataset repo (org/dataset)
-lenslet incantor/dit03-twitter-niji7-5k-filtering-metrics --share
+lenslet incantor/dit03-twitter-niji7-5k-filtering-metrics
 
 # Start from a remote Parquet file
 # Requires: pip install "lenslet[remote]"
@@ -449,7 +443,8 @@ The following items are intentionally deferred from the hotpath sprint:
 - **Read-only sources**: The server never writes into your image directories or S3 buckets
 - **Labels**: Tags/notes/ratings are editable in the UI (session-only) and exportable as JSON/CSV
 - **No-write mode**: Pass `--no-write` to keep the dataset read-only; labels, caches and views are stored under `$XDG_STATE_HOME/lenslet/workspaces/<dataset-hash>/` (default `~/.local/state`), which survives reboots (thumbnail cache capped at 200 MB)
-- **Remote writes**: `--share` is read-only by default. Adding `--allow-remote-writes` lets anyone who can reach the server modify labels, Smart Folders, and other workspace state; use it only with trusted viewers.
+- **Internal access only**. Keep the default loopback listener for local use. For remote review, register a managed pod and port with the approved internal hosting portal and restrict access to the intended reviewers. Do not start public tunnels. The optional `--share` flag is off by default and exits with a warning before starting any server or tunnel.
+- **Remote writes**. Keep `--allow-remote-writes` off unless all authorized viewers should be able to change workspace data.
 - **Formats**: Supports JPEG, PNG, and WebP
 - **Hidden files**: Files/folders starting with `.` are ignored
 

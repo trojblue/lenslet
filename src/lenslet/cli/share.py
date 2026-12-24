@@ -19,6 +19,15 @@ from ..http_safety import http_request, open_http_url
 from ..processes import long_running_process, start_process
 
 
+# Company policy applies to the CLI and direct calls. No runtime override.
+PUBLIC_SHARING_ALLOWED = False
+SHARE_WARNING = (
+    "Warning: --share would expose this gallery to the public internet. "
+    "Public tunnels are disabled by company policy. Omit --share and use "
+    "the approved internal hosting portal for remote access."
+)
+
+
 def _ensure_cloudflared_binary() -> Path:
     configured_path = os.getenv("LENSLET_CLOUDFLARED_BIN", "").strip()
     if configured_path:
@@ -127,6 +136,8 @@ class _ShareTunnel:
                 )
 
     def launch(self) -> subprocess.Popen[str]:
+        if not PUBLIC_SHARING_ALLOWED:
+            raise RuntimeError(SHARE_WARNING)
         binary_path = _ensure_cloudflared_binary()
         target_host = _tunnel_target_host(self.bind_host)
         cmd = [str(binary_path), "tunnel", "--url", f"{target_host}:{self.port}"]
@@ -199,6 +210,8 @@ class _ShareTunnel:
 
 
 def _start_share_tunnel(options: ShareTunnelOptions) -> _ShareTunnel:
+    if not PUBLIC_SHARING_ALLOWED:
+        raise RuntimeError(SHARE_WARNING)
     tunnel = _ShareTunnel(
         port=options.port,
         bind_host=options.bind_host,

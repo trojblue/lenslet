@@ -257,7 +257,8 @@ def _build_browse_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--share",
         action="store_true",
-        help="Create a public share URL via cloudflared",
+        default=False,
+        help="Public tunnel (off by default and blocked by company policy). Use internal hosting.",
     )
     parser.add_argument(
         "--allow-remote-writes",
@@ -275,6 +276,11 @@ def _build_browse_parser() -> argparse.ArgumentParser:
 def _parse_browse_args_or_exit(argv: list[str] | None) -> BrowseCliArgs:
     parser = _build_browse_parser()
     args = parser.parse_args(argv)
+    if args.share:
+        from .share import PUBLIC_SHARING_ALLOWED, SHARE_WARNING
+
+        if not PUBLIC_SHARING_ALLOWED:
+            parser.error(SHARE_WARNING)
 
     if args.version:
         from ..version import get_version

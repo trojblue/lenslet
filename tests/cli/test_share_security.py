@@ -84,6 +84,7 @@ def test_share_tunnel_runner_launch_records_owned_process(
         captured["kwargs"] = kwargs
         return process
 
+    monkeypatch.setattr(cli, "PUBLIC_SHARING_ALLOWED", True)
     monkeypatch.setattr(cli, "_ensure_cloudflared_binary", lambda: cloudflared)
     monkeypatch.setattr(cli.subprocess, "Popen", _fake_popen)
 
@@ -117,3 +118,21 @@ def test_share_tunnel_runner_stop_terminates_owned_process() -> None:
     assert runner._stop_event.is_set()
     assert process.terminated is True
     assert process.killed is False
+
+
+def test_share_is_off_by_default_and_warns_before_launch(capsys) -> None:
+    from lenslet.cli.browse_args import _parse_browse_args_or_exit
+
+    assert _parse_browse_args_or_exit(["gallery"]).share is False
+    with pytest.raises(SystemExit) as exc:
+        _parse_browse_args_or_exit(["gallery", "--share"])
+    assert exc.value.code == 2
+    assert cli.SHARE_WARNING in capsys.readouterr().err
+
+
+def test_policy_blocks_direct_tunnels_before_binary_lookup(monkeypatch) -> None:
+    monkeypatch.setattr(cli, "_ensure_cloudflared_binary", lambda: pytest.fail("binary lookup"))
+    with pytest.raises(RuntimeError, match="disabled by company policy"):
+        cli._start_share_tunnel(cli.ShareTunnelOptions(7070, "localhost", False))
+    with pytest.raises(RuntimeError, match="disabled by company policy"):
+        cli._ShareTunnel(7070, "localhost", False).launch()

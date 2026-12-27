@@ -162,7 +162,7 @@ export default function MetricsPanel({
       tabIndex={-1}
       onFocusCapture={(event) => revealFocusedField(event.target)}
       aria-busy={waitingForFields || undefined}
-      className="h-full flex flex-col gap-2 p-2 overflow-auto scrollbar-thin"
+      className="h-full flex flex-col gap-2 overflow-auto scrollbar-thin"
       data-metrics-panel
       data-presentation-reset-key={presentationResetKey}
       data-metric-field-schema={JSON.stringify(metricKeys)}

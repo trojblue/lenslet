@@ -307,7 +307,10 @@ new flow rows, and zero-height “reserves” do not satisfy this contract.
 
 The metrics cards therefore keep card-local Clear in an always-present action
 slot, remove redundant `Active:` copy, and keep histogram range/cursor guidance
-in one fixed-height no-wrap information slot.
+in one fixed-height no-wrap information slot. Show the population once when
+all images with a value match. Keep both counts legible after filtering. In
+narrow panels, stack them within the category row so the value name remains
+visible. Text filters keep the full input width while editing and committing.
 
 The gallery reserves a single toolbar row for navigation, counts, selection,
 sort and view controls. Search stays in that row above 480 px, including
@@ -324,8 +327,12 @@ messages may float so users can dismiss them without leaving the current task.
 Captions default to centered filenames above dimensions. The single-line
 preference reserves a shorter row. It applies before first paint and keeps
 the visible image context when changed. The independent corner magnifier
-defaults on. Turning it off preserves the thumbnail geometry and the usual
-ways to open the viewer.
+defaults on. Reveal it on image hover or direct keyboard focus of the
+magnifier button. Returning focus to the photo preserves its outline without
+pinning a second magnifier. On hoverless screens, show it on selected photos
+only and leave the first tap available for selection. The image menu offers
+**Open in viewer** on touch devices or when the magnifier is off. Turning it
+off preserves thumbnail geometry and the usual ways to open the viewer.
 When sorting by star rating or a metric, keep the sort value with its photo
 through reordering. Never resize the caption to show a value. Give the
 filename priority. Where the toolbar hides the metric, keep the field name

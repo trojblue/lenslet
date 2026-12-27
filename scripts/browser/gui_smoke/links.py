@@ -192,6 +192,29 @@ def _check_immediate_search(page: Page) -> None:
         raise SmokeFailure("Search lost focus after returning from the viewer.")
 
 
+def _check_departure_after_lost_move(page: Page) -> None:
+    # The server moved this tab, but its reply and the next request are
+    # lost. At pagehide neither request looks in flight to the browser.
+    moved: list[int] = []
+
+    def drop_reply(route: Route) -> None:
+        if not moved:
+            moved.append(route.fetch().status)
+        route.abort()
+
+    page.route("**/presence/move", drop_reply, times=2)
+    for index in (0, 1):
+        with page.expect_event("requestfailed", predicate=lambda request: request.url.endswith("/presence/move")):
+            page.locator('[role="treeitem"][aria-level="2"]').nth(index).click()
+    with page.expect_response("**/presence/leave*") as leave:
+        page.evaluate("""() => new Promise(resolve => requestAnimationFrame(() => {
+          window.dispatchEvent(new PageTransitionEvent('pagehide'))
+          resolve()
+        }))""")
+    if moved != [200] or not leave.value.ok or not leave.value.json().get("removed"):
+        raise SmokeFailure(f"Leaving after a lost folder response kept the viewer active (HTTP {leave.value.status}).")
+
+
 def _check_recursive_image_link(sender: Page, ordered: str, marker: str) -> None:
     # The two links start at the same image but lead to different next rows.
     sender.goto(f"{ordered}&q=599.jpg#/", wait_until="domcontentloaded")
@@ -223,6 +246,7 @@ def _check_recursive_image_link(sender: Page, ordered: str, marker: str) -> None
       return location.hash === '#/' && selected?.id === 'cell-%2Fbeta%2Fbeta_0000.jpg'
         && selected.querySelector('img[data-thumbnail-reveal="decoded"]')?.naturalWidth > 0
     }""")
+    _check_departure_after_lost_move(image)
 
 
 def check_gallery_links(browser: Browser, base_url: str, timeout_ms: float) -> None:

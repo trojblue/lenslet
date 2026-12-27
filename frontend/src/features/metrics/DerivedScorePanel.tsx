@@ -54,7 +54,7 @@ export default function DerivedScorePanel({
   onFacetFieldsChange,
 }: DerivedScorePanelProps): JSX.Element {
   return (
-    <div className="derived-panel h-full flex flex-col p-2 overflow-auto scrollbar-thin">
+    <div className="derived-panel h-full flex flex-col overflow-auto scrollbar-thin">
       <DerivedScoreCard
         active={active}
         items={items}

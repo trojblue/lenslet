@@ -26,13 +26,14 @@ interface AppContextMenuItemsProps {
   setCtx: (ctx: ContextMenuState | null) => void
   refreshEnabled: boolean
   onRefreshFolder: (path: string) => Promise<void>
+  onOpenViewer?: (path: string) => void
   onFindSimilar?: (path: string) => void
   onActionStart?: () => void
   onActionError?: (action: string, error: unknown) => void
 }
 
 type CopyCommand = 'copy-link' | 'copy-view'
-type Command = 'refresh' | 'similar' | 'download' | CopyCommand | ExportFormat
+type Command = 'refresh' | 'view' | 'similar' | 'download' | CopyCommand | ExportFormat
 type PendingAction = { ctx: ContextMenuState; command: Command; controller: AbortController }
 const LINK_LABEL = { tree: 'Folder link', grid: 'Image link', view: 'View link' } as const
 
@@ -86,6 +87,7 @@ interface MenuOptions {
   ctx: ContextMenuState
   filteredView?: boolean
   hasViewLink?: boolean
+  canOpenViewer?: boolean
   canFindSimilar: boolean
   refreshEnabled: boolean
   selectionReady: boolean
@@ -97,7 +99,7 @@ interface MenuOptions {
 }
 
 export function buildMenuItems({
-  ctx, filteredView, hasViewLink, canFindSimilar, refreshEnabled, selectionReady,
+  ctx, filteredView, hasViewLink, canOpenViewer, canFindSimilar, refreshEnabled, selectionReady,
   metadataBlocked = false, copied, deviceOnly = false, pending, run,
 }: MenuOptions): MenuItem[] {
   const items: MenuItem[] = []
@@ -123,6 +125,7 @@ export function buildMenuItems({
   } else {
     const count = ctx.payload.paths.length
     if (!count) return []
+    if (count === 1 && canOpenViewer) add('view', 'Open in viewer')
     if (count === 1 && canFindSimilar) add('similar', 'Find similar')
     add('download', count > 1 ? `Download ZIP (${count})` : 'Download', 'Downloading…')
     if (count === 1) {
@@ -140,7 +143,7 @@ export function buildMenuItems({
 export default function AppContextMenuItems({
   ctx, filteredView, viewLink, folderOrder, galleryItems, imageHeading, selectionOrder, selectedItems, itemDetailScope,
   targetBlocked, setCtx, refreshEnabled, onRefreshFolder,
-  onFindSimilar, onActionStart, onActionError,
+  onOpenViewer, onFindSimilar, onActionStart, onActionError,
 }: AppContextMenuItemsProps): JSX.Element {
   const client = useQueryClient()
   const targets = useMemo(() => {
@@ -222,6 +225,7 @@ export default function AppContextMenuItems({
       onActionStart?.()
       if (command === 'download') return runPending(command, signal => downloadSelection(targets, signal))
       closeMenu()
+      if (command === 'view') return onOpenViewer?.(targets[0].path)
       if (command === 'similar') return onFindSimilar?.(targets[0].path)
       try {
         exportSelectionMetadata(targets, command, { client, scope: itemDetailScope })
@@ -231,7 +235,7 @@ export default function AppContextMenuItems({
       return
     }
 
-    if (command === 'similar' || command === 'download') return
+    if (command === 'view' || command === 'similar' || command === 'download') return
     onActionStart?.()
     return runPending(command, async (signal) => {
       try {
@@ -254,7 +258,8 @@ export default function AppContextMenuItems({
         heading={ctx.kind === 'tree' ? ctx.payload.clippedLabel : imageHeading}
         fallback={fallback}
         items={buildMenuItems({
-          ctx, filteredView, hasViewLink: !!viewLink, canFindSimilar: !!onFindSimilar, refreshEnabled,
+          ctx, filteredView, hasViewLink: !!viewLink, canOpenViewer: !!onOpenViewer,
+          canFindSimilar: !!onFindSimilar, refreshEnabled,
           selectionReady: !!targets, metadataBlocked: targetBlocked || !!edits, copied, deviceOnly,
           pending: clipboard.copying ? copyAction : active?.command, run,
         })}

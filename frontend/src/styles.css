@@ -348,7 +348,23 @@ button:focus-visible + .media-fit-hint:not([hidden]),
   justify-content: end;
   cursor: zoom-in;
   outline-offset: -2px;
+  opacity: 0;
 }
+/* A mouse can enter directly through the corner. On a touchscreen, leave
+   the whole photo available for the first tap, even in Select mode. */
+@media (any-pointer: coarse), (hover: none) {
+  .grid-item-preview-hotspot { pointer-events: none; }
+}
+@media (hover: none) {
+  .gallery-cell[aria-selected="true"] .grid-item-preview-hotspot {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+@media (any-hover: hover) {
+  .gallery-media:hover .grid-item-preview-hotspot { opacity: 1; pointer-events: auto; }
+}
+.grid-item-preview-hotspot:focus-visible { opacity: 1; pointer-events: auto; }
 .grid-item-preview-corner {
   display: grid;
   place-items: center;

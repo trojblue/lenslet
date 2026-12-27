@@ -31,7 +31,9 @@ The example uses [Unsplash photos](https://unsplash.com/license) with synthetic 
 4. **Record decisions.** In a writable workspace, use keys `1`–`5` to rate the selection and `0` to clear ratings. Use the Inspector for notes and tags. Click a value in **Basics** to copy it.
 5. **Review the results.** Sort by **Star rating** to see five-star images first. Reverse the order to start with one star. Ties follow filename order. Unrated images stay at the end.
 
-In a small window, open the folder panel or Inspector as needed. The toolbar menu holds controls that no longer fit. Filenames and dimensions are centered below each image by default. In **Settings**, turn on **Single-line captions** for a shorter, left-aligned row. **Show magnifier** controls the preview icon in the lower right of each photo and starts on.
+In a small window, open the folder panel or Inspector as needed. The toolbar menu holds controls that no longer fit. Filenames and dimensions are centered below each image by default. In **Settings**, turn on **Single-line captions** for a shorter, left-aligned row.
+
+Hover over a photo to reveal the magnifier in its lower right corner. Rest the pointer on the magnifier for a preview or click it to open the viewer. On a touchscreen, tap a photo to reveal its magnifier. To hide it, turn off **Show magnifier** in **Settings**.
 
 ### Prepare a review table
 
@@ -46,6 +48,8 @@ For exact identifiers, open **Other table fields** in the Inspector. If a numeri
 Sort by a metric to see its value beside each filename or below it, where space allows. A dash means the image has no score. The ≈ symbol marks a rounded value.
 
 Open **Metrics** to choose a field. Drag across its histogram or enter a minimum, a maximum or both. Each chart counts images with a value for that field across the full result, so its count can differ from the gallery total. Select a single image to see the exact score. You can copy that number back into a filter.
+
+Under **Attributes**, text filters apply when you pause typing, press Enter or leave the field. Press Esc while typing to cancel an edit.
 
 Use **Derived** to combine fields. Check the preview and choose **Sort by score**. If the name matches a source column, Lenslet adds “Derived” to the score label so you can tell the two apart.
 
@@ -68,7 +72,7 @@ One ZIP can hold up to 65,535 distinct images and must be under 2 GiB. Each remo
 
 Focus a photo to use these shortcuts. On a Mac, use Cmd in place of Ctrl and Option in place of Alt.
 
-In **Select** mode, tap images in order or move with the arrow keys and press Space to pick them. Use the corner magnifier or press Enter to inspect a photo. Esc returns to your picks. Ratings in the viewer apply only to the open image.
+In **Select** mode, tap images in order or move with the arrow keys and press Space to pick them. Use the corner magnifier or press Enter to inspect a photo. On a touchscreen, use **Open in viewer** in an unselected photo’s menu to inspect it without adding it to your picks. Esc returns to your picks. Ratings in the viewer apply only to the open image.
 
 | In the gallery | Keys |
 | --- | --- |

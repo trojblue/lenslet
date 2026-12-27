@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { BrowseFolderPayload, OpenFolderActions } from '../../lib/types'
-import { ChevronDown, ChevronRight, Ellipsis } from 'lucide-react'
+import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderOpen } from 'lucide-react'
 import FolderName from './FolderName'
 import { useFolderTreeKeyboardNav } from './hooks/useFolderTreeKeyboardNav'
 import { folderAncestors, useFolderTreeRows, type TreeRoot, type TreeRow, type TreeFolder, type TreeStatus } from './hooks/useFolderTreeRows'
@@ -243,8 +243,10 @@ function FolderItem({
 }: FolderItemProps) {
   const { path, label, count, expanded } = item
   const total = count?.toLocaleString()
+  const compact = count != null && count >= 100_000 ? compactTotal.format(count) : undefined
   const countLabel = count == null ? undefined : `${total} ${count === 1 ? 'item' : 'items'}`
   const ExpandIcon = expanded ? ChevronDown : ChevronRight
+  const LeafIcon = selected ? FolderOpen : Folder
 
   const toggle = (event: React.MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation()
@@ -264,7 +266,8 @@ function FolderItem({
       data-path={path}
       data-index={index}
       role="treeitem"
-      aria-label={countLabel ? `${label} ${countLabel}` : label}
+      aria-label={countLabel ? `${label} ${compact ?? countLabel}` : label}
+      aria-description={compact ? countLabel : undefined}
       aria-level={item.depth + 1}
       aria-posinset={item.position}
       aria-setsize={item.siblings}
@@ -291,7 +294,9 @@ function FolderItem({
         aria-expanded={expanded}
         disabled={expanded === undefined}
       >
-        {expanded !== undefined && <ExpandIcon size={15} aria-hidden />}
+        {expanded === undefined
+          ? <LeafIcon size={15} strokeWidth={1.6} aria-hidden />
+          : <ExpandIcon size={15} aria-hidden />}
       </button>
       <FolderName name={label} />{' '}
       <span
@@ -300,7 +305,7 @@ function FolderItem({
         title={countLabel}
         aria-hidden
       >
-        {count != null && count >= 100_000 ? compactTotal.format(count) : total}
+        {compact ?? total}
       </span>
       {onOpenActions ? (
         <button

@@ -231,12 +231,9 @@ def _snapshot_side_panels(page: Any) -> dict[str, Any]:
               })
             : [];
           const leftPanel = document.querySelector('.app-left-panel');
-          const selectedMetricsCard = leftPanel
-            ? Array.from(leftPanel.querySelectorAll([
-                '[data-metric-histogram-card]',
-                '[data-metric-category-card]',
-                '[data-categorical-card]',
-              ].join(','))).find((el) => /Selected:\\s*[1-9]/.test(elementText(el))) || null
+          const selection = leftPanel?.querySelector('[data-count-role="selected"][data-active="true"]');
+          const selectedMetricsCard = selection?.offsetWidth && elementText(selection)
+            ? selection.closest('[data-metric-histogram-card], [data-metric-category-card], [data-categorical-card]')
             : null;
           const selectedMetricsChecks = leftPanel && selectedMetricsCard
             ? Array.from(selectedMetricsCard.querySelectorAll('*')).map((el) => {

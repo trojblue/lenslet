@@ -51,7 +51,7 @@ export default function ToolbarFilterMenu({
   })
   const buttonClassName = isDrawer
     ? `mobile-pill mobile-pill-filter ${hasActiveFilters ? 'is-active' : ''}`
-    : `btn ${hasActiveFilters ? 'btn-active' : ''}`
+    : `btn ${hasActiveFilters ? 'btn-active' : 'btn-ghost'}`
 
   return (
     <div
@@ -70,8 +70,7 @@ export default function ToolbarFilterMenu({
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
-        aria-label="Filters"
-        aria-description={hasActiveFilters ? `${totalFilterCount} active` : undefined}
+        aria-label={hasActiveFilters ? `Filters ${totalFilterCount} active` : 'Filters'}
         title="Filters"
         aria-disabled={buttonDisabled}
         aria-hidden={!controlsVisible}
@@ -81,7 +80,7 @@ export default function ToolbarFilterMenu({
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
         </svg>
-        <span className="toolbar-filters-label">Filters</span>
+        <span className="toolbar-filters-label">Filters</span>{' '}
         <span
           className={`toolbar-filters-count ${hasActiveFilters ? '' : 'toolbar-filters-count-hidden'}`}
           aria-hidden={!hasActiveFilters}

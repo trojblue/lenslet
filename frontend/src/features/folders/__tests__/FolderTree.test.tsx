@@ -150,11 +150,12 @@ describe('FolderTree stable rows', () => {
     expect(renderTree(child, '/shots')).not.toContain(slot)
   })
 
-  it('keeps large totals readable in a narrow column and announces the exact count', () => {
+  it('names a folder with its visible compact total and describes the exact count', () => {
     const total = 1_394_472
     const html = renderTree({ ...ROOT_DATA, total_items: total })
     expect(html).toContain('>1.39M</span>')
-    expect(html).toContain(`aria-label="Root ${total.toLocaleString()} items"`)
+    expect(html).toContain('aria-label="Root 1.39M"')
+    expect(html).toContain(`aria-description="${total.toLocaleString()} items"`)
     expect(html).toContain(`title="${total.toLocaleString()} items"`)
   })
 

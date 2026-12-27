@@ -70,14 +70,14 @@ export default function AttributesPanel({ hidden, filters, onChangeFilters }: At
   return (
     <div className="ui-card" data-attributes-card hidden={hidden}>
       <h2 className="ui-section-title mb-2">Attributes</h2>
-      <div className="space-y-2">
+      <div className="space-y-4">
         <div>
           <div className="ui-subsection-title mb-1">Rating</div>
           {(['include', 'exclude'] as const).map((mode) => {
             const group = mode === 'include' ? 'Include' : 'Exclude'
             const ratings = mode === 'include' ? getStarsInFilter(filters) : getStarsNotInFilter(filters)
             return (
-              <fieldset className="mb-1" key={mode}>
+              <fieldset className="mt-2" key={mode}>
                 <legend className="ui-label">{group}</legend>
                 <div className="rating-filter-options">
                   {STAR_VALUES.map((value) => {
@@ -106,8 +106,8 @@ export default function AttributesPanel({ hidden, filters, onChangeFilters }: At
 
         {TEXT_FILTERS.map(({ group, fields }) => (
           <fieldset key={group}>
-            <legend className="ui-subsection-title mb-1">{group}</legend>
-            <div className="grid grid-cols-1 gap-1">
+            <legend className="ui-subsection-title mb-2">{group}</legend>
+            <div className="grid grid-cols-1 gap-2">
               {fields.map(({ label, placeholder, read, write }) => (
                 <CommittedTextInput
                   key={label}
@@ -127,8 +127,8 @@ export default function AttributesPanel({ hidden, filters, onChangeFilters }: At
           onChange={(range) => onChangeFilters(setDateRangeFilter(filters, range))}
         />
         <div>
-          <div className="ui-subsection-title mb-1">Dimensions</div>
-          <div className="grid grid-cols-1 gap-1">
+          <div className="ui-subsection-title mb-2">Dimensions</div>
+          <div className="grid grid-cols-1 gap-2">
             <DimensionFilter
               label="Width"
               compare={getWidthCompareFilter(filters)}
@@ -288,44 +288,27 @@ function CommittedTextInput({
   return (
     <div className="block">
       <label className="ui-label" htmlFor={inputId}>{label}</label>
-      <div className="flex gap-1">
-        <input
-          id={inputId}
-          className="ui-input min-w-0 flex-1"
-          aria-label={name}
-          value={displayedValue}
-          placeholder={placeholder}
-          onCompositionStart={() => setComposing(true)}
-          onCompositionEnd={() => setComposing(false)}
-          onChange={(event) => setActiveDraft(event.currentTarget.value)}
-          onBlur={commit}
-          onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing) return
-            // Commit before Tab chooses its target. Otherwise blur disables
-            // the Apply button as it receives focus and strands focus on body.
-            if (event.key === 'Enter' || event.key === 'Tab') {
-              if (event.key === 'Enter') event.preventDefault()
-              commit()
-            } else if (event.key === 'Escape' && activeDraft !== null) {
-              event.preventDefault()
-              setActiveDraft(null)
-            }
-          }}
-        />
-        <button
-          type="button"
-          className="btn btn-sm btn-ghost"
-          disabled={composing || activeDraft === null || activeDraft === value}
-          onPointerDown={(event) => {
-            // Keep focus in the input until the click commits the draft.
-            if (event.button === 0) event.preventDefault()
-          }}
-          onClick={commit}
-          aria-label={`Apply ${name}`}
-        >
-          Apply
-        </button>
-      </div>
+      <input
+        id={inputId}
+        className="ui-input w-full"
+        aria-label={name}
+        value={displayedValue}
+        placeholder={placeholder}
+        onCompositionStart={() => setComposing(true)}
+        onCompositionEnd={() => setComposing(false)}
+        onChange={(event) => setActiveDraft(event.currentTarget.value)}
+        onBlur={commit}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) return
+          if (event.key === 'Enter') {
+            event.preventDefault()
+            commit()
+          } else if (event.key === 'Escape' && activeDraft !== null) {
+            event.preventDefault()
+            setActiveDraft(null)
+          }
+        }}
+      />
     </div>
   )
 }

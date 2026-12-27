@@ -35,14 +35,16 @@ def _filtered_viewer(page: Any, base_url: str, *, change_folder: bool = False) -
         const path = img?.dataset.currentPath;
         const card = document.querySelector('[data-metric-histogram-card="quality_score"]');
         const selected = card?.querySelector('[data-count-role="selected"]');
-        const value = selected?.querySelector('bdi')?.innerText;
+        const reading = selected?.querySelector('bdi');
+        const value = reading?.innerText;
         const category = document.querySelector('[data-categorical-card] [data-count-role="selected"]')?.title;
         const before = path === '/metrics/item_0000.jpg' && !check.next;
         const valid = before || path === '/metrics/item_0001.jpg';
         const score = before ? 0 : 1 / (size - 1);
-        if (!valid || !img?.complete || !img.naturalWidth || category !== 'Selected: 1' ||
+        if (!valid || !img?.complete || !img.naturalWidth || category !== '1 selected' ||
             !value || Number(value) !== score || selected.title !== 'Selected value: ' + score ||
-            selected.scrollWidth > selected.clientWidth) {
+            selected.scrollWidth > selected.clientWidth || reading.scrollWidth > reading.clientWidth ||
+            reading.getBoundingClientRect().bottom > selected.getBoundingClientRect().bottom + 1) {
           check.failure = {path, value, category};
           return;
         }
@@ -61,7 +63,7 @@ def _filtered_viewer(page: Any, base_url: str, *, change_folder: bool = False) -
         minimum.blur()
         page.wait_for_function("""n => document.querySelector(
           '[data-metric-histogram-card] [data-count-role="filtered"]'
-        )?.textContent === 'Filtered: ' + n""", arg=matches)
+        )?.textContent === 'Filtered: ' + n.toLocaleString()""", arg=matches)
     held: list[Any] = []
     page.route("**/item/detail?*0001.jpg", lambda route: held.append(route), times=1)
     with page.expect_request("**/item/detail?*0001.jpg"):
@@ -157,7 +159,7 @@ _WATCH_VIEWER_RETURN = """path => {
       else if (document.querySelector('.grid-top-rail')?.textContent.includes('Retry')) check.failed++;
       else if (!viewer) check.checking++;
     } else if (!selected.length && check.failed && !panel.dataset.inspectorPresentedPath &&
-        values.length === 2 && values.every(value => value === 'Selected: 0')) {
+        values.length === 2 && values.every(value => value === 'No selection')) {
       check.cleared++;
     } else {
       check.failure = {selected, values, inspector: panel.dataset.inspectorPresentedPath};

@@ -1,11 +1,3 @@
-.tree-row-count {
-  width: 7ch;
-  flex: 0 0 7ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .tree-row-action-placeholder {
   visibility: hidden;
   pointer-events: none;

@@ -1767,6 +1767,7 @@ export default function AppShell({
           setCtx={setCtx}
           refreshEnabled={refreshEnabled}
           onRefreshFolder={refreshFolderPath}
+          onOpenViewer={hasTouch || !showMagnifier ? openViewer : undefined}
           onFindSimilar={embeddingsAvailable ? (path) => setSimilarityDialog({ path }) : undefined}
           onActionStart={clearActionFeedback}
           onActionError={reportActionError}

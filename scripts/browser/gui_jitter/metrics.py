@@ -124,8 +124,8 @@ def _wait_for_metrics_ready(page: Any, timeout_ms: float) -> None:
           const categorical = document.querySelector('[data-categorical-card="dataset_from"]');
           return metric instanceof HTMLElement
             && categorical instanceof HTMLElement
-            && (metric.textContent || '').includes(`Population: ${rowCount}`)
-            && (categorical.textContent || '').includes(`Population: ${rowCount}`)
+            && (metric.textContent || '').includes(`Population: ${rowCount.toLocaleString()}`)
+            && (categorical.textContent || '').includes(`Population: ${rowCount.toLocaleString()}`)
             && (categorical.textContent || '').includes('2 values');
         }""",
         arg=METRICS_FIXTURE_ROW_COUNT,
@@ -310,7 +310,7 @@ def _target_metric_trace_summary(
         selector_surface="metric_selector",
         terminal_state="ready",
         forbidden_texts=(),
-        expected_text=f"Population: {METRICS_FIXTURE_ROW_COUNT}",
+        expected_text=f"Population: {METRICS_FIXTURE_ROW_COUNT:,}",
         metric_domains={previous_field: ("0", "1"), field: ("10", "20")},
         max_delta_px=max_delta_px,
     )
@@ -400,7 +400,7 @@ def _exercise_metric_field_transition(
 def _exercise_histogram(page: Any, max_delta_px: float, timeout_ms: float) -> dict[str, Any]:
     card = page.locator(HISTOGRAM_SELECTORS["histogram_card"])
     card.scroll_into_view_if_needed()
-    chart = card.locator("svg").first
+    chart = card.get_by_role("img", name="quality_score distribution")
     box = chart.bounding_box()
     if not isinstance(box, dict):
         raise SmokeFailure("Metric histogram chart has no bounding box.")
@@ -473,7 +473,7 @@ def _exercise_facet_transitions(page: Any, max_delta_px: float, timeout_ms: floa
     _install_controlled_facets(page)
     phases: dict[str, Any] = {}
     cases = (
-        ("review_group", {"delays": {"review_group": 350}}, "ready", "Population: 1585", ("synthetic",)),
+        ("review_group", {"delays": {"review_group": 350}}, "ready", f"Population: {METRICS_FIXTURE_ROW_COUNT:,}", ("synthetic",)),
         ("empty_group", {"delays": {"empty_group": 250}, "emptyFields": ["empty_group"]}, "empty", "No values found", ("review-",)),
         ("error_group", {"delays": {"error_group": 80}, "errorFields": ["error_group"]}, "error", "Could not load values", ("placeholder",)),
     )
@@ -571,7 +571,7 @@ def _exercise_facet_transitions(page: Any, max_delta_px: float, timeout_ms: floa
         field="derived_group",
         terminal_state="ready",
         forbidden_texts=("Could not load", "late-"),
-        expected_text=f"Population: {METRICS_FIXTURE_ROW_COUNT}",
+        expected_text=f"Population: {METRICS_FIXTURE_ROW_COUNT:,}",
         max_delta_px=max_delta_px,
     )
     rapid_summary["network_supersession"] = network_supersession
@@ -635,7 +635,7 @@ def _exercise_selection_and_virtualization(
     second.click(modifiers=["Control"])
     _wait_for_selection_count(page, 2, timeout_ms)
     page.wait_for_function(
-        """() => (document.querySelector('[data-metric-histogram-card]')?.textContent || '').includes('Selected: 2')""",
+        """() => (document.querySelector('[data-metric-histogram-card]')?.textContent || '').includes('2 selected')""",
         timeout=timeout_ms,
     )
     page.wait_for_timeout(80)

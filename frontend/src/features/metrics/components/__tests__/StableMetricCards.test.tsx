@@ -92,12 +92,12 @@ describe('stable metric card regions', () => {
         onChangeRange={() => {}}
       />,
     )
-    expect(render(0, [])).toContain('Selected: 0')
+    expect(render(0, [])).toContain('No selection')
     expect(render(1, [])).toContain('Value: Missing')
     for (const value of [0, 0.24016, -0.62022, 1.0000000000000002]) {
       expect(render(1, [value])).toContain(`<bdi dir="ltr">${value}</bdi>`)
     }
-    expect(render(2, [0, 1])).toContain('Selected: 2')
+    expect(render(2, [0, 1])).toContain('2 selected')
     const partial = render(2, [1])
     expect(partial).toContain('2 selected, 1 missing')
     expect(partial).toContain('data-histogram-series="selection"')
@@ -136,7 +136,7 @@ describe('stable metric card regions', () => {
     expect(render('pending')).toContain('Selected: —')
     expect(render('error')).toContain('Value unavailable')
     expect(render(1)).toContain('Value: Missing')
-    expect(render(1, 1)).toContain('Selected: 1')
+    expect(render(1, 1)).toContain('1 selected')
     expect(render(4, 2)).toContain('4 selected, 2 missing')
   })
 
@@ -259,7 +259,7 @@ describe('stable metric card regions', () => {
     expect(html).toContain('data-count-role="filtered"')
     expect(html).toContain('Filtered: —')
     expect(html).toContain('data-count-role="selected"')
-    expect(html).toContain('Selected: 0')
+    expect(html).toContain('No selection')
     expect(html).toContain('data-count-role="row-selected"')
     expect(html).toContain('data-count-role="row-filtered-population"')
   })

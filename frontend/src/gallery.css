@@ -614,8 +614,8 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding-block: 6px;
-  gap: 4px;
+  padding-block: 8px;
+  gap: 6px;
   background: var(--surface-overlay);
   border-right: 1px solid var(--border);
   overflow-y: auto;
@@ -625,8 +625,8 @@
   display: grid;
   place-items: center;
   flex-shrink: 0;
-  width: 38px;
-  height: 38px;
+  width: 36px;
+  height: 36px;
   color: var(--muted);
   border-radius: var(--radius-sm);
 }
@@ -638,7 +638,7 @@
 }
 .folder-tree-scroll { container-type: inline-size; scroll-padding-block: 4px; }
 .folder-tree {
-  --tree-gutter: 4px;
+  --tree-gutter: 5px;
   position: relative;
   padding: 4px var(--tree-gutter);
 }
@@ -654,39 +654,56 @@
 }
 .tree-row {
   position: relative;
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
-  gap: 2px;
+  column-gap: 1px;
   height: 32px;
-  padding-left: min(4px + var(--tree-depth) * 10px, 16%);
-  padding-right: 4px;
+  padding-left: min(var(--tree-depth) * 10px, 16%);
   border-radius: 6px;
   color: var(--text-secondary);
   font-size: 13px;
   cursor: pointer;
 }
+.tree-row .folder-name {
+  grid-area: 1 / 2;
+  justify-self: start;
+  max-width: 100%;
+}
+/* Keep the action and count anchored. An unvisited folder can use the
+   empty count column for its name without moving either control. */
+.tree-row .folder-name:has(+ .tree-row-count:empty) { grid-column-end: 4; }
 .tree-row:hover { background: var(--hover); }
 .tree-row:focus-visible { outline-offset: -2px; }
 .tree-row[aria-selected="true"] { color: var(--accent-hover); background: var(--accent-muted); }
-.tree-row[aria-current] .folder-name span { text-decoration: underline; text-underline-offset: 3px; }
+@media (forced-colors: active) {
+  .tree-row[aria-current] .folder-name span { text-decoration: underline; text-underline-offset: 3px; }
+}
 .tree-expand-btn, .tree-row-action-btn {
   display: grid;
   place-items: center;
   width: 24px;
   height: 26px;
-  flex-shrink: 0;
   color: var(--muted);
   border-radius: 5px;
 }
 .tree-row button:hover:enabled { background: rgb(255 255 255 / 8%); color: var(--text); }
 .tree-expand-btn:disabled { pointer-events: none; }
+.tree-row[aria-current] .tree-expand-btn { color: inherit; }
+.tree-row[aria-current] .tree-expand-btn:enabled svg { fill: currentColor; }
 .tree-row-count {
+  grid-area: 1 / 3;
+  width: 7ch;
   min-height: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   text-align: right;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
 }
+.tree-row-count:empty { pointer-events: none; }
 .tree-row[aria-selected="true"] .tree-row-count { color: inherit; }
 .tree-child-state { gap: 8px; line-height: 16px; }
 .tree-child-state span { overflow-wrap: anywhere; }
@@ -699,18 +716,18 @@
   .tree-row {
     height: 44px;
     padding-left: min(var(--tree-depth) * 8px, 12%);
-    padding-right: 0;
-    gap: 0;
+    column-gap: 0;
   }
-  .tree-row-count { margin-left: 2px; }
   .tree-expand-btn, .tree-row-action-btn { width: 40px; height: 40px; }
+  @container (max-width: 234px) {
+    .tree-expand-btn, .tree-row-action-btn { width: 32px; }
+  }
 }
 @container (max-width: 280px) {
-  .tree-row-count { width: 5.5ch; flex-basis: 5.5ch; }
+  .tree-row-count { width: 5.5ch; }
 }
 .folder-tree-scroll[data-small-collection] .tree-row-count {
   width: 3ch;
-  flex-basis: 3ch;
   min-width: max-content;
 }
 @container (max-width: 190px) {
@@ -741,7 +758,7 @@
   justify-content: space-between;
   gap: 4px;
   padding-left: 6px;
-  min-height: 36px;
+  min-height: 42px;
 }
 .smart-folders h2 { font-size: 13px; font-weight: 600; }
 .smart-folders .gallery-tool { padding-inline: 6px; }

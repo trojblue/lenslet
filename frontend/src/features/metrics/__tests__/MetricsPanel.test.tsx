@@ -17,6 +17,10 @@ const SINGLE_FIELD_DEMAND = {
   },
 }
 
+function textContent(html: string): string {
+  return html.replace(/<[^>]+>/g, '')
+}
+
 function makeItem(path: string, metrics?: BrowseItemPayload['metrics']): BrowseItemPayload {
   return {
     path,
@@ -137,45 +141,45 @@ describe('MetricsPanel filtered counts', () => {
 
   it('uses matching bins and valid counts for each field without scanning a partial page', () => {
     const html = render({ selectedItems: [makeItem('/a.jpg', { score: 0.5 })] })
-    expect(html).toContain('Filtered: 1120 of 2600. Both counts exclude images without a value for score.')
+    expect(html).toContain('Filtered: 1,120 of 2,600. Only images with a value for score are counted.')
     expect(html).toContain('Selected value: 0.5')
     expect(html).toContain('height="50" fill="var(--accent-hover)"')
     expect(html).toContain('height="20" fill="var(--accent-hover)"')
-    expect(html).toContain('Filtered: 1200 of 2600. Both counts exclude images without a value for run.')
-    expect(html).toContain('800 of 1500')
-    expect(html).toContain('400 of 1100')
+    expect(html).toContain('Filtered: 1,200 of 2,600. Only images with a value for run are counted.')
+    expect(textContent(html)).toContain('800 of 1,500')
+    expect(textContent(html)).toContain('400 of 1,100')
     const classes = render({ selectedMetric: 'class' })
-    expect(classes).toContain('0 of 2000')
-    expect(classes).toContain('500 of 600')
+    expect(textContent(classes)).toContain('0 of 2,000')
+    expect(textContent(classes)).toContain('500 of 600')
     expect(classes).toContain('Dog')
     expect(classes).not.toContain('Other spelling')
   })
 
   it('distinguishes empty, unavailable and failed results while retaining the population', () => {
     const empty = render({ filteredFacets: { ...matches, metrics: {}, categoricals: {}, total_items: 0 } })
-    expect(empty.match(/Filtered: 0 of 2600/g)).toHaveLength(2)
-    expect(empty).toContain('0 of 1500')
-    expect(render({ filteredFacets: null }).match(/Filtered: — of 2600/g)).toHaveLength(2)
+    expect(empty.match(/Filtered: 0 of 2,600/g)).toHaveLength(2)
+    expect(textContent(empty)).toContain('0 of 1,500')
+    expect(render({ filteredFacets: null }).match(/Filtered: — of 2,600/g)).toHaveLength(2)
     const failed = render({
       onRetry: () => {},
       facetFieldStates: { metrics: { score: 'error' }, categoricals: { run: 'settled' } },
     })
-    expect(failed).toContain('Filtered count unavailable. Population 2600.')
+    expect(failed).toContain('Filtered count unavailable. Population 2,600.')
     expect(failed).toContain('role="status">Filtered count unavailable.')
     expect(failed).not.toContain('fill="var(--accent-hover)"')
     expect(failed).toContain('score distribution from 0 to 1')
     expect(failed).toContain('Retry loading values')
-    expect(failed).toContain('Filtered: 1200 of 2600')
+    expect(failed).toContain('Filtered: 1,200 of 2,600')
   })
 
   it('reuses the population after Clear and prioritizes complete local results', () => {
-    expect(render({ filteredFacets: population }).match(/Filtered: 2600 of 2600/g)).toHaveLength(2)
+    expect(render({ filteredFacets: population }).match(/Filtered: 2,600 of 2,600/g)).toHaveLength(2)
     const local = render({
       filteredItemsComplete: true,
       filteredItems: [{ ...makeItem('/b.jpg', { score: 0.6 }), categoricals: { run: 'b' } }],
     })
-    expect(local.match(/Filtered: 1 of 2600/g)).toHaveLength(2)
-    expect(local).toContain('1 of 1100')
+    expect(local.match(/Filtered: 1 of 2,600/g)).toHaveLength(2)
+    expect(textContent(local)).toContain('1 of 1,100')
   })
 })
 
@@ -336,7 +340,7 @@ describe('MetricsPanel', () => {
     expect(html).toContain('gt')
     expect(html).toContain('synthetic')
     expect(html).toContain('rapidata')
-    expect(html.replace(/<[^>]+>/g, '')).toContain('Filtered: —')
+    expect(textContent(html)).toContain('Filtered: —')
   })
 
   it('does not use loaded-window categorical values when population is incomplete', () => {
@@ -367,7 +371,7 @@ describe('MetricsPanel', () => {
     expect(html).not.toContain('ptv03')
     expect(html).not.toContain('title="gt"')
     expect(html).not.toContain('>gt<')
-    expect(html.replace(/<[^>]+>/g, '')).toContain('Filtered: —')
+    expect(textContent(html)).toContain('Filtered: —')
     expect(html).not.toContain('1/1')
     expect(html).toContain('data-facet-state="pending"')
     expect(html).toContain('Loading values for this field…')
@@ -475,7 +479,7 @@ describe('MetricsPanel', () => {
 
     const html = render(items)
     expect(html).not.toContain('Selected metrics')
-    expect(html).toContain('Selected: 2')
+    expect(html).toContain('2 selected')
     expect(html).toContain('data-metric-card-host="quality_score"')
     expect(render(items.slice(0, 1))).not.toContain('in Run 1')
     const update = render([makeItem('/Run 10/a.jpg', { quality_score: 0.4 })])

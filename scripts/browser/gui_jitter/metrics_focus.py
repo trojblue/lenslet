@@ -118,7 +118,7 @@ _CAPTURE_FIELD_FOCUS = """() => {
         : visible(card.querySelector('[data-facet-body]'));
       window.__lensletFieldFrame = {
         field, control, top, bottom, titleTop: title?.getBoundingClientRect().top,
-        following: visible(nextTitle) && visible(nextCount) && nextCount.textContent.includes('1585')
+        following: visible(nextTitle) && visible(nextCount) && nextCount.textContent.includes((1585).toLocaleString())
           ? nextTitle.textContent : null,
         visible: target === document.activeElement && visible(target) && visible(title)
           && title.textContent === field && content,

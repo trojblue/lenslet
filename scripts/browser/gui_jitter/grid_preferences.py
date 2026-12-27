@@ -29,6 +29,7 @@ _FIRST_PAINT = """(() => {
         magnifier: !!icon, height: caption.clientHeight
       };
       watch.first ??= current;
+      if (icon && getComputedStyle(icon.parentElement).opacity !== '0') watch.flash = current;
       if (!ready) {
         watch.cold++;
         if (style.visibility === 'visible' || (icon && getComputedStyle(icon).visibility === 'visible')) {
@@ -58,6 +59,41 @@ def _check_paint(page: Any, compact: bool, magnifier: bool) -> dict[str, Any]:
     ):
         raise SmokeFailure(f"Unexpected gallery preferences on first paint {watch!r}")
     return state
+
+
+def _check_magnifier(page: Any) -> None:
+    cells = page.locator(".gallery-cell")
+    for index in (0, 1):
+        cells.nth(index).locator('img[data-thumbnail-reveal="decoded"]').wait_for()
+
+    def check(index: int | None) -> None:
+        shown = cells.evaluate_all("""cells => cells.flatMap((cell, index) => {
+          const button = cell.querySelector('.grid-item-preview-hotspot');
+          const icon = button.firstElementChild;
+          const image = cell.querySelector('img');
+          if (!button.offsetWidth || getComputedStyle(button).opacity === '0' ||
+              getComputedStyle(icon).visibility !== 'visible' || getComputedStyle(icon).opacity === '0') return [];
+          return [image.complete && image.naturalWidth && image.dataset.thumbnailReveal === 'decoded' &&
+            image.alt === cell.querySelector('.thumb-filename').textContent ? index : 'wrong photo'];
+        })""")
+        if shown != ([] if index is None else [index]):
+            raise SmokeFailure(f"Expected a magnifier on {index}, got {shown!r}")
+
+    check(None)
+    cells.first.locator(".gallery-media").hover()
+    check(0)
+    page.mouse.move(1, 1)
+    check(None)
+    cells.first.locator("[data-grid-action]").press("Tab")
+    check(0)
+    page.keyboard.press("Enter")
+    page.locator('img[data-viewer-image="full"]').first.wait_for()
+    page.keyboard.press("Escape")
+    cells.first.locator('img[data-thumbnail-reveal="decoded"]').wait_for()
+    cells.nth(1).locator(".gallery-media").hover()
+    check(1)
+    page.mouse.move(1, 1)
+    check(None)
 
 
 def _check_larger_text(page: Any) -> None:
@@ -121,6 +157,7 @@ def exercise_grid_preferences(browser: Any, base_url: str, timeout_ms: float) ->
             route.continue_()
         page.unroute("**/thumb?*", hold)
         default = _check_paint(page, compact=False, magnifier=True)
+        _check_magnifier(page)
         _check_larger_text(page)
         settings = page.locator('button[aria-label^="Settings ("]:visible').first
         settings.click()

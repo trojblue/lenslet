@@ -21,7 +21,7 @@ from lenslet.web.auth import (
 )
 from lenslet.web.presence_runtime import run_presence_prune_cycle
 from lenslet.web.sync.events import EventBroker
-from lenslet.web.sync.presence import PresenceLeaseError, PresenceMetrics, PresenceScopeError, PresenceTracker
+from lenslet.web.sync.presence import PresenceCount, PresenceLeaseError, PresenceMetrics, PresenceScopeError, PresenceTracker
 
 LOCAL_ORIGIN = "http://localhost:7070"
 
@@ -160,7 +160,12 @@ def test_presence_routes_use_current_runtime_after_context_swap(tmp_path: Path) 
     }
 
 
-def test_presence_prune_loop_uses_current_runtime_after_context_swap(tmp_path: Path) -> None:
+def test_presence_prune_loop_uses_current_runtime_after_context_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Control lease expiry without freezing asyncio's own monotonic clock.
+    clock = _FakeClock()
+    monkeypatch.setattr("lenslet.web.sync.presence.time", clock)
     app = _build_test_app(
         tmp_path,
         presence_view_ttl=0.08,
@@ -178,30 +183,34 @@ def test_presence_prune_loop_uses_current_runtime_after_context_swap(tmp_path: P
     )
 
     async def _run() -> None:
+        seen = asyncio.Event()
+        expired = asyncio.Event()
+        snapshot = new_runtime.presence.snapshot_counts
+
+        def observe_counts() -> dict[str, PresenceCount]:
+            counts = snapshot()
+            if "/after-swap" in counts:
+                seen.set()
+            elif seen.is_set():
+                expired.set()
+            return counts
+
+        monkeypatch.setattr(new_runtime.presence, "snapshot_counts", observe_counts)
         async with _test_client(app) as client:
             replace_app_runtime(app, new_runtime)
-            await asyncio.sleep(0.03)
 
             response = await client.post("/presence/join", json={"gallery_id": "/after-swap"})
             assert response.status_code == 200
 
-            await asyncio.sleep(0.03)
+            await asyncio.wait_for(seen.wait(), timeout=1)
             assert _latest_presence_for_gallery(new_broker.replay(0), "/after-swap") == {
                 "gallery_id": "/after-swap",
                 "viewing": 1,
                 "editing": 0,
             }
 
-            deadline = asyncio.get_running_loop().time() + 0.5
-            while asyncio.get_running_loop().time() < deadline:
-                if _latest_presence_for_gallery(new_broker.replay(0), "/after-swap") == {
-                    "gallery_id": "/after-swap",
-                    "viewing": 0,
-                    "editing": 0,
-                }:
-                    return
-                await asyncio.sleep(0.01)
-            raise AssertionError("presence prune loop did not publish the post-swap stale count")
+            clock.advance(0.1)
+            await asyncio.wait_for(expired.wait(), timeout=1)
 
     asyncio.run(_run())
 

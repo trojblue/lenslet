@@ -76,7 +76,7 @@ describe('MetricRangePanel', () => {
     expect(html).toContain('anime')
     expect(html).toContain('photographic')
     expect(html).toContain('Filtered: 1')
-    expect(html).toContain('0 of 1')
+    expect(html.replace(/<[^>]+>/g, '')).toContain('0 of 1')
   })
 
   it('keeps the population histogram domain while a metric range is selected', () => {

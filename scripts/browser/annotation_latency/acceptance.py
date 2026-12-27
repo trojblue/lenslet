@@ -226,23 +226,25 @@ def _run_filter_and_wide_panel_acceptance(
     if blur_requests["query_requests"] != 1 or blur_requests["facet_requests"] != 0:
         raise SmokeFailure(f"blur did not commit exactly once: {blur_requests}")
 
-    evidence.phase = "filter_apply"
+    next_input = page.get_by_role("textbox", name="Filename does not contain")
+    if not next_input.evaluate("input => input === document.activeElement"):
+        raise SmokeFailure("Tab did not move to the next filename condition")
+
+    evidence.phase = "filter_clear"
     input_box.fill("")
-    page.get_by_role("button", name="Apply Filename contains").evaluate(
-        "element => element.click()"
+    input_box.press("Escape")
+    if input_box.input_value() != filename[:-1]:
+        raise SmokeFailure("Escape did not restore the last committed condition")
+    input_box.fill("")
+    next_input.click()
+    clear_quiescence = wait_for_quiescence(
+        page, evidence, "filter_clear", timeout_ms=timeout_ms,
     )
-    apply_quiescence = wait_for_quiescence(
-        page, evidence, "filter_apply", timeout_ms=timeout_ms,
-    )
-    apply_requests = evidence.phase_summary("filter_apply")
-    if not apply_quiescence["completed"]:
-        raise SmokeFailure(f"Apply commit did not quiesce: {apply_quiescence}")
-    if apply_requests["query_requests"] != 1 or apply_requests["facet_requests"] != 0:
-        raise SmokeFailure(f"Apply did not commit exactly once: {apply_requests}")
-    if input_box.input_value() != "" or not page.get_by_role(
-        "button", name="Apply Filename contains",
-    ).is_disabled():
-        raise SmokeFailure("committed filename draft did not resynchronize after Apply")
+    clear_requests = evidence.phase_summary("filter_clear")
+    if not clear_quiescence["completed"] or input_box.input_value() != "":
+        raise SmokeFailure(f"Clearing a condition did not settle: {clear_quiescence}")
+    if clear_requests["query_requests"] != 1 or clear_requests["facet_requests"] != 0:
+        raise SmokeFailure(f"Clicking away did not commit exactly once: {clear_requests}")
 
     metric_dropdown_scrollbar = _metric_dropdown_scrollbar_evidence(page)
     evidence.phase = "wide_panel"
@@ -301,7 +303,7 @@ def _run_filter_and_wide_panel_acceptance(
             "quiescence": filter_quiescence,
             "enter_requests": reset_requests,
             "blur_requests": blur_requests,
-            "apply_requests": apply_requests,
+            "clear_requests": clear_requests,
         },
         "wide_panel": {
             "field_count": WIDE_METRIC_COUNT,

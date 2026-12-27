@@ -5,7 +5,7 @@ import { FetchError } from '../../lib/fetcher'
 import { PRESENCE_HEARTBEAT_MS, PRESENCE_MOVE_COALESCE_MS } from '../../lib/constants'
 import { useLatestRef } from '../../shared/hooks/useLatestRef'
 
-type Lease = { galleryId: string; id: string }
+type Lease = { galleryId: string; id: string; pendingGalleryId?: string }
 
 type UsePresenceLeaseLifecycleParams = {
   enabled: boolean
@@ -66,8 +66,10 @@ export function usePresenceLeaseLifecycle({
     let target = gallery.current
     let generation = 0
     let active = true
-    let inFlight: string | null = null
+    let inFlight = false
     let queued = false
+
+    const needsSync = () => lease?.galleryId !== target || !!lease.pendingGalleryId
 
     async function refresh() {
       if (!active) return
@@ -78,26 +80,32 @@ export function usePresenceLeaseLifecycle({
       const started = generation
       const isCurrent = () => started === generation
       const previous = lease
-      inFlight = target
+      inFlight = true
+      // Losing a reply can leave the lease at either endpoint. Resolve that
+      // move before adding a third folder so pagehide can always name both.
+      const retry = previous?.pendingGalleryId
+      const destination = retry && previous.galleryId !== target ? retry : target
+      if (previous && previous.galleryId !== destination) previous.pendingGalleryId = destination
       try {
-        const next = await syncLease(target, previous, isCurrent)
+        const next = await syncLease(destination, previous, isCurrent)
         if (!isCurrent()) {
-          // A join can finish after pagehide, before the page knows the ID
-          // to release. A restored page will replace it with its own join.
-          if (!active && previous?.id !== next.lease.id) {
+          // The page could not release an unknown ID at pagehide. Even if
+          // already restored, it will join under a separate lease.
+          if (previous?.id !== next.lease.id) {
             dispatchPresenceLeave(next.lease.galleryId, next.lease.id)
           }
           return
         }
         lease = next.lease
+        if (retry && destination !== target) queued = true
         applyPresenceCounts(next.counts)
       } catch {
         // A reconnect or heartbeat will retry this best-effort update.
       } finally {
-        inFlight = null
+        inFlight = false
         if (queued) {
           queued = false
-          if (lease?.galleryId !== target) void refresh()
+          if (needsSync()) void refresh()
         }
       }
     }
@@ -108,7 +116,7 @@ export function usePresenceLeaseLifecycle({
       window.clearTimeout(timer)
       if (!active) return
       timer = window.setTimeout(() => {
-        if (inFlight || lease?.galleryId !== target) void refresh()
+        if (inFlight || needsSync()) void refresh()
       }, PRESENCE_MOVE_COALESCE_MS)
     }
 
@@ -118,7 +126,7 @@ export function usePresenceLeaseLifecycle({
       queued = false
       window.clearTimeout(timer)
       if (lease) {
-        dispatchPresenceLeave(lease.galleryId, lease.id, inFlight)
+        dispatchPresenceLeave(lease.galleryId, lease.id, lease.pendingGalleryId)
         clearPresenceScope(lease.galleryId)
         lease = null
       }

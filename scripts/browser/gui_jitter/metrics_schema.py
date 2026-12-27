@@ -242,7 +242,7 @@ def _projection_summary(trace: dict[str, Any], max_delta_px: float) -> dict[str,
         ready = True
         if states != {"ready"} or not (chart.get("histogram") or {}).get("plotted"):
             violations.append("A failed gallery projection erased the histogram or categories")
-        counts = ("Filtered: 100 of ", f"Population: {METRICS_FIXTURE_ROW_COUNT}")
+        counts = ("Filtered: 100 of ", f"Population: {METRICS_FIXTURE_ROW_COUNT:,}")
         if any(count not in card.get("text", "") for count in counts for card in (chart, field)):
             violations.append("Metrics lost the full or filtered counts during recovery")
         if not row.get("visible") or "25 of 397" not in row["text"] or "4 values" not in field.get("text", ""):

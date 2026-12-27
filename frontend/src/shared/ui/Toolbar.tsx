@@ -277,7 +277,7 @@ export default function Toolbar({
         {!drawerSort && (
           <div className="toolbar-sort">
             {!collapseSort && <div
-              className={`toolbar-sort-controls flex items-center gap-2 ${sortSlotsVisible ? '' : 'toolbar-control-hidden'}`}
+              className={`toolbar-sort-controls ${sortSlotsVisible ? '' : 'toolbar-control-hidden'}`}
               aria-hidden={!sortSlotsVisible}
             >
               <SortControls {...sortControls} disabled={viewerActive || !sortSlotsVisible || similarityPending} />

@@ -109,7 +109,7 @@ export function FacetOptions<T extends Counts>({
           const id = identifier(option)
           const { selectedCount, populationCount, filteredCount } = option
           const showFiltered = filteredState === 'ready' && filteredCount !== populationCount
-          const count = showFiltered ? `${filteredCount} of ${populationCount}` : String(populationCount)
+          const population = populationCount.toLocaleString()
           return (
             <button
               key={id}
@@ -136,11 +136,13 @@ export function FacetOptions<T extends Counts>({
                 {selectedCount > 0 && (
                   <>
                     <Images size={12} aria-hidden />
-                    {selectedCount}<span className="sr-only"> selected</span>
+                    {selectedCount.toLocaleString()}<span className="sr-only"> selected</span>
                   </>
                 )}
               </span>
-              <span data-count-role="row-filtered-population">{count}</span>
+              <span data-count-role="row-filtered-population">
+                {showFiltered ? <>{filteredCount.toLocaleString()}<span> of {population}</span></> : population}
+              </span>
             </button>
           )
         }) : (

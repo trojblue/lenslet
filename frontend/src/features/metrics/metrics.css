@@ -1,6 +1,7 @@
 [data-metrics-panel],
 .derived-panel {
   container-type: inline-size;
+  padding: 10px 8px 16px 12px;
   overscroll-behavior: contain;
   scroll-padding-block: 24px;
   scrollbar-gutter: stable;
@@ -30,13 +31,14 @@
 .facet-selector {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 2px;
+  gap: 6px;
   align-items: center;
 }
 
 .facet-selector:not(:first-child),
 [data-metrics-panel] [data-attributes-card] {
-  padding-top: 6px;
+  margin-top: 4px;
+  padding-top: 10px;
   border-top: 1px solid var(--border);
 }
 
@@ -62,15 +64,15 @@
 }
 
 :is([data-metrics-panel], .derived-panel) .ui-input { min-width: 0; }
-:is([data-metrics-panel], .derived-panel) .ui-label { margin-bottom: 2px; line-height: 16px; }
+:is([data-metrics-panel], .derived-panel) .ui-label { margin-bottom: 4px; line-height: 16px; }
 :is([data-metrics-panel], .derived-panel) :is(.btn-xs, .facet-selector .btn, .facet-summary .btn) {
   height: 24px;
   padding-inline: 4px;
 }
 :is([data-metrics-panel], .derived-panel) [aria-invalid="true"] { border-color: var(--danger); }
 
-[data-metric-card-host] { height: 212px; }
-[data-categorical-card] { height: 188px; }
+[data-metric-card-host] { height: 224px; }
+[data-categorical-card] { height: 152px; }
 
 /* The selector supplies the name in Show one. Reserve its height and gap
    when focus follows the field, leaving a 2px inset in the padded panel. */
@@ -134,7 +136,7 @@
   font-size: 12px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
-  margin-bottom: 4px;
+  margin-bottom: 8px;
 }
 
 .facet-summary > div {
@@ -152,21 +154,23 @@
   white-space: nowrap;
 }
 
-/* Allow a break only after the label. Keep both numbers together on the
-   visible line, including with a large browser minimum font size. */
-.facet-counts {
-  display: flex;
-  align-items: flex-end;
-  height: 1lh;
-}
-
-.facet-counts > span { min-width: 0; white-space: normal; }
-.facet-counts [data-count-role="filtered"] { white-space: normal; }
-
 .facet-summary [data-active="true"],
 .facet-selection { color: var(--star-active); }
 
-.facet-summary bdi {
+/* Fit the exact value first. When the prefix would crowd it, let only
+   the prefix wrap onto the clipped line, as in the toolbar count. */
+.facet-value {
+  display: flex;
+  flex-flow: row-reverse wrap;
+  justify-content: flex-end;
+  column-gap: 0.25em;
+  height: 1lh;
+}
+
+.facet-value bdi {
+  order: -1;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: text;
   -webkit-user-select: all;
   user-select: all;
@@ -176,6 +180,7 @@
   margin-left: auto;
   color: var(--accent-hover);
 }
+.facet-summary .btn svg { display: none; }
 
 .facet-body {
   flex: 1;
@@ -188,10 +193,10 @@
   width: 100%;
   align-items: center;
   gap: 6px;
-  min-height: 28px;
+  min-height: 34px;
   border-radius: var(--radius);
   color: var(--text-secondary);
-  padding: 0 5px;
+  padding: 0 4px;
   text-align: left;
   font-size: 13px;
   cursor: pointer;
@@ -234,14 +239,25 @@
   font-variant-numeric: tabular-nums;
 }
 
+.facet-option .truncate { margin-inline-end: auto; }
+.facet-selection:empty { display: none; }
 .facet-selection {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  margin-left: auto;
 }
 
-.facet-option [data-count-role="row-filtered-population"] { color: var(--muted); }
+.facet-option [data-count-role="row-filtered-population"] {
+  text-align: right;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* Give the category name priority over side-by-side six-digit counts. */
+@container (max-width: 256px) {
+  .facet-option [data-count-role="row-filtered-population"] { line-height: 14px; }
+  .facet-option [data-count-role="row-filtered-population"] > span { display: block; }
+}
 
 .facet-histogram {
   width: 100%;
@@ -275,7 +291,7 @@
 }
 
 .facet-status.facet-histogram { height: 110px; cursor: default; }
-[data-histogram-footer] { margin: 4px 0; }
+[data-histogram-footer] { margin: 6px 0; }
 
 @container fields (height < 200px) {
   [data-virtual-field-card] [data-histogram-footer] { margin-block: 0; }
@@ -285,7 +301,7 @@
 @container (max-width: 384px) {
   .histogram-fields {
     grid-template-columns: minmax(23px, max-content) minmax(0, 1fr);
-    gap: 4px;
+    gap: 6px;
   }
 
   .histogram-fields label {
@@ -300,8 +316,8 @@
   [data-metrics-panel] .histogram-fields .ui-label { margin-bottom: 0; }
   [data-metrics-panel] .histogram-fields .ui-input {
     grid-area: 1 / 2;
-    height: 24px;
-    padding-inline: 5px;
+    height: 26px;
+    padding-inline: 7px;
     font-size: 12px;
     font-variant-numeric: tabular-nums;
   }
@@ -327,15 +343,14 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 1px;
+  gap: 2px;
   min-height: 28px;
   border-radius: 6px;
   color: var(--text-secondary);
-  background: var(--surface);
   font-size: 12px;
 }
 
-.rating-filter-options button:last-child { min-width: 50px; padding-inline: 2px; }
+.rating-filter-options button:last-child { min-width: 50px; }
 .rating-filter-options button:hover { background: var(--surface-hover); }
 .rating-filter-options [aria-pressed="true"] {
   color: var(--star-active);
@@ -358,7 +373,7 @@
 .score-fields,
 .derived-term-fields {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 68px;
+  grid-template-columns: minmax(0, 1fr) var(--term-width, 64px);
   gap: 6px;
   align-items: end;
 }
@@ -434,27 +449,30 @@
   /* Leave room for Retry alongside the view toggle. */
   .facet-selector .facet-heading { gap: 2px; }
   .facet-selector .facet-heading .btn { padding-inline: 2px; }
-  .facet-summary > div { gap: 6px; font-size: 11px; }
+  .facet-summary > div { gap: 6px; }
   .score-actions { gap: 4px; }
   .score-action-object { display: none; }
   .derived-panel .score-actions > button { padding-inline: 4px; }
+  .derived-panel button.dropdown-trigger { padding-inline: 4px; gap: 3px; }
 }
 
-/* Five 24px targets and their gaps, plus room for Unrated at larger font sizes. */
-@container (width < max(180px, 130px + 6.5ch)) {
+/* Leave room for the full counts and usable targets with larger text. */
+@container (width < max(180px, 22ch)) {
   .rating-filter-options { grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(min-content, 1fr); }
-}
-
-@container (max-width: 179px) {
   .score-fields, .derived-term-fields { grid-template-columns: minmax(0, 1fr); }
+  .facet-summary .btn { min-width: 24px; }
+  .facet-summary .btn span { display: none; }
+  .facet-summary .btn svg { display: block; }
+  .facet-option { gap: 4px; }
+  .facet-option [data-count-role="row-filtered-population"] { line-height: 1; }
 }
 
 @media (pointer: coarse) {
   [data-metrics-panel] { --field-selector-space: 52px; }
   .facet-heading { min-height: 40px; }
   [data-metric-card-host] { height: 244px; }
-  [data-categorical-card] { height: 224px; }
-  .score-fields, .derived-term-fields { grid-template-columns: minmax(0, 1fr) 84px; }
+  [data-categorical-card] { height: 192px; }
+  .score-fields, .derived-term-fields { --term-width: 82px; gap: 4px; }
   [data-derived-numeric-term-slot] .term-actions > .btn { min-width: 40px; }
   .facet-option, .rating-filter-options button,
   :is([data-metrics-panel], .derived-panel) .btn { min-height: 40px; }
@@ -470,14 +488,16 @@
   @container metrics (height < 280px) {
     /* Keep both touch inputs full-width on short landscape displays. */
     [data-metrics-panel] > [data-metric-card-host] [data-metric-histogram-card] .facet-summary {
-      display: flex;
-      gap: 12px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-rows: repeat(2, 20px);
+      column-gap: 6px;
       align-items: center;
       margin-bottom: 0;
     }
     [data-metrics-panel] > [data-metric-card-host] [data-metric-histogram-card] .facet-summary > div:first-child { display: contents; }
     [data-metrics-panel] > [data-metric-card-host] .facet-summary > div:last-child { min-width: 0; }
-    [data-metrics-panel] > [data-metric-card-host] .facet-summary .btn { order: 1; }
+    [data-metrics-panel] > [data-metric-card-host] .facet-summary .btn { grid-area: 1 / 2 / 3; }
     [data-metrics-panel] > [data-metric-card-host] [data-histogram-footer] { margin-block: 0; }
   }
   /* Let the touch-sized Clear target span the title and count lines. */

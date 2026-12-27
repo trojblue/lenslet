@@ -74,6 +74,16 @@ describe('context menu actions', () => {
     expect(buildMenuItems({ ...options, ctx: grid() })).toEqual([])
   })
 
+  it('opens one photo from the menu when the corner shortcut is unavailable', () => {
+    const menu = { ...options, canOpenViewer: true, run: vi.fn() }
+    const single = buildMenuItems({ ...menu, ctx: grid('/a.jpg') })
+    expect(single[0].label).toBe('Open in viewer')
+    single[0].onClick()
+    expect(menu.run).toHaveBeenCalledWith('view')
+    const batch = buildMenuItems({ ...menu, ctx: grid('/a.jpg', '/b.jpg') })
+    expect(batch.map(item => item.label)).not.toContain('Open in viewer')
+  })
+
   it('names the full folder when a link omits active filters', () => {
     const filtered = { ...options, filteredView: true }
     const folder = buildMenuItems(filtered)

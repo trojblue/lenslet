@@ -69,7 +69,7 @@ def _edit_filtered_rows(page: Any, base_url: str, field: Any) -> dict[str, Any]:
     if offpage["violations"]:
         return {"offpage": offpage}
     page.wait_for_function("""n => !document.querySelector('.gallery-grid[aria-busy=true]') &&
-        document.querySelector('[data-count-role=filtered]')?.textContent === 'Filtered: ' + n""", arg=last + 1)
+        document.querySelector('[data-count-role=filtered]')?.textContent === 'Filtered: ' + n.toLocaleString()""", arg=last + 1)
 
     # The contribution of a known photo is exact. Hold the repair of the
     # trailing page and require all visible counts and pixels to move first.
@@ -115,7 +115,8 @@ _WATCH_COUNTS = """(input, [total, action]) => {
     const cell = document.querySelector('.gallery-cell');
     const image = cell?.querySelector('img');
     const name = 'item_' + ((offpage ? initial : expected) - 1) + '.jpg';
-    const counts = Array.from(document.querySelectorAll('[data-count-role=filtered]'), el => el.textContent);
+    const totals = Array.from(document.querySelectorAll('[data-count-role=filtered]'));
+    const counts = totals.map(el => el.textContent);
     const rows = Array.from(document.querySelectorAll('[data-count-role=row-filtered-population]'));
     const population = bars('histogram-base');
     const filtered = bars('accent-hover');
@@ -125,15 +126,22 @@ _WATCH_COUNTS = """(input, [total, action]) => {
     if (old ? trace.after : !trace.before || controller.hold)
       failure('unexpected switch of result');
     if (shown !== label(expected)) failure('toolbar count');
-    if (counts.length !== 2 || counts.some(text => text !== 'Filtered: ' + expected))
+    if (counts.length !== 2 || counts.some(text => text !== 'Filtered: ' + expected.toLocaleString()))
       failure('matched totals');
+    if (totals.some(el => !!el.offsetWidth !== (expected !== total) ||
+        el.parentElement.scrollWidth > el.parentElement.clientWidth + 1))
+      failure('redundant or clipped totals');
     // Each bin holds up to 40 items. The peer removes one from bin 0 or 31.
     const bar = (h, i) => expected !== total && i > 31 ? 0 : h - (peer && !old && i === (offpage ? 0 : 31) ? 2.5 : 0);
     if (base.length !== 40 || population.length !== 40 || filtered.length !== 40 ||
         base.some((h, i) => !h || population[i] !== h || Math.abs(filtered[i] - bar(h, i)) > 0.00001))
       failure('mismatched histogram');
     if (rows.length !== 4 || rows.some(row => {
-      const index = Number(row.closest('button').title.slice('known-'.length));
+      const option = row.closest('button');
+      const name = option.querySelector('.truncate');
+      if (!name.clientWidth || name.scrollWidth > name.clientWidth + 1 || option.scrollWidth > option.clientWidth + 1)
+        return true;
+      const index = Number(option.title.slice('known-'.length));
       const size = n => Math.ceil((n - index) / 4);
       const count = offpage ? size(initial) - (!old && index === 0 ? 1 : 0) : size(expected);
       return row.textContent !== (expected === total ? String(size(total)) : count + ' of ' + size(total));

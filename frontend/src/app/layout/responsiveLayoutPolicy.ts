@@ -1,3 +1,5 @@
+import { LAYOUT_BREAKPOINTS } from '../../lib/breakpoints'
+
 export type LayoutMode = 'phone' | 'narrow' | 'tablet' | 'desktop'
 export type OverlayMode = 'none' | 'viewer' | 'compare'
 export type SidebarSuppressionReason =
@@ -17,6 +19,7 @@ export interface ResponsiveLayoutInput {
   overlay: OverlayMode
   mobileSearchOpen: boolean
   mobileDrawerOpen: boolean
+  fixedOrder?: boolean
 }
 
 export interface ResponsiveLayoutModel {
@@ -64,16 +67,21 @@ export interface SidebarDragConstraint {
 }
 
 export const RESPONSIVE_LAYOUT_CONSTANTS = {
-  phoneMaxWidth: 480,
-  narrowMaxWidth: 900,
+  phoneMaxWidth: LAYOUT_BREAKPOINTS.phoneMax,
+  narrowMaxWidth: LAYOUT_BREAKPOINTS.narrowMax,
   tabletMaxWidth: 1180,
   shortHeightMax: 559,
-  leftContentMinWidth: 200,
+  leftContentMinWidth: 260,
   leftRailWidth: 48,
   rightInspectorMinUsableWidth: 280,
-  baseToolbarHeight: 48,
+  desktopToolbarHeight: 44,
+  mobileToolbarHeight: 48,
   mobileSearchRowHeight: 48,
-  mobileDrawerHeight: 217,
+  mobileDrawerHeight: 165,
+  landscapeDrawerMinWidth: 480,
+  landscapeDrawerHeight: 113,
+  mobileDrawerMinHeight: 61,
+  mobileGalleryMinHeight: 96,
   centerMinWidthByMode: {
     phone: 320,
     narrow: 360,
@@ -97,8 +105,16 @@ export function resolveLayoutMode(viewportWidth: number): LayoutMode {
   return 'desktop'
 }
 
-function centerMinWidthForMode(mode: LayoutMode): number {
-  return RESPONSIVE_LAYOUT_CONSTANTS.centerMinWidthByMode[mode]
+function centerMinWidthForMode(mode: LayoutMode, viewportWidth: number): number {
+  const { centerMinWidthByMode, leftContentMinWidth, rightInspectorMinUsableWidth } = RESPONSIVE_LAYOUT_CONSTANTS
+  if (mode !== 'tablet') return centerMinWidthByMode[mode]
+  // Grow the gallery continuously between 900 and 960px so a one-pixel
+  // resize never evicts a docked tool or clips its controls.
+  return clamp(
+    viewportWidth - leftContentMinWidth - rightInspectorMinUsableWidth,
+    centerMinWidthByMode.narrow,
+    centerMinWidthByMode.tablet,
+  )
 }
 
 function leftMaxWidth(viewportWidth: number, mode: LayoutMode): number {
@@ -128,7 +144,7 @@ export function buildResponsiveLayoutModel(input: ResponsiveLayoutInput): Respon
   const viewportHeight = Math.max(0, input.viewportHeight)
   const mode = resolveLayoutMode(viewportWidth)
   const shortHeight = viewportHeight < RESPONSIVE_LAYOUT_CONSTANTS.shortHeightMax + 1
-  const centerMinWidth = centerMinWidthForMode(mode)
+  const centerMinWidth = centerMinWidthForMode(mode, viewportWidth)
   const overlayActive = input.overlay !== 'none'
   const leftPreferredWidth = positiveFiniteOr(
     input.leftPreferredWidth,
@@ -140,12 +156,31 @@ export function buildResponsiveLayoutModel(input: ResponsiveLayoutInput): Respon
   )
 
   const mobileShell = mode === 'phone' || mode === 'narrow'
+  const phoneSearch = mode === 'phone' && !overlayActive && input.mobileSearchOpen
+  const toolbarHeightPx = mobileShell
+    ? RESPONSIVE_LAYOUT_CONSTANTS.mobileToolbarHeight +
+      (phoneSearch ? RESPONSIVE_LAYOUT_CONSTANTS.mobileSearchRowHeight : 0)
+    : RESPONSIVE_LAYOUT_CONSTANTS.desktopToolbarHeight
+  const inlineSort = viewportWidth > LAYOUT_BREAKPOINTS.compactSortMax
+  const landscape = shortHeight && viewportWidth >= RESPONSIVE_LAYOUT_CONSTANTS.landscapeDrawerMinWidth
+  // A fixed order omits the drawer's sort row. In landscape the size slider
+  // already shares the first row with layout and settings.
+  const oneRow = inlineSort || (landscape && input.fixedOrder)
+  const drawerHeight = oneRow ? RESPONSIVE_LAYOUT_CONSTANTS.mobileDrawerMinHeight : landscape || input.fixedOrder
+    ? RESPONSIVE_LAYOUT_CONSTANTS.landscapeDrawerHeight
+    : RESPONSIVE_LAYOUT_CONSTANTS.mobileDrawerHeight
+  // Keep room for thumbnails. On the shortest screens
+  // the controls can scroll, with at least one full row always in view.
+  const mobileDrawerHeightPx = mobileShell && !overlayActive && input.mobileDrawerOpen
+    ? clamp(
+      viewportHeight - toolbarHeightPx - RESPONSIVE_LAYOUT_CONSTANTS.mobileGalleryMinHeight,
+      RESPONSIVE_LAYOUT_CONSTANTS.mobileDrawerMinHeight,
+      drawerHeight,
+    )
+    : 0
   const shellReserves = {
-    toolbarHeightPx: RESPONSIVE_LAYOUT_CONSTANTS.baseToolbarHeight +
-      (mobileShell && input.mobileSearchOpen ? RESPONSIVE_LAYOUT_CONSTANTS.mobileSearchRowHeight : 0),
-    mobileDrawerHeightPx: mobileShell && !overlayActive && input.mobileDrawerOpen
-      ? RESPONSIVE_LAYOUT_CONSTANTS.mobileDrawerHeight
-      : 0,
+    toolbarHeightPx,
+    mobileDrawerHeightPx,
   }
 
   if (shortHeight) {
@@ -234,7 +269,9 @@ export function buildResponsiveLayoutModel(input: ResponsiveLayoutInput): Respon
     leftSuppressionReason,
     rightSuppressionReason,
     gridInsets: { left: leftWidth, right: rightWidth },
-    overlayInsets: overlayActive ? { left: leftWidth, right: rightWidth } : { left: 0, right: 0 },
+    // The viewer shares working panels. Modal comparison covers them
+    // while the underlying gallery keeps its exact layout and scroll.
+    overlayInsets: input.overlay === 'viewer' ? { left: leftWidth, right: rightWidth } : { left: 0, right: 0 },
     inspector: {
       persistentAllowed: inspectorCanPersist,
       minUsableWidth: RESPONSIVE_LAYOUT_CONSTANTS.rightInspectorMinUsableWidth,
@@ -247,7 +284,7 @@ export function buildResponsiveLayoutModel(input: ResponsiveLayoutInput): Respon
 export function resolveSidebarDragConstraint(input: SidebarDragConstraintInput): SidebarDragConstraint {
   const viewportWidth = Math.max(0, input.viewportWidth)
   const mode = resolveLayoutMode(viewportWidth)
-  const centerMinWidth = centerMinWidthForMode(mode)
+  const centerMinWidth = centerMinWidthForMode(mode, viewportWidth)
   const availableForPanels = Math.max(0, viewportWidth - centerMinWidth)
   const leftMin = RESPONSIVE_LAYOUT_CONSTANTS.leftContentMinWidth
   const rightMin = RESPONSIVE_LAYOUT_CONSTANTS.rightInspectorMinUsableWidth

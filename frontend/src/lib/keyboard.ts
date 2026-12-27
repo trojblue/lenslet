@@ -1,3 +1,5 @@
+import type { StarRating } from './types'
+
 export type KeyHandler = (e: KeyboardEvent) => void
 
 export interface KeyBinding {
@@ -9,26 +11,36 @@ export interface KeyBinding {
   ignoreInputs?: boolean
 }
 
+// A scrollable review or tool can own focus without containing an input.
+const KEYBOARD_REGION_SELECTOR = '[role="region"][tabindex], [role="complementary"]'
+
 const KEYBOARD_CONTROL_SELECTOR = [
+  KEYBOARD_REGION_SELECTOR,
   'button',
   'a[href]',
   'input',
   'select',
+  'summary',
   'textarea',
   '[contenteditable]:not([contenteditable="false"])',
   '[role="button"]',
   '[role="checkbox"]',
   '[role="combobox"]',
+  '[role="listbox"]',
   '[role="menuitem"]',
   '[role="menuitemcheckbox"]',
   '[role="menuitemradio"]',
   '[role="option"]',
   '[role="radio"]',
   '[role="searchbox"]',
+  '[role="separator"]',
   '[role="slider"]',
   '[role="spinbutton"]',
   '[role="switch"]',
+  '[role="tab"]',
   '[role="textbox"]',
+  '[role="tree"]',
+  '[role="treeitem"]',
 ].join(',')
 
 type KeyboardLikeEvent = Pick<KeyboardEvent, 'altKey' | 'ctrlKey' | 'key' | 'metaKey'>
@@ -54,9 +66,26 @@ export function hasShortcutModifier(e: KeyboardLikeEvent): boolean {
   return e.altKey || e.ctrlKey || e.metaKey
 }
 
+export function ratingShortcutValue(event: KeyboardLikeEvent): StarRating | undefined {
+  if (hasShortcutModifier(event) || !/^[0-5]$/.test(event.key)) return undefined
+  return event.key === '0' ? null : Number(event.key) as StarRating
+}
+
 export function isKeyboardControlTarget(target: EventTarget | null): boolean {
   if (!target || typeof HTMLElement === 'undefined' || !(target instanceof HTMLElement)) return false
   return target.closest(KEYBOARD_CONTROL_SELECTOR) !== null
+}
+
+export function isKeyboardRegionTarget(target: EventTarget | null): boolean {
+  if (!target || typeof HTMLElement === 'undefined' || !(target instanceof HTMLElement)) return false
+  return target.closest(KEYBOARD_REGION_SELECTOR) !== null
+}
+
+// Viewer navigation buttons retain focus between photos. Number keys still
+// rate that photo, but a focused tool elsewhere owns its own keystrokes.
+export function isRatingShortcutTarget(target: EventTarget | null): boolean {
+  if (!isKeyboardControlTarget(target)) return true
+  return target instanceof HTMLElement && !!target.closest('[data-image-navigation]')
 }
 
 export function getHorizontalNavigationDelta(e: Pick<KeyboardEvent, 'key'>): -1 | 1 | null {
@@ -77,13 +106,19 @@ function isVisibleElement(element: HTMLElement): boolean {
 export function getTopmostModalDialog(): HTMLElement | null {
   if (typeof document === 'undefined' || typeof window === 'undefined') return null
   const dialogs = Array.from(
-    document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'),
+    document.querySelectorAll<HTMLElement>('dialog[open], [role="dialog"][aria-modal="true"]'),
   ).filter(isVisibleElement)
   return dialogs[dialogs.length - 1] ?? null
 }
 
-export function hasActiveModalDialog(): boolean {
-  return getTopmostModalDialog() !== null
+// A popover can leave focus on its trigger. Suspend background shortcuts
+// for the whole time it is open, including when it is rendered in a portal.
+export function hasActiveShortcutPopup(): boolean {
+  if (typeof document === 'undefined') return false
+  if (getTopmostModalDialog()) return true
+  return Array.from(document.querySelectorAll<HTMLElement>(
+    '[role="menu"], [role="listbox"], [aria-haspopup="dialog"][aria-expanded="true"]',
+  )).some(isVisibleElement)
 }
 
 export function isTopmostModalDialog(dialog: HTMLElement | null): boolean {

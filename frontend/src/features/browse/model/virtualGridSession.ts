@@ -1,4 +1,5 @@
 import type { BrowseItemPayload } from '../../../lib/types'
+import { getRowScrollTop } from './virtualGridScrollLifecycle'
 
 type GridLayoutLike = {
   mode: 'grid'
@@ -31,6 +32,20 @@ export type VirtualRowLike = {
 export type AdaptiveRowMetric = {
   start: number
   height: number
+}
+
+export type GridScrollAnchor = {
+  path: string
+  index: number
+  offset: number
+  imageHeight: number
+}
+
+// Preserve the visible fraction of a photograph when its row changes size.
+// A negative offset is the small gap before the first visible image.
+export function getAnchorScrollTop(anchor: GridScrollAnchor, row: AdaptiveRowMetric, caption: number): number {
+  const { offset, imageHeight } = anchor
+  return row.start + (offset <= 0 ? offset : offset * (row.height - caption) / imageHeight)
 }
 
 export type VisibleGridCellLike = {
@@ -97,6 +112,30 @@ export function collectVisiblePaths(
   return next
 }
 
+// Mounted rows include overscan. Only count photos intersecting the scrollport,
+// skipping the caption and gap at the bottom of each virtual row.
+export function trackViewportPhotos(
+  items: BrowseItemPayload[],
+  layout: VirtualGridLayoutLike,
+  rows: readonly { index: number; start: number; end: number }[],
+  footer: number,
+  report: (paths: Set<string>) => void,
+) {
+  let first = -1
+  let end = -1
+  return (top: number, height: number) => {
+    let from = 0
+    let to = height > 0 ? rows.length : 0
+    while (from < to && rows[from].end <= top + footer) from++
+    while (to > from && rows[to - 1].start >= top + height) to--
+    // Scroll events inside the same rows need no new sets or React updates.
+    if (from === first && to === end) return
+    first = from
+    end = to
+    report(collectVisiblePaths(items, layout, rows.slice(first, end)))
+  }
+}
+
 export function getTopAnchorPathForVisibleRows(
   items: BrowseItemPayload[],
   layout: VirtualGridLayoutLike,
@@ -146,7 +185,9 @@ function resolveTopVisibleRow(
   for (const row of virtualRows) {
     const rowStart = row.start ?? 0
     const rowEnd = row.end ?? (rowStart + (row.size ?? 0))
-    if (rowEnd > targetTop) {
+    // Fractional row offsets can round down when assigned to scrollTop. A
+    // subpixel remainder must not move the anchor back a row on each reflow.
+    if (rowEnd - targetTop >= 1) {
       return row
     }
   }
@@ -154,7 +195,7 @@ function resolveTopVisibleRow(
   return virtualRows[0]
 }
 
-type ResolveRestoreDecisionParams = {
+export type ResolveRestoreDecisionParams = {
   selectionToken: number | undefined
   appliedSelectionToken: number
   selectedPath: string | null
@@ -209,24 +250,27 @@ type GetRestoreScrollTopForPathParams = {
   pathToIndex: ReadonlyMap<string, number>
   layout: VirtualGridLayoutLike
   adaptiveRowMeta: ReadonlyArray<AdaptiveRowMetric> | null
+  revealWithin?: { scrollTop: number; clientHeight: number }
 }
 
-export function getRestoreScrollTopForPath({
+export function getGridRowForPath({
   path,
   pathToIndex,
   layout,
   adaptiveRowMeta,
-}: GetRestoreScrollTopForPathParams): number | null {
+}: GetRestoreScrollTopForPathParams): AdaptiveRowMetric | null {
   const index = pathToIndex.get(path)
   if (index == null || index < 0) return null
 
-  const rowIndex = layout.mode === 'grid'
-    ? Math.floor(index / Math.max(1, layout.columns))
-    : findAdaptiveRowIndex(layout.rows, index)
+  return layout.mode === 'grid'
+    ? { start: Math.floor(index / Math.max(1, layout.columns)) * layout.rowH, height: layout.rowH }
+    : adaptiveRowMeta?.[findAdaptiveRowIndex(layout.rows, index)] ?? null
+}
 
-  if (layout.mode === 'grid') {
-    return rowIndex * layout.rowH
-  }
-
-  return adaptiveRowMeta?.[rowIndex]?.start ?? 0
+export function getRestoreScrollTopForPath(options: GetRestoreScrollTopForPathParams): number | null {
+  const { revealWithin } = options
+  const row = getGridRowForPath(options)
+  if (!row) return null
+  if (!revealWithin) return row.start
+  return getRowScrollTop(revealWithin.scrollTop, revealWithin.clientHeight, row.start, row.height)
 }

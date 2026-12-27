@@ -10,7 +10,7 @@ from lenslet.web.context import RequestContextMiddleware
 
 
 def test_request_identity_middleware_sets_session_cookie() -> None:
-    app = create_api_app(description="test")
+    app = create_api_app(description="test", workspace_id="test")
 
     @app.get("/ping")
     def ping():
@@ -24,7 +24,7 @@ def test_request_identity_middleware_sets_session_cookie() -> None:
 
 
 def test_lenslet_request_middlewares_are_pure_asgi() -> None:
-    app = create_api_app(description="test")
+    app = create_api_app(description="test", workspace_id="test")
     _attach_request_context(app)
 
     middleware_classes = {middleware.cls for middleware in app.user_middleware}

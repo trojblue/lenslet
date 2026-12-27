@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { BrowseItemPayload } from '../../../../lib/types'
 import {
   collectVisiblePaths,
+  trackViewportPhotos,
   getRestoreScrollTopForPath,
   getTopAnchorPathForVisibleCells,
   getTopAnchorPathForVisibleRows,
@@ -32,6 +33,25 @@ function makePathToIndex(items: BrowseItemPayload[]): Map<string, number> {
 }
 
 describe('virtual grid session contracts', () => {
+  it.each(['grid', 'adaptive'] as const)('reports only visible photos for %s peer updates', (mode) => {
+    const items = ['a', 'b', 'c', 'd', 'e', 'f'].map(makeItem)
+    const rows = [0, 1, 2].map(index => ({ index, start: index * 100, end: (index + 1) * 100 }))
+    const layout: VirtualGridLayoutLike = mode === 'grid' ? { mode, columns: 2, rowH: 100 } : {
+      mode,
+      rows: rows.map(({ index }) => ({
+        items: [index * 2, index * 2 + 1].map(originalIndex => ({ item: items[originalIndex], originalIndex })),
+      })),
+    }
+    const changes: string[][] = []
+    const scroll = trackViewportPhotos(items, layout, rows, 30, paths => changes.push([...paths]))
+    scroll(-11, 111) // Top padding, first photo row and caption. Next row is mounted below the fold.
+    scroll(-10, 111) // One pixel of the next photo row appears.
+    scroll(42, 111) // Same photos, no new report.
+    scroll(70, 111) // Only the first caption remains on screen.
+    scroll(70, 0)
+    expect(changes).toEqual([['a', 'b'], ['a', 'b', 'c', 'd'], ['c', 'd'], []])
+  })
+
   it('collects visible paths and top-anchor for grid layout rows', () => {
     const items = [
       makeItem('/set/0.jpg'),
@@ -110,6 +130,21 @@ describe('virtual grid session contracts', () => {
     expect(getTopAnchorPathForVisibleRows(items, layout, virtualRows, 145)).toBe('/set/3.jpg')
   })
 
+  it('keeps the restored row as the anchor when scrollTop rounds down', () => {
+    const items = [makeItem('/a.jpg'), makeItem('/b.jpg')]
+    const layout: VirtualGridLayoutLike = {
+      mode: 'adaptive',
+      rows: items.map((item, originalIndex) => ({ items: [{ item, originalIndex }] })),
+    }
+    const rows = [
+      { index: 0, start: 0, end: 351.386 },
+      { index: 1, start: 351.386, end: 702.772 },
+    ]
+
+    expect(getTopAnchorPathForVisibleRows(items, layout, rows, 351)).toBe('/b.jpg')
+    expect(getTopAnchorPathForVisibleRows(items, layout, rows, 350)).toBe('/a.jpg')
+  })
+
   it('derives top-anchor from visible cells in viewport order', () => {
     const cells = [
       { path: '/set/offscreen.jpg', top: -120, left: 0, bottom: -10 },
@@ -169,12 +204,17 @@ describe('virtual grid session contracts', () => {
       columns: 2,
       rowH: 100,
     }
-    expect(getRestoreScrollTopForPath({
+    const gridTarget = {
       path: '/grid/d.jpg',
       pathToIndex: gridPathToIndex,
       layout: gridLayout,
       adaptiveRowMeta: null,
-    })).toBe(100)
+    }
+    expect(getRestoreScrollTopForPath(gridTarget)).toBe(100)
+    expect(getRestoreScrollTopForPath({
+      ...gridTarget,
+      revealWithin: { scrollTop: 30, clientHeight: 175 },
+    })).toBe(30)
 
     const adaptiveItems = [
       makeItem('/adaptive/a.jpg'),
@@ -198,7 +238,7 @@ describe('virtual grid session contracts', () => {
         },
       ],
     }
-    expect(getRestoreScrollTopForPath({
+    const adaptiveTarget = {
       path: '/adaptive/c.jpg',
       pathToIndex: adaptivePathToIndex,
       layout: adaptiveLayout,
@@ -206,6 +246,11 @@ describe('virtual grid session contracts', () => {
         { start: 0, height: 88 },
         { start: 88, height: 92 },
       ],
-    })).toBe(88)
+    }
+    expect(getRestoreScrollTopForPath(adaptiveTarget)).toBe(88)
+    expect(getRestoreScrollTopForPath({
+      ...adaptiveTarget,
+      revealWithin: { scrollTop: 5, clientHeight: 125 },
+    })).toBe(55)
   })
 })

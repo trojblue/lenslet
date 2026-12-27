@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ..storage.table.input import TableInput
 from ..storage.table.launch_sources import detect_source_column
-from ..storage.table.pyarrow_runtime import require_pyarrow
+from ..storage.table.pyarrow_runtime import load_parquet_table, require_pyarrow
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,8 +144,8 @@ def _detect_hf_parquet_source_column(local_paths: tuple[Path, ...]) -> str | Non
 
 
 def _read_hf_parquet_files(local_paths: tuple[Path, ...]) -> TableInput:
-    pyarrow, parquet = require_pyarrow()
-    tables = [parquet.read_table(str(path)) for path in local_paths]
+    pyarrow, _ = require_pyarrow()
+    tables = [load_parquet_table(str(path)) for path in local_paths]
     if len(tables) == 1:
         return tables[0]
     return pyarrow.concat_tables(tables, promote_options="default")

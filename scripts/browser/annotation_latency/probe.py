@@ -150,17 +150,17 @@ def run_superseded_filter_sequence(page: Any) -> dict[str, Any]:
             signal,
           });
           const staleController = new AbortController();
-          const stale = [
+          const stale = Promise.allSettled([
             post('/folders/query', staleBody, staleRevision, staleController.signal),
             post('/folders/facets', staleBody, staleRevision, staleController.signal),
-          ];
+          ]);
           await new Promise(resolve => requestAnimationFrame(resolve));
           staleController.abort();
           const fresh = await Promise.all([
             post('/folders/query', freshBody, staleRevision + 1),
             post('/folders/facets', freshBody, staleRevision + 1),
           ]);
-          const staleResults = await Promise.allSettled(stale);
+          const staleResults = await stale;
           return {
             stale_results: staleResults.map(result => result.status),
             fresh_statuses: fresh.map(response => response.status),

@@ -1,7 +1,7 @@
 [project]
 name = "lenslet"
 version = "0.4"
-description = "Lightweight image gallery server - no database, no files left behind"
+description = "Browse image folders and Parquet datasets, compare model outputs and share annotations"
 readme = "README.md"
 requires-python = ">=3.10,<3.14"
 license = {text = "MIT"}
@@ -79,10 +79,17 @@ packages = ["src/lenslet"]
 artifacts = ["src/lenslet/frontend/**"]
 
 [tool.hatch.build.targets.sdist]
-include = [
-    "src/lenslet/**",
+only-include = [
+    "src/lenslet",
     "README.md",
-    "LICENSE",
+    "QUICKSTART_API.md",
+    "DEVELOPMENT.md",
+    "constraints/runtime-py313.txt",
+    "docs/DESIGN_SYSTEM.md",
+    "docs/images/lenslet-review.jpg",
+    "examples/notebook_example.ipynb",
+    "examples/programmatic_api_example.py",
+    "scorecard.png",
 ]
 artifacts = ["src/lenslet/frontend/**"]
 

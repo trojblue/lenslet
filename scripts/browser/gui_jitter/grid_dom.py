@@ -99,12 +99,21 @@ def snapshot_grid(page: Any) -> dict[str, Any]:
           const similarityItemRect = similarityItem instanceof HTMLElement
             ? similarityItem.getBoundingClientRect()
             : null;
-          const actionItem = topRail?.querySelector('[data-grid-top-action]');
+          const actionItem = document.querySelector('[data-grid-top-action]');
+          const dismiss = actionItem?.querySelector('[aria-label="Dismiss action status"]');
+          const fullyVisible = node => {
+            if (!(node instanceof HTMLElement)) return false;
+            const r = node.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0
+              && r.right <= innerWidth && r.bottom <= innerHeight;
+          };
           const actionItemRect = actionItem instanceof HTMLElement
             ? actionItem.getBoundingClientRect()
             : null;
           const intersectsRail = rect => Boolean(
             rect && topRailRect
+            && rect.width > 0 && rect.height > 0 && rect.top >= topRailRect.top - 1
+            && rect.bottom <= topRailRect.bottom + 1
             && rect.right > topRailRect.left
             && rect.left < topRailRect.right
           );
@@ -121,13 +130,15 @@ def snapshot_grid(page: Any) -> dict[str, Any]:
           const scrollRootClasses = scrollRoot instanceof HTMLElement ? Array.from(scrollRoot.classList) : [];
           const usesHiddenScrollbar = scrollRootClasses.includes('scrollbar-hidden');
 
-          const sortTrigger = document.querySelector('button[aria-label="Sort and layout"]');
+          const sortTrigger = document.querySelector('button[aria-label^="Sort by "]');
           const sortDirection = document.querySelector('button[aria-label="Toggle sort direction"]');
 
           const firstCell = document.querySelector('[role="gridcell"][id^="cell-"]');
           const firstCellRect = firstCell instanceof HTMLElement ? firstCell.getBoundingClientRect() : null;
 
           return {
+            railHasContent: Boolean(topRail?.querySelector('.grid-top-context-item,.filter-chip')),
+            railAtFoot: Boolean(bodyRect && topStackRect && Math.abs(bodyRect.bottom - topStackRect.top) <= 1),
             topStackHeight: topStackRect ? topStackRect.height : null,
             topStackTop: topStackRect ? topStackRect.top : null,
             topRailHeight: topRailRect ? topRailRect.height : null,
@@ -138,7 +149,9 @@ def snapshot_grid(page: Any) -> dict[str, Any]:
             topRailAriaLabel: topRail instanceof HTMLElement ? topRail.getAttribute('aria-label') : null,
             contextItemVisible: contextItemRects.some(intersectsRail),
             similarityItemVisible: intersectsRail(similarityItemRect),
-            actionItemVisible: intersectsRail(actionItemRect),
+            actionItemVisible: Boolean(actionItem?.innerText.trim()) && fullyVisible(dismiss)
+              && (actionItem?.hasAttribute('data-floating')
+                ? fullyVisible(actionItem) : intersectsRail(actionItemRect)),
             filterCount: topStack instanceof HTMLElement
               ? Number(topStack.getAttribute('data-filter-count') || 0)
               : null,
@@ -155,7 +168,7 @@ def snapshot_grid(page: Any) -> dict[str, Any]:
               ? (sortTrigger.textContent || '').trim()
               : null,
             sortDirection: sortDirection instanceof HTMLButtonElement
-              ? sortDirection.title
+              ? sortDirection.dataset.sortDirection
               : null,
           };
         }"""

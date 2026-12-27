@@ -9,8 +9,7 @@ import type { InspectorWidgetId } from './model/inspectorWidgetOrder'
 
 export interface InspectorWidgetContext {
   multi: boolean
-  viewerCompareActive: boolean
-  metadataCompareReady: boolean
+  metadataCompareAvailable: boolean
   quickViewVisible: boolean
   quickViewReserved: boolean
   quickViewProps: ComponentProps<typeof QuickViewSection>
@@ -40,7 +39,7 @@ export const INSPECTOR_WIDGETS: readonly InspectorWidgetDefinition[] = [
   },
   {
     id: 'compareMetadata',
-    isVisible: ({ metadataCompareReady }) => metadataCompareReady,
+    isVisible: ({ metadataCompareAvailable }) => metadataCompareAvailable,
     render: ({ compareMetadataProps }) => <CompareMetadataSection {...compareMetadataProps} />,
   },
   {

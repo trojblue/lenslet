@@ -4,7 +4,9 @@ import SyncIndicator from '../SyncIndicator'
 
 const BASE_PROPS = {
   state: 'live' as const,
-  syncLabel: 'Synced',
+  syncStatus: { state: 'idle' as const },
+  readOnly: false,
+  hasDraft: false,
   connectionLabel: 'Connected',
   lastEditedLabel: 'just now',
   hasEdits: true,
@@ -13,21 +15,46 @@ const BASE_PROPS = {
 }
 
 describe('SyncIndicator stable text slots', () => {
-  it('reserves typing copy while local typing is inactive', () => {
+  it('keeps a failed write discoverable while another person is present and typing resumes', () => {
     const html = renderToStaticMarkup(
-      <SyncIndicator {...BASE_PROPS} localTypingActive={false} />,
+      <SyncIndicator
+        {...BASE_PROPS}
+        state="unstable"
+        hasDraft
+        syncStatus={{ state: 'error', message: 'Review this edit' }}
+        presence={{ gallery_id: '/', viewing: 2, editing: 1 }}
+      />,
     )
 
-    expect(html).toContain('class="sync-indicator-local"')
+    expect(html).toContain('aria-label="Sync status, Review this edit, Connected, 2 viewing, 1 editing"')
+    expect(html).toContain('sync-state-unstable')
     expect(html).toContain('data-active="false"')
   })
 
-  it('fills the same slots while local typing is active', () => {
-    const html = renderToStaticMarkup(
-      <SyncIndicator {...BASE_PROPS} localTypingActive />,
-    )
+  it('reserves the draft slot when saved', () => {
+    const html = renderToStaticMarkup(<SyncIndicator {...BASE_PROPS} />)
 
-    expect(html).toContain('typing…')
+    expect(html).toContain('class="sync-indicator-local"')
+    expect(html).toContain('data-active="false"')
+    expect(html).toContain('Sync status, Saved, Connected')
+  })
+
+  it('never calls a local draft saved, including in a narrow window', () => {
+    const html = renderToStaticMarkup(<SyncIndicator {...BASE_PROPS} hasDraft />)
+    const narrow = renderToStaticMarkup(<SyncIndicator {...BASE_PROPS} hasDraft isNarrow />)
+
+    expect(html).toContain('Sync status, Unsaved changes, Connected')
     expect(html).toContain('data-active="true"')
+    expect(narrow).toContain('Sync status, Unsaved changes, Connected')
+    expect(narrow).toContain('sync-state-editing')
+  })
+
+  it('announces the permission and retains the connection warning', () => {
+    const html = renderToStaticMarkup(
+      <SyncIndicator {...BASE_PROPS} readOnly state="offline" connectionLabel="Offline" />,
+    )
+    expect(html).toContain('Sync status, Read-only, Offline')
+    expect(html).toContain('sync-state-offline')
+    expect(html).toContain('class="sync-permission">Read-only</span>')
   })
 })

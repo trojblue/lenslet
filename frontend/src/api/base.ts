@@ -1,3 +1,5 @@
+import { workspaceId } from '../lib/workspace'
+
 export function computeApiBase(): string {
   const envBase = import.meta.env.VITE_API_BASE
   const inBrowser = typeof window !== 'undefined'
@@ -31,6 +33,12 @@ export function apiBase(): string {
 export function apiUrl(path: string): string {
   const normalizedPath = path.startsWith('/') ? path : `/${path}`
   return `${apiBase()}${normalizedPath}`
+}
+
+// Browser-managed requests such as EventSource and downloads cannot set headers.
+export function workspaceResourceUrl(path: string): string {
+  const id = workspaceId()
+  return apiUrl(id ? `${path}${path.includes('?') ? '&' : '?'}lenslet_workspace=${encodeURIComponent(id)}` : path)
 }
 
 export function logApiBaseForDev(): void {

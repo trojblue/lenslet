@@ -1,15 +1,14 @@
-import type { QueryClient, QueryKey } from '@tanstack/react-query'
+import type { Query, QueryClient, QueryFunctionContext, QueryKey } from '@tanstack/react-query'
 import type {
   CompareOrderMode,
   BrowseFolderPayload,
   BrowseItemPayload,
   BrowseSearchResultsPayload,
-  FilterAST,
   QueryDependencyManifest,
-  StarRating,
   ViewMode,
 } from '../../lib/types'
-import { applyFilterAst } from '../../features/browse/model/filters'
+import { patchBrowseEntity, type BrowseEntityPatch, type BrowseEntityPatchOptions } from './browseEntityStore'
+import { projectRatingRemoval } from './ratingRemoval'
 
 type QueryLike = {
   queryHash?: string
@@ -19,17 +18,8 @@ type QueryLike = {
   }
 }
 
-export type ItemCacheUpdatePayload = {
-  path: string
-  star?: StarRating | null
-  metrics?: Record<string, number | null> | null
-  notes?: string | null
-}
-
-export type ItemCacheUpdateOptions = {
-  removeConclusiveFilterMismatch?: boolean
-  replaceMutableMetrics?: boolean
-}
+export type ItemCacheUpdatePayload = BrowseEntityPatch
+export type ItemCacheUpdateOptions = BrowseEntityPatchOptions
 
 export type AnnotationProjection = {
   mutationId: string
@@ -41,10 +31,12 @@ export type AnnotationProjection = {
 export type PersistedAppShellSettings = {
   viewMode: ViewMode
   gridItemSize: number
-  leftOpen: boolean
-  rightOpen: boolean
+  leftOpen?: boolean
+  rightOpen?: boolean
   autoloadImageMetadata: boolean
   compareOrderMode: CompareOrderMode
+  compactCaptions: boolean
+  showMagnifier: boolean
   proxyHttpOriginals: boolean
 }
 
@@ -62,62 +54,21 @@ function isIndexedQueryKey(queryKey: QueryKey): boolean {
     && (queryKey[0] === 'folder' || queryKey[0] === 'search')
 }
 
-function collectItemPaths(items: unknown, paths: Set<string>): void {
-  if (!Array.isArray(items)) return
-  for (const item of items) {
-    const path = (item as { path?: unknown }).path
-    if (typeof path === 'string' && path) {
-      paths.add(path)
-    }
-  }
-}
-
-function extractIndexedPaths(data: unknown): string[] {
-  if (!data || typeof data !== 'object') return []
-  const paths = new Set<string>()
-  collectItemPaths((data as { items?: unknown }).items, paths)
-  const pages = (data as { pages?: unknown }).pages
-  if (Array.isArray(pages)) {
-    for (const page of pages) {
-      collectItemPaths((page as { items?: unknown } | null | undefined)?.items, paths)
-    }
-  }
-  return Array.from(paths)
-}
-
 function queryId(query: QueryLike): string {
   return query.queryHash ?? JSON.stringify(query.queryKey)
 }
 
-function updateIndexedItem(item: BrowseItemPayload, payload: ItemCacheUpdatePayload): BrowseItemPayload {
-  if (item.path !== payload.path) return item
-
-  const hasStar = Object.prototype.hasOwnProperty.call(payload, 'star')
-  const hasMetrics = payload.metrics !== undefined
-  const hasNotes = payload.notes !== undefined
-  let next = item
-
-  if (hasStar && item.star !== payload.star) {
-    next = { ...next, star: payload.star ?? null }
-  }
-  if (hasMetrics) {
-    next = { ...next, metrics: payload.metrics ?? undefined }
-  }
-  if (hasNotes && item.notes !== payload.notes) {
-    next = { ...next, notes: payload.notes ?? '' }
-  }
-  return next
-}
-
-export function patchItemCollection<T extends { items: BrowseItemPayload[] }>(
+function patchItemCollection<T extends { items: BrowseItemPayload[] }>(
   oldData: T | undefined,
   payload: ItemCacheUpdatePayload,
+  options: ItemCacheUpdateOptions,
 ): T | undefined {
   if (!oldData) return oldData
 
   let changed = false
   const items = oldData.items.map((item) => {
-    const next = updateIndexedItem(item, payload)
+    if (item.path !== payload.path) return item
+    const next = patchBrowseEntity(item, payload, options)
     if (next !== item) changed = true
     return next
   })
@@ -127,39 +78,50 @@ export function patchItemCollection<T extends { items: BrowseItemPayload[] }>(
 
 export class ItemQueryPathIndex {
   private readonly hashesByPath = new Map<string, Set<string>>()
-  private readonly pathsByHash = new Map<string, Set<string>>()
-  private readonly queryKeyByHash = new Map<string, QueryKey>()
+  private readonly entries = new Map<string, { key: QueryKey; items: unknown[]; paths: Set<string> }>()
+
+  subscribe(client: QueryClient): () => void {
+    const cache = client.getQueryCache()
+    this.seed(cache.getAll())
+    return cache.subscribe(({ type, query }) => {
+      if (type === 'removed') this.removeQuery(query)
+      if (type === 'added' || type === 'updated') this.syncQuery(query)
+    })
+  }
 
   seed(queries: readonly QueryLike[]): void {
     this.hashesByPath.clear()
-    this.pathsByHash.clear()
-    this.queryKeyByHash.clear()
+    this.entries.clear()
     for (const query of queries) {
       this.syncQuery(query)
     }
   }
 
   syncQuery(query: QueryLike): void {
+    if (!isIndexedQueryKey(query.queryKey)) return
     const hash = queryId(query)
-    this.deleteHash(hash)
-
-    if (!isIndexedQueryKey(query.queryKey)) {
+    const items = (query.state?.data as { items?: unknown } | undefined)?.items
+    if (!Array.isArray(items) || !items.length) {
+      this.deleteHash(hash)
       return
     }
 
-    const paths = extractIndexedPaths(query.state?.data)
-    if (!paths.length) {
-      return
+    // Fetch and observer state can change many times while React Query
+    // retains the same result. Only a new items array can change membership.
+    const previous = this.entries.get(hash)
+    if (previous?.items === items) return
+    const paths = new Set<string>()
+    for (const item of items) {
+      const path = item?.path
+      if (typeof path !== 'string' || !path) continue
+      paths.add(path)
+      if (previous?.paths.has(path)) continue
+      const hashes = this.hashesByPath.get(path)
+      if (hashes) hashes.add(hash)
+      else this.hashesByPath.set(path, new Set([hash]))
     }
-
-    const uniquePaths = new Set(paths)
-    this.pathsByHash.set(hash, uniquePaths)
-    this.queryKeyByHash.set(hash, query.queryKey)
-    for (const path of uniquePaths) {
-      const existing = this.hashesByPath.get(path) ?? new Set<string>()
-      existing.add(hash)
-      this.hashesByPath.set(path, existing)
-    }
+    this.deleteHash(hash, paths)
+    this.entries.set(hash, { key: query.queryKey, items, paths })
   }
 
   removeQuery(query: QueryLike): void {
@@ -173,7 +135,7 @@ export class ItemQueryPathIndex {
     }
     const keys: QueryKey[] = []
     for (const hash of hashes) {
-      const key = this.queryKeyByHash.get(hash)
+      const key = this.entries.get(hash)?.key
       if (key) {
         keys.push(key)
       }
@@ -181,34 +143,18 @@ export class ItemQueryPathIndex {
     return keys
   }
 
-  private deleteHash(hash: string): void {
-    const previousPaths = this.pathsByHash.get(hash)
-    if (previousPaths) {
-      for (const path of previousPaths) {
-        const hashes = this.hashesByPath.get(path)
-        if (!hashes) continue
-        hashes.delete(hash)
-        if (!hashes.size) {
-          this.hashesByPath.delete(path)
-        }
-      }
-      this.pathsByHash.delete(hash)
+  private deleteHash(hash: string, keep?: Set<string>): void {
+    const previous = this.entries.get(hash)
+    if (!previous) return
+    for (const path of previous.paths) {
+      if (keep?.has(path)) continue
+      const hashes = this.hashesByPath.get(path)
+      if (!hashes) continue
+      hashes.delete(hash)
+      if (!hashes.size) this.hashesByPath.delete(path)
     }
-    this.queryKeyByHash.delete(hash)
+    this.entries.delete(hash)
   }
-}
-
-export function syncItemQueryIndexFromEvent(
-  index: ItemQueryPathIndex,
-  event: { type?: string; query?: QueryLike } | undefined,
-): void {
-  const query = event?.query
-  if (!query) return
-  if (event?.type === 'removed') {
-    index.removeQuery(query)
-    return
-  }
-  index.syncQuery(query)
 }
 
 export function patchIndexedItemQueries(
@@ -217,78 +163,15 @@ export function patchIndexedItemQueries(
   payload: ItemCacheUpdatePayload,
   options: ItemCacheUpdateOptions = {},
 ): void {
-  const hasStar = Object.prototype.hasOwnProperty.call(payload, 'star')
-  const hasMetrics = payload.metrics !== undefined
-  const hasNotes = payload.notes !== undefined
-  if (!hasStar && !hasMetrics && !hasNotes) return
-
+  // Folder and search responses contain full items. Infinite browse pages
+  // store paths only and read live annotations from the entity store.
   for (const queryKey of index.getQueryKeys(payload.path)) {
     if (!queryClient.getQueryState(queryKey)) continue
-    queryClient.setQueryData<
-      BrowseFolderPayload
-      | BrowseSearchResultsPayload
-      | { pages: BrowseFolderPayload[] }
-      | undefined
-    >(
+    queryClient.setQueryData<BrowseFolderPayload | BrowseSearchResultsPayload>(
       queryKey,
-      (oldData) => patchIndexedQueryData(
-        oldData,
-        payload,
-        options.removeConclusiveFilterMismatch ? folderQueryFilters(queryKey) : null,
-      ),
+      (oldData) => patchItemCollection(oldData, payload, options),
     )
   }
-}
-
-function folderQueryFilters(queryKey: QueryKey): FilterAST | null {
-  if (!Array.isArray(queryKey) || queryKey[0] !== 'folder-query') return null
-  const analysisKey = queryKey[1]
-  if (!Array.isArray(analysisKey)) return null
-  const filters = analysisKey[3]
-  if (!filters || typeof filters !== 'object' || !Array.isArray((filters as FilterAST).and)) {
-    return null
-  }
-  return filters as FilterAST
-}
-
-function patchIndexedQueryData<
-  T extends BrowseFolderPayload | BrowseSearchResultsPayload | { pages: BrowseFolderPayload[] },
->(
-  oldData: T | undefined,
-  payload: ItemCacheUpdatePayload,
-  filters: FilterAST | null,
-): T | undefined {
-  if (!oldData) return oldData
-  const pages = (oldData as { pages?: unknown }).pages
-  if (!Array.isArray(pages)) {
-    return patchItemCollection(oldData as BrowseFolderPayload | BrowseSearchResultsPayload, payload) as T | undefined
-  }
-  let changed = false
-  let removed = false
-  const nextPages = pages.map((page) => {
-    const next = patchItemCollection(page as BrowseFolderPayload, payload)
-    if (filters && next) {
-      const keptItems = next.items.filter((item) => (
-        item.path !== payload.path || applyFilterAst([item], filters).length > 0
-      ))
-      if (keptItems.length !== next.items.length) {
-        changed = true
-        removed = true
-        return { ...next, items: keptItems }
-      }
-    }
-    if (next !== page) changed = true
-    return next
-  })
-  const adjustedPages = removed
-    ? nextPages.map((page) => {
-      const filteredTotal = (page as { filtered_total?: unknown }).filtered_total
-      return typeof filteredTotal === 'number'
-        ? { ...page, filtered_total: Math.max(0, filteredTotal - 1) }
-        : page
-    })
-    : nextPages
-  return changed ? { ...oldData, pages: adjustedPages } : oldData
 }
 
 function dependencyManifestFromData(data: unknown): QueryDependencyManifest | null {
@@ -333,6 +216,26 @@ export function mutationAffectsDependencyManifest(
 const ANNOTATION_MUTATION_ID_LIMIT = 512
 const ANNOTATION_MUTATION_ID_TTL_MS = 10 * 60_000
 
+// A newer read with the same key may already include the edit. Cancel only
+// the superseded read when it settles so a burst gets one coalesced follow-up.
+const supersededReads = new WeakSet<Promise<unknown>>()
+type Reconciliation = { queries: Query[], projected?: Query }
+
+export async function guardBrowseRead<T>(
+  { client, queryKey, signal }: Pick<QueryFunctionContext, 'client' | 'queryKey' | 'signal'>,
+  response: Promise<T>,
+): Promise<T> {
+  try {
+    return await response
+  } finally {
+    if (!signal.aborted) {
+      const query = client.getQueryCache().find({ queryKey, exact: true })
+      if (query?.promise && supersededReads.has(query.promise)) void query.cancel({ revert: true })
+    }
+    signal.throwIfAborted()
+  }
+}
+
 export class AnnotationReconciler {
   private readonly seenMutationIds = new Map<string, number>()
   private readonly pendingChangedFields = new Set<string>()
@@ -358,14 +261,19 @@ export class AnnotationReconciler {
     this.pruneSeen(now)
 
     this.project(projection.item, {
-      removeConclusiveFilterMismatch: true,
       replaceMutableMetrics: projection.replaceMutableMetrics,
     })
-    if (!this.hasRelevantActiveQuery(projection.changedFields)) return true
+    const first = this.invalidateAffected(projection.changedFields, false, this.active ? undefined : projection.item)
+    if (!first.queries.length) return true
+    if (this.active) {
+      for (const query of first.queries) {
+        if (query.state.fetchStatus === 'fetching' && query.promise) supersededReads.add(query.promise)
+      }
+    }
     for (const field of projection.changedFields) {
       this.pendingChangedFields.add(field)
     }
-    this.startReconciliation()
+    this.startReconciliation(first)
     return true
   }
 
@@ -403,20 +311,31 @@ export class AnnotationReconciler {
     }
   }
 
-  private hasRelevantActiveQuery(changedFields: readonly string[]): boolean {
-    return this.queryClient.getQueryCache().findAll({ type: 'active' }).some((query) => (
-      isReconciliationQueryKey(query.queryKey)
-      && mutationAffectsDependencyManifest(
-        changedFields,
-        dependencyManifestFromData(query.state.data),
-      )
-    ))
+  // A recently closed chart or inactive filter still has a cached result.
+  // Expire all affected reads now, but only request visible ones. Disabled
+  // observers can own in-flight requests too, e.g. a closed Filters menu.
+  private invalidateAffected(changedFields: readonly string[], force = false, edit?: BrowseEntityPatch) {
+    const ratingOnly = changedFields.length === 1 && changedFields[0] === 'star'
+    const affected = this.queryClient.getQueryCache().getAll().filter((query) => {
+      if (!isReconciliationQueryKey(query.queryKey)) return false
+      if (force) return true
+      const manifest = dependencyManifestFromData(query.state.data)
+      if (!manifest && ratingOnly && query.meta?.dependsOnRatings === false) return false
+      return mutationAffectsDependencyManifest(changedFields, manifest)
+    })
+    const projected = ratingOnly && edit ? projectRatingRemoval(affected, edit) : undefined
+    for (const query of affected) {
+      if (projected && query.isActive()) continue
+      if (!query.isActive() && query.state.fetchStatus !== 'idle') void query.cancel({ revert: true })
+      query.invalidate()
+    }
+    return { queries: projected ? [projected] : affected.filter(query => query.isActive()), projected }
   }
 
-  private startReconciliation(): void {
+  private startReconciliation(first?: Reconciliation): void {
     if (this.active) return
     const run = async () => {
-      await this.runPass()
+      await this.runPass(first)
       if (this.pendingChangedFields.size > 0 || this.forceReconciliation) {
         await this.runPass()
       }
@@ -429,30 +348,28 @@ export class AnnotationReconciler {
     })
   }
 
-  private async runPass(): Promise<void> {
+  private async runPass(first?: Reconciliation): Promise<void> {
     const changedFields = Array.from(this.pendingChangedFields)
     this.pendingChangedFields.clear()
     const force = this.forceReconciliation
     this.forceReconciliation = false
     const throwOnError = this.throwOnReconciliationError
     this.throwOnReconciliationError = false
-    const activeQueries = this.queryClient.getQueryCache().findAll({ type: 'active' }).filter((query) => (
-      isReconciliationQueryKey(query.queryKey)
-      && (force || mutationAffectsDependencyManifest(
-        changedFields,
-        dependencyManifestFromData(query.state.data),
-      ))
-    ))
-    if (!activeQueries.length) return
+    const { queries, projected } = first ?? this.invalidateAffected(changedFields, force)
+    if (!queries.length) return
     this.reconciliationPasses += 1
-    await Promise.all(activeQueries.map((query) => this.queryClient.invalidateQueries(
-      {
-        queryKey: query.queryKey,
-        exact: true,
-        refetchType: 'active',
-      },
-      { throwOnError },
-    )))
+    await Promise.all(queries.map(async (query) => {
+      const target = { queryKey: query.queryKey, exact: true }
+      if (query === projected) {
+        return this.queryClient.refetchQueries({ ...target, type: 'active' }, { throwOnError })
+      }
+      // Invalidation joins a first read without cached data. Its order or
+      // counts can predate the edit even if the response arrives afterward.
+      if (query.state.data === undefined && query.state.fetchStatus === 'fetching') {
+        await this.queryClient.cancelQueries(target)
+      }
+      await this.queryClient.invalidateQueries({ ...target, refetchType: 'active' }, { throwOnError })
+    }))
   }
 }
 

@@ -42,15 +42,12 @@ def _ensure_cloudflared_binary() -> Path:
 
 
 def _tunnel_target_host(bind_host: str) -> str:
-    if bind_host == "localhost":
-        return "localhost"
-    try:
-        address = ipaddress.ip_address(bind_host)
-    except ValueError:
-        return bind_host
-    if address.is_loopback or address.is_unspecified:
-        return "localhost"
-    return bind_host
+    # The listener owns this address and family. Resolving localhost again
+    # can send the tunnel to a different service on the same port.
+    address = ipaddress.ip_address(bind_host)
+    if address.is_unspecified:
+        return "[::1]" if address.version == 6 else "127.0.0.1"
+    return f"[{address}]" if address.version == 6 else str(address)
 
 
 @dataclass(frozen=True)
@@ -93,6 +90,8 @@ class _ShareTunnel:
                 if self._stop_event.is_set():
                     return
                 process = self.launch()
+                if process is None:
+                    return
                 share_url = self.read_url(process)
                 if share_url is None:
                     if process.poll() not in (None, 0):
@@ -126,21 +125,24 @@ class _ShareTunnel:
                     stream=sys.stderr,
                 )
 
-    def launch(self) -> subprocess.Popen[str]:
+    def launch(self) -> subprocess.Popen[str] | None:
         binary_path = _ensure_cloudflared_binary()
         target_host = _tunnel_target_host(self.bind_host)
-        cmd = [str(binary_path), "tunnel", "--url", f"{target_host}:{self.port}"]
-        process = start_process(
-            cmd,
-            timeout_policy=long_running_process("cloudflared tunnel is stopped by ShareTunnel.stop()."),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
+        cmd = [str(binary_path), "tunnel", "--url", f"http://{target_host}:{self.port}"]
+        # Stop must see the process or prevent it from starting before the
+        # listener is released to another service.
         with self._lock:
-            self._process = process
-        return process
+            if self._stop_event.is_set():
+                return None
+            self._process = start_process(
+                cmd,
+                timeout_policy=long_running_process("cloudflared tunnel is stopped by ShareTunnel.stop()."),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            return self._process
 
     def read_url(self, process: subprocess.Popen[str]) -> str | None:
         if process.stdout is None:

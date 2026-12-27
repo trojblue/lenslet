@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 import time
 from typing import Any
+from urllib.parse import quote
 
 from scripts.browser.gui_jitter.painted_frames import (
     mark_painted_frame_action,
     start_painted_frame_trace,
     stop_painted_frame_trace,
 )
-from scripts.browser.gui_jitter.shared import require_dict_snapshot
+from scripts.browser.gui_jitter.shared import require_dict_snapshot, wait_for_selectable_cell
+from scripts.smoke_harness import SmokeFailure
 
 _COMMON_ACTIONS = (
     "Reorder Metadata",
@@ -50,14 +52,14 @@ def _expected_content(
 ) -> dict[str, Any]:
     return {
         "rows": {
-            "quick:default:prompt": f"Prompt{prompt}",
-            "quick:default:model": f"Model{model}",
-            "quick:default:lora": f"LoRA{lora}",
-            "basic:dimensions": "Dimensions48×32",
-            "basic:type": "Typeimage/png",
+            "quick:default:prompt": f"Prompt {prompt}",
+            "quick:default:model": f"Model {model}",
+            "quick:default:lora": f"LoRA {lora}",
+            "basic:dimensions": "Dimensions 48×32",
+            "basic:type": "Type image/png",
             "basic:source": path.removeprefix("/"),
-            "metric:probe_rank": f"probe_rank{rank}",
-            "metric:probe_score": f"probe_score{score}",
+            "metric:probe_rank": f"probe_rank {rank}",
+            "metric:probe_score": f"probe_score {score}",
         },
         "inputs": {"Notes": notes, "Tags": tag},
         "actions": _COMMON_ACTIONS,
@@ -71,8 +73,8 @@ INSPECTOR_EXPECTED_CONTENT = {
         prompt="alpha prompt",
         model="alpha-model",
         lora="alpha-lora.safetensors (0.8)",
-        score="0.000",
-        rank="0.000",
+        score="0",
+        rank="0",
         notes="notes-00_meta",
         tag="tag-00_meta",
     ),
@@ -81,8 +83,8 @@ INSPECTOR_EXPECTED_CONTENT = {
         prompt="beta prompt",
         model="beta-model",
         lora="beta-lora.safetensors (1.2)",
-        score="0.143",
-        rank="1.000",
+        score="0.142857",
+        rank="1",
         notes="notes-01_meta",
         tag="tag-01_meta",
     ),
@@ -91,8 +93,8 @@ INSPECTOR_EXPECTED_CONTENT = {
         prompt="gamma prompt",
         model="gamma-model",
         lora="gamma-lora.safetensors (0.6)",
-        score="0.429",
-        rank="3.000",
+        score="0.428571",
+        rank="3",
         notes="notes-03_meta",
         tag="tag-03_meta",
     ),
@@ -171,6 +173,55 @@ def snapshot_quick_view_section(page: Any) -> dict[str, Any]:
     return require_dict_snapshot(snapshot, "Failed to capture Quick View snapshot.")
 
 
+def toggle_hidden_comparison_image(page: Any, path: str, expected_paths: list[str]) -> None:
+    page.locator(f'[id="cell-{quote(path, safe="")}"]').click(modifiers=["Control"])
+    page.wait_for_function(
+        """expected => {
+          const panel = document.querySelector('[data-inspector-panel][hidden][inert]');
+          const raw = panel?.dataset.inspectorRequestedIdentity;
+          const paths = raw && JSON.parse(raw)?.[2];
+          return paths?.length === expected.length && expected.every(path => paths.includes(path));
+        }""",
+        arg=expected_paths,
+    )
+
+
+def reopen_comparison(page: Any, browser_timeout_ms: float) -> dict[str, Any]:
+    """Observe the first painted matrix, including a synchronous cached reopen."""
+    page.evaluate(
+        """() => {
+          const trace = window.__lensletComparisonReopen = { visibleFrames: 0 };
+          const capture = () => {
+            const panel = document.querySelector('[data-inspector-panel]');
+            if (panel && !panel.hidden && !panel.inert && panel.offsetHeight) {
+              trace.visibleFrames++;
+              const section = panel.querySelector('[data-inspector-section-id="compareMetadata"]');
+              const table = section?.querySelector('table');
+              if (table?.offsetHeight) {
+                const row = table.querySelector('[aria-label="Copy path quick_view_defaults.prompt"]')
+                  ?.closest('tr');
+                const reload = section.querySelector('button[aria-label="Reload metadata"]');
+                trace.reload = !!reload?.offsetHeight && !reload.disabled
+                  && reload.getAttribute('aria-disabled') !== 'true';
+                trace.columns = [...table.querySelectorAll('thead th')].slice(1).map((header, i) => {
+                  const value = row?.cells[i + 1]?.querySelector('button');
+                  return [header.title, header.innerText.trim(), value?.offsetHeight ? value.innerText : null];
+                });
+                return;
+              }
+            }
+            requestAnimationFrame(capture);
+          };
+          requestAnimationFrame(capture);
+        }"""
+    )
+    page.locator('button[aria-controls="sidebar-right"]').click()
+    page.wait_for_function("() => !!window.__lensletComparisonReopen.columns", timeout=browser_timeout_ms)
+    return require_dict_snapshot(
+        page.evaluate("window.__lensletComparisonReopen"), "Missing comparison reopen trace."
+    )
+
+
 def quick_view_delta(lhs: dict[str, Any], rhs: dict[str, Any]) -> float:
     if not bool(lhs.get("present")) or not bool(rhs.get("present")):
         return 0.0
@@ -186,23 +237,27 @@ def inspector_status_geometry(page: Any) -> dict[str, Any]:
     snapshot = page.evaluate(
         """() => {
           const panel = document.querySelector('[data-inspector-panel]');
-          const filename = document.querySelector('.inspector-value-clamp[title]');
+          const filename = panel?.querySelector('h2[title] .inspector-filename');
           if (!(panel instanceof HTMLElement) || !(filename instanceof HTMLElement)) return null;
           const panelRect = panel.getBoundingClientRect();
-          const statuses = Array.from(panel.querySelectorAll('[role="status"]')).map((node) => {
+          const selector = '[role="status"], [role="alert"], [data-inspector-conflict-slot="notes"] .inspector-error button';
+          const statuses = Array.from(panel.querySelectorAll(selector)).map((node) => {
             const rect = node.getBoundingClientRect();
+            const slot = node.closest('.notes-slot')?.getBoundingClientRect();
             const style = window.getComputedStyle(node);
             const clipped = style.clip !== 'auto' || style.clipPath !== 'none';
             const visible = node.getClientRects().length > 0 && !clipped;
             return {
-              bounded: !visible || (rect.left >= panelRect.left - 1 && rect.right <= panelRect.right + 1),
+              bounded: !visible || (rect.left >= panelRect.left - 1 && rect.right <= panelRect.right + 1
+                && (!slot || (rect.left >= slot.left - 1 && rect.right <= slot.right + 1
+                  && rect.top >= slot.top - 1 && rect.bottom <= slot.bottom + 1))),
               text: (node.textContent || '').trim(),
               visible,
             };
           });
           return {
             width: panelRect.width,
-            filenameClamped: filename.scrollHeight <= filename.clientHeight + 1,
+            filenameClamped: filename.clientHeight > 0 && filename.scrollHeight <= filename.clientHeight + 1,
             boundedStatuses: statuses.every((status) => status.bounded),
             statuses,
           };
@@ -218,6 +273,7 @@ def summarize_first_visible_inspector_frame(
     expected_quick_view_paths: list[str],
     expected_inputs: dict[str, str],
     expected_token: str | None = None,
+    expected_scroll_top: float | None = None,
 ) -> dict[str, Any]:
     frames = trace.get("frames")
     if not isinstance(frames, list):
@@ -235,6 +291,8 @@ def summarize_first_visible_inspector_frame(
     violations: list[str] = []
     if expected_token is not None and panel.get("token") != expected_token:
         violations.append("Inspector root token changed before the first visible frame")
+    if expected_scroll_top is not None and panel.get("scrollTop") != expected_scroll_top:
+        violations.append("Inspector scroll position changed before the first visible frame")
     if _data_attribute(panel, "data-inspector-section-order") != json.dumps(
         expected_section_order,
         separators=(",", ":"),
@@ -302,6 +360,7 @@ def summarize_inspector_hard_reset_trace(
     previous_reset_key: str,
     expected_path: str,
     expected_rgb: tuple[int, int, int],
+    expected_prompt: str,
 ) -> dict[str, Any]:
     frames = trace.get("frames")
     if not isinstance(frames, list):
@@ -348,6 +407,10 @@ def summarize_inspector_hard_reset_trace(
             violations.append(f"frame {frame_index}: hard reset mixed requested/presented scopes")
         if presented_path != expected_path:
             violations.append(f"frame {frame_index}: hard reset presented the wrong path")
+        # The alternate PNG has a .asset extension. Its pixels can decode
+        # even if the server incorrectly reads its metadata as JPEG.
+        if expected_prompt not in str(_surface(surfaces, "quick_view").get("text") or ""):
+            violations.append(f"frame {frame_index}: Quick View lost {expected_prompt!r}")
         image = preview.get("image")
         if not isinstance(image, dict) or not (
             image.get("complete") is True
@@ -374,6 +437,20 @@ def summarize_inspector_hard_reset_trace(
     }
 
 
+def _switch_image_column(page: Any, column: str) -> str:
+    page.locator('button[aria-label^="Settings ("]').click()
+    picker = page.get_by_role("dialog", name="Settings").get_by_label("Image column")
+    previous = picker.get_attribute("title")
+    if not previous:
+        raise SmokeFailure("Image column picker did not identify the current column.")
+    picker.click()
+    with page.expect_response("**/table/source-column") as change:
+        page.get_by_role("option", name=column, exact=True).click()
+    if not change.value.ok or change.value.json().get("current") != column:
+        raise SmokeFailure(f"Could not switch the Inspector fixture to {column!r}.")
+    return previous
+
+
 def exercise_inspector_hard_reset(
     page: Any,
     *,
@@ -397,44 +474,53 @@ def exercise_inspector_hard_reset(
         action_id="lifecycle-hard-reset-target",
         expected_path=target_path,
     )
+
     def delay_thumbnail(route: Any) -> None:
         time.sleep(0.15)
         route.continue_()
 
     page.route("**/thumb?*", delay_thumbnail)
-    page.locator('button[aria-label^="Settings ("]').click()
-    page.get_by_label("Image column").click()
-    page.get_by_role("option", name="source_alt", exact=True).click()
-    page.wait_for_function(
-        """(previous) => document.querySelector('[data-inspector-panel]')
-          ?.getAttribute('data-inspector-requested-reset-key') !== previous""",
-        arg=previous_reset_key,
-        timeout=max(browser_timeout_ms, 12_000),
-    )
-    page.locator(target_selector).click()
-    page.wait_for_function(
-        """(target) => {
-          const panel = document.querySelector('[data-inspector-panel]');
-          const image = document.querySelector('.inspector-preview-image');
-          return panel?.getAttribute('data-inspector-presented-path') === target
-            && image instanceof HTMLImageElement
-            && image.complete
-            && image.naturalWidth > 0;
-        }""",
-        arg=target_path,
-        timeout=max(browser_timeout_ms, 12_000),
-    )
-    page.wait_for_timeout(34)
-    page.unroute("**/thumb?*", delay_thumbnail)
+    previous_column = _switch_image_column(page, "source_alt")
+    try:
+        page.wait_for_function(
+            """(previous) => document.querySelector('[data-inspector-panel]')
+              ?.getAttribute('data-inspector-requested-reset-key') !== previous""",
+            arg=previous_reset_key,
+            timeout=max(browser_timeout_ms, 12_000),
+        )
+        target = page.locator(target_selector)
+        wait_for_selectable_cell(target)
+        target.click()
+        page.wait_for_function(
+            """(target) => {
+              const panel = document.querySelector('[data-inspector-panel]');
+              const image = document.querySelector('.inspector-preview-image');
+              return panel?.getAttribute('data-inspector-presented-path') === target
+                && image instanceof HTMLImageElement
+                && image.complete
+                && image.naturalWidth > 0;
+            }""",
+            arg=target_path,
+            timeout=max(browser_timeout_ms, 12_000),
+        )
+        page.wait_for_timeout(34)
+        trace = stop_painted_frame_trace(page)
+    finally:
+        # The image column belongs to the server and outlives this browser context.
+        page.unroute("**/thumb?*", delay_thumbnail)
+        _switch_image_column(page, previous_column)
     summary = summarize_inspector_hard_reset_trace(
-        stop_painted_frame_trace(page),
+        trace,
         previous_reset_key=previous_reset_key or "",
         expected_path=target_path,
         expected_rgb=target_rgb,
+        expected_prompt=INSPECTOR_EXPECTED_CONTENT[target_path]["rows"]["quick:default:prompt"],
     )
     if not previous_reset_key:
         summary["violations"].append("Inspector lifecycle exposed no hard-reset identity")
     return summary
+
+
 def summarize_inspector_identity_trace(
     trace: dict[str, Any],
     *,
@@ -594,6 +680,11 @@ def summarize_inspector_identity_trace(
             for action in actions or []
             if isinstance(action, dict) and action.get("visible") is True
         }
+        if sidecar_error:
+            if "Couldn’t load notes or tags." not in panel_text:
+                frame_violations.append("Notes and Tags load error was missing")
+            if "Retry loading" not in visible_actions:
+                frame_violations.append("Notes and Tags retry action disappeared")
         if expected_content:
             required_actions = set(expected_content.get("actions", ()))
             required_actions.update(expected_content.get("metadata_actions", ()))

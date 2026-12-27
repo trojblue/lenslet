@@ -1,87 +1,89 @@
-/* Base theme variables */
-:root {
-  /* Core backgrounds */
-  --bg: #0e0d0b;
-  --panel: #181613;
-  --hover: #23211e;
-  --border: #2b2924;
-  --thumb-bg: transparent;
-  
-  /* Elevated surfaces (buttons, dropdowns, inputs) */
-  --surface: #1c1a17;
-  --surface-hover: #25231f;
-  --surface-active: #2e2b26;
-  --surface-overlay: #131210;
-  --surface-inset: #0f0e0c;
-  
-  /* Text colors */
-  --text: #e9e5df;
-  --text-secondary: #d3cec6;
-  --muted: #918b82;
-  
-  /* Accent colors (Cool violet/indigo) */
-  --accent: #3b82f6;
-  --accent-hover: #5a9bff;
-  --accent-muted: rgba(59, 130, 246, 0.18);
-  --accent-strong: rgba(59, 130, 246, 0.32);
-  --highlight: #e6a23c;
-  --sync-recent: #b08bff;
+/* The local subset keeps both the app and its first paint independent of a network font service. */
+@font-face {
+  font-family: "IBM Plex Sans";
+  font-style: normal;
+  font-weight: 100 700;
+  font-display: optional;
+  src: url("/fonts/ibm-plex-sans-latin.woff2") format("woff2");
+}
 
-  /* JSON highlight tokens */
+:root {
+  color-scheme: dark;
+  --bg: #111111;
+  --panel: #1b1b1b;
+  --hover: #292929;
+  --border: #303030;
+  --thumb-bg: transparent;
+  --surface: #242424;
+  --surface-hover: #303030;
+  --surface-active: #393939;
+  --surface-overlay: #181818;
+  --surface-inset: #141414;
+  --text: #f2f2f2;
+  --text-secondary: #d2d2d2;
+  --muted: #a3a3a3;
+
+  /* The preset accent is also used by the workspace favicon. */
+  --accent: #3b82f6;
+  --accent-hover: color-mix(in srgb, var(--accent) 60%, white);
+  --accent-muted: color-mix(in srgb, var(--accent) 17%, transparent);
+  --accent-strong: color-mix(in srgb, var(--accent) 32%, transparent);
+  --highlight: #f3b34f;
+  --sync-recent: #bb9bff;
+
   --json-key: var(--accent-hover);
   --json-string: var(--success);
   --json-number: var(--highlight);
   --json-literal: var(--sync-recent);
   --json-fallback: var(--text-secondary);
-  
-  /* Star/rating colors */
+
   --star-active: #ffd166;
-  --star-inactive: #6f6f6f;
-  --star-hover: #e7c46a;
-  
-  /* Semantic colors (Monochrome Utility base tokens) */
-  --danger: #ff6b6b;
+  --star-inactive: #969696;
+  --star-hover: #ffdf94;
+  --danger: #ff8484;
   --success: #9ad4b5;
   --warning: #f0b660;
-  --info: #55b8ff;
-  
-  /* Border variants */
-  --border-subtle: rgba(255, 255, 255, 0.06);
-  --border-strong: #3a3833;
-  --border-hover: #4a463e;
-  
-  /* Shadows */
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
-  --shadow-md: 0 8px 18px rgba(0, 0, 0, 0.4);
-  --shadow-lg: 0 12px 30px rgba(0, 0, 0, 0.45);
-  --shadow-xl: 0 18px 40px rgba(0, 0, 0, 0.5);
+  --info: #72c8ff;
 
-  /* Subtle warmth without heavy effects */
-  --bg-gradient: radial-gradient(1200px 600px at 10% -10%, rgba(255, 175, 110, 0.05), transparent 60%),
-    radial-gradient(900px 500px at 100% -20%, rgba(59, 130, 246, 0.08), transparent 55%),
-    var(--bg);
+  --border-subtle: rgb(255 255 255 / 7%);
+  --border-strong: #444;
+  --border-hover: #606060;
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 35%);
+  --shadow-md: 0 8px 18px rgb(0 0 0 / 40%);
+  --shadow-lg: 0 12px 30px rgb(0 0 0 / 45%);
+  --shadow-xl: 0 18px 40px rgb(0 0 0 / 50%);
 }
 
-* {
-  box-sizing: border-box;
+:root[data-lenslet-theme="charcoal"] {
+  --bg: #111215;
+  --panel: #181b20;
+  --hover: #232933;
+  --border: #323945;
+  --surface: #20252d;
+  --surface-hover: #2a313c;
+  --surface-active: #323b47;
+  --surface-overlay: #15181d;
+  --surface-inset: #0e0f12;
+  --text: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --muted: #9caec4;
+  --border-strong: #4a5667;
+  --border-hover: #67778c;
 }
 
-html,
-body {
+html, body, #root {
   height: 100%;
   background: var(--bg);
   color: var(--text);
 }
 
-#root {
-  height: 100%;
-  background: var(--bg-gradient);
-  color: var(--text);
-}
-
 body {
   margin: 0;
-  font: 13px/1.45 var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif);
+  font: 13px/1.45 var(--font-sans, system-ui, sans-serif);
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
 }
+
+button:not(:disabled) { cursor: pointer; }
+button:disabled { cursor: not-allowed; }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }

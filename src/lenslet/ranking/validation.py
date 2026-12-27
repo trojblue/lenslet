@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator
 
 from .dataset import RankingDataset
-from .models import RankingResultEntry
+from .models import MAX_SAVE_SEQUENCE, RankingResultEntry
 
 
 class RankingValidationError(ValueError):
@@ -17,11 +17,12 @@ class RankingSavePayload(BaseModel):
 
     instance_id: str
     final_ranks: list[list[str]] = Field(default_factory=list)
+    rank_positions: list[StrictInt] | None = None
     started_at: str | None = None
     submitted_at: str | None = None
     duration_ms: int | None = Field(default=None, ge=0)
     completed: bool | None = None
-    save_seq: int | None = Field(default=None, ge=0)
+    save_seq: StrictInt = Field(default=1, ge=1, le=MAX_SAVE_SEQUENCE)
 
     @field_validator("instance_id", mode="before")
     @classmethod
@@ -63,6 +64,16 @@ def validate_save_payload(payload: object, dataset: RankingDataset) -> RankingRe
         raise RankingValidationError(f"unknown instance_id: {body.instance_id}")
 
     expected_ids = set(instance.image_ids)
+    positions = body.rank_positions
+    if positions is not None:
+        if len(positions) != len(body.final_ranks):
+            raise RankingValidationError("provide one rank position per group")
+        previous = 0
+        for position in positions:
+            if not previous < position <= len(expected_ids):
+                raise RankingValidationError("rank positions must increase within the available ranks")
+            previous = position
+
     seen_ids: set[str] = set()
     for group_idx, group in enumerate(body.final_ranks):
         for image_id in group:
@@ -86,16 +97,17 @@ def validate_save_payload(payload: object, dataset: RankingDataset) -> RankingRe
         "instance_index": instance.instance_index,
         "final_ranks": body.final_ranks,
         "completed": bool(completed),
+        "save_seq": body.save_seq,
         "submitted_at": body.submitted_at or _utc_now_iso(),
     }
+    if positions is not None:
+        entry["rank_positions"] = positions
     if missing_ids:
         entry["missing_image_ids"] = missing_ids
     if body.started_at is not None:
         entry["started_at"] = body.started_at
     if body.duration_ms is not None:
         entry["duration_ms"] = body.duration_ms
-    if body.save_seq is not None:
-        entry["save_seq"] = body.save_seq
     return entry
 
 
@@ -105,21 +117,19 @@ def derive_progress(
 ) -> dict[str, object]:
     completed_instance_ids: list[str] = []
     last_completed_index: int | None = None
+    first_unfinished_index: int | None = None
     for instance in dataset.instances:
         entry = latest_entries_by_instance.get(instance.instance_id)
         if entry is not None and entry["completed"]:
             completed_instance_ids.append(instance.instance_id)
             last_completed_index = instance.instance_index
-
-    resume_index = 0
-    if last_completed_index is not None:
-        next_index = last_completed_index + 1
-        resume_index = next_index if next_index < dataset.instance_count else 0
+        elif first_unfinished_index is None:
+            first_unfinished_index = instance.instance_index
 
     return {
         "completed_instance_ids": completed_instance_ids,
         "last_completed_instance_index": last_completed_index,
-        "resume_instance_index": resume_index,
+        "resume_instance_index": first_unfinished_index or 0,
         "total_instances": dataset.instance_count,
     }
 

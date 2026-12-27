@@ -90,7 +90,7 @@ def _snapshot_shell_layout(page: Any, name: str, state: dict[str, Any]) -> dict[
               viewer: rectFor('[role="dialog"][aria-label="Image viewer"]'),
               compare: rectFor('[role="dialog"][aria-label="Compare images"]'),
               compareStage: rectFor('.compare-stage'),
-              themeMenu: rectFor('[role="menu"][aria-label="Theme settings"]'),
+              themeMenu: rectFor('[role="dialog"][aria-label="Settings"]'),
               inspectorPreview: rectFor('.inspector-preview-card'),
               inspectorStarRow: rectFor('.inspector-star-row'),
             },
@@ -176,7 +176,7 @@ def _snapshot_focus_selection_storage(page: Any) -> dict[str, Any]:
               liveText: elementText(document.querySelector('[aria-live="polite"]')),
             },
             themeMenu: {
-              labels: Array.from(document.querySelectorAll('[role="menu"][aria-label="Theme settings"] [role^="menuitem"]'))
+              labels: Array.from(document.querySelectorAll('[role="dialog"][aria-label="Settings"] [role="switch"]'))
                 .map((el) => elementText(el))
                 .filter(Boolean),
             },
@@ -364,6 +364,12 @@ def collect_snapshot(page: Any, name: str, state: dict[str, Any] | None = None) 
     snapshot.update(_snapshot_focus_selection_storage(page))
     snapshot.update(_snapshot_side_panels(page))
     snapshot["toolbarControls"] = _snapshot_toolbar_controls(page)
+    if snapshot["layout"].get("mobileDrawerOpen") == "true":
+        # Refresh depends on both the dataset and the permissions of this
+        # browser session. A startup health probe can have different access.
+        snapshot["refreshEnabled"] = page.evaluate(
+            "async () => (await (await fetch('/health')).json()).refresh?.enabled === true"
+        )
     return snapshot
 
 
@@ -495,12 +501,13 @@ def assert_mobile_search_reserved(snapshot: dict[str, Any]) -> None:
     if not isinstance(css_vars, dict) or not isinstance(rects, dict):
         raise ResponsiveGeometryFailure(f"Missing search reserve evidence for {snapshot.get('name')!r}.")
     toolbar_height = _parse_px(css_vars.get("toolbarHeight"))
-    if toolbar_height < 96:
+    phone = int(snapshot["viewport"]["width"]) <= 480
+    if toolbar_height != (96 if phone else 48):
         raise ResponsiveGeometryFailure(
             f"Mobile search did not reserve declared toolbar height in {snapshot.get('name')}: {toolbar_height}px."
         )
     controls = {control.get("name"): control for control in _visible_toolbar_controls(snapshot)}
-    if not controls.get("search-mobile"):
+    if not controls.get("search-mobile" if phone else "search-desktop"):
         raise ResponsiveGeometryFailure(f"Mobile search input is not visible in {snapshot.get('name')}.")
     toolbar_rect = rects.get("toolbar")
     grid_rect = rects.get("gridShell")
@@ -522,16 +529,10 @@ REQUIRED_DRAWER_CONTROLS = {
     "drawer-layout-grid",
     "drawer-layout-adaptive",
     "drawer-theme",
-    "drawer-sort",
-    "drawer-sort-dir",
-    "drawer-filters",
-    "drawer-refresh",
-    "drawer-left-panel",
-    "drawer-right-panel",
-}
-
-OPTIONAL_DRAWER_CONTROLS = {
-    "drawer-upload",
+    "folders",
+    "inspector",
+    "select",
+    "thumbnail-size",
 }
 
 
@@ -542,17 +543,20 @@ def assert_mobile_drawer_reachable(snapshot: dict[str, Any]) -> None:
     viewport = snapshot.get("viewport")
     viewport_width = float(viewport.get("width", 0)) if isinstance(viewport, dict) else 0.0
     required_controls = set(REQUIRED_DRAWER_CONTROLS)
-    if viewport_width <= 767:
-        required_controls.add("drawer-select")
+    sort_prefix = "drawer-" if viewport_width < 640 else ""
+    required_controls.update(f"{sort_prefix}{name}" for name in ("sort", "sort-dir", "filters"))
     controls = {control.get("name"): control for control in _visible_toolbar_controls(snapshot)}
+    if snapshot["refreshEnabled"]:
+        required_controls.add("drawer-refresh")
+    elif "drawer-refresh" in controls:
+        raise ResponsiveGeometryFailure(f"Refresh unavailable but visible in {snapshot.get('name')}.")
     missing = sorted(name for name in required_controls if name not in controls)
     if missing:
         raise ResponsiveGeometryFailure(
             f"Mobile drawer controls are missing in {snapshot.get('name')}: {', '.join(missing)}."
         )
-    controls_to_check = required_controls | (OPTIONAL_DRAWER_CONTROLS & controls.keys())
     blocked = [
-        name for name in sorted(controls_to_check)
+        name for name in sorted(required_controls)
         if not controls[name].get("hitTargetOk")
         or (not controls[name].get("focusDisabled") and not controls[name].get("keyboardFocusable"))
     ]
@@ -571,7 +575,7 @@ def assert_theme_settings_reachable(snapshot: dict[str, Any]) -> None:
     labels = theme_menu.get("labels") if isinstance(theme_menu, dict) else None
     if not isinstance(labels, list):
         raise ResponsiveGeometryFailure(f"Missing theme settings labels in {snapshot.get('name')}.")
-    required = ("Autoload image metadata", "Order compare by selection")
+    required = ("Load metadata automatically", "Compare in selection order")
     missing = sorted(label for label in required if not any(label in candidate for candidate in labels))
     if missing:
         raise ResponsiveGeometryFailure(
@@ -652,7 +656,7 @@ def assert_side_regions_visible(snapshot: dict[str, Any]) -> None:
         )
 
 
-def assert_overlay_contained_to_center(
+def assert_overlay_layout(
     before: dict[str, Any],
     after: dict[str, Any],
     expected_mode: str,
@@ -688,6 +692,19 @@ def assert_overlay_contained_to_center(
 
     grid = _require_rect(after, "gridShell")
     overlay = _require_rect(after, "overlay")
+    viewport = after.get("viewport")
+    viewport_width = _parse_float(viewport.get("width")) if isinstance(viewport, dict) else 0.0
+    if expected_mode == "compare":
+        for region, rect in (("overlay", overlay), ("stage", _require_rect(after, "compareStage"))):
+            _assert_close(
+                actual=_rect_left(rect), expected=0, tolerance=1.0,
+                label=f"Compare {region} left edge", snapshot_name=after.get("name"),
+            )
+            _assert_close(
+                actual=_rect_right(rect), expected=viewport_width, tolerance=1.0,
+                label=f"Compare {region} right edge", snapshot_name=after.get("name"),
+            )
+        return
     _assert_close(
         actual=_rect_left(overlay),
         expected=_rect_left(grid),
@@ -703,20 +720,10 @@ def assert_overlay_contained_to_center(
         snapshot_name=after.get("name"),
     )
 
-    viewport = after.get("viewport")
-    viewport_width = _parse_float(viewport.get("width")) if isinstance(viewport, dict) else 0.0
     if viewport_width > 0 and _rect_width(overlay) >= viewport_width - 1:
         raise ResponsiveGeometryFailure(
             f"Overlay spans the full viewport despite visible side regions in {after.get('name')}: {overlay!r}."
         )
-
-    if expected_mode == "compare":
-        stage = _require_rect(after, "compareStage")
-        if _rect_left(stage) < _rect_left(overlay) - 1 or _rect_right(stage) > _rect_right(overlay) + 1:
-            raise ResponsiveGeometryFailure(
-                f"Compare stage escaped contained overlay in {after.get('name')}: "
-                f"stage={stage!r}, overlay={overlay!r}."
-            )
 
 
 def sample_overlay_images(

@@ -15,10 +15,6 @@ function uniqueIds(values: string[]): string[] {
   return output
 }
 
-function cloneRankColumns(rankColumns: string[][]): string[][] {
-  return rankColumns.map((column) => [...column])
-}
-
 function clampRankIndex(rankIndex: number, maxRanks: number): number {
   if (maxRanks <= 0) return 0
   if (rankIndex < 0) return 0
@@ -61,7 +57,7 @@ export function buildBoardState(
   return {
     unranked,
     rankColumns,
-    selectedImageId: canonical[0] ?? null,
+    selectedImageId: unranked[0] ?? rankColumns.find((column) => column.length)?.[0] ?? null,
   }
 }
 
@@ -75,18 +71,21 @@ export function moveImageToRank(
     board.rankColumns.some((column) => column.includes(imageId))
   if (!hasImage) return board
 
+  // Reassigning a group should never reorder a tie or trigger a duplicate save.
+  const current = targetRankIndex == null ? board.unranked : board.rankColumns[targetRankIndex]
+  const oldIndex = current?.indexOf(imageId) ?? -1
+  if (oldIndex >= 0 && (
+    targetInsertIndex === undefined || oldIndex === clampInsertIndex(targetInsertIndex, current.length - 1)
+  )) return board
   const unranked = board.unranked.filter((id) => id !== imageId)
-  const nextColumns = cloneRankColumns(board.rankColumns).map((column) =>
-    column.filter((id) => id !== imageId),
-  )
-  if (targetRankIndex == null) {
-    const insertIndex = clampInsertIndex(targetInsertIndex, unranked.length)
-    unranked.splice(insertIndex, 0, imageId)
-  } else {
-    const column = nextColumns[clampRankIndex(targetRankIndex, nextColumns.length)]
-    const insertIndex = clampInsertIndex(targetInsertIndex, column.length)
-    column.splice(insertIndex, 0, imageId)
-  }
+  // Rearranging the unassigned tray alone leaves the saved ranks untouched.
+  const nextColumns = targetRankIndex == null && oldIndex >= 0
+    ? board.rankColumns
+    : board.rankColumns.map((column) => column.filter((id) => id !== imageId))
+  const destination = targetRankIndex == null
+    ? unranked
+    : nextColumns[clampRankIndex(targetRankIndex, nextColumns.length)]
+  destination.splice(clampInsertIndex(targetInsertIndex, destination.length), 0, imageId)
   return {
     unranked,
     rankColumns: nextColumns,
@@ -149,8 +148,22 @@ export function finalRanksFromBoard(board: RankingBoardState): string[][] {
   return board.rankColumns.filter((column) => column.length > 0).map((column) => [...column])
 }
 
+// Ordered groups stay compact for export. Only gaps require explicit positions.
+export function sparseRankPositions(board: RankingBoardState): number[] | undefined {
+  const positions = board.rankColumns.flatMap((column, index) => column.length ? [index + 1] : [])
+  return positions.some((position, index) => position !== index + 1) ? positions : undefined
+}
+
 export function isBoardComplete(board: RankingBoardState): boolean {
   return board.unranked.length === 0
+}
+
+export function serializeRanks(board: RankingBoardState) {
+  return {
+    final_ranks: finalRanksFromBoard(board),
+    rank_positions: sparseRankPositions(board),
+    completed: isBoardComplete(board),
+  }
 }
 
 export function orderedImageIds(board: RankingBoardState): string[] {

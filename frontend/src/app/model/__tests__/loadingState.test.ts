@@ -1,43 +1,17 @@
 import { describe, expect, it } from 'vitest'
-import { resolveGridStatus, shouldShowGridLoading } from '../loadingState'
-
-describe('grid loading visibility', () => {
-  it('shows loading while initial folder query is pending with no items', () => {
-    expect(shouldShowGridLoading({
-      similarityActive: false,
-      searching: false,
-      itemCount: 0,
-      isLoading: true,
-    })).toBe(true)
-  })
-
-  it('hides loading once any item is visible', () => {
-    expect(shouldShowGridLoading({
-      similarityActive: false,
-      searching: false,
-      itemCount: 1,
-      isLoading: true,
-    })).toBe(false)
-  })
-
-  it('hides loading in similarity and search modes', () => {
-    expect(shouldShowGridLoading({
-      similarityActive: true,
-      searching: false,
-      itemCount: 0,
-      isLoading: true,
-    })).toBe(false)
-
-    expect(shouldShowGridLoading({
-      similarityActive: false,
-      searching: true,
-      itemCount: 0,
-      isLoading: true,
-    })).toBe(false)
-  })
-})
+import { resolveGridStatus } from '../loadingState'
 
 describe('grid status state', () => {
+  const empty = { similarityActive: false, searching: false, itemCount: 0, isLoading: false }
+
+  it('explains the cause of an empty view only after it settles', () => {
+    expect(resolveGridStatus(empty).title).toBe('No images in this folder')
+    expect(resolveGridStatus({ ...empty, filtersActive: true }).title).toBe('No images match these filters')
+    expect(resolveGridStatus({ ...empty, similarityActive: true }).title).toBe('No similar images found')
+    expect(resolveGridStatus({ ...empty, isFetching: true }).kind).toBe('loading')
+    expect(resolveGridStatus({ ...empty, filteredCount: 2 }).kind).toBe('failed')
+  })
+
   it('keeps old rows visible while a committed query is updating', () => {
     expect(resolveGridStatus({
       similarityActive: false,
@@ -47,6 +21,7 @@ describe('grid status state', () => {
       isFetching: true,
     })).toMatchObject({
       kind: 'updating',
+      title: '',
       showCentered: false,
     })
   })
@@ -60,7 +35,7 @@ describe('grid status state', () => {
       unavailableReason: 'Derived metric inputs are missing.',
     })).toMatchObject({
       kind: 'unsupported',
-      title: 'Query unavailable',
+      title: 'This view is unavailable',
       showCentered: true,
     })
 
@@ -72,7 +47,7 @@ describe('grid status state', () => {
       isError: true,
     })).toMatchObject({
       kind: 'failed',
-      title: 'Query failed',
+      title: 'Couldn’t load images',
       showCentered: true,
     })
   })
@@ -86,7 +61,7 @@ describe('grid status state', () => {
       filteredCount: 0,
     })).toMatchObject({
       kind: 'empty',
-      message: 'No filenames, tags, or notes match this search.',
+      message: 'Try a different filename, tag or note.',
     })
   })
 
@@ -98,7 +73,7 @@ describe('grid status state', () => {
       isLoading: true,
     })).toMatchObject({
       kind: 'loading',
-      title: 'Loading gallery...',
+      title: 'Loading images…',
     })
   })
 })

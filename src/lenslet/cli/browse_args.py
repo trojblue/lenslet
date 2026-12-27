@@ -6,6 +6,8 @@ import argparse
 import sys
 from dataclasses import dataclass, replace
 
+from ..storage.image_media import DEFAULT_THUMB_QUALITY, DEFAULT_THUMB_SIZE
+
 
 @dataclass(frozen=True, slots=True)
 class BrowseCliArgs:
@@ -100,14 +102,14 @@ def _build_browse_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--thumb-size",
         type=int,
-        default=256,
-        help="Thumbnail short edge size in pixels (default: 256)",
+        default=DEFAULT_THUMB_SIZE,
+        help="Thumbnail short edge size in pixels (default: %(default)s)",
     )
     parser.add_argument(
         "--thumb-quality",
         type=int,
-        default=70,
-        help="Thumbnail WEBP quality 1-100 (default: 70)",
+        default=DEFAULT_THUMB_QUALITY,
+        help="Thumbnail WebP quality 1-100 (default: %(default)s)",
     )
     parser.add_argument(
         "--source-column",

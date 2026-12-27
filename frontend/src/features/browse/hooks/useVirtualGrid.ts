@@ -1,88 +1,84 @@
-import { useEffect, useLayoutEffect, useMemo, useState } from 'react'
-import { useVirtualizer } from '@tanstack/react-virtual'
-import { flatLayout } from '../model/layouts'
-import { computeAdaptiveRows } from '../model/adaptive'
-import type { BrowseItemPayload, ViewMode } from '../../../lib/types'
-
-type GridOptions = {
-  gap: number
-  targetCell: number
-  aspect: { w: number; h: number }
-  captionH: number
-  viewMode: ViewMode
-}
-
-export type AdaptiveVirtualGridLayout = { mode: 'adaptive'; rows: ReturnType<typeof computeAdaptiveRows> }
-export type FlatVirtualGridLayout = {
-  mode: 'grid'
-  columns: number
-  cellW: number
-  mediaH: number
-  rowH: number
-  rowCount: number
-}
-
-export type VirtualGridLayout = AdaptiveVirtualGridLayout | FlatVirtualGridLayout
-
-function buildAdaptiveLayout(width: number, items: BrowseItemPayload[], opts: GridOptions): AdaptiveVirtualGridLayout {
-  const rows = computeAdaptiveRows({
-    items,
-    containerWidth: width,
-    targetHeight: opts.targetCell,
-    gap: opts.gap,
-    captionH: opts.captionH,
-  })
-  return { mode: 'adaptive', rows }
-}
-
-function buildGridLayout(width: number, items: BrowseItemPayload[], opts: GridOptions): FlatVirtualGridLayout {
-  const { columns, cellW, mediaH, rowH } = flatLayout({
-    containerW: width,
-    gap: opts.gap,
-    targetCell: opts.targetCell,
-    aspect: opts.aspect,
-    captionH: opts.captionH,
-  })
-  const rowCount = Math.ceil(items.length / Math.max(1, columns))
-  return { mode: 'grid', columns, cellW, mediaH, rowH, rowCount }
-}
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
+import { defaultRangeExtractor, observeElementOffset, useVirtualizer } from '@tanstack/react-virtual'
+import type { BrowseItemPayload } from '../../../lib/types'
+import { buildVirtualGridLayout, type GridOptions } from '../model/virtualGridLayout'
+import type { GridMediaRange } from '../model/gridMediaWindow'
 
 export function useVirtualGrid(
   containerRef: React.RefObject<HTMLElement | null>,
   items: BrowseItemPayload[],
-  opts: GridOptions
+  opts: GridOptions,
+  preparedRange?: GridMediaRange | null,
 ) {
   const [width, setWidth] = useState(0)
   useLayoutEffect(() => {
-    const el = containerRef.current as HTMLElement | null
+    const el = containerRef.current
     if (!el) return
-    const measure = () => {
-      const cs = getComputedStyle(el)
-      const inner = el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)
-      setWidth(inner)
-    }
-    const ro = new ResizeObserver(measure)
-    ro.observe(el)
-    measure()
-    return () => ro.disconnect()
+    const style = getComputedStyle(el)
+    let measured = el.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
+    setWidth(measured)
+
+    // A panel can disappear at a breakpoint. Lay out the newly available
+    // space in this frame, using the browser's already measured content box.
+    const observer = new ResizeObserver(([entry]) => {
+      const next = Math.round(entry.contentRect.width)
+      if (next === measured) return
+      measured = next
+      flushSync(() => setWidth(next))
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [containerRef])
+
+  const layout = useMemo(
+    () => buildVirtualGridLayout(width, items, opts),
+    [width, items, opts],
+  )
+
+  // A restored offset can be many rows beyond the old overscan. Mount its
+  // decoded cards in this commit, then report the scroll position before
+  // paint instead of waiting for the browser's next scroll event.
+  const notifyOffset = useRef<((offset: number, scrolling: boolean) => void) | null>(null)
+  const restoreOffset = useCallback((el: HTMLElement, top: number) => {
+    el.scrollTop = top
+    notifyOffset.current?.(el.scrollTop, false)
   }, [])
-
-  const layout: VirtualGridLayout = useMemo(() => {
-    return opts.viewMode === 'adaptive'
-      ? buildAdaptiveLayout(width, items, opts)
-      : buildGridLayout(width, items, opts)
-  }, [width, items, opts.viewMode, opts.gap, opts.targetCell, opts.aspect.w, opts.aspect.h, opts.captionH])
-
+  // The virtualizer keys its rows by the extractor. Keep it stable across
+  // layout updates while a prepared window is taking over, or reporting
+  // the leading photo can cause the very same rows to be reported again.
+  const rangeExtractor = useMemo<typeof defaultRangeExtractor>(() => preparedRange
+    ? range => defaultRangeExtractor({ ...range, ...preparedRange })
+    : defaultRangeExtractor, [preparedRange])
   const rowVirtualizer = useVirtualizer({
     count: layout.mode === 'adaptive' ? layout.rows.length : layout.rowCount,
     getScrollElement: () => containerRef.current,
+    observeElementOffset: (instance, callback) => {
+      notifyOffset.current = callback
+      const unsubscribe = observeElementOffset(instance, callback)
+      return () => {
+        notifyOffset.current = null
+        unsubscribe?.()
+      }
+    },
+    rangeExtractor,
     estimateSize: (i) => layout.mode === 'adaptive' ? layout.rows[i].height : layout.rowH,
     overscan: 8,
   })
 
   const virtualRows = rowVirtualizer.getVirtualItems()
   
-  useEffect(() => { rowVirtualizer.measure() }, [layout, rowVirtualizer])
+  // Revisions to a photo's rating, notes or scores do not change the
+  // virtualizer's offsets. Measuring again also schedules an extra render.
+  const measured = useRef(layout)
+  useLayoutEffect(() => {
+    const last = measured.current
+    measured.current = layout
+    const changed = layout.mode === 'grid'
+      ? last.mode !== 'grid' || layout.rowH !== last.rowH
+      : last.mode !== 'adaptive' || layout.rows.some((row, i) => row.height !== last.rows[i]?.height)
+    if (changed) rowVirtualizer.measure()
+  }, [layout, rowVirtualizer])
   
-  return { width, layout, rowVirtualizer, virtualRows }
+  return { width, layout, rowVirtualizer, virtualRows, restoreOffset }
 }

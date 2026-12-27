@@ -1,4 +1,5 @@
-import type { BrowseFacetFields } from '../../../lib/types'
+import type { BrowseFacetFields, FilterAST } from '../../../lib/types'
+import { getCategoricalInFilter, getMetricRangeFilter } from '../../browse/model/filters'
 
 export type FacetDemandKind = 'metric' | 'categorical'
 
@@ -16,7 +17,6 @@ export type MetricsFacetDemandOwner = {
   }
   categorical: {
     showAll: boolean
-    selectedKey: string | null
     batch: FacetBatchOwner
   }
 }
@@ -53,7 +53,6 @@ export const INITIAL_METRICS_FACET_DEMAND_OWNER: MetricsFacetDemandOwner = {
   },
   categorical: {
     showAll: false,
-    selectedKey: null,
     batch: { resetKey: null, schemaKey: null, schemaRevision: null, keys: [] },
   },
 }
@@ -84,6 +83,39 @@ export function facetSchemaKey(keys: readonly string[]): string {
   return JSON.stringify(keys)
 }
 
+export type FacetDefaults = { metric?: string; categorical?: string }
+
+// Copied views carry the filters without the sender's open tools.
+export function filteredFacetKeys(
+  filters: FilterAST,
+  metricKeys: readonly string[],
+  categoricalKeys: readonly string[],
+  previous?: FacetDefaults & { filters: FilterAST },
+): FacetDefaults {
+  let metric: string | undefined
+  let categorical: string | undefined
+  for (const clause of filters.and) {
+    if (!metric && 'metricRange' in clause && metricKeys.includes(clause.metricRange.key)) {
+      metric = clause.metricRange.key
+    }
+    if (!categorical && 'categoricalIn' in clause && categoricalKeys.includes(clause.categoricalIn.key)) {
+      categorical = clause.categoricalIn.key
+    }
+    if (metric && categorical) break
+  }
+  // Editing a range or clearing a filter can promote a different clause to
+  // first place. Keep focus in the current card unless the field is new.
+  if (previous?.metric && metricKeys.includes(previous.metric)
+      && (!metric || getMetricRangeFilter(previous.filters, metric))) {
+    metric = previous.metric
+  }
+  if (previous?.categorical && categoricalKeys.includes(previous.categorical)
+      && (!categorical || getCategoricalInFilter(previous.filters, categorical).length)) {
+    categorical = previous.categorical
+  }
+  return { metric, categorical }
+}
+
 export function resolveVisibleFacetBatch(
   keys: readonly string[],
   retainedKeys: readonly string[],
@@ -103,11 +135,11 @@ export function resolveMetricsFacetDemand(
   metricKeys: readonly string[],
   categoricalKeys: readonly string[],
   schemaRevisions: { metric: number; categorical: number } = { metric: 0, categorical: 0 },
+  selectedCategorical?: string,
 ): MetricsFacetDemand {
-  const selectedCategorical = owner.categorical.selectedKey
   return {
     metric: {
-      showAll: owner.metric.showAll,
+      showAll: owner.metric.showAll && metricKeys.length > 1,
       schemaRevision: schemaRevisions.metric,
       visibleKeys: resolveVisibleFacetBatch(
         metricKeys,
@@ -118,7 +150,7 @@ export function resolveMetricsFacetDemand(
       ),
     },
     categorical: {
-      showAll: owner.categorical.showAll,
+      showAll: owner.categorical.showAll && categoricalKeys.length > 1,
       schemaRevision: schemaRevisions.categorical,
       selectedKey: selectedCategorical && categoricalKeys.includes(selectedCategorical)
         ? selectedCategorical
@@ -159,16 +191,9 @@ export function resolveMetricsFacetFields(
 
 export function updateMetricsFacetDemandOwner(
   owner: MetricsFacetDemandOwner,
-  action: MetricsFacetDemandAction,
+  action: Exclude<MetricsFacetDemandAction, { type: 'select-categorical' }>,
   resetKey: string,
 ): MetricsFacetDemandOwner {
-  if (action.type === 'select-categorical') {
-    if (owner.categorical.selectedKey === action.key) return owner
-    return {
-      ...owner,
-      categorical: { ...owner.categorical, selectedKey: action.key },
-    }
-  }
   if (action.type === 'set-show-all') {
     if (owner[action.kind].showAll === action.showAll) return owner
     return action.kind === 'metric'

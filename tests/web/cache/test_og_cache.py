@@ -11,6 +11,14 @@ def _png_files(root):
     return sorted(root.rglob("*.png"))
 
 
+def test_og_cache_bounds_sampled_paths_alongside_mosaics(tmp_path: Path) -> None:
+    cache = OgImageCache(tmp_path, max_entries=1)
+    assert cache.sample_paths("first", lambda: ["a.png"]) == ("a.png",)
+    assert cache.sample_paths("first", lambda: []) == ("a.png",)
+    assert cache.sample_paths("second", lambda: ["b.png"]) == ("b.png",)
+    assert cache.sample_paths("first", lambda: ["c.png"]) == ("c.png",)
+
+
 def test_og_cache_prunes_oldest_entries_when_over_limit(tmp_path):
     cache = OgImageCache(tmp_path, max_entries=2)
 

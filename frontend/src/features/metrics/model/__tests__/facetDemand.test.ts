@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   INITIAL_METRICS_FACET_DEMAND_OWNER,
   facetSchemaKey,
+  filteredFacetKeys,
   resolveMetricsFacetDemand,
   resolveMetricsFacetFields,
   updateMetricsFacetDemandOwner,
@@ -12,6 +13,52 @@ const metricKeys = Array.from({ length: 30 }, (_, index) => `metric_${index}`)
 const categoricalKeys = Array.from({ length: 30 }, (_, index) => `category_${index}`)
 
 describe('metrics facet demand ownership', () => {
+  it('opens the first active filter of each kind available in this schema', () => {
+    const filters = { and: [
+      { metricRange: { key: 'absent', min: 0, max: 1 } },
+      { categoricalIn: { key: 'absent', values: ['unused'] } },
+      { metricRange: { key: 'metric_9', min: 0, max: 1 } },
+      { metricRange: { key: 'metric_1', min: 0, max: 1 } },
+      { categoricalIn: { key: 'category_7', values: ['validation'] } },
+    ] }
+    expect(filteredFacetKeys(filters, metricKeys, categoricalKeys)).toEqual({
+      metric: 'metric_9',
+      categorical: 'category_7',
+    })
+    expect(filteredFacetKeys(filters, [], [])).toEqual({})
+  })
+
+  it('keeps edited fields in place through reorders and clears, and follows newly loaded filters', () => {
+    const fields = (index: number) => [
+      { metricRange: { key: metricKeys[index], min: 0, max: 1 } },
+      { categoricalIn: { key: categoricalKeys[index], values: ['validation'] } },
+    ]
+    const filters = { and: [...fields(2), ...fields(3)] }
+    const chosen = filteredFacetKeys(filters, metricKeys, categoricalKeys)
+    const previous = { ...chosen, filters }
+    for (const and of [[...fields(3), ...fields(2)], fields(3), []]) {
+      expect(filteredFacetKeys({ and }, metricKeys, categoricalKeys, previous)).toEqual(chosen)
+    }
+    expect(filteredFacetKeys({ and: fields(4) }, metricKeys, categoricalKeys, previous)).toEqual({
+      metric: 'metric_4',
+      categorical: 'category_4',
+    })
+    expect(filteredFacetKeys(filters, metricKeys.slice(3), categoricalKeys.slice(3), previous)).toEqual({
+      metric: 'metric_3',
+      categorical: 'category_3',
+    })
+  })
+
+  it('suppresses Show all only while the field group has fewer than two choices', () => {
+    const owner = updateMetricsFacetDemandOwner(
+      INITIAL_METRICS_FACET_DEMAND_OWNER,
+      { type: 'set-show-all', kind: 'categorical', showAll: true },
+      'reset-a',
+    )
+    expect(resolveMetricsFacetDemand(owner, 'reset-b', [], ['group']).categorical.showAll).toBe(false)
+    expect(resolveMetricsFacetDemand(owner, 'reset-a', [], categoricalKeys).categorical.showAll).toBe(true)
+  })
+
   it('derives selected field requirements without child registration', () => {
     const demand = resolveMetricsFacetDemand(
       INITIAL_METRICS_FACET_DEMAND_OWNER,
@@ -77,7 +124,7 @@ describe('metrics facet demand ownership', () => {
           },
         },
       },
-      { type: 'select-categorical', key: 'category_4' },
+      { type: 'set-show-all', kind: 'metric', showAll: true },
       'reset-a',
     )
 
@@ -86,6 +133,8 @@ describe('metrics facet demand ownership', () => {
       'reset-b',
       metricKeys,
       categoricalKeys,
+      undefined,
+      'category_4',
     )
 
     expect(demand.metric).toEqual({

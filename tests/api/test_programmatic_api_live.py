@@ -37,7 +37,7 @@ def test_public_launch_options_build_browsable_dataset_app(
                 params={"path": "/test_set_1/test_image_0.jpg"},
             )
 
-    monkeypatch.setattr("uvicorn.run", _run_app)
+    monkeypatch.setattr("lenslet.web.serve.run_browse_server", _run_app)
 
     lenslet.launch(
         datasets,

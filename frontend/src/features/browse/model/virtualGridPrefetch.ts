@@ -1,10 +1,22 @@
 import type { BrowseItemPayload } from '../../../lib/types'
+import type { VirtualRowLike } from './virtualGridSession'
 
-type VirtualRowLike = {
-  index: number
-  start?: number
-  end?: number
-  size?: number
+export type ThumbnailPriority = 'viewer' | 'visible' | 'prefetch'
+export type VisibleRowRange = { startIndex: number; endIndex: number }
+
+// Mounting extra rows keeps focus and scroll position stable. Only the two
+// nearest rows on each side should compete for spare thumbnail slots.
+const PREFETCH_ROWS = 2
+
+export function rowThumbnailPriority(
+  index: number,
+  visible: VisibleRowRange | null,
+  allowPrefetch: boolean,
+): ThumbnailPriority | undefined {
+  if (!visible) return
+  const distance = Math.max(visible.startIndex - index, index - visible.endIndex)
+  if (distance <= 0) return 'visible'
+  if (allowPrefetch && distance <= PREFETCH_ROWS) return 'prefetch'
 }
 
 type AdaptiveLayoutLike = {
@@ -32,35 +44,6 @@ function collectRowPaths(
   const columns = Math.max(1, layout.columns)
   const start = rowIndex * columns
   return items.slice(start, start + columns).map((item) => item.path)
-}
-
-export function getAdjacentThumbPrefetchPaths(
-  virtualRows: readonly VirtualRowLike[],
-  layout: LayoutLike,
-  items: readonly Pick<BrowseItemPayload, 'path'>[],
-): string[] {
-  if (virtualRows.length === 0) return []
-  const visibleRows = Array.from(new Set(virtualRows.map((row) => row.index))).sort((a, b) => a - b)
-  const minVisible = visibleRows[0]
-  const maxVisible = visibleRows[visibleRows.length - 1]
-
-  const maxRowIndex = (() => {
-    if (layout.mode === 'adaptive') {
-      return Math.max(0, layout.rows.length - 1)
-    }
-    return Math.max(0, Math.ceil(items.length / Math.max(1, layout.columns)) - 1)
-  })()
-
-  const candidateRows = [minVisible - 1, maxVisible + 1].filter((rowIndex) => (
-    rowIndex >= 0 && rowIndex <= maxRowIndex
-  ))
-  if (candidateRows.length === 0) return []
-
-  const paths: string[] = []
-  for (const rowIndex of candidateRows) {
-    paths.push(...collectRowPaths(rowIndex, layout, items))
-  }
-  return Array.from(new Set(paths))
 }
 
 function rowIntersectsViewport(

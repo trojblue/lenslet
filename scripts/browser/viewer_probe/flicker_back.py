@@ -26,6 +26,7 @@ from scripts.smoke_harness import (
 from scripts.browser.viewer_probe.back import back_acceptance_failures, run_back_probe
 from scripts.browser.viewer_probe.config import BACK_SWEEP_VIEWPORTS, ViewerProbeFailure
 from scripts.browser.viewer_probe.fixtures import build_fixture_dataset
+from scripts.browser.viewer_probe.inspector import inspector_probe_failures, run_inspector_probe
 from scripts.browser.viewer_probe.interaction_checks import interactions_acceptance_failures
 from scripts.browser.viewer_probe.interactions import run_interactions_probe
 from scripts.browser.viewer_probe.open import ViewerOpenProbeConfig, run_viewer_open_probe
@@ -94,6 +95,7 @@ def run_browser_checks(base_url: str, args: argparse.Namespace) -> dict[str, Any
                         delayed_file_route_ms=args.delayed_file_route_ms,
                     ),
                 )
+                scenarios["viewerInspector"] = run_inspector_probe(context, base_url, args.browser_timeout_ms)
             if args.mode in ("baseline", "back", "all"):
                 scenarios["backHitTarget"] = run_back_probe(
                     context,
@@ -116,6 +118,7 @@ def acceptance_failures_for_mode(mode: str, scenarios: dict[str, Any]) -> list[s
     failures: list[str] = []
     if mode in ("baseline", "viewer", "all"):
         failures.extend(viewer_acceptance_failures(scenarios.get("viewerOpen")))
+        failures.extend(inspector_probe_failures(scenarios.get("viewerInspector")))
     if mode in ("baseline", "back", "all"):
         failures.extend(back_acceptance_failures(scenarios.get("backHitTarget")))
     if mode in ("baseline", "interactions", "all"):

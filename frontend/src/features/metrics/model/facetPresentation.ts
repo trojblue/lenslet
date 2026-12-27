@@ -1,10 +1,22 @@
 import { useEffect, useLayoutEffect, useRef } from 'react'
+import type { BrowseItemPayload } from '../../../lib/types'
 
 export type FacetQueryState = 'pending' | 'error' | 'settled'
+export type FacetSelection = BrowseItemPayload[] | 'pending' | 'error'
+export type FacetSelectionSize = number | 'pending' | 'error'
+
+// Present only until this scope has supplied its first field list.
+export type FacetSchemaRequest =
+  | { state: 'pending' }
+  | { state: 'error'; retry: () => void; retrying: boolean }
+
+export type FacetGroup = 'metrics' | 'categoricals'
 
 export type FacetFieldQueryStates = {
-  metrics: Readonly<Record<string, FacetQueryState>>
-  categoricals: Readonly<Record<string, FacetQueryState>>
+  [group in FacetGroup]: Readonly<Record<string, FacetQueryState>>
+} & {
+  retrying?: boolean
+  projectionFailed?: boolean
 }
 
 export type FacetFieldState = 'pending' | 'error' | 'empty' | 'ready'
@@ -113,7 +125,7 @@ export function useFacetFieldPresentations<T>(
 
 export function facetFieldQueryState(
   fieldStates: FacetFieldQueryStates | undefined,
-  kind: keyof FacetFieldQueryStates,
+  kind: FacetGroup,
   key: string,
   fallback: FacetQueryState,
 ): FacetQueryState {

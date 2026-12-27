@@ -1,22 +1,47 @@
-import React, { useMemo, useState } from 'react'
-import type { FilterAST } from '../../../lib/types'
+import { FacetSummary } from './FacetSummary'
+import HistogramScale from './HistogramScale'
+import { NumberText } from '../../../shared/ui/NumberText'
+import { useId, useMemo, useRef } from 'react'
+import type { FilterAST, MetricBounds } from '../../../lib/types'
 import { getMetricRangeFilter } from '../../browse/model/filters'
 import { useMetricHistogramInteraction } from '../hooks/useMetricHistogramInteraction'
+import { useFilterDraft, type FilterDraft } from '../hooks/useFilterDraft'
 import {
   clamp,
-  clamp01,
   computeHistogramFromValues,
+  describeHistogramDomain,
+  formatHistogramValue,
   formatInputValue,
-  formatNumber,
   histogramBarHeights,
-  isApprox,
-  normalizeRange,
-  parseNumberInput,
+  histogramBarIndex,
+  histogramPosition,
+  resolveRangeDraft,
+  type Histogram,
   type Range,
+  type RangeDraft,
 } from '../model/histogram'
-import type { FacetFieldState } from '../model/facetPresentation'
+import { usePrepaintEffect, type FacetFieldState, type FacetSelectionSize } from '../model/facetPresentation'
+import type { FilteredCountState } from '../model/metricValues'
 
-export type { Range } from '../model/histogram'
+type RangeEdit = (RangeDraft & { showError?: boolean }) | null
+type RangeEdits = Map<string, FilterDraft<RangeEdit>>
+
+function rangeIdentity(key: string, range: MetricBounds | null) {
+  return JSON.stringify([key, range?.min, range?.max])
+}
+
+export function useRangeEdits(filters: FilterAST, resetKey: string, revision: number) {
+  const edits = useMemo<RangeEdits>(() => new Map(), [resetKey, revision])
+  // Clear rejected edits even for fields outside the virtual viewport.
+  // Otherwise Clear all followed by Back can revive the rejected bound.
+  usePrepaintEffect(() => {
+    for (const [key, draft] of edits) {
+      if (draft.filterIdentity === null) continue
+      if (draft.filterIdentity !== rangeIdentity(key, getMetricRangeFilter(filters, key))) edits.delete(key)
+    }
+  }, [edits, filters])
+  return edits
+}
 
 export interface MetricHistogramCardProps {
   metricKey: string
@@ -24,11 +49,14 @@ export interface MetricHistogramCardProps {
   populationValues: number[]
   filteredValues: number[]
   populationHistogram?: ReturnType<typeof computeHistogramFromValues>
+  filteredHistogram?: ReturnType<typeof computeHistogramFromValues>
   selectedValues?: number[]
+  selectionSize?: FacetSelectionSize
   filters: FilterAST
-  onChangeRange: (key: string, range: Range | null) => void
+  edits?: RangeEdits
+  onChangeRange: (key: string, range: MetricBounds | null) => void
   showTitle?: boolean
-  showFilteredCounts?: boolean
+  filteredState?: FilteredCountState
   state?: FacetFieldState
   embedded?: boolean
 }
@@ -41,23 +69,52 @@ export default function MetricHistogramCard({
   populationValues,
   filteredValues,
   populationHistogram,
+  filteredHistogram,
   selectedValues = [],
+  selectionSize = selectedValues.length,
   filters,
+  edits,
   onChangeRange,
   showTitle = false,
-  showFilteredCounts = true,
+  filteredState = 'ready',
   state = 'ready',
   embedded = false,
 }: MetricHistogramCardProps) {
   const population = useMemo(() => (
     populationHistogram ?? computeHistogramFromValues(populationValues, BIN_COUNT)
   ), [populationHistogram, populationValues])
-  const filtered = useMemo(() => (
-    showFilteredCounts && population ? computeHistogramFromValues(filteredValues, BIN_COUNT, population) : null
-  ), [filteredValues, population, showFilteredCounts])
+  const filtered = useMemo(() => {
+    if (filteredState !== 'ready' || !population) return null
+    return filteredHistogram ?? computeHistogramFromValues(filteredValues, population.bins.length, population)
+  }, [filteredHistogram, filteredValues, population, filteredState])
 
   const activeRange = getMetricRangeFilter(filters, metricKey)
-  const domain = population ? { min: population.min, max: population.max } : null
+  const domain = population ? { min: population.min, max: population.max, bins: population.bins.length } : null
+  const [draft, setDraft] = useFilterDraft<RangeEdit>(
+    rangeIdentity(metricKey, activeRange), null, edits, metricKey,
+  )
+  const messageId = useId()
+  const minimumRef = useRef<HTMLInputElement>(null)
+  const maximumRef = useRef<HTMLInputElement>(null)
+  const result = draft && domain ? resolveRangeDraft(draft, activeRange) : null
+  const error = draft?.showError ? result?.error : undefined
+  usePrepaintEffect(() => {
+    if (draft) return
+    // An incomplete exponent reads as an empty string. React cannot tell
+    // that the browser still has visible characters to clear in that case.
+    for (const input of [minimumRef.current, maximumRef.current]) {
+      if (input?.validity.badInput) input.value = ''
+    }
+  }, [draft])
+  const applyRange = (range: MetricBounds | null) => {
+    setDraft(null)
+    onChangeRange(metricKey, range)
+  }
+  const commit = (bound: keyof Range) => {
+    if (!draft?.[bound] || !result) return
+    if (result.error) setDraft({ ...draft, showError: true })
+    else applyRange(result.range)
+  }
   const {
     svgRef,
     hoverValue,
@@ -65,65 +122,27 @@ export default function MetricHistogramCard({
     onPointerDown,
     onPointerMove,
     onPointerUp,
+    onPointerCancel,
     onPointerLeave,
   } = useMetricHistogramInteraction({
     metricKey,
     domain,
     activeRange,
-    onChangeRange: (range) => onChangeRange(metricKey, range),
+    onChangeRange: applyRange,
   })
-  const [minDraft, setMinDraft] = useState<string | null>(null)
-  const [maxDraft, setMaxDraft] = useState<string | null>(null)
-  const selectedValue = selectedValues.length === 1 ? selectedValues[0] : null
+  const selectedValue = selectionSize === 1 ? selectedValues[0] : null
   const displayLabel = metricLabel ?? metricKey
   const selectedHistogram = useMemo(() => {
-    if (!population || selectedValues.length < 2) return null
-    return computeHistogramFromValues(selectedValues, BIN_COUNT, population)
-  }, [selectedValues, population])
+    if (!population || typeof selectionSize !== 'number' || selectionSize < 2) return null
+    // The viewer can keep a selection from outside the current search.
+    // Do not turn those values into extra bars at the domain boundaries.
+    const visible = selectedValues.filter(value => value >= population.min && value <= population.max)
+    return computeHistogramFromValues(visible, population.bins.length, population)
+  }, [selectedValues, selectionSize, population])
   const displayState = population && domain ? 'ready' : state === 'ready' ? 'empty' : state
 
-  const projectedMin = projectRangeInput(activeRange?.min, domain?.min)
-  const projectedMax = projectRangeInput(activeRange?.max, domain?.max)
-  const minInput = minDraft ?? projectedMin
-  const maxInput = maxDraft ?? projectedMax
-
-  const commitInputRange = (nextMinRaw: string, nextMaxRaw: string) => {
-    if (!domain) return
-    const minParsed = parseNumberInput(nextMinRaw)
-    const maxParsed = parseNumberInput(nextMaxRaw)
-    if (!minParsed.valid || !maxParsed.valid) {
-      if (!minParsed.valid) {
-        setMinDraft(projectedMin)
-      }
-      if (!maxParsed.valid) {
-        setMaxDraft(projectedMax)
-      }
-      return
-    }
-    if (minParsed.value == null && maxParsed.value == null) {
-      onChangeRange(metricKey, null)
-      return
-    }
-    const minValue = minParsed.value ?? domain.min
-    const maxValue = maxParsed.value ?? domain.max
-    const clampedMin = clamp(minValue, domain.min, domain.max)
-    const clampedMax = clamp(maxValue, domain.min, domain.max)
-    const next = normalizeRange(clampedMin, clampedMax)
-    if (isApprox(next.min, domain.min) && isApprox(next.max, domain.max)) {
-      onChangeRange(metricKey, null)
-      return
-    }
-    onChangeRange(metricKey, next)
-  }
-
-  const selectedCount = selectedValues.length
   const populationMaxBin = population ? Math.max(1, ...population.bins) : 1
-  const footerInfo = domain
-    ? histogramFooterInfo(displayRange, domain, hoverValue)
-    : { text: '', emphasized: false }
-  const selectionText = selectedValues.length === 1
-    ? `Selected: ${formatNumber(selectedValues[0])}`
-    : `Selected: ${selectedValues.length}`
+  const cursor = domain && hoverValue != null ? formatHistogramValue(hoverValue, domain) : null
   return (
     <div
       className={embedded ? 'flex h-full flex-col' : 'ui-card flex h-96 flex-col'}
@@ -131,53 +150,55 @@ export default function MetricHistogramCard({
       data-facet-state={displayState}
     >
       {showTitle && (
-        <div className="ui-section-title mb-2">{displayLabel}</div>
+        <div className="ui-section-title mb-2" title={displayLabel}>{displayLabel}</div>
       )}
-      <div className="flex h-4 shrink-0 items-center justify-between gap-2 text-[11px] text-muted mb-2 tabular-nums whitespace-nowrap">
-        <div className="flex min-w-0 items-center gap-2 overflow-hidden">
-          <span data-count-role="population">Population: {displayState === 'ready' ? population?.count : '—'}</span>
-          <span data-count-role="filtered">
-            Filtered: {showFilteredCounts && displayState === 'ready' ? filtered?.count ?? 0 : '—'}
-          </span>
-        </div>
-        <span
-          className="w-28 shrink-0 truncate text-right text-text"
-          title={selectionText}
-          data-count-role="selected"
-        >
-          {selectionText}
-        </span>
-      </div>
+      <FacetSummary
+        fieldName={displayLabel}
+        controlRef={minimumRef}
+        state={displayState}
+        population={population?.count ?? 0}
+        filtered={filteredState === 'ready' ? filtered?.count ?? 0 : filteredState}
+        selected={selectedValues.length}
+        selectionSize={selectionSize}
+        selectionValue={selectedValue}
+        active={!!activeRange || !!error}
+        onClear={() => applyRange(null)}
+      />
       {displayState === 'ready' && population && domain ? (
         <svg
           ref={svgRef}
-          viewBox={`0 0 ${BIN_COUNT} 100`}
+          viewBox={`0 0 ${domain.bins} 100`}
           preserveAspectRatio="none"
-          className="w-full h-28 shrink-0 cursor-crosshair rounded-md bg-surface-inset"
+          role="img"
+          aria-label={`${displayLabel} distribution ${describeHistogramDomain(domain)}`}
+          className="facet-histogram"
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
+          onPointerCancel={onPointerCancel}
+          onLostPointerCapture={onPointerCancel}
           onPointerLeave={onPointerLeave}
         >
-          {renderBars(population.bins, '#2e3a4b', { scaleMax: populationMaxBin })}
-          {showFilteredCounts && filtered && renderBars(filtered.bins, '#3a8fff', { scaleMax: populationMaxBin })}
-          {selectedHistogram && renderBars(selectedHistogram.bins, '#f59e0b', {
-            opacity: 0.55,
-            scaleMax: populationMaxBin,
-          })}
+          {renderBars(population, 'var(--histogram-base)', { scaleMax: populationMaxBin })}
+          {filtered && renderBars(filtered, 'var(--accent-hover)', { scaleMax: populationMaxBin })}
+          {selectedHistogram && (
+            <g data-histogram-series="selection">
+              {renderBars(selectedHistogram, 'var(--highlight)', { opacity: 1, scaleMax: populationMaxBin })}
+            </g>
+          )}
           {displayRange && renderRange(displayRange, domain)}
           {selectedValue != null && renderValueMarker(selectedValue, domain, {
             color: 'var(--highlight)',
-            strokeWidth: 0.7,
+            strokeWidth: 2,
           })}
           {hoverValue != null && renderValueMarker(hoverValue, domain, {
             color: 'rgba(255,255,255,0.75)',
-            strokeWidth: 0.5,
+            strokeWidth: 1.25,
             dashed: true,
           })}
         </svg>
       ) : (
-        <div className="flex h-28 shrink-0 items-center justify-center rounded-md bg-surface-inset px-3 text-center text-sm text-muted" role="status">
+        <div className="facet-status facet-histogram" role="status">
           {displayState === 'pending'
             ? 'Loading values for this metric…'
             : displayState === 'error'
@@ -186,126 +207,94 @@ export default function MetricHistogramCard({
         </div>
       )}
       <div
-        className="flex h-4 items-center justify-between gap-2 text-[11px] text-muted mt-2 tabular-nums whitespace-nowrap"
+        className="flex h-4 items-center justify-center text-[11px] leading-4 text-muted tabular-nums whitespace-nowrap"
         data-histogram-footer
       >
-        <span className="w-12 shrink-0">{domain ? formatNumber(domain.min) : ''}</span>
-        <span
-          className={`min-w-0 flex-1 truncate text-center ${footerInfo.emphasized ? 'text-text' : ''}`}
-          title={footerInfo.text}
-          aria-label={footerInfo.text}
-        >
-          {footerInfo.text}
-        </span>
-        <span className="w-12 shrink-0 text-right">{domain ? formatNumber(domain.max) : ''}</span>
+        {error ? (
+          <span id={messageId} className="text-danger" role="alert">
+            {error === 'order' ? 'Min exceeds Max.' : error === 'min' ? 'Check Min.' : 'Check Max.'}
+          </span>
+        ) : cursor != null ? (
+          <span className="text-text" data-histogram-cursor title={`Cursor: ${hoverValue}`}>
+            <span className={cursor.length > 19 ? 'sr-only' : undefined}>Cursor: </span>
+            <span aria-hidden="true">{cursor}</span>
+            <span className="sr-only">{hoverValue}</span>
+          </span>
+        ) : displayRange && domain ? (
+          <HistogramScale domain={domain} />
+        ) : domain ? (
+          <span>Drag to filter</span>
+        ) : null}
       </div>
-      <div className="grid grid-cols-2 gap-2 mt-auto items-end">
-        <div>
-          <label className="ui-label">Min</label>
-          <input
-            type="number"
-            aria-label={`${displayLabel} minimum`}
-            step="any"
-            className="ui-input ui-number w-full"
-            value={minInput}
-            placeholder={domain ? formatInputValue(domain.min) : ''}
-            disabled={!domain}
-            onBlur={() => {
-              if (minDraft !== null) commitInputRange(minDraft, maxInput)
-              setMinDraft(null)
-            }}
-            onChange={(e) => setMinDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.currentTarget.blur()
-              } else if (e.key === 'Escape') {
-                e.preventDefault()
-                setMinDraft(null)
-              }
-            }}
-          />
-        </div>
-        <div>
-          <label className="ui-label">Max</label>
-          <input
-            type="number"
-            aria-label={`${displayLabel} maximum`}
-            step="any"
-            className="ui-input ui-number w-full"
-            value={maxInput}
-            placeholder={domain ? formatInputValue(domain.max) : ''}
-            disabled={!domain}
-            onBlur={() => {
-              if (maxDraft !== null) commitInputRange(minInput, maxDraft)
-              setMaxDraft(null)
-            }}
-            onChange={(e) => setMaxDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.currentTarget.blur()
-              } else if (e.key === 'Escape') {
-                e.preventDefault()
-                setMaxDraft(null)
-              }
-            }}
-          />
-        </div>
-        <button
-          className={`btn btn-xs btn-ghost text-muted hover:text-text col-span-2 justify-self-start ${activeRange ? '' : 'invisible'}`}
-          onClick={() => onChangeRange(metricKey, null)}
-          disabled={!activeRange}
-          aria-hidden={!activeRange}
-          data-card-action="clear"
-        >
-          Clear
-        </button>
+      <div className="histogram-fields grid grid-cols-2 gap-2 mt-auto items-end">
+        {(['min', 'max'] as const).map((bound) => {
+          const invalid = error === bound || error === 'order'
+          const value = activeRange?.[bound]
+          const projected = value === undefined ? '' : formatInputValue(value)
+          const placeholder = activeRange && value === undefined
+            ? (bound === 'min' ? 'No minimum' : 'No maximum')
+            : domain ? formatInputValue(domain[bound]) : ''
+          const restingLabel = projected || placeholder
+          return (
+            <label key={bound}>
+              <span className="ui-label">{bound === 'min' ? 'Min' : 'Max'}</span>
+              <input
+                ref={bound === 'min' ? minimumRef : maximumRef}
+                type="number"
+                aria-label={`${displayLabel} ${bound === 'min' ? 'minimum' : 'maximum'}`}
+                aria-describedby={invalid ? messageId : undefined}
+                aria-invalid={invalid || undefined}
+                step="any"
+                className="ui-input ui-number w-full"
+                data-long-value={restingLabel.length > 19 || undefined}
+                value={draft?.[bound]?.value ?? projected}
+                placeholder={placeholder}
+                title={draft?.[bound]?.value ?? restingLabel}
+                disabled={!domain}
+                onBlur={() => commit(bound)}
+                onInput={(event) => {
+                  const { value, validity } = event.currentTarget
+                  setDraft({ ...draft, [bound]: { value, badInput: validity.badInput } }, true)
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    commit(bound)
+                  } else if (event.key === 'Escape' && draft) {
+                    event.preventDefault()
+                    setDraft(null)
+                  }
+                }}
+              />
+              {domain && restingLabel.length > 12 && !draft?.[bound] && !invalid && (
+                <span
+                  className="ui-input histogram-field-value pointer-events-none hidden items-center"
+                  data-long-value={restingLabel.length > 19 || undefined}
+                  aria-hidden="true"
+                >
+                  <NumberText label={restingLabel} value={activeRange?.[bound] ?? domain[bound]} />
+                </span>
+              )}
+            </label>
+          )
+        })}
       </div>
     </div>
   )
 }
 
-export function projectRangeInput(
-  value: number | undefined,
-  boundary: number | undefined,
-): string {
-  if (value == null) return ''
-  if (boundary != null && isApprox(value, boundary)) return ''
-  return formatInputValue(value)
-}
-
-function histogramFooterInfo(
-  displayRange: Range | null,
-  domain: { min: number; max: number },
-  hoverValue: number | null,
-): { text: string; emphasized: boolean } {
-  if (!displayRange) {
-    return hoverValue == null
-      ? { text: 'Drag to filter', emphasized: false }
-      : { text: `Cursor: ${formatNumber(hoverValue)}`, emphasized: true }
-  }
-  const rangeText = isApprox(displayRange.min, domain.min)
-    ? `≤ ${formatNumber(displayRange.max)}`
-    : isApprox(displayRange.max, domain.max)
-      ? `≥ ${formatNumber(displayRange.min)}`
-      : `${formatNumber(displayRange.min)} – ${formatNumber(displayRange.max)}`
-  return {
-    text: hoverValue == null ? rangeText : `${rangeText} · Cursor: ${formatNumber(hoverValue)}`,
-    emphasized: true,
-  }
-}
-
 function renderBars(
-  bins: number[],
+  histogram: Histogram,
   color: string,
   options: { opacity?: number; scaleMax: number },
 ) {
   const opacity = options.opacity ?? 0.9
-  const heights = histogramBarHeights(bins, options.scaleMax)
+  const heights = histogramBarHeights(histogram.bins, options.scaleMax)
   return heights.map((height, i) => {
     return (
       <rect
         key={`${color}-${i}`}
-        x={i + 0.05}
+        x={histogramBarIndex(histogram, i) + 0.05}
         y={100 - height}
         width={0.9}
         height={height}
@@ -316,42 +305,44 @@ function renderBars(
   })
 }
 
-function renderRange(range: Range, domain: { min: number; max: number }) {
-  const start = (range.min - domain.min) / (domain.max - domain.min)
-  const end = (range.max - domain.min) / (domain.max - domain.min)
-  const x = BIN_COUNT * clamp01(Math.min(start, end))
-  const w = BIN_COUNT * Math.abs(end - start)
+function renderRange(range: MetricBounds, domain: Range & { bins: number }) {
+  // Only the painted highlight ends at this folder's extrema.
+  const min = range.min ?? domain.min
+  const max = range.max ?? domain.max
+  if (max < domain.min || min > domain.max) return null
+  const start = histogramPosition(min, domain.min, domain.max)
+  const end = histogramPosition(max, domain.min, domain.max)
+  const x = domain.bins * Math.min(start, end)
+  const w = domain.bins * Math.abs(end - start)
   return (
     <rect
-      x={x}
+      x={clamp(w === 0 ? x - 0.25 : x, 0, domain.bins - 0.5)}
       y={0}
       width={Math.max(0.5, w)}
       height={100}
       fill="rgba(255,255,255,0.08)"
-      stroke="rgba(255,255,255,0.4)"
-      strokeWidth={0.4}
+      stroke="rgba(255,255,255,0.75)"
+      strokeWidth={1.25}
+      vectorEffect="non-scaling-stroke"
     />
   )
 }
 
 function renderValueMarker(
   value: number,
-  domain: { min: number; max: number },
-  options: { color: string; strokeWidth?: number; dashed?: boolean }
+  domain: Range & { bins: number },
+  options: { color: string; strokeWidth: number; dashed?: boolean }
 ) {
-  const t = clamp01((value - domain.min) / (domain.max - domain.min))
-  const x = BIN_COUNT * t
+  if (value < domain.min || value > domain.max) return null
+  const t = histogramPosition(value, domain.min, domain.max)
+  // Endpoints belong to the first and last bars. Keep the entire marker
+  // inside the plot even at the narrowest panel width.
+  const x = clamp(domain.bins * t, 0.5, domain.bins - 0.5)
+  const line = { x1: x, y1: 0, x2: x, y2: 100, vectorEffect: 'non-scaling-stroke' }
   return (
-    <line
-      x1={x}
-      y1={0}
-      x2={x}
-      y2={100}
-      stroke={options.color}
-      strokeWidth={options.strokeWidth ?? 0.5}
-      strokeDasharray={options.dashed ? '1.2 1.2' : undefined}
-      opacity={0.95}
-      vectorEffect="non-scaling-stroke"
-    />
+    <g strokeDasharray={options.dashed ? '3 3' : undefined} opacity={0.95}>
+      <line {...line} stroke="var(--surface-inset)" strokeWidth={options.strokeWidth + 2} />
+      <line {...line} stroke={options.color} strokeWidth={options.strokeWidth} />
+    </g>
   )
 }

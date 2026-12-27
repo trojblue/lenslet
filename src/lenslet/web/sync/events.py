@@ -3,11 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping
-from dataclasses import dataclass
+from time import monotonic
 from typing import Literal, TypeAlias, TypedDict
+from uuid import uuid4
 
 from ...storage.base import SidecarPayload
 
@@ -18,6 +18,8 @@ SyncEventName: TypeAlias = Literal[
     "persistence",
     "presence",
     "table-source",
+    "views-updated",
+    "sync-required",
 ]
 JsonPrimitive: TypeAlias = str | int | float | bool | None
 JsonValue: TypeAlias = JsonPrimitive | list["JsonValue"] | dict[str, "JsonValue"]
@@ -39,6 +41,9 @@ class SyncEventRecord(TypedDict):
     data: SyncEventData
 
 
+StreamQueue: TypeAlias = asyncio.Queue[SyncEventRecord | None]
+
+
 class EventBrokerDiagnostics(TypedDict):
     replay_miss_total: int
     dropped_client_event_total: int
@@ -49,13 +54,6 @@ class EventBrokerDiagnostics(TypedDict):
     connected_sse_clients: int
 
 
-@dataclass(frozen=True, slots=True)
-class IdempotencyCacheEntry:
-    created_at: float
-    status: int
-    payload: IdempotencyPayload
-
-
 def format_sse(record: SyncEventRecord) -> str:
     data = json.dumps(record["data"], separators=(",", ":"))
     return f"event: {record['event']}\nid: {record['id']}\ndata: {data}\n\n"
@@ -63,11 +61,14 @@ def format_sse(record: SyncEventRecord) -> str:
 
 class EventBroker:
     def __init__(self, buffer_size: int = 500) -> None:
+        self.epoch = uuid4().hex
         self._buffer: deque[SyncEventRecord] = deque(maxlen=buffer_size)
+        self._evicted_through = 0
         self._next_id = 1
         self._next_publish_id = 1
         self._reservations: dict[int, SyncEventRecord | None | object] = {}
-        self._clients: set[asyncio.Queue[SyncEventRecord]] = set()
+        self._clients: set[StreamQueue] = set()
+        self._streams_closed = False
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._replay_miss_total = 0
@@ -109,25 +110,16 @@ class EventBroker:
             if event_id not in self._reservations:
                 raise RuntimeError(f"event {event_id} was not reserved")
             self._reservations[event_id] = record
-            records = self._drain_reservations_locked()
-            loop = self._loop
-        if loop is not None:
-            for ready in records:
-                loop.call_soon_threadsafe(self._broadcast, ready)
+            self._drain_reservations_locked()
 
     def cancel_reserved(self, event_id: int) -> None:
         with self._lock:
             if event_id not in self._reservations:
                 return
             self._reservations[event_id] = _CANCELLED_RESERVATION
-            records = self._drain_reservations_locked()
-            loop = self._loop
-        if loop is not None:
-            for ready in records:
-                loop.call_soon_threadsafe(self._broadcast, ready)
+            self._drain_reservations_locked()
 
-    def _drain_reservations_locked(self) -> list[SyncEventRecord]:
-        records: list[SyncEventRecord] = []
+    def _drain_reservations_locked(self) -> None:
         while self._next_publish_id in self._reservations:
             record = self._reservations[self._next_publish_id]
             if record is None:
@@ -138,39 +130,62 @@ class EventBroker:
                 continue
             if not isinstance(record, dict):
                 raise RuntimeError("invalid event reservation")
+            # Restored and cancelled IDs can leave holes without any lost event.
+            if self._buffer and len(self._buffer) == self._buffer.maxlen:
+                self._evicted_through = self._buffer[0]["id"]
             self._buffer.append(record)
-            records.append(record)
-        return records
+            # Queue callbacks in the same order as replay. Releasing the lock
+            # first would let another writer broadcast a later ID mid-batch.
+            if self._loop is not None:
+                self._loop.call_soon_threadsafe(self._broadcast, record)
 
     def _broadcast(self, record: SyncEventRecord) -> None:
         for queue in list(self._clients):
             if queue.full():
-                self._dropped_client_event_total += 1
+                # Reconnect from the last delivered event instead of silently
+                # skipping updates on a slow connection.
+                self._dropped_client_event_total += queue.qsize() + 1
+                self.unregister(queue)
+                self._end_stream(queue)
                 continue
             queue.put_nowait(record)
 
-    def register(self) -> asyncio.Queue[SyncEventRecord]:
-        queue: asyncio.Queue[SyncEventRecord] = asyncio.Queue(maxsize=200)
+    @staticmethod
+    def _end_stream(queue: StreamQueue) -> None:
+        while not queue.empty():
+            queue.get_nowait()
+        queue.put_nowait(None)
+
+    def register(self) -> StreamQueue:
+        queue: StreamQueue = asyncio.Queue(maxsize=200)
         with self._lock:
-            self._clients.add(queue)
+            if self._streams_closed:
+                queue.put_nowait(None)
+            else:
+                self._clients.add(queue)
         return queue
 
-    def unregister(self, queue: asyncio.Queue[SyncEventRecord]) -> None:
+    def unregister(self, queue: StreamQueue) -> None:
         with self._lock:
             self._clients.discard(queue)
 
-    def replay(self, last_id: int | None) -> list[SyncEventRecord]:
+    def close_streams(self) -> None:
+        """Wake idle streams on the serving loop, even during a late registration."""
+        with self._lock:
+            self._streams_closed = True
+            for queue in self._clients:
+                self._end_stream(queue)
+            self._clients.clear()
+
+    def replay(self, last_id: int | None, *, epoch: str | None = None) -> list[SyncEventRecord]:
         if last_id is None:
             return []
         with self._lock:
-            if not self._buffer:
-                return []
-            oldest_id = self._buffer[0]["id"]
-            newest_id = self._buffer[-1]["id"]
-            if last_id >= newest_id:
-                return []
-            if last_id < oldest_id - 1:
+            newest_id = self._buffer[-1]["id"] if self._buffer else 0
+            restarted = epoch is not None and epoch != self.epoch
+            if restarted or not self._evicted_through <= last_id <= newest_id:
                 self._replay_miss_total += 1
+                return [{"id": newest_id, "event": "sync-required", "data": {"epoch": self.epoch}}]
             return [item for item in self._buffer if item["id"] > last_id]
 
     def diagnostics(self) -> EventBrokerDiagnostics:
@@ -192,33 +207,41 @@ class IdempotencyCache:
     def __init__(self, ttl_seconds: int = 600, max_entries: int = 10_000) -> None:
         self._ttl = ttl_seconds
         self._max_entries = max_entries
-        self._store: dict[str, IdempotencyCacheEntry] = {}
+        # A durable result refreshes the original request's TTL while
+        # preserving its place in the first-in eviction order.
+        self._results: OrderedDict[str, tuple[int, IdempotencyPayload]] = OrderedDict()
+        self._updated_at: OrderedDict[str, float] = OrderedDict()
         self._lock = threading.Lock()
 
+    def _record(self, key: str, status: int, payload: IdempotencyPayload, now: float) -> None:
+        self._results[key] = status, payload
+        self._updated_at[key] = now
+        self._updated_at.move_to_end(key)
+
     def _prune(self, now: float) -> None:
-        for key, entry in list(self._store.items()):
-            if now - entry.created_at > self._ttl:
-                self._store.pop(key, None)
-        while len(self._store) > self._max_entries:
-            self._store.pop(next(iter(self._store)))
+        while self._updated_at:
+            key, updated_at = next(iter(self._updated_at.items()))
+            if now - updated_at <= self._ttl:
+                break
+            del self._updated_at[key]
+            del self._results[key]
+        while len(self._results) > self._max_entries:
+            key, _ = self._results.popitem(last=False)
+            del self._updated_at[key]
 
     def get(self, key: str) -> tuple[int, IdempotencyPayload] | None:
-        now = time.time()
         with self._lock:
-            self._prune(now)
-            entry = self._store.get(key)
-            if not entry:
-                return None
-            return entry.status, entry.payload
+            self._prune(monotonic())
+            return self._results.get(key)
 
     def set(self, key: str, status: int, payload: IdempotencyPayload) -> None:
-        now = time.time()
         with self._lock:
+            now = monotonic()
             self._prune(now)
-            existing = self._store.get(key)
-            if existing is not None and _would_regress_durable_result(existing.payload, payload):
+            existing = self._results.get(key)
+            if existing is not None and _would_regress_durable_result(existing[1], payload):
                 return
-            self._store[key] = IdempotencyCacheEntry(created_at=now, status=status, payload=payload)
+            self._record(key, status, payload, now)
             self._prune(now)
 
     def seed(
@@ -227,20 +250,17 @@ class IdempotencyCache:
         *,
         replace: bool = False,
     ) -> None:
-        now = time.time()
         with self._lock:
+            now = monotonic()
             if replace:
-                self._store.clear()
+                self._results.clear()
+                self._updated_at.clear()
             for key, entry in entries.items():
                 status = entry.get("status")
                 payload = entry.get("payload")
                 if not isinstance(key, str) or not isinstance(status, int) or not isinstance(payload, dict):
                     continue
-                self._store[key] = IdempotencyCacheEntry(
-                    created_at=now,
-                    status=status,
-                    payload=dict(payload),
-                )
+                self._record(key, status, dict(payload), now)
             self._prune(now)
 
 

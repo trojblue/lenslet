@@ -2,7 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+import os
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import pyarrow as pa
 
 PYARROW_REQUIRED = "pyarrow is required for Parquet datasets. Install with: pip install pyarrow"
 
@@ -43,3 +47,20 @@ def pyarrow_exception_types() -> tuple[type[BaseException], ...]:
         return load_pyarrow_runtime().arrow_errors
     except ImportError:
         return ()
+
+
+def load_parquet_table(path: str, columns: list[str] | None = None) -> pa.Table:
+    parquet = require_pyarrow_parquet()
+    if not os.path.isfile(path):
+        return parquet.read_table(path, columns=columns)
+    # A single file owns its schema. Parent directories such as source=train
+    # must not inject partition columns or conflict with real image sources.
+    if columns is not None:
+        # Keep Arrow's field validation and projected column order.
+        return parquet.read_table(path, columns=columns, partitioning=None)
+    with parquet.ParquetFile(path) as source:
+        return source.read()
+
+
+def load_parquet_schema(path: str) -> pa.Schema:
+    return require_pyarrow_parquet().read_schema(path)

@@ -6,7 +6,14 @@ from io import BytesIO
 from PIL import Image
 
 from ...media_errors import MediaDecodeError, MediaReadError
-from ..image_media import ImageMime, guess_image_mime, make_webp_thumbnail, read_dimensions_fast
+from ..image_media import (
+    ImageMime,
+    guess_image_mime,
+    image_display_dimensions,
+    make_webp_thumbnail,
+    read_dimensions_fast,
+)
+from ..thumbnail_cache import ThumbnailMemoryCache, local_thumbnail_cache_key
 
 
 class MemoryMediaMixin:
@@ -17,8 +24,7 @@ class MemoryMediaMixin:
     _dimensions: dict[str, tuple[int, int]]
     _load_dimensions_fast: Callable[[str], tuple[int, int] | None]
     _read_dimensions_fast: Callable[[str], tuple[int, int] | None]
-    _thumbnails: dict[str, bytes]
-    etag: Callable[[str], str | None]
+    _thumbnails: ThumbnailMemoryCache
     get_cached_thumbnail: Callable[[str], bytes | None]
     get_source_path: Callable[[str], str]
     read_bytes: Callable[[str], bytes]
@@ -28,9 +34,6 @@ class MemoryMediaMixin:
         raise NotImplementedError
 
     def _cache_item_key(self, path: str) -> str:
-        raise NotImplementedError
-
-    def etag(self, path: str) -> str | None:
         raise NotImplementedError
 
     def get_source_path(self, logical_path: str) -> str:
@@ -63,7 +66,7 @@ class MemoryMediaMixin:
 
         try:
             with Image.open(BytesIO(raw)) as im:
-                width, height = im.size
+                width, height = image_display_dimensions(im)
         except (OSError, ValueError) as exc:
             raise MediaDecodeError.from_exception(path, exc) from exc
         self._dimensions[key] = (width, height)
@@ -85,6 +88,7 @@ class MemoryMediaMixin:
         if cached is not None:
             return cached
 
+        identity = self.thumbnail_cache_key(path)
         try:
             raw = self.read_bytes(path)
         except FileNotFoundError:
@@ -102,27 +106,21 @@ class MemoryMediaMixin:
             raise MediaDecodeError.from_exception(path, exc) from exc
 
         key = self._cache_item_key(path)
-        self._thumbnails[key] = thumb
+        self._thumbnails.put(key, identity, thumb)
         if dims:
             self._dimensions[key] = dims
         return thumb
 
     def get_cached_thumbnail(self, path: str) -> bytes | None:
         key = self._cache_item_key(path)
-        return self._thumbnails.get(key)
+        return self._thumbnails.get(key, self.thumbnail_cache_key)
 
     def thumbnail_cache_key(self, path: str) -> str | None:
-        source = self.resolve_local_file_path(path)
-        if not source:
-            return None
-        parts = [source, str(self.thumb_size), str(self.thumb_quality)]
         try:
-            etag = self.etag(path)
+            source = self._abs_path(path)
         except (OSError, ValueError):
-            etag = None
-        if etag:
-            parts.append(str(etag))
-        return "|".join(parts)
+            return None
+        return local_thumbnail_cache_key(source, self.thumb_size, self.thumb_quality)
 
     def resolve_local_file_path(self, path: str) -> str | None:
         try:

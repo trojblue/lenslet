@@ -1,4 +1,4 @@
-import type { BrowseItemPayload, SavedView, StarRating } from '../../lib/types'
+import type { SavedView } from '../../lib/types'
 
 export function makeUniqueViewId(name: string, views: SavedView[]): string {
   const base = slugify(name) || 'view'
@@ -21,11 +21,11 @@ function slugify(input: string): string {
 }
 
 export function formatStarValues(values: number[]): string {
-  const stars = values.filter((value) => value > 0).sort((a, b) => b - a)
-  const hasNone = values.includes(0)
-  const parts = [...stars.map((value) => String(value))]
-  if (hasNone) parts.push('None')
-  return parts.join(', ')
+  const stars = values.filter(value => value > 0).sort((a, b) => a - b)
+  if (!stars.length) return 'Unrated'
+  const list = new Intl.ListFormat('en', { type: 'disjunction' }).format(stars.map(String))
+  const units = stars.length === 1 && stars[0] === 1 ? 'star' : 'stars'
+  return `${list} ${units}${values.includes(0) ? ' or unrated' : ''}`
 }
 
 export function formatDateRange(from?: string, to?: string): string {
@@ -42,21 +42,6 @@ export function formatScopeLabel(path: string): string {
   if (segments.length <= 2) return `/${segments.join('/')}`
   const tail = segments.slice(-2).join('/')
   return `.../${tail}`
-}
-
-export function resolveScopeFromHashTarget(
-  previousScope: string,
-  folderTarget: string,
-  imageTarget: string | null,
-  isInitialHashSync: boolean
-): string {
-  if (!imageTarget) return folderTarget
-  if (isInitialHashSync) return folderTarget
-  if (previousScope === '/' || previousScope === '') return previousScope || '/'
-  if (imageTarget === previousScope || imageTarget.startsWith(`${previousScope}/`)) {
-    return previousScope
-  }
-  return folderTarget
 }
 
 export function resolveExplicitViewerForScope(
@@ -81,37 +66,4 @@ export function resolveVisibleBrowserZoomPercent(
   const bucket = getBrowserZoomWarningBucket(percent)
   if (bucket === null || bucket === dismissedBucket) return null
   return percent
-}
-
-export function formatRange(min: number, max: number): string {
-  return `${formatNumber(min)}–${formatNumber(max)}`
-}
-
-function formatNumber(value: number): string {
-  const abs = Math.abs(value)
-  if (abs >= 1000) return value.toFixed(0)
-  if (abs >= 10) return value.toFixed(2)
-  return value.toFixed(3)
-}
-
-function guessMimeFromPath(path: string): BrowseItemPayload['mime'] {
-  const lower = path.toLowerCase()
-  if (lower.endsWith('.png')) return 'image/png'
-  if (lower.endsWith('.webp')) return 'image/webp'
-  return 'image/jpeg'
-}
-
-export function buildFallbackItem(path: string, starOverride?: StarRating): BrowseItemPayload {
-  const name = path.split('/').pop() ?? path
-  return {
-    path,
-    name,
-    mime: guessMimeFromPath(path),
-    width: 0,
-    height: 0,
-    size: 0,
-    has_thumbnail: true,
-    has_metadata: false,
-    star: starOverride ?? null,
-  }
 }

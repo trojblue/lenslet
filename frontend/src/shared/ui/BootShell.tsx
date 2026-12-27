@@ -14,3 +14,12 @@ export default function BootShell({ showLoadingCopy }: BootShellProps) {
     </div>
   )
 }
+
+export function BootError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <main className="boot-error">
+      <h1 role="alert">{message}</h1>
+      <button type="button" className="btn btn-primary" onClick={onRetry}>Retry</button>
+    </main>
+  )
+}

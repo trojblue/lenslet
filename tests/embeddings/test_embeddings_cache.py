@@ -1,5 +1,6 @@
 from pathlib import Path
 import base64
+import os
 
 import pytest
 import pyarrow as pa
@@ -9,6 +10,7 @@ from PIL import Image
 from lenslet.embeddings.cache import EmbeddingCache
 from lenslet.embeddings.config import EmbeddingConfig
 from lenslet.embeddings.detect import detect_embeddings
+from lenslet.embeddings import index
 from lenslet.embeddings.index import EmbeddingManager
 from lenslet.storage.table import TableStorage, TableStorageOptions
 from lenslet.workspace import Workspace
@@ -52,7 +54,7 @@ def _build_manager(root: Path, table: pa.Table, cache: EmbeddingCache) -> tuple[
 
 
 def test_embedding_cache_write_and_invalidate(tmp_path: Path) -> None:
-    root = tmp_path
+    root = tmp_path / "clip=training"
     _make_image(root / "a.jpg")
     _make_image(root / "b.jpg")
 
@@ -88,6 +90,41 @@ def test_embedding_cache_write_and_invalidate(tmp_path: Path) -> None:
     updated_cache_path = cache.cache_path(parquet_path, manager.available[0])
     assert updated_cache_path is not None
     assert updated_cache_path != original_cache_path
+
+
+@pytest.mark.parametrize("during_read", [False, True])
+def test_replaced_table_does_not_inherit_cached_vectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_read: bool,
+) -> None:
+    paths = ["a.jpg", "b.jpg"]
+    for path in paths:
+        _make_image(tmp_path / path)
+    vectors = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    cache = EmbeddingCache(tmp_path / "cache")
+    manager, source = _build_manager(tmp_path, _make_table(paths, vectors), cache)
+    replacement = tmp_path / "next.parquet"
+    _write_parquet(replacement, _make_table(paths, list(reversed(vectors))))
+    original = os.stat(source)
+    assert replacement.stat().st_size == original.st_size
+    os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+    read = index.load_embedding_matrix
+
+    def replace_after_read(path: str, name: str) -> tuple[np.ndarray, str]:
+        data = read(path, name)
+        os.replace(replacement, source)
+        return data
+
+    query = _encode_vec(vectors[0])
+    with monkeypatch.context() as patch:
+        if during_read:
+            patch.setattr(index, "load_embedding_matrix", replace_after_read)
+        manager.search_by_vector("clip", query, top_k=1, min_score=None)
+    if not during_read:
+        os.replace(replacement, source)
+
+    refreshed = EmbeddingManager(source, manager.available, [], dict(enumerate(paths)), cache=cache)
+    best = refreshed.search_by_vector("clip", query, top_k=1, min_score=None)
+    assert best[0].path == "b.jpg"
 
 
 def test_embedding_cache_reports_corrupt_load_failure(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

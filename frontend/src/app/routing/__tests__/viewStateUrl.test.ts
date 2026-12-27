@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildGalleryLink,
   buildSharedViewStateSearch,
+  buildViewLink,
   readSharedViewStateFromSearch,
+  readSharedTool,
 } from '../viewStateUrl'
+import { readSimilarityRoute, withSimilarityRoute } from '../similarity'
 import type { DerivedMetricSpec, ViewState } from '../../../lib/types'
 
 const DEFAULT_VIEW_STATE: ViewState = {
@@ -21,7 +25,168 @@ function makeDerivedMetric(): DerivedMetricSpec {
   }
 }
 
+describe('copying a gallery view', () => {
+  const address = 'https://u:pw@example.org:7443/lenslet/?token=secret&tool=derived&column=other#/old'
+  const path = '/Run 11/Rejected #2'
+  const view = { viewState: DEFAULT_VIEW_STATE, query: '', randomSeed: 42, similarityActive: false }
+
+  it('shares open bounds as omitted fields with the exact threshold and search', () => {
+    const filters = { and: [
+      { metricRange: { key: 'confidence', max: 0.3 } },
+      { metricRange: { key: 'quality', min: 0 } },
+      { metricRange: { key: 'loss', max: 1.23456789e-12 } },
+    ] }
+    const viewState = { ...DEFAULT_VIEW_STATE, filters }
+    const url = new URL(buildViewLink(address, path, { ...view, viewState, query: 'step' })!)
+    expect(JSON.parse(url.searchParams.get('filters')!)).toStrictEqual(filters)
+    expect(readSharedViewStateFromSearch(url.search)).toMatchObject({ query: 'step', viewState })
+  })
+
+  it('opens a filtered image in the reviewed ancestor and omits duplicate or partial links', () => {
+    const imagePath = path + '/Run A/step + 1.jpg'
+    const viewState = { ...DEFAULT_VIEW_STATE, sort: { kind: 'builtin', key: 'row', dir: 'asc' } as const }
+    const result = { ...view, viewState, query: 'step', imagePath }
+    const url = new URL(buildViewLink(address, path, result)!)
+    expect(url.hash).toBe('#!2/Run%2011/Rejected%20%232/Run%20A/step%20%2B%201.jpg')
+    expect(url.search).toBe('?q=step&sort=builtin%3Arow%3Aasc')
+    expect(url.username + url.password).toBe('')
+    expect(buildViewLink(address, '/Run 1', result)).toBeNull()
+    expect(buildViewLink(address, path, { ...result, query: '' })).toBeNull()
+    expect(buildViewLink(address, path, { ...result, query: 'token=private' })).toBeNull()
+  })
+
+  it('copies the exact filters, query and shuffle without credentials, tool state or unrelated fields', () => {
+    const result: ViewState = {
+      sort: { kind: 'builtin', key: 'random', dir: 'asc' },
+      filters: { and: [{ starsIn: { values: [3] } }, { categoricalIn: { key: 'set', values: ['雨 + sun'] } }] },
+    }
+    const viewState = { ...result, selectedMetric: 'weight', derivedMetric: makeDerivedMetric() }
+    const url = new URL(buildViewLink(address, path, { ...view, query: 'night & day', viewState })!)
+    expect(url.origin + url.pathname + url.hash).toBe('https://example.org:7443/lenslet/#/Run%2011/Rejected%20%232')
+    expect(url.username + url.password).toBe('')
+    expect([...url.searchParams.keys()].sort()).toEqual(['filters', 'q', 'random_seed', 'sort'])
+    expect(readSharedViewStateFromSearch(url.search)).toMatchObject({
+      query: 'night & day', randomSeed: 42, viewState: result,
+    })
+  })
+
+  it('offers no duplicate default view and never silently drops a private clause or query', () => {
+    expect(buildViewLink(address, path, view)).toBeNull()
+    for (const query of ['token=private', 'C:\\private\\photo.jpg', 'https%3A%2F%2Fexample.org', '/mnt/private']) {
+      expect(buildViewLink(address, path, { ...view, query })).toBeNull()
+    }
+    const privateViews: ViewState[] = [
+      { ...DEFAULT_VIEW_STATE, filters: { and: [{ starsIn: { values: [5] } }, { notesContains: { value: 'note' } }] } },
+      { ...DEFAULT_VIEW_STATE, filters: { and: [{ urlContains: { value: 'source' } }] } },
+      { ...DEFAULT_VIEW_STATE, filters: { and: [{ categoricalIn: { key: '/private/key', values: ['tag'] } }] } },
+      { ...DEFAULT_VIEW_STATE, sort: { kind: 'metric', key: 'signature=private', dir: 'asc' } },
+    ]
+    for (const viewState of privateViews) expect(buildViewLink(address, path, { ...view, viewState })).toBeNull()
+  })
+
+  it('includes exactly the score required by the filter and refuses an unresolved or private formula', () => {
+    const score = makeDerivedMetric()
+    const viewState: ViewState = {
+      ...DEFAULT_VIEW_STATE, derivedMetric: score,
+      filters: { and: [{ metricRange: { key: '@derived/score_v1', min: 0.25, max: 0.5 } }] },
+    }
+    const link = () => buildViewLink(address, path, { ...view, viewState })
+    expect(readSharedViewStateFromSearch(new URL(link()!).search).viewState).toEqual(viewState)
+    score.name = 'api_key=private'
+    expect(link()).toBeNull()
+    viewState.derivedMetric = null
+    expect(link()).toBeNull()
+  })
+
+  it('shares a public similarity origin and refuses an upload, invalid source or different folder', () => {
+    const route = { folder: path, path: '/Run 2/1.jpg', embedding: 'image', minimum: 0.5, limit: 24 }
+    const source = new URL(address)
+    const link = () => buildViewLink(source.href, path, { ...view, similarityActive: true })
+    for (const kind of ['private', 'invalid']) {
+      source.searchParams.set('similar', kind)
+      expect(link()).toBeNull()
+    }
+    source.search = withSimilarityRoute(source.search, route)
+    expect(readSimilarityRoute(new URL(link()!).search)).toEqual(route)
+    const crossFolder = buildViewLink(source.href, path, {
+      ...view, similarityActive: true, imagePath: '/Run 9/photo.jpg',
+    })
+    expect(new URL(crossFolder!).hash).toBe('#!/Run%209/photo.jpg')
+    expect(readSimilarityRoute(new URL(crossFolder!).search)).toEqual(route)
+    expect(buildViewLink(source.href, '/', { ...view, similarityActive: true })).toBeNull()
+  })
+})
+
 describe('shared view-state URL params', () => {
+  it('copies only the recursive scope and order, even from a private filtered gallery', () => {
+    const order = 'sort=builtin%3Arandom%3Aasc&random_seed=731'
+    const address = `https://example.org/?${order}&q=private&filters=secret&token=abc`
+    const photo = '/Run 1/Day/one.jpg'
+    const copy = (suffix: string) => buildGalleryLink(address + suffix, photo, 'image')
+    expect(copy('#/')).toBe(`https://example.org/?${order}#!0/Run%201/Day/one.jpg`)
+    expect(copy('#/Run%201')).toBe(`https://example.org/?${order}#!1/Run%201/Day/one.jpg`)
+    expect(copy('#/Run%201/Day')).toBe(`https://example.org/?${order}#!/Run%201/Day/one.jpg`)
+    expect(copy('&similar=private#/')).toBe(copy('#/Run%201/Day'))
+  })
+
+  it('copies a scoped link with the same order and no inherited credentials or filters', () => {
+    const address = 'https://name:pw@example.org:7443/lenslet/?token=secret&sort=builtin:name:asc&q=person&tool=metrics#/old'
+    const folder = buildGalleryLink(address, '/Run #2/100% /雨', 'folder')
+    expect(folder).toBe('https://example.org:7443/lenslet/?sort=builtin%3Aname%3Aasc#/Run%20%232/100%25%20/%E9%9B%A8')
+    const shuffle = 'https://example.org/?sort=builtin:random:desc&random_seed=3&filters=abc'
+    expect(buildGalleryLink(shuffle, '/test%20.jpg', 'image')).toBe(
+      'https://example.org/?sort=builtin%3Arandom%3Adesc&random_seed=3#!/test%2520.jpg',
+    )
+  })
+
+  it('only sends a score when it is needed to restore the order and is safe to share', () => {
+    const score = makeDerivedMetric()
+    const view: ViewState = { ...DEFAULT_VIEW_STATE, derivedMetric: score }
+    const link = () => buildGalleryLink('https://example.org/' + buildSharedViewStateSearch('', view), '/', 'folder')
+    expect(link()).toBe('https://example.org/#/')
+    view.sort = { kind: 'metric', key: '@derived/score_v1', dir: 'asc' }
+    expect(readSharedViewStateFromSearch(new URL(link()).search).viewState).toEqual(view)
+    score.name = 'token=private'
+    expect(link()).toBe('https://example.org/#/')
+  })
+
+  it('shares the active tool and the chosen fields without exposing draft form values', () => {
+    const state = { ...DEFAULT_VIEW_STATE, selectedMetric: 'exposure score', selectedCategorical: 'lighting' }
+    const search = buildSharedViewStateSearch('?ref=demo', state, { tool: 'metrics' })
+    expect(readSharedTool(search)).toBe('metrics')
+    expect(readSharedViewStateFromSearch(search).viewState).toEqual(state)
+    expect(buildSharedViewStateSearch(search, DEFAULT_VIEW_STATE, { tool: 'folders' })).toBe('?ref=demo')
+    expect(readSharedTool('?tool=bad')).toBe('folders')
+  })
+
+  it('omits private sources and notes from links while retaining ordinary filters', () => {
+    const view: ViewState = {
+      ...DEFAULT_VIEW_STATE,
+      filters: { and: [
+        { notesContains: { value: 'private note' } },
+        { urlContains: { value: 'private source' } },
+        { categoricalIn: { key: 'alternate', values: ['/private/photos'] } },
+        { starsIn: { values: [4] } },
+      ] },
+    }
+    const url = buildSharedViewStateSearch('', view, { query: 'https://example.org/?token=private' })
+    expect(url).not.toContain('private')
+    expect(readSharedViewStateFromSearch(url).viewState.filters.and).toEqual([{ starsIn: { values: [4] } }])
+    expect(view.filters.and).toHaveLength(4)
+  })
+
+  it.each(['row', 'rating'] as const)('shares %s ordering without treating it as a metric', (key) => {
+    for (const dir of ['asc', 'desc'] as const) {
+      const sort = { kind: 'builtin', key, dir } as const
+      const search = buildSharedViewStateSearch('?random_seed=31', { ...DEFAULT_VIEW_STATE, sort })
+      const copy = buildGalleryLink(`https://gallery.test/${search}`, '/Run 2', 'folder')
+      const address = new URL(copy)
+      expect(address.searchParams.get('sort')).toBe(`builtin:${key}:${dir}`)
+      expect(address.searchParams.has('random_seed')).toBe(false)
+      expect(readSharedViewStateFromSearch(address.search, DEFAULT_VIEW_STATE).viewState.sort).toEqual(sort)
+    }
+  })
+
   it('round-trips metric sort and categorical filters', () => {
     const viewState: ViewState = {
       sort: { kind: 'metric', key: 'dpo_preference_score', dir: 'desc' },
@@ -64,7 +229,16 @@ describe('shared view-state URL params', () => {
     expect(restored.viewState.sort).toEqual(viewState.sort)
   })
 
-  it('includes a derived metric definition only when the shared view references it', () => {
+  it('keeps an applied score when leaving its editor without sorting or filtering', () => {
+    const view = { ...DEFAULT_VIEW_STATE, derivedMetric: makeDerivedMetric() }
+    const editing = buildSharedViewStateSearch('', view, { tool: 'derived' })
+    const browsing = buildSharedViewStateSearch(editing, view, { tool: 'folders' })
+    expect(readSharedViewStateFromSearch(browsing).viewState).toEqual(view)
+    view.derivedMetric.name = '/private/path'
+    expect(buildSharedViewStateSearch(browsing, view)).toBe('')
+  })
+
+  it('includes the score used to rank and filter a shared view', () => {
     const derivedMetric = makeDerivedMetric()
     const viewState: ViewState = {
       sort: { kind: 'metric', key: '@derived/score_v1', dir: 'desc' },

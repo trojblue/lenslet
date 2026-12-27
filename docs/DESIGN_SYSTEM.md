@@ -46,13 +46,121 @@ empty defaults beside retained membership from a previous settled query.
 Same-identity mutable annotations remain live and are not copied into the
 settled snapshot.
 
+Keep selection through pending transitions and partial pages. Once complete
+membership excludes an image, remove it from gallery selection before
+paint so that a later edit cannot target a hidden image. An open single-image
+viewer keeps its displayed image as the edit target until the user returns.
+The selected value in Metrics follows that same displayed image, even if
+the new filter excludes it. Keep the last value through a pending lookup.
+Distinguish a missing field from a failed lookup and a measured zero.
+Use a lossless numeric label for a selected value so a reader can reuse it
+as a filter bound. Rounding a chart tick must never round the selected score.
+Count only images with a value for that field, across the entire matching
+population. When a field request fails, retain any matching verified summary
+and offer recovery once at the owner of the failed request.
+
+Wait for a changed search to confirm the pair before opening a new
+comparison. When history restores an existing comparison, keep its pair
+until the search settles. Close it only if the result rules out that pair.
+
+Update the viewer link or comparison position immediately for ordinary
+steps. During rapid navigation, combine history writes without delaying
+the photos. Save the last step on close. Discard pending writes when
+Back or Forward has already moved to another entry.
+
+In a paged gallery, check missing selected paths against the full filtered
+order before promoting a new sort or filter. Use the chosen comparison order
+for selection numbers, comparison pairs, labels and selection exports.
+In Select mode, move keyboard focus independently of the ordered picks.
+Space toggles the focused photo. Enter and the corner magnifier open the
+viewer without changing the order of the picks or the range anchor. On
+return, restore visible focus without scrolling to an offscreen photo.
+Ratings in the viewer apply only to the displayed image.
+If the selection check fails, keep the selection, block edits and exports,
+and offer Retry in the gallery status line.
+Never silently export only the loaded part of a selection.
+Use absolute positions for gallery order when a selected image falls outside
+the current page. Preserve the chosen comparison order in ZIP downloads too.
+Keep an unknown dimension distinct from zero. Accept a measured size only
+for the matching original and image column.
+
+A folder export follows the chosen sort across the whole branch, independent
+of view filters. Discard the export if its order changes between pages.
+
+Folders within a single workspace and image column share one gallery.
+Keep the previous folder name, tree selection, count, photos and Inspector
+together while opening another folder. Allow a different destination to
+supersede that request. Block edits and image actions on the retained view.
+An empty folder or a failed request replaces the old view with its own result.
+
+Refreshing the same folder in the same workspace and image column keeps the
+settled gallery, Inspector and drafts visible until the new membership and
+decoded images are ready. Block edits and exports while membership is uncertain,
+and reload changed media even when its path stays the same. If an editor
+temporarily loses focus while selection is checked, preserve its draft,
+text selection and undo history. Restore focus before unlocking the editor
+unless the user has moved elsewhere.
+In an unfiltered folder, a peer rating alone cannot remove a photo. Keep a
+single-image editor usable while the order settles. While an editor has lost
+focus temporarily, its keys must never become gallery shortcuts.
+
+An edit between initial reads and live subscription belongs to the current
+review. Replay from the position observed before browsing. After an interruption
+that exceeds the server history, refresh visible data and expire inactive
+windows and counts together. Keep the current presentation through this check.
+
+Rating choices count all images matching the current scope, search and other
+filters, across every page. Choosing one rating leaves the alternatives
+available. The gallery total and membership include the rating filter.
+Keep known counts visible when toggling ratings. Omit unavailable counts
+until the corresponding scope settles. Never report a partial page as the
+total or turn a pending count into a zero.
+
+An acknowledged rating can remove a loaded photo immediately when its new
+rating fails the filter. Remove its selection, position and contribution to
+the total, histogram and category counts in the same presentation. Refill
+the last page in the background. Retain the settled result when a contribution
+is unknown, the photo is outside the loaded window, a formula may change
+other scores or re-centering a window could bring an unseen image to the
+front. Decode the replacement row before showing its new position.
+
+A new order starts at the top unless a selected image supplies a destination.
+Keep the sort field and arrow with the visible order while the next one
+loads. The reader can supersede a pending choice or reselect the visible one.
+Returning to Random during a pending change restores its visible order and
+seed. Shuffle requests a new seed.
+When a reader edits or clears filters at the very top of the full result set
+with no selection, show the new first result. After scrolling, keep the
+leading image and its offset if it survives in the loaded window. Keep a
+selected image in view when it still matches.
+When a local rating moves the photo to a different page, follow the new
+position before returning keyboard focus. A later deliberate selection,
+scroll or focus change takes precedence.
+An explicit keyboard jump also takes precedence when the selection status
+disappears and the grid grows taller. A single-photo rating shortcut in
+the grid requires that photo to be visible and ready.
+When a linked image starts in a later page, use its position in the full order.
+Keep the leading image in view as earlier pages arrive. In the open viewer,
+keep images excluded by the reviewer's own confirmed ratings in their original
+positions for the rest of the visit. Extend either end only when the surviving
+images remain contiguous in the same order. An unexpected removal, insertion
+or reorder freezes the visit. An unrelated search or sort takes effect on
+return to the gallery.
+Open a new folder at the top unless the link requests a specific image.
+When revisiting a folder, restore the first visible image and its position
+within the viewport, including images beyond the first page. An explicit
+destination takes priority over a resize or page prepend in the same frame.
+
 ### R3 — Pending, absent, empty, and failed are distinct
 
 A requested target is pending until it reaches a terminal result. Pending must
 not be presented as absent, idle, empty, zero, or failed. A true empty or error
 state appears only when the active target settles with that result. Inspector
-Metadata with autoload disabled may truthfully present `Load meta` and
-`PNG metadata not loaded yet`; autoload-enabled targets may not.
+Metadata with autoload disabled may truthfully present `Load metadata` and
+`Metadata not loaded yet.` Autoload-enabled targets may never show those
+idle controls. A loaded image with only file info should identify it as
+available. `Copy all` includes file info regardless of its disclosure state.
+Omit the copy action when no metadata is available.
 
 ### R4 — Presentation-critical truth is available before paint
 
@@ -99,6 +207,49 @@ navigation must not dim, hide, reset, or refit the old pixels before atomic
 promotion. Every navigable media surface decodes before reveal and respects
 reduced motion.
 
+Keep virtual row offsets precise for scrolling. Round each painted translation
+to the nearest device pixel so the compositor does not blur an entire row.
+A reorder may reuse a mounted, decoded thumbnail for the same live URL.
+A cached URL alone does not establish that a new image element is ready.
+When opening a panel only requests additional fields, recheck the mounted
+images as the panel settles. Cleanup for an earlier window must never
+discard a newer decode.
+Give visible photos priority throughout a scroll. Keep a small buffer of
+decoded rows on either side of the viewport when bandwidth permits. Mounting
+extra rows for keyboard navigation does not grant them all network priority.
+Keep the same image element and request as a row enters view. Release queued
+work when a row leaves the buffer.
+
+The single-image viewer shares the workspace with its active tools. Compare
+is modal and fills the workspace so inactive controls cannot compete with
+the photos. Keep the grid, panels, export labels and scroll positions intact
+underneath. After an inspection during selection, return focus to the photo
+that opened the viewer if it is still visible. Otherwise use a visible grid
+target. After Compare, return to a visible selected photo or the gallery
+controls. A mounted row outside the viewport cannot receive restored focus.
+
+Beside the viewer, the docked Inspector keeps the filename visible as details
+scroll. Show a small preview in that heading only while the viewer has no
+photo to display. Zooming and panning keep the same heading. Keep the decoded
+preview ready for the gallery and for temporary panels that cover the photo.
+In a temporary Inspector with one image, use the presented filename as the
+drawer heading. It stays beside Close as the preview and annotations scroll.
+Different rows can refer to the same source photo.
+Preserve the visible detail when the preview changes size.
+
+Direct links and peer edits may show an image from outside the current
+result. Use the presented gallery path in the viewer, the Inspector heading
+and Recent edits, even if a matching basename is on another page. Keep
+the viewer label until the Inspector can display the path. Show it
+without the leading slash. Copy the full gallery path. Keep ordinary grid
+captions short and qualify duplicate names as needed.
+
+For a new gallery order, page extension or folder, decode the incoming visible rows at their
+destination before replacing a settled grid. Use the destination's selection
+and scroll position for this calculation. A newly typed search supersedes any earlier
+pending search immediately, including empty and failed responses that arrive
+before the next request starts.
+
 ### R9 — Requested and presented identities are separate
 
 Every asynchronous target-owned surface tracks what the user requested
@@ -114,8 +265,8 @@ or a target-owned loading shell with otherwise retained settled content.
 Retained controls are inert where acting on A would be unsafe and expose an
 appropriate busy state. Rapid A-to-B-to-C transitions may promote only C.
 
-An incompatible source, table, workspace, or session change is a hard reset
-and does not retain A. A truly first-ever presentation may use a stable neutral
+An incompatible source, image column, table, workspace, or session change is
+a hard reset and does not retain A. A first presentation may use a stable neutral
 shell because no settled snapshot exists. Empty and error presentations remain
 terminal target-owned results under R3.
 
@@ -134,6 +285,10 @@ presentation throughout the silent interval.
   and expose `aria-busy`. Terminal success, empty, or error commits atomically.
   Incompatible source, table, workspace, or session changes invalidate
   retention immediately.
+- A focused gallery photo awaiting its first thumbnail uses the same 800 ms
+  delay from focus. Only that visible photo may show a loading message.
+  Keep the caption space and focus in place. Allow activation once the photo
+  decodes or its error appears.
 - Inspector Metadata projects target-owned pending synchronously when autoload
   is enabled while retaining one complete presented Inspector identity. Fast
   requests swap directly to settled content. Neutral visible loading copy is
@@ -152,8 +307,55 @@ new flow rows, and zero-height “reserves” do not satisfy this contract.
 
 The metrics cards therefore keep card-local Clear in an always-present action
 slot, remove redundant `Active:` copy, and keep histogram range/cursor guidance
-in one fixed-height no-wrap information slot. The gallery top stack uses one
-real reserved line rather than flow-inserting transient bands.
+in one fixed-height no-wrap information slot.
+
+The gallery reserves a single toolbar row for navigation, counts, selection,
+sort and view controls. Search stays in that row above 480 px, including
+when a shared link opens with a query. At 480 px and below, an open search
+gets a separate line. Browsing, selecting and clearing a selection keep the
+same image origin.
+The contextual filter and status line sits at the foot of the gallery. It uses no
+space or tab stop when empty. While occupied it has one fixed height (36 px,
+44 px for narrow or touch screens) and scrolls internally. Its presence may
+change the bottom edge of the scroll viewport. The toolbar, grid origin, column
+widths and leading image positions stay anchored. Compact and modal action
+messages may float so users can dismiss them without leaving the current task.
+
+Captions default to centered filenames above dimensions. The single-line
+preference reserves a shorter row. It applies before first paint and keeps
+the visible image context when changed. The independent corner magnifier
+defaults on. Turning it off preserves the thumbnail geometry and the usual
+ways to open the viewer.
+When sorting by star rating or a metric, keep the sort value with its photo
+through reordering. Never resize the caption to show a value. Give the
+filename priority. Where the toolbar hides the metric, keep the field name
+and score together. Mark rounded scores with ≈ and retain the full value in
+the accessible description. Distinguish missing scores from zero.
+
+In an intermediate desktop window, opening the Inspector folds the default
+folder pane into its rail if the two panes would take more than half the
+width. Users can reopen Folders to keep both panes. Save explicit choices
+only. Opening a temporary pane or resizing the window preserves those choices.
+Keep a focused control through a change from docked to temporary presentation.
+If the control disappears, return focus to the corresponding toolbar button.
+On a narrow direct link with results, show the images first. Preserve the
+requested tool and its filters for the next time the user opens the pane.
+
+In similarity results, show the seed and dataset scope with the presented
+photos. Keep the originating folder for Exit and shared links. On narrow
+screens, use the available toolbar space for filters and drop the sort row
+from the controls drawer. A single filter clears from its own chip. Keep
+similarity scores with the displayed photo across searches and history
+navigation. A private search can recover from a recent in-memory result
+in this tab. If it has expired, show the private search notice. Never put
+pasted vectors in a URL, browser history or persistent storage.
+
+When a panel or thumbnail resize regroups rows, keep the leading photograph
+and its relative scroll position. Keep the visible selection in view if it
+fits and give the active photo priority when it does not.
+An offscreen selection must not pull the gallery back to it. If the user
+reverses the resize without scrolling, return to the original scroll offset.
+Adaptive rows may move a photo to another column.
 
 Stable content slots follow the same rule. Count columns, action columns,
 filename areas, async capability rows, and editable values keep their role and

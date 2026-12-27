@@ -1,12 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 
 def normalize_search_path(path: str) -> str:
     """Normalize a logical path token for search scope/path comparisons."""
-    normalized = (path or "").replace("\\", "/").strip()
-    if not normalized or normalized == "/":
-        return ""
-    return normalized.strip("/")
+    return (path or "").replace("\\", "/").strip("/")
 
 
 def path_in_scope(*, logical_path: str, scope_norm: str) -> bool:
@@ -21,7 +20,7 @@ def build_search_haystack(
     *,
     logical_path: str,
     name: str,
-    tags: list[str],
+    tags: Sequence[str],
     notes: str,
     source: str | None,
     url: str | None,

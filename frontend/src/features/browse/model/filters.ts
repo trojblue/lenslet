@@ -1,5 +1,6 @@
-import type { FilterAST, FilterClause, BrowseItemPayload } from '../../../lib/types'
-import { finiteMetricValue } from '../../../lib/metrics'
+import type { FilterAST, FilterClause, BrowseItemPayload, MetricBounds, RatingClause } from '../../../lib/types'
+import { finiteMetricValue, normalizeMetricBounds, withinMetricBounds } from '../../../lib/metrics'
+import { getImageLabel } from '../../../lib/paths'
 
 type CompareOp = '<' | '<=' | '>' | '>='
 
@@ -12,36 +13,35 @@ export function applyFilterAst(items: BrowseItemPayload[], filters: FilterAST | 
   return items.filter((it) => matchesAll(it, filters.and))
 }
 
-function matchesAll(item: BrowseItemPayload, clauses: FilterClause[]): boolean {
+export function matchesAll(item: BrowseItemPayload, clauses: readonly FilterClause[]): boolean {
   for (const clause of clauses) {
     if (!matchesClause(item, clause)) return false
   }
   return true
 }
 
+export function isRatingClause(clause: FilterClause): clause is RatingClause {
+  return 'starsIn' in clause || 'starsNotIn' in clause
+}
+
+export function matchesRating(star: BrowseItemPayload['star'], clause: RatingClause): boolean {
+  const include = 'starsIn' in clause
+  const active = include ? clause.starsIn.values : clause.starsNotIn.values
+  return !active?.length || active.includes(star ?? 0) === include
+}
+
 function matchesClause(item: BrowseItemPayload, clause: FilterClause): boolean {
-  if ('starsIn' in clause) {
-    const active = clause.starsIn.values
-    if (!active || !active.length) return true
-    const val = item.star ?? 0
-    return active.includes(val)
-  }
-  if ('starsNotIn' in clause) {
-    const active = clause.starsNotIn.values
-    if (!active || !active.length) return true
-    const val = item.star ?? 0
-    return !active.includes(val)
-  }
+  if (isRatingClause(clause)) return matchesRating(item.star, clause)
   if ('nameContains' in clause) {
     const value = clause.nameContains.value?.trim()
     if (!value) return true
-    const name = item.name ?? ''
+    const name = getImageLabel(item.path)
     return name.toLowerCase().includes(value.toLowerCase())
   }
   if ('nameNotContains' in clause) {
     const value = clause.nameNotContains.value?.trim()
     if (!value) return true
-    const name = item.name ?? ''
+    const name = getImageLabel(item.path)
     return !name.toLowerCase().includes(value.toLowerCase())
   }
   if ('notesContains' in clause) {
@@ -99,12 +99,8 @@ function matchesClause(item: BrowseItemPayload, clause: FilterClause): boolean {
     return compareNumber(h, op, value)
   }
   if ('metricRange' in clause) {
-    const { key, min, max } = clause.metricRange
-    const value = finiteMetricValue(item.metrics?.[key])
-    if (value == null) return false
-    if (value < min) return false
-    if (value > max) return false
-    return true
+    const value = finiteMetricValue(item.metrics?.[clause.metricRange.key])
+    return value != null && withinMetricBounds(value, clause.metricRange)
   }
   if ('categoricalIn' in clause) {
     const { key, values } = clause.categoricalIn
@@ -150,6 +146,20 @@ export function setStarsNotInFilter(filters: FilterAST, values: number[]): Filte
   const rest = filters.and.filter((c) => !('starsNotIn' in c))
   if (!normalized.length) return { and: rest }
   return { and: [{ starsNotIn: { values: normalized } }, ...rest] }
+}
+
+export function withoutRatings(filters: FilterAST): FilterAST {
+  return { and: filters.and.filter((clause) => !isRatingClause(clause)) }
+}
+
+export function toggleRating(filters: FilterAST, mode: 'include' | 'exclude', value: number): FilterAST {
+  const included = new Set(getStarsInFilter(filters))
+  const excluded = new Set(getStarsNotInFilter(filters))
+  const active = mode === 'include' ? included : excluded
+  const opposite = mode === 'include' ? excluded : included
+  if (!active.delete(value)) active.add(value)
+  opposite.delete(value)
+  return setStarsNotInFilter(setStarsInFilter(filters, [...included]), [...excluded])
 }
 
 export function getNameContainsFilter(filters: FilterAST): string | null {
@@ -269,24 +279,21 @@ export function setHeightCompareFilter(
   return { and: [{ heightCompare: { op: compare.op, value: compare.value } }, ...rest] }
 }
 
-export function getMetricRangeFilter(filters: FilterAST, key: string): { min: number; max: number } | null {
-  const clause = filters.and.find((c) => 'metricRange' in c && c.metricRange.key === key) as
-    | { metricRange: { key: string; min: number; max: number } }
-    | undefined
-  return clause?.metricRange ?? null
+export function getMetricRangeFilter(filters: FilterAST, key: string): MetricBounds | null {
+  for (const clause of filters.and) {
+    if ('metricRange' in clause && clause.metricRange.key === key) return clause.metricRange
+  }
+  return null
 }
 
 export function setMetricRangeFilter(
   filters: FilterAST,
   key: string,
-  range: { min: number; max: number } | null
+  range: MetricBounds | null
 ): FilterAST {
   const rest = filters.and.filter((c) => !('metricRange' in c && c.metricRange.key === key))
-  if (!range) return { and: rest }
-  const min = finiteMetricValue(range.min)
-  const max = finiteMetricValue(range.max)
-  if (min == null || max == null || min > max) return { and: rest }
-  return { and: [{ metricRange: { key, min, max } }, ...rest] }
+  const bounds = range && normalizeMetricBounds(range.min, range.max)
+  return { and: bounds ? [{ metricRange: { key, ...bounds } }, ...rest] : rest }
 }
 
 export function getCategoricalInFilter(filters: FilterAST, key: string): string[] {
@@ -377,11 +384,8 @@ function normalizeClause(clause: unknown): FilterClause | null {
     const raw = (clause as { metricRange?: { key?: unknown; min?: unknown; max?: unknown } }).metricRange
     if (!raw || typeof raw !== 'object') return null
     const key = typeof raw.key === 'string' ? raw.key : ''
-    const min = toNumber(raw.min)
-    const max = toNumber(raw.max)
-    if (!key || min == null || max == null) return null
-    if (min > max) return null
-    return { metricRange: { key, min, max } }
+    const bounds = normalizeMetricBounds(raw.min, raw.max)
+    return key && bounds ? { metricRange: { key, ...bounds } } : null
   }
   if ('categoricalIn' in clause) {
     const raw = (clause as { categoricalIn?: { key?: unknown; values?: unknown } }).categoricalIn

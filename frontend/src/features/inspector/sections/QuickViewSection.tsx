@@ -1,4 +1,6 @@
 import React from 'react'
+import { ChevronDown, ChevronRight } from 'lucide-react'
+import { CopyRow } from './CopyRow'
 import type { InspectorWidgetId } from '../model/inspectorWidgetOrder'
 import type { QuickViewRow } from '../model/quickViewFields'
 import { InspectorSection } from './InspectorSection'
@@ -11,7 +13,7 @@ interface QuickViewSectionProps {
   onCopyQuickViewValue: (rowId: string, value: string) => void
   quickViewCustomPathsDraft: string
   onQuickViewCustomPathsDraftChange: (value: string) => void
-  onSaveQuickViewCustomPaths: () => void
+  onSaveQuickViewCustomPaths?: () => void
   quickViewCustomPathsError: string | null
   statusMessage?: string | null
   sortableId?: InspectorWidgetId
@@ -32,13 +34,9 @@ function QuickViewSectionComponent({
   sortableId,
   sortableEnabled = false,
 }: QuickViewSectionProps): JSX.Element {
-  const [customPathsOpen, setCustomPathsOpen] = React.useState(() => Boolean(quickViewCustomPathsError))
-
-  React.useEffect(() => {
-    if (quickViewCustomPathsError) {
-      setCustomPathsOpen(true)
-    }
-  }, [quickViewCustomPathsError])
+  const [customPathsOpen, setCustomPathsOpen] = React.useState(false)
+  const errorId = React.useId()
+  const Chevron = customPathsOpen ? ChevronDown : ChevronRight
 
   return (
     <InspectorSection
@@ -47,99 +45,59 @@ function QuickViewSectionComponent({
       onToggle={onToggle}
       sortableId={sortableId}
       sortableEnabled={sortableEnabled}
-      contentClassName="px-3 pb-3 space-y-2"
+      actions={statusMessage && <span role="status" className="inspector-error" title={statusMessage}>Unavailable</span>}
     >
-      <div
-        className={`h-4 min-w-0 truncate text-[11px] ${statusMessage ? 'text-danger' : 'text-muted'}`}
-        role={statusMessage ? 'status' : undefined}
-        title={statusMessage ?? 'Auto-loaded PNG metadata fields.'}
-      >
-        {statusMessage ?? 'Auto-loaded PNG metadata fields.'}
-      </div>
-      <div className="space-y-1.5 text-[12px]">
+      <div className="inspector-rows">
         {rows.map((row) => (
-          <div key={row.id} className="ui-kv-row items-start gap-2" data-inspector-row-id={`quick:${row.id}`}>
-            <span className="ui-kv-label quick-view-label w-20 shrink-0" title={row.sourcePath}>
-              {row.label}
-            </span>
-            <span className="ui-kv-value quick-view-value flex-1 text-left" title={row.value || undefined}>
-              {row.value || '—'}
-            </span>
-            <button
-              type="button"
-              className="btn btn-sm inline-flex h-7 w-7 items-center justify-center p-0"
-              onClick={() => onCopyQuickViewValue(row.id, row.value)}
-              disabled={!row.value}
-              aria-label={`Copy ${row.label}`}
-              title={quickViewCopiedRowId === row.id ? `${row.label} copied` : `Copy ${row.label}`}
-            >
-              {quickViewCopiedRowId === row.id ? (
-                <svg
-                  width="12"
-                  height="12"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M20 6 9 17l-5-5" />
-                </svg>
-              ) : (
-                <svg
-                  width="12"
-                  height="12"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                </svg>
-              )}
-            </button>
-          </div>
+          <CopyRow
+            key={row.id}
+            id={`quick:${row.id}`}
+            label={row.label}
+            source={row.sourcePath}
+            value={row.value}
+            copyText={row.copyText}
+            copied={quickViewCopiedRowId === row.id}
+            onCopy={(text) => onCopyQuickViewValue(row.id, text)}
+            kind="quick"
+          />
         ))}
       </div>
 
-      <div className="rounded-md border border-border/60 bg-surface-inset/40">
+      <div>
         <button
           type="button"
-          className="flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left text-[10px] uppercase tracking-wide text-muted hover:text-text"
+          className="inspector-subtoggle"
           onClick={() => setCustomPathsOpen((prev) => !prev)}
           aria-expanded={customPathsOpen}
           aria-label="Toggle custom JSON paths"
         >
+          <Chevron size={15} aria-hidden />
           <span>Custom JSON paths</span>
-          <span aria-hidden>{customPathsOpen ? '▾' : '▸'}</span>
         </button>
         {customPathsOpen && (
-          <div className="space-y-1.5 border-t border-border/60 p-2">
+          <div className="space-y-2">
             <textarea
               className="ui-textarea inspector-input w-full h-20 scrollbar-thin"
               value={quickViewCustomPathsDraft}
               onChange={(event) => onQuickViewCustomPathsDraftChange(event.target.value)}
-              placeholder="quick_fields.parameters\nfound_text_chunks[0].keyword"
+              placeholder={'quick_fields.parameters\nfound_text_chunks[0].keyword'}
               aria-label="Quick View custom JSON paths"
+              aria-invalid={!!quickViewCustomPathsError}
+              aria-describedby={quickViewCustomPathsError ? errorId : undefined}
             />
             <div className="flex items-center justify-between gap-2">
-              <div className="text-[11px] text-muted">Supported syntax: dot paths and [index].</div>
+              <div className="text-[11px] text-muted">One path per line</div>
               <button
                 type="button"
                 className="btn btn-sm"
+                aria-disabled={!onSaveQuickViewCustomPaths || undefined}
                 onClick={onSaveQuickViewCustomPaths}
               >
                 Save fields
               </button>
             </div>
             {quickViewCustomPathsError && (
-              <div className="text-[11px] text-danger break-words">{quickViewCustomPathsError}</div>
+              <div id={errorId} role="alert" className="text-xs text-danger break-words">{quickViewCustomPathsError}</div>
             )}
           </div>
         )}

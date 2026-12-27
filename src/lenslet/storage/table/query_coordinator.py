@@ -18,6 +18,9 @@ SESSION_TTL_SECONDS = 5 * 60.0
 
 AnalysisKind = Literal["filter", "order", "generic", "request"]
 T = TypeVar("T")
+# An abandoned subscriber may be canceled before it resumes. Deliver
+# supersession as a result, then raise only in the still-waiting caller.
+_SUPERSEDED = object()
 
 
 class AnalysisBusy(RuntimeError):
@@ -26,6 +29,10 @@ class AnalysisBusy(RuntimeError):
 
 class AnalysisSuperseded(asyncio.CancelledError):
     """Raised when a newer semantic revision replaces this subscriber."""
+
+
+class AnalysisDisconnected(Exception):
+    """The client stopped waiting for this analysis."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,7 +169,9 @@ class TableQueryCoordinator:
             self._signal_worker_locked()
 
         try:
-            value = await self._await_result(future, token, disconnected)
+            value = await self._await_result(future, disconnected)
+            if value is _SUPERSEDED:
+                raise AnalysisSuperseded()
             return AnalysisLease(value=cast(T, value), joined=joined)
         finally:
             self._unsubscribe(token)
@@ -267,7 +276,9 @@ class TableQueryCoordinator:
         error: BaseException | None = None,
     ) -> None:
         with self._state_lock:
-            self._jobs.pop(job.identity, None)
+            # An abandoned worker can finish after its replacement was queued.
+            if self._jobs.get(job.identity) is job:
+                del self._jobs[job.identity]
             if self._active is job:
                 self._active = None
             if error is None and job.subscribers:
@@ -300,15 +311,14 @@ class TableQueryCoordinator:
                 continue
             if error is None:
                 future.set_result(result)
-            elif isinstance(error, asyncio.CancelledError):
-                future.cancel()
+            elif isinstance(error, AnalysisSuperseded):
+                future.set_result(_SUPERSEDED)
             else:
                 future.set_exception(error)
 
+    @staticmethod
     async def _await_result(
-        self,
         future: asyncio.Future[Any],
-        token: int,
         disconnected: Callable[[], Awaitable[bool]] | None,
     ) -> Any:
         if disconnected is None:
@@ -317,9 +327,8 @@ class TableQueryCoordinator:
             done, _pending = await asyncio.wait({future}, timeout=0.01)
             if done:
                 break
-            if await disconnected():
-                self._unsubscribe(token)
-                raise asyncio.CancelledError
+            if await disconnected() and not future.done():
+                raise AnalysisDisconnected()
         return await future
 
     def _register_session(self, session: str, revision: int) -> None:
@@ -355,11 +364,8 @@ class TableQueryCoordinator:
                 job.subscribers.pop(token, None)
                 self._emit("superseded", job.kind)
                 if not subscriber.future.done():
-                    subscriber.future.cancel()
-            if not job.subscribers:
-                job.cancel_event.set()
-                if not job.started:
-                    self._jobs.pop(job.identity, None)
+                    subscriber.future.set_result(_SUPERSEDED)
+            self._retire_if_unused_locked(job)
 
     def _unsubscribe(self, token: int) -> None:
         with self._state_lock:
@@ -367,11 +373,22 @@ class TableQueryCoordinator:
                 if token not in job.subscribers:
                     continue
                 job.subscribers.pop(token, None)
-                if not job.subscribers:
-                    job.cancel_event.set()
-                    if not job.started:
-                        self._jobs.pop(job.identity, None)
+                self._retire_if_unused_locked(job)
                 return
+
+    def _retire_if_unused_locked(self, job: _Job) -> None:
+        if job.subscribers:
+            return
+        # Once the cancellation probe is set, new requests must never join
+        # this job, even while its operation is still unwinding.
+        job.cancel_event.set()
+        del self._jobs[job.identity]
+        if not job.started:
+            queue = self._owner_queues[job.owner_session]
+            queue.remove(job.identity)
+            if not queue:
+                del self._owner_queues[job.owner_session]
+                self._round_robin.remove(job.owner_session)
 
     def _enqueue_locked(self, job: _Job) -> None:
         queue = self._owner_queues.setdefault(job.owner_session, deque())

@@ -2,13 +2,15 @@ import type { BrowseItemPayload, OriginalMediaPolicy } from '../../lib/types'
 
 export type DirectOriginalFailureRegistry = ReadonlySet<string> | ((path: string) => boolean)
 
-export function isHttpOriginalUrl(value: string | null | undefined): value is string {
-  if (!value) return false
+function httpOriginalUrl(value: string | null | undefined): string | null {
+  if (!value) return null
   try {
     const url = new URL(value)
-    return url.protocol === 'http:' || url.protocol === 'https:'
+    // HTMLImageElement.currentSrc serializes spaces, Unicode and default ports.
+    // Use that same representation when checking the decoded resource.
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null
   } catch {
-    return false
+    return null
   }
 }
 
@@ -37,16 +39,14 @@ export function directOriginalImageUrl(
   if (proxyHttpOriginals || !item) return null
   if (hasDirectOriginalFailure(item.path, failedDirectOriginals)) return null
   if (!originalMediaAllowsDirect(item.original_media)) return null
-  if (isHttpOriginalUrl(item.url)) return item.url
-  if (isHttpOriginalUrl(item.source)) return item.source
-  return null
+  return httpOriginalUrl(item.url) ?? httpOriginalUrl(item.source)
 }
 
 export function originalMediaUnsupportedReason(
   item: BrowseItemPayload | null | undefined,
 ): string | null {
   if (item?.original_media?.mode !== 'unsupported') return null
-  return item.original_media.warnings?.[0]
-    ?? item.original_media.direct_allowed_reason
-    ?? 'Original media is unsupported for this source.'
+  return item.original_media.warnings?.[0] || (item.original_media.source_kind === 'unknown'
+    ? 'No source file is linked to this image.'
+    : 'The original file is unavailable.')
 }

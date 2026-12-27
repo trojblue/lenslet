@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Container, Iterable
 import os
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
@@ -51,23 +51,19 @@ def normalize_item_path(path: str) -> str:
 
 
 def canonical_sidecar_key(path: str) -> str:
-    cleaned = (path or "").replace("\\", "/").strip()
-    if not cleaned:
-        return "/"
-    cleaned = "/" + cleaned.lstrip("/")
-    if cleaned != "/":
-        cleaned = cleaned.rstrip("/")
-    return cleaned
+    return "/" + (path or "").replace("\\", "/").strip("/")
 
 
-def dedupe_path(path: str, seen: set[str]) -> str:
+def dedupe_path(path: str, seen: Container[str], *, next_suffix: dict[str, int] | None = None) -> str:
     if path not in seen:
         return path
     ext = PurePosixPath(path).suffix
     stem = path[: -len(ext)] if ext else path
-    index = 2
+    index = next_suffix.get(path, 2) if next_suffix is not None else 2
     while f"{stem}-{index}{ext}" in seen:
         index += 1
+    if next_suffix is not None:
+        next_suffix[path] = index + 1
     return f"{stem}-{index}{ext}"
 
 
@@ -153,7 +149,8 @@ def _absolute_local_sources(values: Iterable[object]) -> list[str]:
 def _common_local_path(paths: list[str]) -> str | None:
     if not paths:
         return None
-    common_parts = _common_path_parts([list(Path(path).parts) for path in paths])
+    # A single source (or the same file in several rows) must retain its filename.
+    common_parts = _common_path_parts([list(Path(path).parent.parts) for path in paths])
     if not common_parts:
         return None
     return str(Path(*common_parts))
@@ -196,6 +193,11 @@ def _derive_s3_logical_path(source: str, *, s3_prefixes: dict[str, str], s3_use_
     return trimmed or PurePosixPath(path).name
 
 
+def http_host_label(authority: str) -> str:
+    """Keep the host and port in gallery links, excluding URL userinfo."""
+    return authority.rpartition("@")[2]
+
+
 def derive_http_logical_path(source: str) -> str:
     end = len(source)
     query_start = source.find("?")
@@ -217,6 +219,7 @@ def derive_http_logical_path(source: str) -> str:
     else:
         host = source[start:path_start]
         path = source[path_start + 1:end].strip("/")
+    host = http_host_label(host)
     if host and path:
         return f"{host}/{path}"
     return host or path

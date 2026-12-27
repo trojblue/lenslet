@@ -7,9 +7,11 @@ type BudgetTask<T> = {
 }
 
 type BudgetFactory<T> = () => BudgetTask<T>
+export type RequestPriority = 'demand' | 'prefetch'
 
 type QueueEntry = {
   id: number
+  priority: RequestPriority
   start: () => void
   reject: (reason?: unknown) => void
 }
@@ -97,6 +99,7 @@ function drainQueue(endpoint: BrowseEndpoint): void {
 export function runWithRequestBudget<T>(
   endpoint: BrowseEndpoint,
   factory: BudgetFactory<T>,
+  priority: RequestPriority = 'demand',
 ): BudgetTask<T> {
   const state = endpointState[endpoint]
   const taskId = nextTaskId
@@ -151,16 +154,20 @@ export function runWithRequestBudget<T>(
       )
     }
 
-    if (state.inflight.size < state.limit) {
+    if (priority === 'demand' && state.inflight.size < state.limit) {
       start()
       return
     }
 
-    state.queued.push({
-      id: taskId,
-      start,
-      reject,
-    })
+    // Keep demand in arrival order. Among spare-slot requests, the newest
+    // rows are the ones entering view during a continuous scroll.
+    const firstPrefetch = state.queued.findIndex(entry => entry.priority === 'prefetch')
+    const position = firstPrefetch < 0 ? state.queued.length : firstPrefetch
+    state.queued.splice(position, 0, { id: taskId, priority, start, reject })
+    // Give every visible cell in the same render a chance to register first.
+    if (state.queued.length === 1 && state.inflight.size < state.limit) {
+      queueMicrotask(() => drainQueue(endpoint))
+    }
     publishSnapshot()
   })
 
@@ -177,7 +184,10 @@ export function runWithRequestBudget<T>(
         }
       }
       activeEntry?.reject(makeAbortError())
-      drainQueue(endpoint)
+      // A grid or viewer can release active and queued images together.
+      // Let queued cancellations finish before starting another transport.
+      if (endpoint === 'thumb' || endpoint === 'file') queueMicrotask(() => drainQueue(endpoint))
+      else drainQueue(endpoint)
       publishSnapshot()
       return
     }

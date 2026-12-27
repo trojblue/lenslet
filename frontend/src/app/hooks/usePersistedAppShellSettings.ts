@@ -1,23 +1,25 @@
-import { useEffect, useMemo, useRef } from 'react'
-import type { CompareOrderMode, ViewMode } from '../../lib/types'
+import { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { GRID_ITEM_SIZE_CONTRACT } from '../../lib/gridItemSize'
 import {
   createDeferredWriteScheduler,
   type PersistedAppShellSettings,
 } from '../model/appShellStateSync'
 
-export const STORAGE_KEYS = {
-  viewState: 'viewState',
+const STORAGE_KEYS = {
   viewMode: 'viewMode',
+  compactCaptions: 'compactCaptions',
+  showMagnifier: 'showMagnifier',
   gridItemSize: 'gridItemSize',
   leftOpen: 'leftOpen',
   rightOpen: 'rightOpen',
   autoloadImageMetadata: 'autoloadImageMetadata',
   compareOrderMode: 'compareOrderMode',
   proxyHttpOriginals: 'proxyHttpOriginals',
-} as const
+} as const satisfies Record<keyof PersistedAppShellSettings, string>
 
+const preferenceKeys = Object.keys(STORAGE_KEYS) as Array<keyof PersistedAppShellSettings>
 const LEGACY_VIEW_STORAGE_KEYS = [
+  'viewState',
   'sortKey',
   'sortDir',
   'sortSpec',
@@ -25,44 +27,22 @@ const LEGACY_VIEW_STORAGE_KEYS = [
   'selectedMetric',
 ] as const
 
-export type RestoredAppShellSettings = {
-  viewMode?: ViewMode
-  gridItemSize?: number
-  leftOpen?: boolean
-  rightOpen?: boolean
-  autoloadImageMetadata?: boolean
-  compareOrderMode?: CompareOrderMode
-  proxyHttpOriginals?: boolean
-}
-
-type UsePersistedAppShellSettingsParams = {
-  viewMode: ViewMode
-  gridItemSize: number
-  leftOpen: boolean
-  rightOpen: boolean
-  autoloadImageMetadata: boolean
-  compareOrderMode: CompareOrderMode
-  proxyHttpOriginals: boolean
-}
+export type RestoredAppShellSettings = Partial<PersistedAppShellSettings>
 
 export function writePersistedSettingsToStorage(
   storage: Storage,
   settings: PersistedAppShellSettings,
+  previous?: PersistedAppShellSettings,
 ): void {
-  storage.removeItem(STORAGE_KEYS.viewState)
-  for (const key of LEGACY_VIEW_STORAGE_KEYS) {
-    storage.removeItem(key)
+  if (!previous) {
+    for (const key of LEGACY_VIEW_STORAGE_KEYS) storage.removeItem(key)
   }
-  storage.setItem(STORAGE_KEYS.viewMode, settings.viewMode)
-  storage.setItem(STORAGE_KEYS.gridItemSize, String(settings.gridItemSize))
-  storage.setItem(STORAGE_KEYS.leftOpen, settings.leftOpen ? '1' : '0')
-  storage.setItem(STORAGE_KEYS.rightOpen, settings.rightOpen ? '1' : '0')
-  storage.setItem(
-    STORAGE_KEYS.autoloadImageMetadata,
-    settings.autoloadImageMetadata ? '1' : '0',
-  )
-  storage.setItem(STORAGE_KEYS.compareOrderMode, settings.compareOrderMode)
-  storage.setItem(STORAGE_KEYS.proxyHttpOriginals, settings.proxyHttpOriginals ? '1' : '0')
+  // Another tab may have its own settings. Only save the values changed here.
+  for (const key of preferenceKeys) {
+    const value = settings[key]
+    if (value == null || value === previous?.[key]) continue
+    storage.setItem(STORAGE_KEYS[key], String(typeof value === 'boolean' ? Number(value) : value))
+  }
 }
 
 export function readPersistedSettingsFromStorage(storage: Storage): RestoredAppShellSettings {
@@ -85,14 +65,15 @@ export function readPersistedSettingsFromStorage(storage: Storage): RestoredAppS
     }
   }
 
-  const storedLeftOpen = storage.getItem(STORAGE_KEYS.leftOpen)
-  if (storedLeftOpen === '0' || storedLeftOpen === 'false') {
-    restored.leftOpen = false
+  for (const key of ['compactCaptions', 'showMagnifier'] as const) {
+    const value = storage.getItem(STORAGE_KEYS[key])
+    if (value === '0' || value === '1') restored[key] = value === '1'
   }
 
-  const storedRightOpen = storage.getItem(STORAGE_KEYS.rightOpen)
-  if (storedRightOpen === '0' || storedRightOpen === 'false') {
-    restored.rightOpen = false
+  for (const key of ['leftOpen', 'rightOpen'] as const) {
+    const value = storage.getItem(STORAGE_KEYS[key])
+    if (value === '0' || value === 'false') restored[key] = false
+    if (value === '1' || value === 'true') restored[key] = true
   }
 
   const storedAutoloadImageMetadata = storage.getItem(STORAGE_KEYS.autoloadImageMetadata)
@@ -126,60 +107,45 @@ export function readInitialPersistedAppShellSettings(): RestoredAppShellSettings
   }
 }
 
-function writePersistedSettings(settings: PersistedAppShellSettings): void {
-  if (typeof window === 'undefined') return
-  try {
-    writePersistedSettingsToStorage(window.localStorage, settings)
-  } catch {
-    // Ignore localStorage errors.
-  }
+function settingsWriter() {
+  let saved: PersistedAppShellSettings | undefined
+  return createDeferredWriteScheduler<PersistedAppShellSettings>((settings) => {
+    try {
+      writePersistedSettingsToStorage(window.localStorage, settings, saved)
+      saved = settings
+    } catch {
+      // Keep the live preference even if storage is unavailable.
+    }
+  })
 }
 
-export function usePersistedAppShellSettings({
-  viewMode,
-  gridItemSize,
-  leftOpen,
-  rightOpen,
-  autoloadImageMetadata,
-  compareOrderMode,
-  proxyHttpOriginals,
-}: UsePersistedAppShellSettingsParams): void {
-  const writerRef = useRef(
-    createDeferredWriteScheduler<PersistedAppShellSettings>(writePersistedSettings),
-  )
+export function usePersistedAppShellSettings(settings: PersistedAppShellSettings): void {
+  const writer = useMemo(settingsWriter, [])
+  const previous = useRef<PersistedAppShellSettings>()
+  useLayoutEffect(() => {
+    const last = previous.current
+    const changed = preferenceKeys.filter((key) => settings[key] !== last?.[key])
+    if (!changed.length) return
+    previous.current = settings
+    writer.schedule(settings)
+    // Dragging the size slider can produce many changes per second. Commit
+    // discrete choices right away, before a reload or another tab can read them.
+    if (last && changed.some((key) => key !== 'gridItemSize')) writer.flush()
+  }, [settings, writer])
 
   useEffect(() => {
-    if (typeof window === 'undefined') return
-    const writer = writerRef.current
     const flush = () => writer.flush()
     window.addEventListener('pagehide', flush)
     window.addEventListener('beforeunload', flush)
+    // Capture the final position of a mouse, touch or keyboard size adjustment.
+    window.addEventListener('pointerup', flush)
+    window.addEventListener('keyup', flush)
     return () => {
       window.removeEventListener('pagehide', flush)
       window.removeEventListener('beforeunload', flush)
+      window.removeEventListener('pointerup', flush)
+      window.removeEventListener('keyup', flush)
       writer.flush()
     }
-  }, [])
-
-  const persistedSettings = useMemo<PersistedAppShellSettings>(() => ({
-    viewMode,
-    gridItemSize,
-    leftOpen,
-    rightOpen,
-    autoloadImageMetadata,
-    compareOrderMode,
-    proxyHttpOriginals,
-  }), [
-    autoloadImageMetadata,
-    compareOrderMode,
-    gridItemSize,
-    leftOpen,
-    proxyHttpOriginals,
-    rightOpen,
-    viewMode,
-  ])
-
-  useEffect(() => {
-    writerRef.current.schedule(persistedSettings)
-  }, [persistedSettings])
+  }, [writer])
 }

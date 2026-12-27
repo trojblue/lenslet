@@ -25,6 +25,30 @@ class _Storage:
         self.sidecars[path] = dict(sidecar)
 
 
+def test_load_ratings_recovers_invalid_values_without_rewriting_labels(tmp_path: Path) -> None:
+    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
+    invalid = [True, False, 6, -1, 2.5, "4"]
+    values = [*invalid, None, 0, 5]
+    items = {
+        f"/img{i}.jpg": {"notes": "keep", "star": star, "version": 2}
+        for i, star in enumerate(values)
+    }
+    items["/cleared.jpg"] = {"notes": "keep", "star": 3, "version": 2}
+    snapshot = {"version": 1, "last_event_id": 1, "items": items, "mutations": {}}
+    workspace.write_labels_snapshot(snapshot)
+    cleared = {"id": 2, "path": "/cleared.jpg", "version": 3, "star": None, "notes": "keep"}
+    workspace.append_labels_log(cleared)
+    storage = _Storage()
+
+    loaded = load_label_state(storage, workspace)
+
+    for records in (storage.sidecars, loaded.items):
+        assert [records[path]["star"] for path in items] == [None] * len(invalid) + [None, 0, 5, None]
+        assert all(records[path]["notes"] == "keep" for path in items)
+    assert workspace.read_labels_snapshot() == snapshot
+    assert workspace.read_labels_log() == [cleared]
+
+
 def _writer(
     workspace: Workspace,
     now: list[float],

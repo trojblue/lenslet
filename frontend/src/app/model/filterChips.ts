@@ -1,10 +1,16 @@
-import type { FilterAST, FilterClause, MetricDisplayNames } from '../../lib/types'
+import type { FilterAST, FilterClause, MetricBounds, MetricDisplayNames } from '../../lib/types'
 import { getMetricDisplayName } from '../../lib/metricDisplay'
-import { formatDateRange, formatRange, formatStarValues } from '../utils/appShellHelpers'
+import { formatInputValue } from '../../features/metrics/model/histogram'
+import { formatDateRange, formatStarValues } from '../utils/appShellHelpers'
+
+export type FilterSummary =
+  | { field: string; bounds: string[]; operator?: '<=' | '>='; approximate: boolean; unavailable: boolean }
+  | { field: string; options: string[]; more: number }
 
 export type FilterChip = {
   id: string
   label: string
+  summary?: FilterSummary
   onRemove: () => void
 }
 
@@ -29,10 +35,7 @@ export type FilterChipOptions = {
   metricDisplayNames?: MetricDisplayNames | null
 }
 
-type FilterChipTemplate = {
-  id: string
-  label: string
-}
+type FilterChipTemplate = Omit<FilterChip, 'onRemove'>
 
 type FilterClauseKey =
   | 'starsIn'
@@ -52,7 +55,7 @@ type FilterClauseKey =
 type FilterClauseByKey<K extends FilterClauseKey> = Extract<FilterClause, Record<K, unknown>>
 
 type FilterChipRegistryEntry<K extends FilterClauseKey> = {
-  read: (clause: FilterClauseByKey<K>) => FilterChipTemplate | null
+  read: (clause: FilterClauseByKey<K>, options: FilterChipOptions) => FilterChipTemplate | null
   clear: (clause: FilterClauseByKey<K>, actions: FilterChipActions) => void
 }
 
@@ -63,7 +66,7 @@ const FILTER_CHIP_REGISTRY: { [K in FilterClauseKey]: FilterChipRegistryEntry<K>
       if (!stars.length) return null
       return {
         id: 'stars-in',
-        label: `Rating in: ${formatStarValues(stars)}`,
+        label: formatStarValues(stars),
       }
     },
     clear: (_clause, actions) => actions.clearStarsIn(),
@@ -74,7 +77,7 @@ const FILTER_CHIP_REGISTRY: { [K in FilterClauseKey]: FilterChipRegistryEntry<K>
       if (!stars.length) return null
       return {
         id: 'stars-not-in',
-        label: `Rating not in: ${formatStarValues(stars)}`,
+        label: `Exclude ${formatStarValues(stars).toLowerCase()}`,
       }
     },
     clear: (_clause, actions) => actions.clearStarsNotIn(),
@@ -85,7 +88,7 @@ const FILTER_CHIP_REGISTRY: { [K in FilterClauseKey]: FilterChipRegistryEntry<K>
       if (!value) return null
       return {
         id: 'name-contains',
-        label: `Filename contains: ${value}`,
+        label: `Filename contains “${value}”`,
       }
     },
     clear: (_clause, actions) => actions.clearNameContains(),
@@ -96,7 +99,7 @@ const FILTER_CHIP_REGISTRY: { [K in FilterClauseKey]: FilterChipRegistryEntry<K>
       if (!value) return null
       return {
         id: 'name-not-contains',
-        label: `Filename not: ${value}`,
+        label: `Filename excludes “${value}”`,
       }
     },
     clear: (_clause, actions) => actions.clearNameNotContains(),
@@ -107,7 +110,7 @@ const FILTER_CHIP_REGISTRY: { [K in FilterClauseKey]: FilterChipRegistryEntry<K>
       if (!value) return null
       return {
         id: 'notes-contains',
-        label: `Notes contain: ${value}`,
+        label: `Notes contain “${value}”`,
       }
     },
     clear: (_clause, actions) => actions.clearNotesContains(),
@@ -118,7 +121,7 @@ const FILTER_CHIP_REGISTRY: { [K in FilterClauseKey]: FilterChipRegistryEntry<K>
       if (!value) return null
       return {
         id: 'notes-not-contains',
-        label: `Notes not: ${value}`,
+        label: `Notes exclude “${value}”`,
       }
     },
     clear: (_clause, actions) => actions.clearNotesNotContains(),
@@ -129,7 +132,7 @@ const FILTER_CHIP_REGISTRY: { [K in FilterClauseKey]: FilterChipRegistryEntry<K>
       if (!value) return null
       return {
         id: 'url-contains',
-        label: `URL contains: ${value}`,
+        label: `URL contains “${value}”`,
       }
     },
     clear: (_clause, actions) => actions.clearUrlContains(),
@@ -140,7 +143,7 @@ const FILTER_CHIP_REGISTRY: { [K in FilterClauseKey]: FilterChipRegistryEntry<K>
       if (!value) return null
       return {
         id: 'url-not-contains',
-        label: `URL not: ${value}`,
+        label: `URL excludes “${value}”`,
       }
     },
     clear: (_clause, actions) => actions.clearUrlNotContains(),
@@ -151,7 +154,7 @@ const FILTER_CHIP_REGISTRY: { [K in FilterClauseKey]: FilterChipRegistryEntry<K>
       if (!from && !to) return null
       return {
         id: 'date-range',
-        label: `Date: ${formatDateRange(from, to)}`,
+        label: `Date ${formatDateRange(from, to)}`,
       }
     },
     clear: (_clause, actions) => actions.clearDateRange(),
@@ -171,19 +174,27 @@ const FILTER_CHIP_REGISTRY: { [K in FilterClauseKey]: FilterChipRegistryEntry<K>
     clear: (_clause, actions) => actions.clearHeightCompare(),
   },
   metricRange: {
-    read: (clause) => ({
-      id: `metric:${clause.metricRange.key}`,
-      label: `${clause.metricRange.key}: ${formatRange(clause.metricRange.min, clause.metricRange.max)}`,
-    }),
+    read: ({ metricRange }, options) => {
+      const { key } = metricRange
+      const name = getMetricDisplayName(key, options.metricDisplayNames)
+      const unavailable = options.unavailableMetricKeys?.includes(key) ?? false
+      const { label, ...summary } = summarizeRange(metricRange)
+      return {
+        id: `metric:${key}`,
+        label: `${name} ${label}${unavailable ? ' (unavailable)' : ''}`,
+        summary: { field: name, unavailable, ...summary },
+      }
+    },
     clear: (clause, actions) => actions.clearMetricRange(clause.metricRange.key),
   },
   categoricalIn: {
-    read: (clause) => {
-      const values = clause.categoricalIn.values || []
-      if (!values.length) return null
+    read: ({ categoricalIn: { key, values } }) => {
+      if (!values?.length) return null
+      const options = categoryLabels(values.slice(0, 2))
       return {
-        id: `categorical:${clause.categoricalIn.key}`,
-        label: `${clause.categoricalIn.key}: ${formatCategoricalValues(values)}`,
+        id: `categorical:${key}`,
+        label: `${key} is ${values.join(', ')}`,
+        summary: { field: key, options, more: values.length - options.length },
       }
     },
     clear: (clause, actions) => actions.clearCategoricalIn(clause.categoricalIn.key),
@@ -215,21 +226,13 @@ export function buildFilterChips(
   options: FilterChipOptions = {},
 ): FilterChip[] {
   const chips: FilterChip[] = []
-  const unavailableMetricKeys = new Set(options.unavailableMetricKeys ?? [])
-  const metricDisplayNames = options.metricDisplayNames ?? null
   for (const clause of filters.and) {
     visitFilterClause(clause, (key, typedClause) => {
       const entry = FILTER_CHIP_REGISTRY[key]
-      const template = entry.read(typedClause)
+      const template = entry.read(typedClause, options)
       if (!template) return
-      const unavailableMetric = 'metricRange' in typedClause
-        && unavailableMetricKeys.has(typedClause.metricRange.key)
-      const label = 'metricRange' in typedClause
-        ? `${getMetricDisplayName(typedClause.metricRange.key, metricDisplayNames)}: ${formatRange(typedClause.metricRange.min, typedClause.metricRange.max)}`
-        : template.label
       chips.push({
-        id: template.id,
-        label: unavailableMetric ? `${label} (unavailable)` : label,
+        ...template,
         onRemove: () => entry.clear(typedClause, actions),
       })
     })
@@ -237,8 +240,43 @@ export function buildFilterChips(
   return chips
 }
 
-function formatCategoricalValues(values: readonly string[]): string {
-  const shown = values.slice(0, 3)
-  const suffix = values.length > shown.length ? `, +${values.length - shown.length}` : ''
-  return `${shown.join(', ')}${suffix}`
+function summarizeRange({ min, max }: MetricBounds) {
+  if (min === undefined || max === undefined) {
+    const operator: '<=' | '>=' = min === undefined ? '<=' : '>='
+    const value = String(min ?? max)
+    return { label: `${operator} ${value}`, operator, bounds: [value], approximate: false }
+  }
+  // Limit rounding relative to the selected span. A fixed precision can
+  // collapse nearby thresholds, even when neither is particularly small.
+  const tolerance = max / 500 - min / 500
+  const compactLength = 7
+  const values = min === max ? [min] : [min, max]
+  const bounds = values.map(value => {
+    const exact = formatInputValue(value, compactLength)
+    if (exact.length <= compactLength || min === max) return exact
+    for (let digits = 3; digits <= 16; digits++) {
+      const rounded = Number(value.toPrecision(digits))
+      if (Math.abs(rounded - value) <= tolerance) return formatInputValue(rounded, compactLength)
+    }
+    return exact
+  })
+  const label = min === max ? String(min) : `${min}${max < 0 ? ' to ' : '–'}${max}`
+  return { label, bounds, approximate: bounds.some((text, index) => Number(text) !== values[index]) }
+}
+
+function categoryLabels(values: string[]) {
+  // Keep literal categories like "image/jpeg" intact. For file paths use
+  // the shortest suffix that distinguishes the visible files.
+  const paths = values.map(value =>
+    /^(?:[a-z]:)?[/\\]|[/\\][^/\\]+\.[a-z0-9]{1,12}$/i.test(value) ? value.split(/[/\\]/) : [value],
+  )
+  return paths.map((path, index) => {
+    for (let depth = 1; depth < path.length; depth++) {
+      const suffix = path.slice(-depth).join('/')
+      if (suffix && !paths.some((other, i) => i !== index && other.slice(-depth).join('/') === suffix)) {
+        return suffix
+      }
+    }
+    return values[index]
+  })
 }

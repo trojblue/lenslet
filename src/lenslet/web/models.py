@@ -3,9 +3,9 @@ from __future__ import annotations
 import math
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
-from ..browse.query import parse_query_date_bound
+from ..browse.query import BrowseFolderKind, BuiltinSortKey, parse_query_date_bound
 from ..media_policy import MediaSourceKind, OriginalMediaPolicyMode
 from ..storage.image_media import ImageMime
 
@@ -38,8 +38,10 @@ class BrowseItemPayload(BaseModel):
     has_metadata: bool = True   # Always true in memory mode
     hash: str | None = None
     added_at: str | None = None
+    version: int = 1
     star: StarRating | None = None
     notes: str | None = None
+    tags: list[str] = Field(default_factory=list)
     url: str | None = None
     source: str | None = None
     metrics: dict[str, float] | None = None
@@ -60,7 +62,7 @@ class OriginalMediaPolicyPayload(BaseModel):
 
 class BrowseFolderEntryPayload(BaseModel):
     name: str
-    kind: Literal["branch", "leaf-real", "leaf-pointer"] = "branch"
+    kind: BrowseFolderKind = "branch"
 
 
 class BrowseFolderPayload(BaseModel):
@@ -113,20 +115,28 @@ class BrowseQueryNumberComparePayload(StrictModel):
 
 
 class BrowseQueryMetricRangePayload(StrictModel):
-    key: str
-    min: float
-    max: float
+    model_config = ConfigDict(
+        strict=True,
+        allow_inf_nan=False,
+        json_schema_extra={"anyOf": [{"required": ["min"]}, {"required": ["max"]}]},
+    )
 
-    @field_validator("min", "max")
+    key: str
+    min: float | None = Field(default_factory=lambda: None, exclude_if=lambda value: value is None)
+    max: float | None = Field(default_factory=lambda: None, exclude_if=lambda value: value is None)
+
+    @field_validator("min", "max", mode="before", json_schema_input_type=float)
     @classmethod
-    def validate_finite_bound(cls, value: float) -> float:
-        if not math.isfinite(value):
-            raise ValueError("metric range bounds must be finite")
+    def reject_null_bound(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("omit an unused metric bound")
         return value
 
     @model_validator(mode="after")
     def validate_bounds(self) -> "BrowseQueryMetricRangePayload":
-        if self.min > self.max:
+        if self.min is None and self.max is None:
+            raise ValueError("metric range requires a minimum or maximum")
+        if self.min is not None and self.max is not None and self.min > self.max:
             raise ValueError("metric range min must be less than or equal to max")
         if not self.key.strip():
             raise ValueError("metric range key must be non-empty")
@@ -220,7 +230,7 @@ class BrowseQueryFilterAstPayload(StrictModel):
 
 class BrowseQueryBuiltinSortPayload(StrictModel):
     kind: Literal["builtin"]
-    key: Literal["added", "name", "random"]
+    key: BuiltinSortKey
     dir: BrowseQuerySortDirection = "desc"
 
 
@@ -345,9 +355,26 @@ class BrowseQueryProjectionPayload(StrictModel):
         return sorted(normalized)
 
 
+class HistogramDomainPayload(StrictModel):
+    model_config = ConfigDict(strict=True, allow_inf_nan=False)
+
+    min: float
+    max: float
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> "HistogramDomainPayload":
+        if self.min > self.max:
+            raise ValueError("histogram minimum must be less than or equal to maximum")
+        return self
+
+
 class BrowseFacetFieldsPayload(StrictModel):
+    include_ratings: bool = False
     metric_keys: list[str] = Field(default_factory=list)
     categorical_keys: list[str] = Field(default_factory=list)
+    histogram_domains: dict[str, HistogramDomainPayload] = Field(
+        default_factory=dict, max_length=BROWSE_FACET_MAX_FIELDS,
+    )
 
     @field_validator("metric_keys", "categorical_keys")
     @classmethod
@@ -363,6 +390,8 @@ class BrowseFacetFieldsPayload(StrictModel):
     def validate_field_count(self) -> "BrowseFacetFieldsPayload":
         if len(self.metric_keys) + len(self.categorical_keys) > BROWSE_FACET_MAX_FIELDS:
             raise ValueError(f"facet field batches may contain at most {BROWSE_FACET_MAX_FIELDS} fields")
+        if self.histogram_domains.keys() - set(self.metric_keys):
+            raise ValueError("histogram domains must refer to requested metric fields")
         return self
 
 
@@ -382,6 +411,16 @@ class BrowseQueryRequest(StrictModel):
     projection: BrowseQueryProjectionPayload = Field(default_factory=BrowseQueryProjectionPayload)
     facet_fields: BrowseFacetFieldsPayload | None = None
     anchor_path: str | None = None
+    window_paths: list[str] | None = Field(None, min_length=1, max_length=BROWSE_QUERY_MAX_LIMIT)
+
+    @model_validator(mode="after")
+    def validate_window(self) -> "BrowseQueryRequest":
+        if self.window_paths is not None:
+            if self.anchor_path is not None or self.offset:
+                raise ValueError("window paths cannot be combined with an anchor or offset")
+            if len(self.window_paths) > self.limit or any(not path.strip() for path in self.window_paths):
+                raise ValueError("window paths must be non-empty and fit in one page")
+        return self
 
     @field_validator("anchor_path")
     @classmethod
@@ -435,6 +474,7 @@ class BrowseQueryResponse(BaseModel):
     offset: int
     limit: int
     items: list[BrowseItemPayload] = Field(default_factory=list)
+    window_positions: list[int] = Field(default_factory=list)
     folders: list[BrowseFolderEntryPayload] = Field(default_factory=list)
     metric_keys: list[str] = Field(default_factory=list)
     categorical_keys: list[str] = Field(default_factory=list)
@@ -523,6 +563,7 @@ class BrowseFacetCountProvenancePayload(BaseModel):
 
 
 class BrowseFacetsPayload(BaseModel):
+    rating_counts: dict[str, int] | None = None
     version: int = 1
     path: str
     generated_at: str
@@ -555,6 +596,7 @@ class TableSourceColumnOptionPayload(BaseModel):
 class TableSourceColumnsPayload(BaseModel):
     enabled: bool
     current: str | None = None
+    source_column_id: str | None = None
     columns: list[TableSourceColumnOptionPayload] = Field(default_factory=list)
     warning: str | None = None
 
@@ -628,6 +670,7 @@ class PresenceMovePayload(BaseModel):
 class PresenceLeavePayload(BaseModel):
     gallery_id: str
     lease_id: str
+    pending_gallery_id: str | None = None
 
 
 class PresenceCountPayload(BaseModel):
@@ -731,6 +774,7 @@ class PresenceHealthPayload(BaseModel):
     stale_pruned_total: int | None = None
     invalid_lease_total: int | None = None
     replay_miss_total: int | None = None
+    replay_epoch: str | None = None
     replay_buffer_size: int | None = None
     replay_buffer_capacity: int | None = None
     replay_oldest_event_id: int | None = None
@@ -772,6 +816,7 @@ class TableSourceRefreshPayload(BaseModel):
 
 class TableLaunchStatusPayload(BaseModel):
     source_column: str | None = None
+    source_column_id: str | None = None
     path_column: str | None = None
     path_mode: str
     root_policy: str
@@ -804,7 +849,7 @@ class HealthResponse(BaseModel):
     ok: bool
     mode: str | None = None
     can_write: bool | None = None
-    workspace_id: str | None = None
+    workspace_id: str
     storage_origin: str | None = None
     root: str | None = None
     datasets: list[str] | None = None
@@ -873,9 +918,32 @@ class ExportComparisonRequest(_ExportComparisonRequestBase):
         return self
 
 
-class ViewsPayload(BaseModel):
-    version: int = 1
-    views: list[JsonObject] = Field(default_factory=list)
+class SavedViewPool(StrictModel):
+    kind: Literal["folder"]
+    path: str = Field(pattern=r"^/")
+
+
+class SavedViewPayload(StrictModel):
+    model_config = ConfigDict(strict=True, allow_inf_nan=False)
+
+    id: str = Field(pattern=r"\S")
+    name: str = Field(pattern=r"\S")
+    pool: SavedViewPool
+    view: dict[str, JsonValue]
+    query: str | None = None
+    randomSeed: int | float | None = None
+
+
+class ViewsPayload(StrictModel):
+    version: int = Field(default=1, strict=True)
+    views: list[SavedViewPayload] = Field(default_factory=list)
+
+    @field_validator("views")
+    @classmethod
+    def validate_ids(cls, views: list[SavedViewPayload]) -> list[SavedViewPayload]:
+        if len({view.id for view in views}) != len(views):
+            raise ValueError("smart folder IDs must be unique")
+        return views
 
 
 class EmbeddingSpecPayload(BaseModel):
@@ -924,9 +992,8 @@ class EmbeddingSearchRequest(BaseModel):
     min_score: float | None = None
 
 
-class EmbeddingSearchItem(BaseModel):
+class EmbeddingSearchItem(BrowseItemPayload):
     row_index: int
-    path: str
     score: float
 
 

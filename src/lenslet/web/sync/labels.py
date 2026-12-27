@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, TypedDict
 
+from ...browse.ratings import normalize_rating
 from ...metrics import coerce_finite_metric_value
 from ...storage.base import SidecarInventoryStorage, SidecarState
 from ...storage.sidecar_state import ensure_sidecar_fields
@@ -155,7 +156,7 @@ def _apply_persisted_record(
         notes = record.get("notes")
         sidecar["notes"] = notes if isinstance(notes, str) else ""
     if "star" in record:
-        sidecar["star"] = _coerce_star(record.get("star"))
+        sidecar["star"] = normalize_rating(record.get("star"))
     if "metrics" in record:
         metrics = _coerce_metrics(record.get("metrics"))
         if metrics is not None:
@@ -177,12 +178,6 @@ def _coerce_tags(value: object) -> list[str]:
     return [item for item in value if isinstance(item, str)]
 
 
-def _coerce_star(value: object) -> int | None:
-    if value is None or isinstance(value, bool):
-        return None
-    return value if isinstance(value, int) else None
-
-
 def _coerce_metrics(value: object) -> dict[str, float] | None:
     if not isinstance(value, dict):
         return None
@@ -201,7 +196,7 @@ def _coerce_persisted_record(record: Mapping[str, object]) -> PersistedSidecarRe
     payload: PersistedSidecarRecord = {
         "tags": _coerce_tags(record.get("tags")),
         "notes": record.get("notes") if isinstance(record.get("notes"), str) else "",
-        "star": _coerce_star(record.get("star")),
+        "star": normalize_rating(record.get("star")),
         "version": record.get("version") if isinstance(record.get("version"), int) else 1,
         "updated_at": record.get("updated_at") if isinstance(record.get("updated_at"), str) else "",
         "updated_by": record.get("updated_by")

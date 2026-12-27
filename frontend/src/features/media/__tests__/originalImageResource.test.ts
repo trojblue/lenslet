@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { directOriginalImageUrl, isHttpOriginalUrl, originalMediaAllowsDirect } from '../originalImageResource'
+import { directOriginalImageUrl, originalMediaAllowsDirect, originalMediaUnsupportedReason } from '../originalImageResource'
 import type { BrowseItemPayload, OriginalMediaPolicy } from '../../../lib/types'
 
 const directPolicy: OriginalMediaPolicy = {
@@ -27,10 +27,24 @@ function item(overrides: Partial<BrowseItemPayload>): BrowseItemPayload {
 
 describe('original image resource policy', () => {
   it('accepts only http and https original URLs for direct browser display', () => {
-    expect(isHttpOriginalUrl('https://cdn.example.test/a')).toBe(true)
-    expect(isHttpOriginalUrl('http://cdn.example.test/a')).toBe(true)
-    expect(isHttpOriginalUrl('s3://bucket/a.jpg')).toBe(false)
-    expect(isHttpOriginalUrl('/file?path=%2Fa.jpg')).toBe(false)
+    const direct = (url: string) => directOriginalImageUrl(item({ url, original_media: directPolicy }), false)
+    expect(direct('https://cdn.example.test/a')).toBe('https://cdn.example.test/a')
+    expect(direct('http://cdn.example.test/a')).toBe('http://cdn.example.test/a')
+    expect(direct('s3://bucket/a.jpg')).toBeNull()
+    expect(direct('/file?path=%2Fa.jpg')).toBeNull()
+  })
+
+  it('compares decoded direct URLs in browser form without rewriting query parameters', () => {
+    const url = 'https://CDN.example.test:443/été photo.jpg?token=x%2Fy+z'
+    const source = item({ url, original_media: directPolicy })
+    expect(directOriginalImageUrl(source, false)).toBe('https://cdn.example.test/%C3%A9t%C3%A9%20photo.jpg?token=x%2Fy+z')
+  })
+
+  it('explains missing files without displaying policy diagnostics', () => {
+    const source = item({ original_media: {
+      ...directPolicy, mode: 'unsupported', source_kind: 'unknown', direct_allowed_reason: 'no source',
+    } })
+    expect(originalMediaUnsupportedReason(source)).toBe('No source file is linked to this image.')
   })
 
   it('uses direct HTTP originals by default and falls back when proxying is enabled', () => {

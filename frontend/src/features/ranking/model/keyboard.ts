@@ -14,7 +14,7 @@ export type RankingHotkeyTarget = {
 }
 
 function parseRankIndex(key: string, maxRanks: number): number | null {
-  if (key < '1' || key > '9') return null
+  if (!/^[1-9]$/.test(key)) return null
   const rankIndex = Number(key) - 1
   if (rankIndex >= maxRanks) return null
   return rankIndex

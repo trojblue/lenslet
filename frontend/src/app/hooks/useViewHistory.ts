@@ -1,0 +1,115 @@
+import { useCallback, useLayoutEffect, useRef } from 'react'
+import type { ViewState } from '../../lib/types'
+import type { LeftTool } from '../layout/sidebarLayout'
+import { readCompareEntry } from '../routing/compareHistory'
+import { writeHash } from '../routing/hash'
+import { readSimilarityLocation, similarityKey, withSimilarityRoute, type SimilarityLocation } from '../routing/similarity'
+import { withoutImageColumn, writeHistoryEntry } from '../routing/workspaceHistory'
+import {
+  buildSharedViewStateSearch,
+  readSharedViewStateFromCurrentUrl,
+  readSharedTool,
+  shareableView,
+  type SharedViewStateSnapshot,
+} from '../routing/viewStateUrl'
+
+type ViewHistoryProps = {
+  folder: string
+  generation: number
+  similarity: SimilarityLocation
+  privateSearchId?: string
+  viewState: ViewState
+  query: string
+  randomSeed: number
+  tool: LeftTool
+  unsupportedMetricIntent: string | null
+  restore: (snapshot: SharedViewStateSnapshot, tool: LeftTool, similarity: SimilarityLocation, privateSearchId?: string) => boolean
+}
+
+/**
+ * Folder and viewer entries already belong to the hash router. Replace the
+ * search on those entries, and only push when a browse action changes it.
+ */
+export function useViewHistory({
+  folder, generation, similarity, privateSearchId, viewState, query, randomSeed, tool, unsupportedMetricIntent, restore,
+}: ViewHistoryProps) {
+  const previousSearch = useRef(withoutImageColumn(window.location.search))
+  const previousLocal = useRef(window.history.state?.localView ?? null)
+  const previousFolder = useRef(folder)
+  const previousGeneration = useRef(generation)
+  const replace = useRef(true)
+  const dragging = useRef(false)
+  const editing = useRef(false)
+
+  function restoreView() {
+    const search = withoutImageColumn(window.location.search)
+    editing.current = false
+    const local = window.history.state?.localView ?? null
+    if (search === previousSearch.current && JSON.stringify(local) === JSON.stringify(previousLocal.current)) return false
+    previousLocal.current = local
+    previousSearch.current = search
+    replace.current = true
+    return restore(
+      readSharedViewStateFromCurrentUrl(), readSharedTool(search), readSimilarityLocation(search), local?.privateSearchId,
+    )
+  }
+
+  useLayoutEffect(() => {
+    const reset = () => { editing.current = false }
+    const start = () => { dragging.current = true; reset() }
+    const stop = () => { dragging.current = false }
+    const key = (event: KeyboardEvent) => {
+      if (event.key === 'Enter' || event.key === 'Escape') reset()
+    }
+    window.addEventListener('pointerdown', start, true)
+    window.addEventListener('pointerup', stop, true)
+    window.addEventListener('pointercancel', stop, true)
+    window.addEventListener('focusout', reset)
+    window.addEventListener('keydown', key, true)
+    return () => {
+      window.removeEventListener('pointerdown', start, true)
+      window.removeEventListener('pointerup', stop, true)
+      window.removeEventListener('pointercancel', stop, true)
+      window.removeEventListener('focusout', reset)
+      window.removeEventListener('keydown', key, true)
+    }
+  }, [])
+
+  // A return to the same folder consumes the pending replacement even if
+  // only the hash changed. The next separate search still gets its own entry.
+  const { hash } = window.location
+  useLayoutEffect(() => {
+    const { pathname } = window.location
+    const search = withoutImageColumn(window.location.search)
+    const shared = buildSharedViewStateSearch(search, viewState, { query, randomSeed, tool, unsupportedMetricIntent })
+    const next = withSimilarityRoute(shared, similarity)
+    const privateSearch = privateSearchId ? { privateSearchId } : null
+    const localView = shareableView(viewState, query) ? { search: next, viewState, query, ...privateSearch } : privateSearch
+    const active = document.activeElement
+    const continuous = dragging.current || (active instanceof HTMLInputElement &&
+      ['text', 'number', 'search', 'range'].includes(active.type))
+    if (search !== next || JSON.stringify(localView) !== JSON.stringify(previousLocal.current)) {
+      const changedSearch = similarityKey(similarity) !== similarityKey(readSimilarityLocation(search))
+        || privateSearchId !== previousLocal.current?.privateSearchId
+      const replaceEntry = replace.current || previousFolder.current !== folder || previousGeneration.current !== generation
+        || (!changedSearch && editing.current && continuous) || hash.startsWith('#!') || readCompareEntry() !== null
+      const url = `${pathname}${next}${hash}`
+      const state = { ...(replaceEntry ? window.history.state : {}), localView }
+      writeHistoryEntry(state, replaceEntry, url)
+      editing.current = continuous
+    }
+    replace.current = false
+    previousSearch.current = next
+    previousLocal.current = localView
+    previousFolder.current = folder
+    previousGeneration.current = generation
+  }, [folder, generation, hash, similarity, privateSearchId, viewState, query, randomSeed, tool, unsupportedMetricIntent])
+
+  // A folder choice can also change the active search. Merge both into
+  // one gallery entry so Back returns to the photo.
+  const openGalleryFromViewer = useCallback(() => {
+    writeHash(folder)
+    replace.current = true
+  }, [folder])
+  return { openGalleryFromViewer, restoreView }
+}

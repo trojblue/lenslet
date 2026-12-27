@@ -167,12 +167,12 @@ def test_date_filter_parses_bounds_once_per_evaluation(
     assert calls.count(("2026-06-30", True)) == 1
 
 
-def test_descending_builtin_sorts_use_reverse_tuple_order_for_prefix_names() -> None:
+def test_filename_sort_reverses_prefix_names_and_preserves_added_date_ties() -> None:
     records = tuple(
         _record(name, added_at="2026-06-10T00:00:00+00:00") for name in ("a", "aa", "b")
     )
 
-    for key in ("name", "added"):
+    for key, expected in (("name", ["b", "aa", "a"]), ("added", ["b", "a", "aa"])):
         result = evaluate_browse_records(
             records,
             BrowseQuerySpec(
@@ -183,7 +183,33 @@ def test_descending_builtin_sorts_use_reverse_tuple_order_for_prefix_names() -> 
                 sort=BuiltinSortSpec(key=key, direction="desc"),
             ),
         )
-        assert [record.name for record in result.window] == ["b", "a", "aa"]
+        assert [record.name for record in result.window] == expected
+
+
+def test_row_order_uses_input_order_before_windowing() -> None:
+    records = [_record(name) for name in ("c", "a", "b", "d")]
+    spec = BrowseQuerySpec("/gallery", True, 1, 2, sort=BuiltinSortSpec("row", "asc"))
+    assert list(evaluate_browse_records(records, spec).window) == records[1:3]
+    reverse = replace(spec, sort=BuiltinSortSpec("row", "desc"))
+    assert list(evaluate_browse_records(records, reverse).window) == records[2:0:-1]
+
+
+def test_numeric_filename_order_preserves_unicode_and_long_sample_ids() -> None:
+    names = [
+        "frame0.png",
+        "frame00.png",
+        "Frame2.png",
+        "frame2.png",
+        "frame３.png",
+        "frame10.png",
+        "frame" + "9" * 5000 + ".png",
+        "frame1" + "0" * 5000 + ".png",
+    ]
+    result = evaluate_browse_records(
+        tuple(_record(name) for name in reversed(names)),
+        BrowseQuerySpec("/gallery", True, 0, len(names), sort=BuiltinSortSpec("name", "asc")),
+    )
+    assert [record.name for record in result.window] == names
 
 
 def test_descending_builtin_sorts_preserve_unicode_identity_and_missing_date_order() -> None:
@@ -201,7 +227,7 @@ def test_descending_builtin_sorts_preserve_unicode_identity_and_missing_date_ord
             sort=BuiltinSortSpec(key="name", direction="desc"),
         ),
     )
-    assert [record.path for record in name_result.window] == ["/gallery/a", "/gallery/aa"]
+    assert [record.path for record in name_result.window] == ["/gallery/aa", "/gallery/a"]
 
     dates = (
         _record("a", added_at="2026-06-10T00:00:00+00:00"),
@@ -241,6 +267,9 @@ def test_metric_sort_keeps_invalid_values_after_valid_values_in_both_directions(
     records = (
         _record("b.jpg", metrics={"score": 0.2}),
         _record("invalid-a.jpg", metrics={"score": math.inf}),
+        _record("invalid-b.jpg", metrics={"score": -math.inf}),
+        _record("invalid-c.jpg", metrics={"score": math.nan}),
+        _record("invalid-d.jpg", metrics={"score": None}),
         _record("a.jpg", metrics={"score": 0.8}),
         _record("missing.jpg"),
     )
@@ -270,12 +299,18 @@ def test_metric_sort_keeps_invalid_values_after_valid_values_in_both_directions(
         "b.jpg",
         "a.jpg",
         "invalid-a.jpg",
+        "invalid-b.jpg",
+        "invalid-c.jpg",
+        "invalid-d.jpg",
         "missing.jpg",
     ]
     assert [record.name for record in desc.window] == [
         "a.jpg",
         "b.jpg",
         "invalid-a.jpg",
+        "invalid-b.jpg",
+        "invalid-c.jpg",
+        "invalid-d.jpg",
         "missing.jpg",
     ]
 
@@ -328,6 +363,27 @@ def test_seeded_random_sort_is_stable_across_offset_windows() -> None:
     ]
 
 
+def test_sparse_window_uses_the_full_filtered_order_and_its_own_request_token() -> None:
+    records = tuple(_record(f"img{i}.jpg") for i in range(8))
+    base = BrowseQuerySpec(
+        path="/gallery", recursive=True, offset=0, limit=3,
+        filters=BrowseFilterAst(and_clauses=(NameNotContainsFilter("img5"),)),
+        sort=BuiltinSortSpec("name", "desc"),
+    )
+    paths = ("/gallery/img0.jpg", "/gallery/img5.jpg", "/gallery/img4.jpg")
+    spec = replace(base, window_paths=paths)
+    result = evaluate_browse_records(records, spec)
+
+    assert result.filtered_total == 7
+    assert [record.path for record in result.window] == [paths[2], paths[0]]
+    assert result.window_positions == (2, 6)
+    assert browse_analysis_query_key(base) == browse_analysis_query_key(spec)
+    assert browse_window_request_token(base) != browse_window_request_token(spec)
+    assert browse_window_request_token(spec) == browse_window_request_token(
+        replace(spec, window_paths=tuple(reversed(paths)))
+    )
+
+
 def test_anchor_centers_the_initial_filtered_ordered_window() -> None:
     records = tuple(_record(f"img{i}.jpg") for i in range(8))
     result = evaluate_browse_records(
@@ -351,7 +407,17 @@ def test_anchor_centers_the_initial_filtered_ordered_window() -> None:
     ]
 
 
-def test_anchor_falls_back_to_the_requested_window_when_unavailable_or_not_initial() -> None:
+def test_anchor_preserves_significant_whitespace_in_gallery_ids() -> None:
+    records = tuple(_record(name) for name in ("a", "b", "b ", "c"))
+    base = BrowseQuerySpec(
+        "/gallery", True, 0, 1, sort=BuiltinSortSpec("name", "asc"), anchor_path="/gallery/b",
+    )
+    sibling = replace(base, anchor_path="/gallery/b ")
+    assert browse_window_request_token(base) != browse_window_request_token(sibling)
+    assert evaluate_browse_records(records, sibling).window == (records[2],)
+
+
+def test_anchor_tracks_surviving_image_or_preserves_its_window_when_filtered_out() -> None:
     records = tuple(_record(f"img{i}.jpg") for i in range(8))
     base = BrowseQuerySpec(
         path="/gallery",
@@ -370,7 +436,8 @@ def test_anchor_falls_back_to_the_requested_window_when_unavailable_or_not_initi
     )
 
     missing = evaluate_browse_records(filtered_records, base)
-    paginated = evaluate_browse_records(filtered_records, replace(base, offset=1))
+    refresh = evaluate_browse_records(filtered_records, replace(base, offset=1))
+    moved = evaluate_browse_records(filtered_records, replace(base, offset=1, anchor_path="/gallery/img0.jpg"))
 
     assert missing.offset == 0
     assert [record.path for record in missing.window] == [
@@ -378,12 +445,15 @@ def test_anchor_falls_back_to_the_requested_window_when_unavailable_or_not_initi
         "/gallery/img1.jpg",
         "/gallery/img2.jpg",
     ]
-    assert paginated.offset == 1
-    assert [record.path for record in paginated.window] == [
+    assert moved.offset == 0
+    assert refresh.offset == 1
+    assert [record.path for record in refresh.window] == [
         "/gallery/img1.jpg",
         "/gallery/img2.jpg",
         "/gallery/img3.jpg",
     ]
+    assert evaluate_browse_records(filtered_records, replace(base, offset=8)).offset == 1
+    assert not evaluate_browse_records(filtered_records, replace(base, offset=8, anchor_path=None)).window
 
 
 def test_analysis_query_key_excludes_window_fields() -> None:
@@ -469,8 +539,15 @@ def test_facet_request_token_separates_projection_from_analysis_identity() -> No
         base,
         facet_fields=BrowseFacetFields(categorical_keys=("split",)),
     )
+    overlay = replace(
+        base,
+        facet_fields=BrowseFacetFields(metric_keys=("score",), histogram_domains=(("score", (0.0, 1.0)),)),
+    )
 
     assert browse_analysis_query_key(score) == browse_analysis_query_key(category)
+    assert browse_analysis_query_key(score) == browse_analysis_query_key(overlay)
+    assert browse_query_request_token(score) == browse_query_request_token(overlay)
+    assert browse_facet_request_token(score) != browse_facet_request_token(overlay)
     assert browse_facet_request_token(score) != browse_facet_request_token(category)
     assert browse_facet_request_token(score) == browse_facet_request_token(
         replace(score, facet_fields=BrowseFacetFields(metric_keys=("score", "score")))

@@ -19,7 +19,18 @@ describe('media resource error state', () => {
     })
   })
 
+  it('offers retry when the server reports that its own transfer was cancelled', () => {
+    const error = new FetchError(503, 'Upstream transfer aborted. Try again.', '/file')
+    expect(isAbortMediaError(error)).toBe(false)
+    expect(mediaErrorFromUnknown(error)).toMatchObject({
+      category: 'read', status: 503, message: error.message, retryable: true,
+    })
+  })
+
   it('preserves typed backend media error categories from HTTP failures', () => {
+    expect(mediaErrorFromUnknown(new FetchError(409, 'Conflict', '/file', { detail: 'image_column_changed' })))
+      .toMatchObject({ category: 'image_column_changed', message: 'The image column changed.', retryable: true })
+    expect(mediaErrorFromUnknown(new FetchError(409, 'Conflict', '/file')).category).toBe('unknown')
     expect(mediaErrorFromUnknown(new FetchError(403, 'remote source access denied', '/file'))).toMatchObject({
       category: 'permission',
       retryable: true,
@@ -35,8 +46,18 @@ describe('media resource error state', () => {
     })
   })
 
+  it('explains browser and server decode failures and keeps temporary failures retryable', () => {
+    const message = 'This file may be damaged or unsupported.'
+    const failure = (status: number, detail: string) => mediaErrorFromUnknown(new FetchError(status, detail, '/thumb'))
+    expect(mediaErrorSummary(browserDecodeMediaError())).toBe(message)
+    expect(mediaErrorSummary(failure(422, 'failed to decode source image'))).toBe(message)
+    const busy = failure(503, 'thumbnail_busy')
+    expect(busy.retryable).toBe(true)
+    expect(mediaErrorSummary(busy)).toBe('Try again in a moment.')
+    expect(mediaErrorSummary(failure(503, 'Storage unavailable.'))).toBe('Storage unavailable.')
+  })
+
   it('formats concise media messages for user-facing overlays', () => {
-    expect(mediaErrorSummary(browserDecodeMediaError())).toBe('Could not decode this image.')
     expect(mediaErrorSummary({
       category: 'remote_not_found',
       message: 'file not found',

@@ -1,5 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { PreparedThumbnails } from './useGridMedia'
 import { api } from '../../../api/client'
+import { useLatestRef } from '../../../shared/hooks/useLatestRef'
+import type { ThumbnailPriority } from '../model/virtualGridPrefetch'
 import {
   isAbortMediaError,
   mediaErrorFromUnknown,
@@ -10,39 +13,60 @@ import {
   type ThumbnailObjectUrlLease,
 } from '../model/thumbnailObjectUrlCache'
 
-export type ThumbnailResourceState =
+type ThumbnailResourceState =
   | { status: 'idle' }
   | { status: 'loading' }
-  | { status: 'ready'; url: string; decoded: boolean; markDecoded: () => void }
+  | { status: 'ready'; url: string; image?: HTMLImageElement }
   | { status: 'error'; error: MediaResourceError; retry: () => void }
 
-type ThumbnailResourceInternalState =
-  | Exclude<ThumbnailResourceState, { status: 'ready' }>
-  | { status: 'ready'; url: string; decoded: boolean }
-
-export function useThumbnailResource(path: string, enabled: boolean): ThumbnailResourceState {
+export function useThumbnailResource(path: string, priority?: ThumbnailPriority): ThumbnailResourceState {
+  // Moving from a neighboring row into the viewport keeps the same request.
+  // Consult priority only when starting a new one.
+  const enabled = Boolean(priority)
+  const priorityRef = useLatestRef(priority)
+  const preparedWindow = useContext(PreparedThumbnails)
+  const prepared = preparedWindow?.get(path)
   const leaseRef = useRef<ThumbnailObjectUrlLease | null>(null)
-  const [retryToken, setRetryToken] = useState(0)
-  const retry = useCallback(() => setRetryToken((token) => token + 1), [])
-  const [state, setState] = useState<ThumbnailResourceInternalState>(() => {
-    const existing = thumbnailObjectUrlCache.peekExisting(path)
+  const [state, setState] = useState<ThumbnailResourceState>(() => {
+    const existing = thumbnailObjectUrlCache.peekUrl(path)
     return existing
-      ? { status: 'ready', url: existing.url, decoded: existing.decoded }
+      ? { status: 'ready', url: existing }
       : { status: 'idle' }
   })
-  const markDecoded = useCallback(() => {
-    leaseRef.current?.markDecoded()
-    setState((current) => current.status === 'ready'
-      ? { ...current, decoded: true }
-      : current)
-  }, [])
-
+  const retry = useCallback(() => setState({ status: 'idle' }), [])
+  const failure = state.status === 'ready' ? null : thumbnailObjectUrlCache.peekFailure(path)
+  const staleError = !prepared && state.status === 'error' && !failure
   const adoptLease = useCallback((lease: ThumbnailObjectUrlLease) => {
     const previous = leaseRef.current
     leaseRef.current = lease
-    setState({ status: 'ready', url: lease.url, decoded: lease.decoded })
+    setState(current => current.status === 'ready' && current.url === lease.url
+      ? current : { status: 'ready', url: lease.url })
     previous?.release()
   }, [])
+
+  useLayoutEffect(() => {
+    if (!prepared) {
+      // The refresh may also have evicted a mounted overscan row that
+      // wasn't part of the incoming visible window, including a repaired file.
+      if (!preparedWindow) return
+      const lease = leaseRef.current
+      if (staleError || (lease && lease.url !== thumbnailObjectUrlCache.peekUrl(path))) {
+        lease?.release()
+        leaseRef.current = null
+        setState({ status: 'idle' })
+      }
+      return
+    }
+    if ('error' in prepared) {
+      leaseRef.current?.release()
+      leaseRef.current = null
+      setState({ status: 'error', error: prepared.error, retry })
+      return
+    }
+    if (leaseRef.current?.url === prepared.image.src) return
+    const lease = thumbnailObjectUrlCache.acquireExisting(path)
+    if (lease) adoptLease(lease)
+  }, [adoptLease, path, prepared, preparedWindow, retry, staleError])
 
   useLayoutEffect(() => {
     if (state.status !== 'ready' || leaseRef.current) return
@@ -55,8 +79,9 @@ export function useThumbnailResource(path: string, enabled: boolean): ThumbnailR
     setState({ status: 'idle' })
   }, [path, state])
 
+  const failed = state.status === 'error' || !!failure || !!(prepared && 'error' in prepared)
   useEffect(() => {
-    if (leaseRef.current || !enabled) return
+    if (leaseRef.current || !enabled || failed) return
 
     const existing = thumbnailObjectUrlCache.acquireExisting(path)
     if (existing) {
@@ -64,34 +89,36 @@ export function useThumbnailResource(path: string, enabled: boolean): ThumbnailR
       return
     }
 
-    let alive = true
+    const request = new AbortController()
     setState({ status: 'loading' })
-    api.getThumb(path)
+    api.getThumb(path, request.signal, priorityRef.current === 'prefetch' ? 'prefetch' : 'demand')
       .then((blob) => {
-        if (!alive) return
+        if (request.signal.aborted) return
         adoptLease(thumbnailObjectUrlCache.acquire(path, blob))
       })
       .catch((error) => {
-        if (!alive) return
+        if (request.signal.aborted) return
         if (isAbortMediaError(error)) {
           setState({ status: 'idle' })
           return
         }
-        setState({
-          status: 'error',
-          error: mediaErrorFromUnknown(error, 'Thumbnail failed to load.'),
-          retry,
-        })
+        const detail = mediaErrorFromUnknown(error, 'Thumbnail failed to load.')
+        thumbnailObjectUrlCache.recordFailure(path, detail)
+        setState({ status: 'error', error: detail, retry })
       })
-    return () => {
-      alive = false
-    }
-  }, [adoptLease, enabled, path, retry, retryToken])
+    return () => request.abort()
+  }, [adoptLease, enabled, failed, path, priorityRef, retry])
 
   useEffect(() => () => {
     leaseRef.current?.release()
     leaseRef.current = null
   }, [])
 
-  return state.status === 'ready' ? { ...state, markDecoded } : state
+  // Reused cells can still hold an older blob for this path. Adopt the
+  // decoded node and its own URL in the same commit, before the lease effect.
+  if (prepared) {
+    if ('error' in prepared) return { status: 'error', error: prepared.error, retry }
+    return { status: 'ready', url: prepared.image.src, image: prepared.image }
+  }
+  return failure ? { status: 'error', error: failure, retry } : state
 }

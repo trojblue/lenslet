@@ -16,7 +16,9 @@ from .detect import EmbeddingSpec
 if TYPE_CHECKING:
     import numpy as np
 
-CACHE_VERSION = 1
+# Retain original float32 vectors. Normalizing first can erase differences
+# between distinct rows at the exact cosine threshold.
+CACHE_VERSION = 3
 
 
 class EmbeddingCacheError(ValueError):
@@ -64,6 +66,8 @@ class EmbeddingCache:
                 raise EmbeddingCacheError("cache embedding dimension mismatch")
             if not np.isfinite(matrix).all():
                 raise EmbeddingCacheError("cache matrix contains NaN or infinity")
+            if not np.any(matrix, axis=1).all():
+                raise EmbeddingCacheError("cache matrix contains zero vectors")
         except (BadZipFile, EOFError, OSError, TypeError, ValueError) as exc:
             report_degraded_feature("embedding cache", exc, detail=f"failed to load cache: {exc}")
             return None
@@ -75,12 +79,15 @@ class EmbeddingCache:
         spec: EmbeddingSpec,
         matrix: "np.ndarray",
         row_indices: "np.ndarray",
+        *,
+        expected_path: Path,
     ) -> None:
         np = _numpy_or_none()
         if np is None or not self.allow_write:  # pragma: no cover - optional dependency
             return
         path = self.cache_path(parquet_path, spec)
-        if path is None:
+        # A table can be replaced while the previous matrix is being read.
+        if path is None or path != expected_path:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         meta = {
@@ -115,6 +122,9 @@ def _cache_key(parquet_path: str, spec: EmbeddingSpec) -> str | None:
         "dimension": spec.dimension,
         "dtype": spec.dtype,
         "metric": spec.metric,
+        "device": stat.st_dev,
+        "inode": stat.st_ino,
+        "ctime_ns": stat.st_ctime_ns,
         "mtime_ns": stat.st_mtime_ns,
         "size": stat.st_size,
         "version": CACHE_VERSION,

@@ -165,9 +165,8 @@ def start_painted_frame_trace(
                   };
                 })
                 : [];
-              const image = element.matches('.inspector-preview-card')
-                ? element.querySelector('.inspector-preview-image')
-                : null;
+              const image = element instanceof HTMLImageElement ? element
+                : element.matches('.inspector-preview-card') ? element.querySelector('.inspector-preview-image') : null;
               let imageState = null;
               if (image instanceof HTMLImageElement) {
                 let rgb = null;
@@ -193,6 +192,7 @@ def start_painted_frame_trace(
                   naturalWidth: image.naturalWidth,
                   naturalHeight: image.naturalHeight,
                   opacity: window.getComputedStyle(image).opacity,
+                  transform: window.getComputedStyle(image).transform,
                   rgb,
                 };
               }
@@ -210,6 +210,20 @@ def start_painted_frame_trace(
                   naturalHeight: candidateImage.naturalHeight,
                 }
                 : null;
+              const histogram = element.hasAttribute('data-metric-card-host')
+                ? element.querySelector('[data-metric-histogram-card]') : null;
+              const plot = histogram?.querySelector('svg[role="img"]');
+              const histogramState = histogram ? {
+                plot: plot?.getAttribute('aria-label') ?? null,
+                plotted: Boolean(plot?.getClientRects().length && plot.querySelector('rect:not([height="0"])')),
+                fields: Array.from(histogram.querySelectorAll('input[type=number]'), input => ({
+                  label: input.getAttribute('aria-label'),
+                  placeholder: input.placeholder,
+                  value: input.value,
+                  disabled: input.disabled,
+                  visible: input.getClientRects().length > 0,
+                })),
+              } : null;
               surfaces[name] = {
                 token: tokenFor(element),
                 tag: element.tagName.toLowerCase(),
@@ -226,6 +240,7 @@ def start_painted_frame_trace(
                 scrollHeight: element.scrollHeight,
                 clientHeight: element.clientHeight,
                 facetCards,
+                histogram: histogramState,
                 inspectorRows,
                 inspectorInputs,
                 inspectorSections,

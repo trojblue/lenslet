@@ -15,17 +15,55 @@ from scripts.browser.gui_jitter.shared import write_bytes_atomic, write_json_ato
 
 METRICS_FIXTURE_ROW_COUNT = 1_585
 METRICS_LATE_GROUP_COUNT = 100
+METRICS_SHARED_CATEGORY = "model_evaluation_partition_for_second_review"
 
 
-def build_fixture_dataset(root: Path) -> None:
+def register_embedding_fixture(target: Any, *, name: str = "probe", dimension: int = 4) -> None:
+    """Expose a usable embedding column in a probe page or browser context."""
+    target.route(
+        "**/embeddings",
+        lambda route: route.fulfill(json={
+            "embeddings": [{"name": name, "dimension": dimension, "dtype": "float32", "metric": "cosine"}],
+            "rejected": [],
+        }),
+    )
+
+
+def inspector_storage_payload() -> dict[str, str | None]:
+    return {
+        "rightOpen": "1",
+        "autoloadImageMetadata": "true",
+        "sortSpec": json.dumps({"kind": "builtin", "key": "name", "dir": "asc"}),
+        "sortKey": "name",
+        "sortDir": "asc",
+        "selectedMetric": None,
+        "filterAst": json.dumps({"and": []}),
+        "starFilters": json.dumps([]),
+        "lenslet.inspector.sections": json.dumps(
+            {
+                "quickView": True,
+                "overview": True,
+                "compare": True,
+                "metadata": True,
+                "basics": True,
+                "notes": True,
+            }
+        ),
+    }
+
+
+def build_fixture_dataset(root: Path, *, nested_scope: bool = False) -> None:
     for idx in range(12):
         write_image(
             root / f"sample_{idx:03d}.jpg",
             jpeg_payload(color=(32 + idx * 12, 72 + idx * 5, 144 - idx * 4)),
         )
     for idx in range(2):
+        folder = root / "scope_a"
+        if nested_scope and idx == 1:
+            folder /= "variations"
         write_image(
-            root / "scope_a" / f"scope_{idx:02d}.jpg",
+            folder / f"scope_{idx:02d}.jpg",
             jpeg_payload(color=(160 + idx * 30, 64, 48 + idx * 40)),
         )
     build_inspector_fixture_images(root)
@@ -172,6 +210,7 @@ def write_metrics_fixture_parquet(root: Path) -> None:
             },
             "dataset_from": "gt" if idx % 2 == 0 else "synthetic",
             "review_group": f"review-{idx % 3}",
+            METRICS_SHARED_CATEGORY: f"split-{idx % 3}",
             "empty_group": "placeholder",
             "explicit_empty_group": f"explicit-{idx % 2}",
             "error_group": f"error-{idx % 2}",

@@ -5,24 +5,264 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import parse_qs, urlencode, urlsplit
 
+from scripts.browser.gui_jitter.fixtures import METRICS_FIXTURE_ROW_COUNT, METRICS_SHARED_CATEGORY
+from scripts.browser.gui_jitter.metrics_controller import (
+    hold_facet,
+    install_facet_controller,
+    release_facet,
+)
+from scripts.browser.gui_jitter.metrics_trace import summarize_trace
 from scripts.browser.gui_jitter.painted_frames import (
     arm_painted_frame_attribute_change,
     arm_painted_frame_click_action,
     start_painted_frame_trace,
     stop_painted_frame_trace,
 )
+from scripts.browser.gui_jitter.shared import wait_for_grid, wait_for_selectable_cell
 
 SCHEMA_SELECTORS = {
     "metrics_panel": "[data-metrics-panel]",
     "metric_virtual_list": '[data-virtual-field-list="metric"]',
 }
 
+COLD_SELECTORS = {
+    "metric": "[data-metric-selector]",
+    "category": "[data-categorical-selector]",
+    "histogram": "[data-metric-card-host]",
+    "field": "[data-categorical-card]",
+    "attributes": "[data-attributes-card]",
+    "maximum": '[aria-label="quality_score maximum"]',
+    "clear": f'[aria-label="Clear {METRICS_SHARED_CATEGORY} filter"]',
+    "selected": '[data-categorical-card] button[title="split-1"]',
+    "thumbnail": ".gallery-media img",
+}
+
+
+def exercise_cold_filters(
+    browser: Any, base_url: str, max_delta_px: float, timeout_ms: float,
+) -> dict[str, Any]:
+    """A copied view has active filters but no sender-specific panel choices."""
+    filters = {"and": [
+        {"metricRange": {"key": "quality_score", "min": 0.2, "max": 0.8}},
+        {"categoricalIn": {"key": METRICS_SHARED_CATEGORY, "values": ["split-1"]}},
+    ]}
+    page = browser.new_page(viewport={"width": 740, "height": 560}, reduced_motion="reduce")
+    try:
+        page.set_default_timeout(timeout_ms)
+        page.goto(f"{base_url}/?{urlencode({'filters': json.dumps(filters)})}")
+        wait_for_grid(page, timeout_ms)
+        page.get_by_role("button", name="Open folders", exact=True).click()
+        page.wait_for_function("""selector => {
+          const image = document.querySelector(selector)
+          return image?.complete && image.naturalWidth && image.dataset.thumbnailReveal === 'decoded'
+        }""", arg=COLD_SELECTORS["thumbnail"])
+        install_facet_controller(page)
+        hold_facet(page, METRICS_SHARED_CATEGORY)
+        start_painted_frame_trace(page, page_id="metrics", phase="cold-fields", selectors=COLD_SELECTORS)
+        arm_painted_frame_click_action(page, action_id="open-metrics", expected_path="metrics")
+        page.get_by_role("button", name="Metrics and Filters", exact=True).click()
+        page.wait_for_function("""() => window.__lensletFacetController.requests.length &&
+          window.__lensletPaintedFrameTrace.frames.some(frame => frame.marker)""")
+        release_facet(page)
+        page.wait_for_function("""() => window.__lensletPaintedFrameTrace.frames.some(frame =>
+          frame.marker && frame.surfaces.field?.attrs.data['data-facet-state'] === 'ready')""")
+        trace = stop_painted_frame_trace(page)
+        summary = _cold_filter_summary(trace, max_delta_px)
+        params = parse_qs(urlsplit(page.url).query)
+        if "metric" in params or "category" in params:
+            summary["violations"].append("Inferred fields were written back as explicit choices")
+        if not summary["violations"]:
+            page.locator(COLD_SELECTORS["clear"]).click()
+            page.wait_for_function("""key => !location.search.includes(key)
+              && document.querySelector('[data-grid-interaction-disabled="false"]')""", arg=METRICS_SHARED_CATEGORY)
+            if not page.locator(COLD_SELECTORS["selected"] + ":focus").count():
+                summary["violations"].append("Clearing the shared filter displaced its focused field")
+        _check_direct_fields(page, base_url, filters, summary)
+        return summary
+    finally:
+        page.close()
+
+
+def _check_direct_fields(page: Any, base_url: str, filters: dict[str, Any], summary: dict[str, Any]) -> None:
+    """Reload directly into Metrics before the list of available columns is known."""
+    held: list[Any] = []
+    page.set_viewport_size({"width": 970, "height": 640})
+    page.route("**/folders/fields**", lambda route: held.append(route))
+    page.add_init_script("""(() => {
+      const frames = window.__lensletDirectFields = [];
+      const tick = () => {
+        const panel = document.querySelector('[data-metrics-panel]');
+        if (panel?.getClientRects().length) {
+          frames.push({
+            busy: panel.getAttribute('aria-busy') === 'true',
+            attributes: !!panel.querySelector('[data-attributes-card]')?.getClientRects().length,
+            metric: panel.querySelector('[data-metric-selector]')?.textContent,
+            category: panel.querySelector('[data-categorical-selector]')?.textContent,
+          });
+          if (panel.querySelector('[data-categorical-card][data-facet-state="ready"]')) return;
+        }
+        if (frames.length < 600) requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    })()""")
+    params = {"filters": json.dumps(filters), "tool": "metrics", "metric": "contrast_score", "category": "review_group"}
+    with page.expect_request("**/folders/fields**"):
+        page.goto(f"{base_url}/?{urlencode(params)}")
+    page.wait_for_function("() => window.__lensletDirectFields.length")
+    for route in held:
+        route.continue_()
+    page.wait_for_function("() => window.__lensletDirectFields.some(frame => frame.category)")
+    frames = page.evaluate("() => window.__lensletDirectFields")
+    summary["direct_fields"] = {"first": frames[0], "available": frames[-1]}
+    if not frames[0]["busy"] or any(frame["attributes"] and frame["busy"] for frame in frames):
+        summary["violations"].append("Direct Metrics link showed Attributes before the available fields were known")
+    if any(not frame["busy"] and (
+        frame.get("metric") != "contrast_score" or frame.get("category") != "review_group" or not frame["attributes"]
+    ) for frame in frames):
+        summary["violations"].append("Direct Metrics link ignored explicit field choices on first paint")
+
+
+def _cold_filter_summary(trace: dict[str, Any], max_delta_px: float) -> dict[str, Any]:
+    frames = [frame for frame in trace["frames"] if frame["marker"]]
+    anchors = ("metric", "category", "histogram", "field", "attributes", "clear", "maximum")
+    summary = summarize_trace(
+        {"frames": frames}, anchor_names=anchors, required_names=anchors, max_delta_px=max_delta_px,
+    )
+    violations = summary["violations"]
+    _check_gallery_thumbnail(trace, violations)
+    states = []
+    for frame in frames:
+        surfaces = frame["surfaces"]
+        field = surfaces["field"] or {}
+        state = field.get("attrs", {}).get("data", {}).get("data-facet-state")
+        states.append(state)
+        if any(not (surfaces[key] or {}).get("visible") for key in anchors):
+            violations.append("Metrics hid a card, input, clear action or following control")
+        category = surfaces["category"] or {}
+        if ((surfaces["metric"] or {}).get("text") != "quality_score"
+                or category.get("text") != METRICS_SHARED_CATEGORY
+                or (surfaces["maximum"] or {}).get("value") != "0.8"):
+            violations.append("Fields did not match the shared filters from first paint")
+        if category and field and category["rect"]["width"] > field["rect"]["width"] + max_delta_px:
+            violations.append("Long category name stretched the field selector beyond the panel")
+        busy = category.get("attrs", {}).get("ariaBusy")
+        if state == "pending":
+            if busy != "true" or surfaces["selected"]:
+                violations.append("A pending category was not marked busy or exposed rows too soon")
+            if "Loading values" not in field["text"] or "Population: —" not in field["text"]:
+                violations.append("The first request showed a false empty or count")
+        elif state == "ready":
+            selected = surfaces["selected"] or {}
+            if (busy or selected.get("attrs", {}).get("ariaPressed") != "true"
+                    or not selected.get("visible") or "317 of 528" not in selected["text"]
+                    or "3 values" not in field["text"] or "Filtered: 317" not in field["text"]):
+                violations.append("The category did not promote the selected row and counts together")
+        else:
+            violations.append(f"Unexpected cold category state: {state}")
+    if not states or states[0] != "pending" or states[-1] != "ready":
+        violations.append("Expected the initial pending frame and the settled category")
+    summary["first_field_state"] = states[0] if states else None
+    summary["violations"] = list(dict.fromkeys(violations))
+    return summary
+
+
+def _check_gallery_thumbnail(trace: dict[str, Any], violations: list[str]) -> None:
+    first = (trace["frames"][0]["surfaces"]["thumbnail"] or {}).get("image") or {}
+    identity = ("currentSrc", "naturalWidth", "naturalHeight", "transform", "rgb")
+    for frame in trace["frames"]:
+        image = (frame["surfaces"]["thumbnail"] or {}).get("image") or {}
+        if (not image.get("rgb") or not image["complete"] or image["opacity"] != "1"
+                or any(image[key] != first.get(key) for key in identity)):
+            violations.append("Opening Metrics lost the decoded gallery image")
+            break
+
+
+def exercise_projection_retry(
+    browser: Any, base_url: str, max_delta_px: float, timeout_ms: float,
+) -> dict[str, Any]:
+    """Keep filtered server counts when the gallery fails to load additional fields."""
+    page = browser.new_page(viewport={"width": 1366, "height": 768}, reduced_motion="reduce")
+    held: list[Any] = []
+    cell = '[role=gridcell][id$="item_0000.jpg"]'
+    selectors = {
+        "histogram": "[data-metric-card-host]", "field": "[data-categorical-card]",
+        "row": '[data-categorical-card] button[title="known-0"]', "attributes": "[data-attributes-card]",
+        "selected": '[data-metric-card-host] [title="Selected value: 1"]',
+        "retry": ".notice-retry", "thumbnail": f"{cell} img",
+    }
+    try:
+        page.set_default_timeout(timeout_ms)
+        page.goto(f"{base_url}/?q=item_00&sort=builtin:row:asc")
+        wait_for_grid(page, timeout_ms)
+        wait_for_selectable_cell(page.locator(cell))
+        page.locator(cell).click()
+        page.locator(f'{cell}[aria-selected=true] img[data-thumbnail-reveal=decoded]').wait_for()
+        page.route("**/folders/query", lambda route: held.append(route)
+                   if route.request.post_data_json["projection"]["metric_keys"] else route.continue_())
+        start_painted_frame_trace(page, page_id="metrics", phase="projection-retry", selectors=selectors)
+        arm_painted_frame_click_action(page, action_id="open-metrics", expected_path="metrics")
+        with page.expect_request("**/folders/query"):
+            page.get_by_role("button", name="Metrics and Filters", exact=True).click()
+        page.wait_for_function("() => window.__lensletPaintedFrameTrace.frames.some(f => f.marker)")
+        held[0].fulfill(status=422, json={"detail": "Projected fields unavailable"})
+        page.wait_for_function("""() => window.__lensletPaintedFrameTrace.frames.some(({surfaces: s}) =>
+          s.retry?.visible && (s.selected?.visible || s.histogram?.attrs.data['data-facet-state'] === 'empty'))""")
+        arm_painted_frame_click_action(page, action_id="retry", expected_path="metrics")
+        with page.expect_request("**/folders/query"):
+            page.get_by_role("button", name="Retry", exact=True).click()
+        page.wait_for_function("""() => window.__lensletPaintedFrameTrace.frames.some(f =>
+          f.marker?.actionId === 'retry' && f.surfaces.retry?.attrs.ariaBusy === 'true')""")
+        held[1].continue_()
+        page.wait_for_function("""() => window.__lensletPaintedFrameTrace.frames.some(f =>
+          f.marker?.actionId === 'retry' && !f.surfaces.retry?.visible)""")
+        return _projection_summary(stop_painted_frame_trace(page), max_delta_px)
+    finally:
+        page.close()
+
+
+def _projection_summary(trace: dict[str, Any], max_delta_px: float) -> dict[str, Any]:
+    frames = [frame for frame in trace["frames"] if frame["marker"]]
+    anchors = ("histogram", "field", "attributes")
+    summary = summarize_trace(
+        {"frames": frames}, anchor_names=anchors, required_names=anchors, max_delta_px=max_delta_px,
+    )
+    violations = summary["violations"]
+    _check_gallery_thumbnail(trace, violations)
+    ready = selected = False
+    for frame in frames:
+        surfaces = frame["surfaces"]
+        chart, field, row = (surfaces[name] or {} for name in ("histogram", "field", "row"))
+        states = {card.get("attrs", {}).get("data", {}).get("data-facet-state") for card in (chart, field)}
+        if states == {"pending"} and not ready:
+            if any("Population: —" not in card["text"] for card in (chart, field)):
+                violations.append("The pending projection showed a false population")
+            continue
+        ready = True
+        if states != {"ready"} or not (chart.get("histogram") or {}).get("plotted"):
+            violations.append("A failed gallery projection erased the histogram or categories")
+        counts = ("Filtered: 100 of ", f"Population: {METRICS_FIXTURE_ROW_COUNT}")
+        if any(count not in card.get("text", "") for count in counts for card in (chart, field)):
+            violations.append("Metrics lost the full or filtered counts during recovery")
+        if not row.get("visible") or "25 of 397" not in row["text"] or "4 values" not in field.get("text", ""):
+            violations.append("The matching category row or its counts disappeared")
+        value = bool((surfaces["selected"] or {}).get("visible"))
+        if "Missing" in chart.get("text", "") or (selected and not value):
+            violations.append("A projected field failure lost the selected image's known value")
+        if value and "1 selected" not in row.get("text", ""):
+            violations.append("The selected category disagreed with the selected metric")
+        selected |= value
+    if not selected:
+        violations.append("Failed projection never presented the selected metric")
+    summary["violations"] = list(dict.fromkeys(violations))
+    return summary
+
 
 def exercise_metric_schema_transitions(page: Any, timeout_ms: float) -> dict[str, Any]:
     schema_a = _metric_schema(page)
     bottom_initial = _scroll_metric_list_to_bottom(page, timeout_ms)
-    page.get_by_role("button", name="Derived Score").click()
+    page.get_by_role("button", name="Derived Score", exact=True).click()
     _wait_for_tool(page, "derived", timeout_ms)
     hidden_b_trace = _trace_action(
         page,
@@ -45,7 +285,7 @@ def exercise_metric_schema_transitions(page: Any, timeout_ms: float) -> dict[str
         timeout_ms,
     )
     bottom_before_hidden = _scroll_metric_list_to_bottom(page, timeout_ms)
-    page.get_by_role("button", name="Folders").click()
+    page.get_by_role("button", name="Folders", exact=True).click()
     _wait_for_tool(page, "folders", timeout_ms)
     transitions["hidden_b_again"] = _trace_schema_action(
         page,
@@ -100,7 +340,7 @@ def _trace_tool_reopen(page: Any, schema: list[str], timeout_ms: float) -> dict[
     trace = _trace_action(
         page,
         "schema-reopen",
-        lambda: page.get_by_role("button", name="Metrics and Filters").click(),
+        lambda: page.get_by_role("button", name="Metrics and Filters", exact=True).click(),
         lambda: _wait_for_tool(page, "metrics", timeout_ms),
     )
     return _schema_transition_summary(trace, schema, True)

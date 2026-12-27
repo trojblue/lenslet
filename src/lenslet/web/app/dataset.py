@@ -14,13 +14,12 @@ from ..auth import set_mutation_policy
 from ..browse import build_item_payload, categoricals_for_cached_item
 from ..context import get_app_context
 from ..models import HealthResponse, LaunchSessionPayload
-from .base import create_api_app
+from .base import browse_workspace_id, create_api_app
 from .builder import BrowseAppAdapters, BrowseAppAssembly, BrowseAppContextInputs, finalize_browse_app
 from .health import (
     REFRESH_NOTE_DATASET_STATIC,
     _base_health_payload,
     _indexing_health_payload,
-    _workspace_id_for_dataset_storage,
 )
 from .options import DatasetAppOptions
 from .shared import (
@@ -42,14 +41,17 @@ def create_dataset_app(
     options = options or DatasetAppOptions()
     browse_options = options.browse
 
-    app = create_api_app(description="Lightweight image gallery server (dataset mode)")
     storage = DatasetStorage(
         datasets=datasets,
         thumb_size=browse_options.thumb_size,
         thumb_quality=browse_options.thumb_quality,
-        include_source_in_search=options.show_source,
+        show_source=options.show_source,
     )
     workspace = Workspace.for_dataset(None, can_write=False)
+    app = create_api_app(
+        description="Lightweight image gallery server (dataset mode)",
+        workspace_id=browse_workspace_id(storage, workspace),
+    )
     set_mutation_policy(app, mutation_policy_for_workspace(workspace))
     runtime = initialize_runtime(
         app,
@@ -112,6 +114,7 @@ def build_dataset_browse_adapters(
             cached,
             sidecar_state,
             source=source,
+            show_source=show_source,
             categoricals=categoricals_for_cached_item(storage, cached),
         )
 
@@ -120,7 +123,7 @@ def build_dataset_browse_adapters(
         return _base_health_payload(
             request=request,
             mode=context.storage_mode,
-            workspace_id=_workspace_id_for_dataset_storage(context.storage),
+            workspace_id=app.state.workspace_id,
             storage_origin=context.storage_origin,
             storage=context.storage,
             workspace=context.workspace,

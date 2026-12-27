@@ -49,7 +49,8 @@ describe('MetricRangePanel', () => {
     expect(html).toContain('data-metric-selector')
     expect(html).toContain('data-metric-card-host="quality_score"')
     expect(html).toContain('quality_score')
-    expect(html).toContain('Population: 2')
+    expect(html).toContain('Filtered: 2 of 2')
+    expect(html.replace(/<[^>]+>/g, '')).toContain('Population: 2')
   })
 
   it('renders classification metric labels as category choices', () => {
@@ -75,7 +76,7 @@ describe('MetricRangePanel', () => {
     expect(html).toContain('anime')
     expect(html).toContain('photographic')
     expect(html).toContain('Filtered: 1')
-    expect(html).toContain('0/1')
+    expect(html).toContain('0 of 1')
   })
 
   it('keeps the population histogram domain while a metric range is selected', () => {
@@ -121,10 +122,13 @@ describe('MetricRangePanel', () => {
       />,
     )
 
-    expect(html).toContain('Population: 100')
+    expect(html).toContain('Filtered: — of 100')
+    expect(html.replace(/<[^>]+>/g, '')).toContain('Population: 100')
     expect(html).toContain('placeholder="0"')
     expect(html).toContain('placeholder="100"')
-    expect(html).toContain('40.00 – 60.00')
+    expect(html).toContain('quality_score distribution from 0 to 100')
+    expect(html).toContain('value="40"')
+    expect(html).toContain('value="60"')
   })
 
   it('does not substitute a complete filtered slice for a pending population', () => {
@@ -151,6 +155,6 @@ describe('MetricRangePanel', () => {
 
     expect(html).toContain('data-facet-state="pending"')
     expect(html).toContain('Loading values for this metric…')
-    expect(html).not.toContain('Population: 2')
+    expect(html.replace(/<[^>]+>/g, '')).not.toContain('Population: 2')
   })
 })

@@ -186,6 +186,14 @@ def test_patch_idempotency_and_conflict(tmp_path: Path) -> None:
             latest = await client.get("/item", params={"path": "/sample.jpg"})
             assert latest.status_code == 200
             assert latest.json()["version"] == base_version + 1
+            window = await client.post(
+                "/folders/query",
+                headers={"X-Lenslet-Client-Session": "reviewer", "X-Lenslet-Query-Revision": "1"},
+                json={"path": "/", "recursive": True, "limit": 1},
+            )
+            assert window.status_code == 200, window.text
+            row = window.json()["items"][0]
+            assert (row["path"], row["notes"], row["version"]) == ("/sample.jpg", "hello", base_version + 1)
 
             conflict_headers = _origin_headers({"Idempotency-Key": "idem-2", "If-Match": str(base_version)})
             conflict_body = {"base_version": base_version, "set_star": 3}

@@ -218,6 +218,14 @@ def test_source_path_helpers_preserve_visible_local_prefix_and_names(tmp_path: P
     assert source_paths.dedupe_path("batch/cat.tar.gz", {"batch/cat.tar.gz"}) == "batch/cat.tar-2.gz"
 
 
+def test_shareable_gallery_paths_exclude_http_userinfo_query_and_fragment() -> None:
+    source = "https://demo:example@cdn.example.test:8443/gallery/Take%202.jpg?sig=private#view"
+    prefixes = dataset_paths.dataset_source_prefixes([source, "https://other.example.test/b.jpg"])
+
+    assert source_paths.derive_http_logical_path(source) == "cdn.example.test:8443/gallery/Take%202.jpg"
+    assert dataset_paths.dataset_relative_path(source, prefixes) == "cdn.example.test:8443/Take%202.jpg"
+
+
 def test_table_index_extracts_metrics_and_display_fields() -> None:
     context = _table_index_context()
 

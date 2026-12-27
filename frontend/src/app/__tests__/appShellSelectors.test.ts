@@ -6,17 +6,15 @@ import {
   buildDerivedMetricWarning,
   buildStarCounts,
   getBackendBrowseDerivedMetricUnsupportedReason,
-  getDisplayItemCount,
-  getDisplayTotalCount,
   getDerivedMetricRankDisabledReason,
-  getSimilarityCountLabel,
-  getSimilarityQueryLabel,
   getUnavailableDerivedMetricFilterKeys,
   hasMetricSortValues,
   rankByDerivedMetricInViewState,
   resolveCategoricalKeys,
   resolveDerivedMetricTotalItems,
+  resolveMetricDisplayNames,
   resolveMetricKeys,
+  resolvePanelMetricKeys,
   resolveSelectedMetricKey,
   shouldResetUnavailableMetricSort,
 } from '../model/appShellSelectors'
@@ -105,24 +103,21 @@ describe('appShellSelectors', () => {
     expect(hasMetricSortValues(items, 'score')).toBe(true)
   })
 
-  it('builds star counts from base stars and local overrides', () => {
+  it('counts the ratings currently presented, including unrated images', () => {
     const items = [
       makeItem('/a.jpg', { star: 2 }),
       makeItem('/b.jpg', { star: null }),
       makeItem('/c.jpg', { star: 5 }),
     ]
 
-    const counts = buildStarCounts(items, {
-      '/a.jpg': 4,
-      '/b.jpg': null,
-    })
+    const counts = buildStarCounts(items)
 
     expect(counts).toEqual({
       '0': 1,
       '1': 0,
-      '2': 0,
+      '2': 1,
       '3': 0,
-      '4': 1,
+      '4': 0,
       '5': 1,
     })
   })
@@ -162,19 +157,59 @@ describe('appShellSelectors', () => {
     expect(resolveMetricKeys([], true, items)).toEqual(['score'])
   })
 
-  it('scans similarity items until required derived metric inputs are found', () => {
+  it('offers sparse fields found only on the final similarity result, including derived score inputs', () => {
     const items = Array.from({ length: 260 }, (_, index) => {
       if (index === 0) {
-        return makeItem(`/item-${index}.jpg`, { metrics: { score: 1 } })
+        return makeItem(`/item-${index}.jpg`, { metrics: { score: 1 }, categoricals: { group: 'a' } })
       }
       if (index === 259) {
-        return makeItem(`/item-${index}.jpg`, { metrics: { q_late: 2 } })
+        return makeItem(`/item-${index}.jpg`, { metrics: { q_late: 2 }, categoricals: { late_group: 'b' } })
       }
       return makeItem(`/item-${index}.jpg`)
     })
 
-    expect(resolveMetricKeys([], true, items)).toEqual(['score'])
-    expect(resolveMetricKeys([], true, items, ['q_late'])).toEqual(['q_late', 'score'])
+    expect(resolveMetricKeys([], true, items)).toEqual(['q_late', 'score'])
+    expect(resolveCategoricalKeys([], true, items)).toEqual(['group', 'late_group'])
+  })
+
+  it('qualifies only colliding scores without renaming the saved formula or the raw column', () => {
+    const key = '@derived/rubric_1'
+    const projection = { metric_keys: [key], categorical_keys: [] }
+    const score = makeDerivedMetricEvaluation({
+      name: 'Confidence',
+      metricDisplayNames: { [key]: 'Confidence' },
+      spec: makeDerivedMetricSpec({ name: 'Confidence' }),
+    })
+    expect(resolveMetricDisplayNames(score, projection)).toBe(score.metricDisplayNames)
+    expect(resolveMetricDisplayNames(score, { ...projection, metric_keys: ['confidence', key] }))
+      .toEqual({ [key]: 'Derived Confidence' })
+    expect(resolveMetricDisplayNames({ ...score, categoricalKeys: ['confidence'] }, projection))
+      .toEqual({ [key]: 'Derived Confidence' })
+    expect(resolveMetricDisplayNames({ ...score, metricKeys: ['confidence', 'Derived Confidence', key] }, projection))
+      .toEqual({ [key]: 'Derived Confidence (2)' })
+    expect(resolveMetricDisplayNames({ ...score, name: 'Star rating' }, projection))
+      .toEqual({ [key]: 'Derived Star rating' })
+    expect(score.spec?.name).toBe('Confidence')
+    expect(score.metricDisplayNames).toEqual({ [key]: 'Confidence' })
+  })
+
+  it('preserves a linked score while its fields load, with no unavailable warning for that score', () => {
+    const key = '@derived/rubric_1'
+    const score = makeDerivedMetricEvaluation({
+      name: 'q1', spec: makeDerivedMetricSpec({ name: 'q1' }),
+      metricKeys: [], metricDisplayNames: { [key]: 'q1' }, validCount: 0, status: 'none',
+    })
+    const view: ViewState = { filters: { and: [] }, sort: { kind: 'builtin', key: 'added', dir: 'desc' } }
+    const filters = { and: [{ metricRange: { key, min: 1 } }, { metricRange: { key: '@derived/stale', min: 2 } }] }
+    expect(resolveMetricDisplayNames(score, { metric_keys: [], categorical_keys: [] }))
+      .toEqual({ [key]: 'Derived q1' })
+    expect(resolvePanelMetricKeys(score, view)).toEqual([])
+    expect(resolvePanelMetricKeys(score, { ...view, selectedMetric: key })).toEqual([key])
+    expect(resolvePanelMetricKeys({ ...score, metricKeys: ['q1'] }, { ...view, filters })).toEqual(['q1', key])
+    expect(getUnavailableDerivedMetricFilterKeys(filters, score)).toEqual(['@derived/stale'])
+    expect(getUnavailableDerivedMetricFilterKeys(filters, { ...score, status: 'unavailable' }))
+      .toEqual([key, '@derived/stale'])
+    expect(score.metricKeys).toEqual([])
   })
 
   it('keeps selected derived metrics when the active definition owns the key', () => {
@@ -372,27 +407,5 @@ describe('appShellSelectors', () => {
       'l0r_focus_mechanism',
       'l0r_viewpoint_family',
     ])
-  })
-
-  it('formats display counts for similarity and standard browsing modes', () => {
-    expect(getDisplayItemCount(true, false, 12, 90)).toBe(12)
-    expect(getDisplayItemCount(false, true, 12, 90)).toBe(12)
-    expect(getDisplayItemCount(false, false, 12, 90)).toBe(90)
-
-    expect(getDisplayTotalCount(true, false, 50, 90, 400, '/nested')).toBe(50)
-    expect(getDisplayTotalCount(false, true, 50, 90, 400, '/nested')).toBe(90)
-    expect(getDisplayTotalCount(false, false, 50, 90, 400, '/nested')).toBe(400)
-    expect(getDisplayTotalCount(false, false, 50, 90, 400, '/')).toBe(90)
-  })
-
-  it('formats similarity labels from query path/vector and active filter state', () => {
-    expect(getSimilarityQueryLabel({ queryPath: '/set/cat.jpg', queryVector: null })).toBe('cat.jpg')
-    expect(getSimilarityQueryLabel({ queryPath: null, queryVector: 'abc' })).toBe('Vector query')
-    expect(getSimilarityQueryLabel({ queryPath: null, queryVector: null })).toBeNull()
-    expect(getSimilarityQueryLabel(null)).toBeNull()
-
-    expect(getSimilarityCountLabel(false, 0, 3, 10)).toBeNull()
-    expect(getSimilarityCountLabel(true, 0, 3, 10)).toBe('10')
-    expect(getSimilarityCountLabel(true, 2, 3, 10)).toBe('3 of 10')
   })
 })

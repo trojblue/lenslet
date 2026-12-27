@@ -210,6 +210,25 @@ def summarize_trace(
     }
 
 
+def _matches_histogram(snapshot: Any, field: str, domain: tuple[str, str] | None) -> bool:
+    """Unfiltered fields expose the scale as placeholders while the exact inputs stay empty."""
+    low, high = domain or ("", "")
+    return snapshot == {
+        "plot": f"{field} distribution from {low} to {high}" if domain else None,
+        "plotted": domain is not None,
+        "fields": [
+            {
+                "label": f"{field} {name}",
+                "placeholder": bound,
+                "value": "",
+                "disabled": domain is None,
+                "visible": True,
+            }
+            for name, bound in (("minimum", low), ("maximum", high))
+        ],
+    }
+
+
 def target_field_trace_summary(
     trace: dict[str, Any],
     *,
@@ -226,6 +245,7 @@ def target_field_trace_summary(
     forbidden_texts: tuple[str, ...],
     expected_text: str,
     max_delta_px: float,
+    metric_domains: dict[str, tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     summary = summarize_trace(
         trace,
@@ -273,6 +293,13 @@ def target_field_trace_summary(
             and expected_text in card_text
             and "Loading values" not in card_text
         )
+        if metric_domains:
+            snapshot = card.get("histogram") if isinstance(card, dict) else None
+            frame_state["histogram"] = snapshot
+            complete_previous = complete_previous and _matches_histogram(
+                snapshot, previous_field, metric_domains[previous_field],
+            )
+            complete_target = complete_target and _matches_histogram(snapshot, field, metric_domains[field])
         if not complete_previous and not complete_target:
             summary["violations"].append(
                 f"{field} painted an incomplete or mixed field frame: {frame_state!r}"
@@ -323,6 +350,7 @@ def single_field_reset_summary(
             "metricField": metric_data.get("data-metric-card-host"),
             "metricState": metric_data.get("data-facet-state"),
             "metricText": str(metric_card.get("text") or ""),
+            "histogram": metric_card.get("histogram"),
             "categoricalSelector": str(categorical_selector.get("text") or "").strip(),
             "categoricalField": categorical_data.get("data-categorical-card"),
             "categoricalState": categorical_data.get("data-facet-state"),
@@ -336,13 +364,11 @@ def single_field_reset_summary(
         metric_pending = (
             state["metricState"] == "pending"
             and "Loading values for this metric" in state["metricText"]
-            and "0.000" not in state["metricText"]
-            and "1.000" not in state["metricText"]
+            and _matches_histogram(state["histogram"], "quality_score", None)
         )
         metric_target = (
             state["metricState"] == "ready"
-            and "10.00" in state["metricText"]
-            and "20.00" in state["metricText"]
+            and _matches_histogram(state["histogram"], "quality_score", ("10", "20"))
         )
         if not metric_pending and not metric_target:
             violations.append(f"hard reset retained or mixed the metric snapshot: {state!r}")

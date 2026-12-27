@@ -1,6 +1,17 @@
 import type { BrowseFacetsPayload, BrowseItemPayload, MetricHistogramFacet } from '../../../lib/types'
+import type { FacetQueryState } from './facetPresentation'
 import type { Histogram } from './histogram'
 import { finiteMetricValue } from '../../../lib/metrics'
+
+// A loaded page is never a source of counts for a larger result.
+export type FacetSource = BrowseItemPayload[] | BrowseFacetsPayload
+export type FilteredCountState = 'ready' | 'unknown' | 'error'
+
+export function filteredCountState(source: FacetSource | null, state: FacetQueryState): FilteredCountState {
+  if (Array.isArray(source)) return 'ready'
+  if (state === 'error') return 'error'
+  return source ? 'ready' : 'unknown'
+}
 
 export type MetricValuesByKey = Map<string, number[]>
 export type MetricCategoryBucket = {
@@ -62,48 +73,37 @@ export function getMetricValues(valuesByKey: MetricValuesByKey, key: string): nu
 }
 
 export function collectMetricCategoriesByKey(
-  populationItems: BrowseItemPayload[],
-  filteredItems: BrowseItemPayload[],
+  population: FacetSource,
+  filtered: FacetSource | null,
   selectedItems: BrowseItemPayload[] | undefined,
   metricKeys: readonly string[],
 ): MetricCategoriesByKey {
   const categoriesByKey: MetricCategoriesByKey = new Map()
   for (const key of metricKeys) {
     const byCode = new Map<number, MetricCategoryBucket>()
-    addCategoryCounts(byCode, key, populationItems, 'populationCount')
+    if (Array.isArray(population)) {
+      addCategoryCounts(byCode, key, population, 'populationCount')
+    } else {
+      for (const category of population.metrics[key]?.categories ?? []) {
+        byCode.set(category.code, {
+          code: category.code,
+          label: category.label,
+          populationCount: category.population_count,
+          filteredCount: 0,
+          selectedCount: 0,
+        })
+      }
+    }
     if (!byCode.size) continue
-    addCategoryCounts(byCode, key, filteredItems, 'filteredCount')
-    if (selectedItems?.length) {
-      addCategoryCounts(byCode, key, selectedItems, 'selectedCount')
-    }
-    categoriesByKey.set(key, Array.from(byCode.values()).sort((a, b) => a.code - b.code))
-  }
-  return categoriesByKey
-}
-
-export function collectMetricCategoriesFromFacets(
-  facets: BrowseFacetsPayload,
-  filteredItems: BrowseItemPayload[],
-  selectedItems: BrowseItemPayload[] | undefined,
-  metricKeys: readonly string[],
-  includeFilteredCounts: boolean,
-): MetricCategoriesByKey {
-  const categoriesByKey: MetricCategoriesByKey = new Map()
-  for (const key of metricKeys) {
-    const facet = facets.metrics[key]
-    if (!facet?.categories.length) continue
-    const byCode = new Map<number, MetricCategoryBucket>()
-    for (const category of facet.categories) {
-      byCode.set(category.code, {
-        code: category.code,
-        label: category.label,
-        populationCount: category.population_count,
-        filteredCount: 0,
-        selectedCount: 0,
-      })
-    }
-    if (includeFilteredCounts) {
-      addCategoryCounts(byCode, key, filteredItems, 'filteredCount')
+    if (filtered === population) {
+      for (const bucket of byCode.values()) bucket.filteredCount = bucket.populationCount
+    } else if (Array.isArray(filtered)) {
+      addCategoryCounts(byCode, key, filtered, 'filteredCount')
+    } else {
+      for (const category of filtered?.metrics[key]?.categories ?? []) {
+        const bucket = byCode.get(category.code)
+        if (bucket) bucket.filteredCount = category.population_count
+      }
     }
     if (selectedItems?.length) {
       addCategoryCounts(byCode, key, selectedItems, 'selectedCount')

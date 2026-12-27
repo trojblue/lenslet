@@ -6,29 +6,29 @@ from urllib.parse import parse_qs
 
 from scripts.browser.overall_cleanup.support import OverallCleanupBrowserFailure
 
+
 def visible_grid_cell_ids(page: Any) -> list[str]:
+    # Check readiness after ordering. A faster second thumbnail must never
+    # substitute for the pending first photo, which ignores activation.
     raw = page.evaluate(
         """() => {
-          const cells = Array.from(document.querySelectorAll('[role="gridcell"][id^="cell-"]'))
-            .map((el) => {
-              const rect = el.getBoundingClientRect()
-              return {
-                id: el.id,
-                top: rect.top,
-                left: rect.left,
-                bottom: rect.bottom,
-                right: rect.right,
-              }
-            })
-            .filter((entry) => (
-              entry.id &&
-              entry.bottom > 0 &&
-              entry.right > 0 &&
-              entry.top < window.innerHeight &&
-              entry.left < window.innerWidth
-            ))
-          cells.sort((a, b) => (a.top - b.top) || (a.left - b.left))
-          return cells.map((entry) => entry.id)
+          const grid = document.querySelector('[role="grid"][aria-label="Gallery"]')
+          if (!grid || grid.closest('[inert]') || grid.dataset.gridPresentationPhase !== 'steady') return []
+          const clip = grid.getBoundingClientRect()
+          const cells = Array.from(grid.querySelectorAll('[role="gridcell"][id^="cell-"]'))
+            .map(cell => ({ cell, rect: cell.querySelector('.gallery-media')?.getBoundingClientRect() }))
+            .filter(({rect}) => rect && rect.bottom > clip.top && rect.top < clip.bottom
+              && rect.right > clip.left && rect.left < clip.right)
+            .sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left)
+          const ready = []
+          for (const {cell} of cells) {
+            const img = cell.querySelector('img[data-thumbnail-reveal="decoded"]')
+            if (cell.ariaDisabled === 'true' || !img?.complete || !img.currentSrc || !img.naturalWidth
+                || !img.naturalHeight || !img.checkVisibility({opacityProperty: true, visibilityProperty: true})
+                || getComputedStyle(img).opacity !== '1') break
+            ready.push(cell.id)
+          }
+          return ready
         }""",
     )
     if not isinstance(raw, list):
@@ -44,7 +44,7 @@ def wait_for_visible_grid_cell_ids(page: Any, minimum_count: int, timeout_ms: fl
             return latest_ids
         page.wait_for_timeout(120)
     raise OverallCleanupBrowserFailure(
-        f"Expected at least {minimum_count} visible grid cells; last visible ids={latest_ids!r}."
+        f"Expected {minimum_count} decoded leading gallery photos; last ready ids={latest_ids!r}."
     )
 
 def select_two_visible_images(page: Any, timeout_ms: float) -> list[str]:
@@ -110,7 +110,7 @@ def collect_layout_evidence(page: Any, name: str) -> dict[str, Any]:
             selectedCellCount: document.querySelectorAll('[role="gridcell"][aria-selected="true"]').length,
             visibleCells,
             exportButtonCount: Array.from(document.querySelectorAll('button'))
-              .filter((button) => (button.textContent || '').includes('Export comparison')).length,
+              .filter((button) => button.textContent?.trim() === 'Export PNG').length,
           }
         }""",
         name,
@@ -149,7 +149,7 @@ def collect_adaptive_geometry_evidence(page: Any, name: str) -> dict[str, Any]:
             }
           }) : []
           const bodyText = document.body ? document.body.innerText : ''
-          const desktopSort = document.querySelector('button[aria-label="Sort and layout"]')
+          const desktopSort = document.querySelector('button[aria-label^="Sort by "]')
           const mobileJustified = document.querySelector('[data-toolbar-control="drawer-layout-adaptive"]')
           const visualViewport = window.visualViewport ? {
             width: window.visualViewport.width,
@@ -166,6 +166,7 @@ def collect_adaptive_geometry_evidence(page: Any, name: str) -> dict[str, Any]:
               visualViewport,
             },
             grid: gridRect,
+            targetHeight: Number(grid?.closest('[data-grid-item-size]')?.dataset.gridItemSize),
             rows,
             labels: {
               desktopSort: desktopSort ? desktopSort.textContent.trim() : '',
@@ -200,8 +201,11 @@ def assert_adaptive_geometry(snapshot: dict[str, Any]) -> None:
     if labels.get("bodyIncludesLegacyMasonry"):
         raise OverallCleanupBrowserFailure(f"Legacy Masonry label is still visible for {name}.")
 
-    min_image_height = 220 * 0.65
-    max_image_height = 220 * 1.35
+    target = snapshot.get("targetHeight")
+    if not isinstance(target, (int, float)) or not 80 <= target <= 500:
+        raise OverallCleanupBrowserFailure(f"Invalid grid item size in {name}: {target!r}.")
+    min_image_height = target * 0.65
+    max_image_height = target * 1.35
     tolerance = 1.5
     contained_count = 0
     grid_left = float(grid.get("left", 0))

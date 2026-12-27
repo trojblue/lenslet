@@ -53,7 +53,7 @@ from scripts.browser.responsive_geometry.evidence import (
     assert_no_document_overflow,
     assert_no_visible_control_overlap,
     assert_overlay_closed,
-    assert_overlay_contained_to_center,
+    assert_overlay_layout,
     assert_overlay_image_stable,
     assert_overlay_isolated,
     assert_side_regions_visible,
@@ -163,7 +163,7 @@ def select_first_items(page: Any, count: int, timeout_ms: float) -> list[str]:
 
 
 def open_metrics_left_panel(page: Any, timeout_ms: float) -> None:
-    page.get_by_role("button", name="Metrics and Filters").first.click(timeout=timeout_ms)
+    page.get_by_role("button", name="Metrics and Filters", exact=True).first.click(timeout=timeout_ms)
     page.wait_for_function(
         """() => {
           const panel = document.querySelector('.app-left-panel');
@@ -205,16 +205,74 @@ def navigate_compare_next(page: Any, expected_a_path: str, expected_b_path: str,
     wait_for_compare_paths(page, expected_a_path, expected_b_path, timeout_ms)
 
 
+def open_toolbar_drawer(page: Any, timeout_ms: float) -> None:
+    toggle = page.locator('[data-toolbar-control="drawer-toggle"]')
+    drawer = page.locator("#mobile-toolbar-controls")
+    if drawer.is_visible() or toggle.get_attribute("aria-expanded") != "false":
+        raise ResponsiveGeometryFailure("The mobile toolbar should start collapsed.")
+    assert_hidden_toolbar_controls_not_interactable(collect_snapshot(page, "drawer-closed"))
+    toggle.click(timeout=timeout_ms)
+    drawer.wait_for(state="visible", timeout=timeout_ms)
+    wait_for_ui_settled(page, timeout_ms)
+
+
+def assert_toolbar_focus_after_resize(page: Any, timeout_ms: float) -> None:
+    """The next keystroke belongs to the toolbar, even if its control just moved."""
+    page.set_viewport_size({"width": 660, "height": 540})
+    drawer = page.locator("#mobile-toolbar-controls")
+    toggle = page.locator('[data-toolbar-control="drawer-toggle"]')
+    size = page.get_by_role("slider", name="Thumbnail size")
+    toggle.wait_for(timeout=timeout_ms)
+    if drawer.is_visible():
+        toggle.press("Enter", timeout=timeout_ms)
+        drawer.wait_for(state="hidden", timeout=timeout_ms)
+    selected = select_first_items(page, 1, timeout_ms)
+
+    page.locator('[data-toolbar-control="filters"]').press("Enter", timeout=timeout_ms)
+    page.locator('.toolbar-filter [role="dialog"] button:focus').wait_for(timeout=timeout_ms)
+    page.set_viewport_size({"width": 630, "height": 540})
+    drawer.locator('[data-toolbar-control="drawer-filters"]').wait_for(state="attached", timeout=timeout_ms)
+    if not toggle.evaluate("button => button === document.activeElement"):
+        raise ResponsiveGeometryFailure("Closing the Filters dialog on resize lost keyboard focus.")
+    page.keyboard.press("Enter")
+    drawer.wait_for(state="visible", timeout=timeout_ms)
+    page.keyboard.press("Escape")
+    drawer.wait_for(state="hidden", timeout=timeout_ms)
+
+    page.set_viewport_size({"width": 800, "height": 540})
+    size.focus(timeout=timeout_ms)
+    page.set_viewport_size({"width": 740, "height": 540})
+    drawer.locator('[data-toolbar-control="thumbnail-size"]').wait_for(state="attached", timeout=timeout_ms)
+    page.keyboard.press("ArrowRight")
+    wait_for_ui_settled(page, timeout_ms)
+    if not toggle.evaluate("button => button === document.activeElement") or not page.evaluate(
+        """paths => document.querySelector('[data-browse-shell]').dataset.selectedPaths === JSON.stringify(paths)
+          && !document.querySelector('[data-viewer-image="full"]')""", selected,
+    ):
+        raise ResponsiveGeometryFailure("A toolbar key reached the selected photo after resize.")
+
+    page.keyboard.press("Enter")
+    size.focus(timeout=timeout_ms)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    drawer.wait_for(state="detached", timeout=timeout_ms)
+    if not size.evaluate("slider => slider === document.activeElement"):
+        raise ResponsiveGeometryFailure("Thumbnail size lost focus when returning to the full toolbar.")
+
+
 def run_scenario(page: Any, base_url: str, scenario: Scenario, timeout_ms: float) -> dict[str, Any]:
     page.set_viewport_size({"width": scenario.width, "height": scenario.height})
     page.add_init_script(seed_storage_script(scenario.storage))
     page.goto(base_url, wait_until="domcontentloaded")
     wait_for_shell(page, timeout_ms)
     if scenario.open_mobile_search:
-        page.locator('[data-toolbar-control="search-toggle"]').click(timeout=timeout_ms)
+        if scenario.width <= 480:
+            page.locator('[data-toolbar-control="search-toggle"]').click(timeout=timeout_ms)
+        page.get_by_role("textbox", name="Search filename, tags, notes").fill("jpg", timeout=timeout_ms)
     if scenario.select_first or scenario.assert_inspector:
         select_first_items(page, 1, timeout_ms)
     wait_for_ui_settled(page, timeout_ms)
+    if scenario.width <= 900:
+        open_toolbar_drawer(page, timeout_ms)
     snapshot = collect_snapshot(page, scenario.name, scenario_state(scenario))
     assert_no_document_overflow(snapshot)
     assert_no_visible_control_overlap(snapshot)
@@ -237,6 +295,7 @@ def run_resize_persistence_scenario(page: Any, base_url: str, timeout_ms: float)
 
     page.set_viewport_size({"width": 320, "height": 700})
     wait_for_ui_settled(page, timeout_ms)
+    open_toolbar_drawer(page, timeout_ms)
     phone = collect_snapshot(page, "resize-persistence-phone")
 
     page.set_viewport_size({"width": 1440, "height": 900})
@@ -267,6 +326,7 @@ def run_resize_persistence_scenario(page: Any, base_url: str, timeout_ms: float)
     if desktop_after.get("layout", {}).get("effectiveRightWidth") == "0":
         raise ResponsiveGeometryFailure("Right sidebar did not restore after resize-up.")
 
+    assert_toolbar_focus_after_resize(page, timeout_ms)
     return {
         "name": "resize-persistence",
         "steps": [desktop_before, phone, desktop_after],
@@ -311,7 +371,7 @@ def run_viewer_overlay_scenario(page: Any, base_url: str, timeout_ms: float) -> 
     desktop_snapshot = collect_snapshot(page, "viewer-toolbar-1024x760")
     assert_no_document_overflow(desktop_snapshot)
     assert_hidden_toolbar_controls_not_interactable(desktop_snapshot)
-    assert_overlay_contained_to_center(desktop_before, desktop_snapshot, "viewer")
+    assert_overlay_layout(desktop_before, desktop_snapshot, "viewer")
     assert_overlay_image_stable(
         viewer_samples,
         ("viewer",),
@@ -324,7 +384,7 @@ def run_viewer_overlay_scenario(page: Any, base_url: str, timeout_ms: float) -> 
     desktop_next_snapshot = collect_snapshot(page, "viewer-toolbar-next-1024x760")
     assert_no_document_overflow(desktop_next_snapshot)
     assert_hidden_toolbar_controls_not_interactable(desktop_next_snapshot)
-    assert_overlay_contained_to_center(desktop_before, desktop_next_snapshot, "viewer")
+    assert_overlay_layout(desktop_before, desktop_next_snapshot, "viewer")
     assert_overlay_image_stable(
         viewer_next_samples,
         ("viewer",),
@@ -361,13 +421,13 @@ def run_compare_overlay_scenario(page: Any, base_url: str, timeout_ms: float) ->
     desktop_before = collect_snapshot(page, "compare-overlay-before-1440x900")
     assert_no_document_overflow(desktop_before)
     assert_side_regions_visible(desktop_before)
-    page.locator('[aria-label="Compare selected images"]').click(timeout=timeout_ms)
+    page.get_by_role("button", name="Compare selection", exact=True).click(timeout=timeout_ms)
     page.locator('[role="dialog"][aria-label="Compare images"]').wait_for(state="visible", timeout=timeout_ms)
     compare_samples = sample_overlay_images(page, "compare-overlay-1440x900-samples")
     desktop_open = collect_snapshot(page, "compare-overlay-1440x900")
     assert_no_document_overflow(desktop_open)
     assert_hidden_toolbar_controls_not_interactable(desktop_open)
-    assert_overlay_contained_to_center(desktop_before, desktop_open, "compare")
+    assert_overlay_layout(desktop_before, desktop_open, "compare")
     assert_overlay_image_stable(
         compare_samples,
         ("compareA", "compareB"),
@@ -379,7 +439,7 @@ def run_compare_overlay_scenario(page: Any, base_url: str, timeout_ms: float) ->
     desktop_next_open = collect_snapshot(page, "compare-overlay-next-1440x900")
     assert_no_document_overflow(desktop_next_open)
     assert_hidden_toolbar_controls_not_interactable(desktop_next_open)
-    assert_overlay_contained_to_center(desktop_before, desktop_next_open, "compare")
+    assert_overlay_layout(desktop_before, desktop_next_open, "compare")
     assert_overlay_image_stable(
         compare_next_samples,
         ("compareA", "compareB"),
@@ -729,6 +789,7 @@ def run_metrics_left_760_scenario(page: Any, base_url: str, timeout_ms: float) -
     page.goto(base_url, wait_until="domcontentloaded")
     wait_for_shell(page, timeout_ms)
     select_first_items(page, 2, timeout_ms)
+    page.get_by_role("button", name="Open folders", exact=True).click(timeout=timeout_ms)
     open_metrics_left_panel(page, timeout_ms)
     wait_for_ui_settled(page, timeout_ms)
     before_state = {
@@ -751,6 +812,7 @@ def run_metrics_left_760_scenario(page: Any, base_url: str, timeout_ms: float) -
         "bothSidebarPreferencesOpen": True,
         "purpose": "R10 metrics-left/both-sidebars-preferred-open selected-items observation",
     }
+    open_toolbar_drawer(page, timeout_ms)
     after = collect_snapshot(page, "metrics-left-selected-760x700", after_state)
     assert_no_document_overflow(after)
     assert_no_visible_control_overlap(after)
@@ -769,8 +831,9 @@ def run_mobile_drawer_theme_scenario(page: Any, base_url: str, timeout_ms: float
     page.add_init_script(seed_storage_script(scenario_storage()))
     page.goto(base_url, wait_until="domcontentloaded")
     wait_for_shell(page, timeout_ms)
+    open_toolbar_drawer(page, timeout_ms)
     page.locator('[data-toolbar-control="drawer-theme"] button').click(timeout=timeout_ms)
-    page.locator('[role="menu"][aria-label="Theme settings"]').wait_for(state="visible", timeout=timeout_ms)
+    page.locator('[role="dialog"][aria-label="Settings"]').wait_for(state="visible", timeout=timeout_ms)
     wait_for_ui_settled(page, timeout_ms)
     snapshot = collect_snapshot(
         page,

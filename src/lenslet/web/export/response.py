@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import io
+from collections import deque
+from contextlib import closing
 from pathlib import Path
 
 from fastapi import HTTPException, Response
 from fastapi.responses import JSONResponse
-from PIL import Image, UnidentifiedImageError
+from PIL import Image
 
 from ...media_errors import MediaDecodeError, MediaReadError
 from ...storage.base import BrowseStorage
+from ...storage.image_media import copy_image_for_display, image_display_dimensions
 from ..browse import ensure_image
 from .rendering import (
     ComparisonExportRuntime,
@@ -124,12 +127,12 @@ def _resolve_paths_and_labels(
     return ordered_paths, ordered_labels
 
 
-def _load_export_image(
+def _open_export_image(
     storage: BrowseStorage,
     path: str,
     *,
     runtime: ComparisonExportRuntime,
-) -> tuple[Image.Image, str]:
+) -> Image.Image:
     try:
         raw = storage.read_bytes(path)
     except (FileNotFoundError, MediaReadError) as exc:
@@ -137,23 +140,29 @@ def _load_export_image(
     except Exception as exc:
         raise media_failure_to_http_error(MediaReadError.from_exception(path, exc)) from exc
     try:
-        with Image.open(io.BytesIO(raw)) as source:
-            source.load()
-            source_format = (source.format or "").upper()
-            if source_format not in {"PNG", "JPEG", "WEBP"}:
-                raise HTTPException(415, f"unsupported source format for {path}")
-            width, height = source.size
-            if width <= 0 or height <= 0:
-                raise HTTPException(415, f"invalid source dimensions for {path}")
-            if width * height > runtime.max_source_pixels:
-                raise HTTPException(400, f"source image exceeds pixel limit: {path}")
-            return source.copy(), source_format.lower()
-    except HTTPException:
-        raise
-    except UnidentifiedImageError as exc:
-        raise media_failure_to_http_error(MediaDecodeError.from_exception(path, exc)) from exc
+        source = Image.open(io.BytesIO(raw))
+    except Image.DecompressionBombError as exc:
+        raise HTTPException(400, f"source image exceeds pixel limit: {path}") from exc
     except OSError as exc:
         raise media_failure_to_http_error(MediaDecodeError.from_exception(path, exc)) from exc
+    if source.format not in {"PNG", "JPEG", "WEBP"}:
+        source.close()
+        raise HTTPException(415, f"unsupported source format for {path}")
+    if source.width <= 0 or source.height <= 0:
+        source.close()
+        raise HTTPException(415, f"invalid source dimensions for {path}")
+    if source.width * source.height > runtime.max_source_pixels:
+        source.close()
+        raise HTTPException(400, f"source image exceeds pixel limit: {path}")
+    return source
+
+
+def _decode_export_image(source: Image.Image, path: str) -> Image.Image:
+    with closing(source):
+        try:
+            return copy_image_for_display(source)
+        except OSError as exc:
+            raise media_failure_to_http_error(MediaDecodeError.from_exception(path, exc)) from exc
 
 
 def export_comparison_response(storage: BrowseStorage, body: ExportComparisonRequest) -> Response:
@@ -177,16 +186,18 @@ def export_comparison_response(storage: BrowseStorage, body: ExportComparisonReq
         normalized_labels,
         body.reverse_order,
     )
-    images: list[Image.Image] = []
-    source_formats: list[str] = []
+    # Plan the layout from headers. Decode each photo only when the renderer
+    # can paste or reduce it, without fetching the original a second time.
+    sources: deque[Image.Image] = deque()
     try:
-        for path in ordered_paths:
-            image, source_format = _load_export_image(storage, path, runtime=runtime)
-            images.append(image)
-            source_formats.append(source_format)
+        sources.extend(_open_export_image(storage, path, runtime=runtime) for path in ordered_paths)
+        sizes = [image_display_dimensions(source) for source in sources]
+        source_formats = [(source.format or "").lower() for source in sources]
+        images = (_decode_export_image(sources.popleft(), path) for path in ordered_paths)
         if body.output_format == "gif":
             exported_content = build_gif(
                 images,
+                sizes,
                 ordered_labels,
                 embed_metadata=body.embed_metadata,
                 high_quality=body.high_quality_gif,
@@ -199,6 +210,7 @@ def export_comparison_response(storage: BrowseStorage, body: ExportComparisonReq
         else:
             exported_content = build_png(
                 images,
+                sizes,
                 ordered_labels,
                 embed_metadata=body.embed_metadata,
                 ordered_paths=ordered_paths,
@@ -210,7 +222,7 @@ def export_comparison_response(storage: BrowseStorage, body: ExportComparisonReq
     except HTTPException as exc:
         return _comparison_export_error_response(exc)
     finally:
-        for image in images:
+        for image in sources:
             image.close()
     filename = comparison_export_filename(body.reverse_order, output_format=body.output_format)
     headers = {"Content-Disposition": f'attachment; filename="{filename}"'}

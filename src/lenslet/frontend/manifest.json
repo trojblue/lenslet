@@ -1,0 +1,136 @@
+{
+  "_fetcher-CKjLXYZM.js": {
+    "file": "assets/fetcher-CKjLXYZM.js",
+    "name": "fetcher"
+  },
+  "_mediaResourceState-DiNx3amZ.js": {
+    "file": "assets/mediaResourceState-DiNx3amZ.js",
+    "name": "mediaResourceState",
+    "imports": [
+      "_fetcher-CKjLXYZM.js",
+      "index.html"
+    ]
+  },
+  "_minus-BKC5yi77.js": {
+    "file": "assets/minus-BKC5yi77.js",
+    "name": "minus",
+    "imports": [
+      "_useZoomPan-ZJ69zxXV.js"
+    ]
+  },
+  "_sortable.esm-DwjSZsrA.js": {
+    "file": "assets/sortable.esm-DwjSZsrA.js",
+    "name": "sortable.esm",
+    "imports": [
+      "_fetcher-CKjLXYZM.js",
+      "index.html"
+    ]
+  },
+  "_useZoomPan-ZJ69zxXV.js": {
+    "file": "assets/useZoomPan-ZJ69zxXV.js",
+    "name": "useZoomPan",
+    "imports": [
+      "_fetcher-CKjLXYZM.js",
+      "index.html"
+    ]
+  },
+  "index.html": {
+    "file": "assets/index-BaTO5z30.js",
+    "name": "index",
+    "src": "index.html",
+    "isEntry": true,
+    "imports": [
+      "_fetcher-CKjLXYZM.js"
+    ],
+    "dynamicImports": [
+      "src/features/ranking/RankingApp.tsx",
+      "src/app/AppShell.tsx",
+      "src/api/items.ts"
+    ],
+    "css": [
+      "assets/index-XEGHrqcL.css"
+    ]
+  },
+  "src/api/items.ts": {
+    "file": "assets/items-DnDKuyZP.js",
+    "name": "items",
+    "src": "src/api/items.ts",
+    "isDynamicEntry": true,
+    "imports": [
+      "_fetcher-CKjLXYZM.js",
+      "index.html"
+    ]
+  },
+  "src/app/AppShell.tsx": {
+    "file": "assets/AppShell-DxB6fSj0.js",
+    "name": "AppShell",
+    "src": "src/app/AppShell.tsx",
+    "isDynamicEntry": true,
+    "imports": [
+      "_fetcher-CKjLXYZM.js",
+      "index.html",
+      "src/api/items.ts",
+      "_mediaResourceState-DiNx3amZ.js",
+      "_useZoomPan-ZJ69zxXV.js"
+    ],
+    "dynamicImports": [
+      "src/features/inspector/Inspector.tsx",
+      "src/features/compare/CompareViewer.tsx"
+    ],
+    "css": [
+      "assets/AppShell-BZnolnoB.css"
+    ]
+  },
+  "src/features/compare/CompareViewer.tsx": {
+    "file": "assets/CompareViewer-F6EdOIm8.js",
+    "name": "CompareViewer",
+    "src": "src/features/compare/CompareViewer.tsx",
+    "isDynamicEntry": true,
+    "imports": [
+      "_fetcher-CKjLXYZM.js",
+      "index.html",
+      "src/api/items.ts",
+      "_mediaResourceState-DiNx3amZ.js",
+      "_useZoomPan-ZJ69zxXV.js",
+      "_minus-BKC5yi77.js",
+      "src/app/AppShell.tsx"
+    ],
+    "css": [
+      "assets/CompareViewer-BgiUF0qt.css"
+    ]
+  },
+  "src/features/inspector/Inspector.tsx": {
+    "file": "assets/Inspector-Dz9Nc5Td.js",
+    "name": "Inspector",
+    "src": "src/features/inspector/Inspector.tsx",
+    "isDynamicEntry": true,
+    "imports": [
+      "_fetcher-CKjLXYZM.js",
+      "index.html",
+      "src/api/items.ts",
+      "_mediaResourceState-DiNx3amZ.js",
+      "_useZoomPan-ZJ69zxXV.js",
+      "src/app/AppShell.tsx",
+      "_sortable.esm-DwjSZsrA.js"
+    ],
+    "css": [
+      "assets/Inspector--Q1oLKzF.css"
+    ]
+  },
+  "src/features/ranking/RankingApp.tsx": {
+    "file": "assets/RankingApp-bE5HMgoM.js",
+    "name": "RankingApp",
+    "src": "src/features/ranking/RankingApp.tsx",
+    "isDynamicEntry": true,
+    "imports": [
+      "_fetcher-CKjLXYZM.js",
+      "index.html",
+      "_useZoomPan-ZJ69zxXV.js",
+      "_minus-BKC5yi77.js",
+      "_sortable.esm-DwjSZsrA.js"
+    ],
+    "css": [
+      "assets/RankingApp-rd0aIEBh.css"
+    ]
+  }
+}

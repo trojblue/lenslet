@@ -105,6 +105,16 @@ describe('menu positioning', () => {
     expect(pos.y).toBe(8)
   })
 
+  it.each([0, 700])('fits the visual viewport with an offscreen anchor at %ipx', (top) => {
+    const pos = getDropdownPanelPosition({
+      anchorRect: { left: 20, right: 240, top, bottom: top + 44 },
+      menuSize: { width: 140, height: 420 },
+      viewport: { left: 60, top: 120, width: 156, height: 338, right: 216, bottom: 458 },
+    })
+
+    expect(pos).toMatchObject({ x: 68, y: 128, availableHeight: 322 })
+  })
+
   it('clamps right-aligned dropdown near viewport edge', () => {
     const pos = getDropdownPanelPosition({
       anchorRect: { left: 4, right: 42, top: 40, bottom: 70 },

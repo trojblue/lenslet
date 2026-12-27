@@ -49,8 +49,8 @@ def test_load_hf_parquet_table_reads_shards_without_datasets_cast(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
-    shard_a = tmp_path / "train-00000.parquet"
-    shard_b = tmp_path / "train-00001.parquet"
+    shard_a = tmp_path / "s3key=train" / "train-00000.parquet"
+    shard_b = tmp_path / "s3key=train" / "train-00001.parquet"
     _write_parquet(
         shard_a,
         {

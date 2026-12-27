@@ -6,14 +6,18 @@ import {
   type PointerEvent as ReactPointerEvent,
   type SetStateAction,
 } from 'react'
+import {
+  type ImageContact, tryReleasePointerCapture, trySetPointerCapture,
+} from '../../../shared/hooks/useImageGestures'
 
-const MIN_COMPARE_SPLIT_PCT = 5
-const MAX_COMPARE_SPLIT_PCT = 95
+export const MIN_COMPARE_SPLIT_PCT = 5
+export const MAX_COMPARE_SPLIT_PCT = 95
 
 type StageRect = Pick<DOMRectReadOnly, 'left' | 'width'>
 
 type DividerDragSessionOptions = {
-  pointerId: number
+  start: ImageContact
+  offsetX: number
   target: HTMLElement
   listenerTarget: Pick<Window, 'addEventListener' | 'removeEventListener'>
   getStageRect: () => StageRect | null
@@ -23,12 +27,12 @@ type DividerDragSessionOptions = {
 type DividerDragSession = {
   cleanup: () => void
   isActive: () => boolean
+  contact: () => ImageContact
 }
 
 type UseDividerDragOptions = {
   getStage: () => HTMLElement | null
   setSplitPct: Dispatch<SetStateAction<number>>
-  onUserInteraction?: () => void
 }
 
 export function clampCompareSplitPct(value: number): number {
@@ -40,35 +44,22 @@ export function splitPctFromClientX(clientX: number, rect: StageRect): number | 
   return clampCompareSplitPct(((clientX - rect.left) / rect.width) * 100)
 }
 
-function trySetPointerCapture(target: HTMLElement, pointerId: number): void {
-  try {
-    target.setPointerCapture(pointerId)
-  } catch {
-    // Pointer capture is best-effort across browsers and synthetic test events.
-  }
-}
-
-function tryReleasePointerCapture(target: HTMLElement, pointerId: number): void {
-  try {
-    target.releasePointerCapture(pointerId)
-  } catch {
-    // Capture can already be gone after lostpointercapture or unmount.
-  }
-}
-
 export function createDividerDragSession({
-  pointerId,
+  start,
+  offsetX,
   target,
   listenerTarget,
   getStageRect,
   setSplitPct,
 }: DividerDragSessionOptions): DividerDragSession {
   let active = true
+  let contact = start
+  const { pointerId } = start
 
   const updateFromClientX = (clientX: number) => {
     const rect = getStageRect()
     if (!rect) return
-    const nextPct = splitPctFromClientX(clientX, rect)
+    const nextPct = splitPctFromClientX(clientX - offsetX, rect)
     if (nextPct === null) return
     setSplitPct(nextPct)
   }
@@ -86,6 +77,7 @@ export function createDividerDragSession({
   const onMove = (event: PointerEvent) => {
     if (event.pointerId !== pointerId) return
     event.preventDefault()
+    contact = { pointerId, clientX: event.clientX, clientY: event.clientY }
     updateFromClientX(event.clientX)
   }
 
@@ -103,13 +95,13 @@ export function createDividerDragSession({
   return {
     cleanup,
     isActive: () => active,
+    contact: () => contact,
   }
 }
 
 export function useDividerDrag({
   getStage,
   setSplitPct,
-  onUserInteraction,
 }: UseDividerDragOptions) {
   const sessionRef = useRef<DividerDragSession | null>(null)
 
@@ -120,19 +112,34 @@ export function useDividerDrag({
     }
   }, [])
 
-  return useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+  const start = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     const stage = getStage()
-    if (!stage) return
+    if (!stage || event.button !== 0) return
+    if (event.pointerType === 'touch' && !event.isPrimary) return
     event.preventDefault()
     event.stopPropagation()
-    onUserInteraction?.()
+    const target = event.currentTarget
+    const bounds = target.getBoundingClientRect()
+    target.querySelector('input')?.focus({ preventScroll: true })
     sessionRef.current?.cleanup()
     sessionRef.current = createDividerDragSession({
-      pointerId: event.pointerId,
-      target: event.currentTarget,
+      start: { pointerId: event.pointerId, clientX: event.clientX, clientY: event.clientY },
+      offsetX: event.clientX - (bounds.left + bounds.width / 2),
+      target,
       listenerTarget: window,
       getStageRect: () => getStage()?.getBoundingClientRect() ?? null,
       setSplitPct,
     })
-  }, [getStage, onUserInteraction, setSplitPct])
+  }, [getStage, setSplitPct])
+
+  // A second contact turns an in-progress divider drag into a stage pinch.
+  const takeContact = useCallback(() => {
+    const session = sessionRef.current
+    if (!session?.isActive()) return null
+    session.cleanup()
+    sessionRef.current = null
+    return session.contact()
+  }, [])
+
+  return { start, takeContact }
 }

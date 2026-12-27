@@ -1,3 +1,4 @@
+import { LAYOUT_BREAKPOINTS } from '../../../lib/breakpoints'
 import {
   MENU_VIEWPORT_MARGIN_PX,
   clampMenuPosition,
@@ -7,8 +8,9 @@ import { isAbortMediaError, mediaErrorFromUnknown, type MediaResourceError } fro
 
 export const HOVER_PREVIEW_VIEWPORT_WIDTH_RATIO = 0.8
 export const HOVER_PREVIEW_VIEWPORT_HEIGHT_RATIO = 0.8
-export const HOVER_PREVIEW_MIN_WIDTH_PX = 120
+export const HOVER_PREVIEW_MIN_WIDTH_PX = LAYOUT_BREAKPOINTS.phoneMax
 export const HOVER_PREVIEW_MIN_HEIGHT_PX = 90
+export const HOVER_PREVIEW_CAPTION_HEIGHT_PX = 24
 
 export interface HoverPreviewRequest {
   promise: Promise<Blob>
@@ -38,22 +40,24 @@ export interface HoverPreviewPositionInput {
   margin?: number
 }
 
-function clampSize(value: number, min: number, max: number): number {
-  if (max < min) return Math.max(1, max)
-  return Math.min(max, Math.max(min, value))
-}
-
 export function getHoverPreviewSurfaceSize(
   viewport: ViewportBounds,
   margin = MENU_VIEWPORT_MARGIN_PX,
 ): HoverPreviewSurfaceSize {
   const availableWidth = Math.max(1, viewport.width - margin * 2)
   const availableHeight = Math.max(1, viewport.height - margin * 2)
-  const targetWidth = Math.round(viewport.width * HOVER_PREVIEW_VIEWPORT_WIDTH_RATIO)
-  const targetHeight = Math.round(viewport.height * HOVER_PREVIEW_VIEWPORT_HEIGHT_RATIO)
+  // A single-column gallery can already fill a narrow window.
+  const imageWidth = Math.max(
+    HOVER_PREVIEW_MIN_WIDTH_PX,
+    Math.round(viewport.width * HOVER_PREVIEW_VIEWPORT_WIDTH_RATIO),
+  )
+  const imageHeight = Math.max(
+    HOVER_PREVIEW_MIN_HEIGHT_PX,
+    Math.round(viewport.height * HOVER_PREVIEW_VIEWPORT_HEIGHT_RATIO),
+  )
   return {
-    width: clampSize(targetWidth, HOVER_PREVIEW_MIN_WIDTH_PX, availableWidth),
-    height: clampSize(targetHeight, HOVER_PREVIEW_MIN_HEIGHT_PX, availableHeight),
+    width: Math.min(imageWidth, availableWidth),
+    height: Math.min(imageHeight + HOVER_PREVIEW_CAPTION_HEIGHT_PX, availableHeight),
   }
 }
 

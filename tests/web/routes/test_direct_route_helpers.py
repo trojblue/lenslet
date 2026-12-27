@@ -438,8 +438,7 @@ def test_embedding_payload_preserves_available_and_rejected_specs() -> None:
 
 
 def test_og_route_helpers_build_stable_cache_keys_and_fallback_paths(tmp_path: Path) -> None:
-    workspace = SimpleNamespace(root=tmp_path, views_override=None)
-    key = og._og_cache_key(workspace, "summary", "signature", "/animals/cat.jpg")
+    key = og._og_cache_key("summary", "signature", "/animals/cat.jpg")
 
     assert key == "og:summary:signature:/animals/cat.jpg"
     assert og._og_path_from_request(None, None) == "/"

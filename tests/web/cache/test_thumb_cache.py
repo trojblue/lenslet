@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from unittest.mock import patch
 
 from lenslet.web.app.shared import DEFAULT_THUMB_CACHE_CAP_BYTES, thumb_cache_from_workspace
 from lenslet.web.cache.thumbs import ThumbCache
@@ -18,6 +19,21 @@ def test_thumb_cache_enforces_max_disk_bytes(tmp_path):
     total_bytes = sum(path.stat().st_size for path in cached_files)
 
     assert total_bytes <= 10
+
+
+def test_thumb_cache_reuses_space_after_one_overflow_scan(tmp_path: Path) -> None:
+    payload = b"RIFF0000WEBP"
+    cache = ThumbCache(tmp_path, max_disk_bytes=100 * len(payload))
+    for number in range(100):
+        assert cache.set(str(number), payload)
+
+    with patch.object(cache, "_scan_cache_entries", wraps=cache._scan_cache_entries) as scan:
+        for number in range(100, 105):
+            assert cache.set(str(number), payload)
+        scan.assert_called_once()
+
+    assert cache.get("104") == payload
+    assert sum(f.stat().st_size for f in tmp_path.rglob("*.webp")) <= cache.max_disk_bytes
 
 
 def test_thumb_cache_from_workspace_uses_default_cap(tmp_path):

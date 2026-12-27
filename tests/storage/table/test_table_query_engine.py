@@ -22,6 +22,7 @@ from lenslet.browse.query import (
     MetricRangeFilter,
     MetricSortSpec,
     NameContainsFilter,
+    NameNotContainsFilter,
     NotesContainsFilter,
     NotesNotContainsFilter,
     StarsInFilter,
@@ -272,6 +273,64 @@ def test_descending_builtin_sorts_match_prefix_name_semantics() -> None:
         assert paths == ["/gallery/b", "/gallery/aa", "/gallery/a"]
 
 
+def test_visible_filenames_drive_filtering_numeric_order_and_page_boundaries() -> None:
+    expected = [
+        "run 2/Frame1.jpg",
+        "run 2/frame2.jpg",
+        "Run 10/frame2.jpg",
+        "run 02/frame02.jpg",
+        "run 2/Frame10.jpg",
+        "run 2/frame12.jpg",
+    ]
+    rows = [
+        {"source": f"https://example.test/raw-{i}.jpg", "path": f"gallery/{path}"}
+        for i, path in enumerate(reversed([*expected, "frame/frame13.jpg", "frame/unrelated.jpg"]))
+    ]
+    storage = _storage(rows)
+    spec = BrowseQuerySpec(
+        "/gallery",
+        True,
+        0,
+        2,
+        BrowseFilterAst((NameContainsFilter("FRAME"), NameNotContainsFilter("13"))),
+        BuiltinSortSpec("name", "asc"),
+    )
+    for direction, order in (("asc", expected), ("desc", list(reversed(expected)))):
+        request = replace(spec, sort=BuiltinSortSpec("name", direction))
+        _assert_query_parity(storage, request)
+        pages = [storage.query_browse_scope(replace(request, offset=i)) for i in (0, 2, 4)]
+        assert [folder.name for folder in pages[0].folders] == ["frame", "run 2", "run 02", "Run 10"]
+        assert all(page.filtered_total == len(expected) for page in pages)
+        assert [item.path for page in pages for item in page.items] == [f"gallery/{path}" for path in order]
+
+    # Free text still finds the original source, even when the displayed name differs.
+    search = storage.query_browse_scope(replace(spec, filters=BrowseFilterAst(), text_query="raw-2.jpg"))
+    assert [item.path for item in search.items] == ["gallery/run 2/frame12.jpg"]
+
+
+def test_row_order_tracks_physical_rows_through_gaps_and_interleaved_folders() -> None:
+    paths = ["b/frame5", "a/missing", "a/frame3", "a/out", "b/frame2", "a/frame8"]
+    storage = _storage([
+        {
+            "source": None if i == 1 else f"https://example.test/{7 - i}.jpg",
+            "path": f"gallery/{path}.jpg",
+            "mtime": 1_700_000_000 - i,
+        }
+        for i, path in enumerate(paths)
+    ])
+    spec = BrowseQuerySpec(
+        "/gallery", True, 0, 2, BrowseFilterAst((NameContainsFilter("frame"),)),
+    )
+    for direction, expected in (("asc", [0, 2, 4, 5]), ("desc", [5, 4, 2, 0])):
+        ordered = replace(spec, sort=BuiltinSortSpec("row", direction))
+        pages = [storage.query_browse_scope(replace(ordered, offset=offset)) for offset in (0, 2)]
+        assert [item.row_idx for page in pages for item in page.items] == expected
+        selected = replace(ordered, window_paths=("/gallery/a/frame8.jpg", "/gallery/a/frame3.jpg"))
+        sparse = storage.query_browse_scope(selected)
+        assert [item.row_idx for item in sparse.items] == [row for row in expected if row in {2, 5}]
+        assert sparse.window_positions == tuple(i for i, row in enumerate(expected) if row in {2, 5})
+
+
 def test_malformed_date_filter_bounds_match_no_table_rows() -> None:
     storage = _storage(_parity_rows(8))
     spec = BrowseQuerySpec(
@@ -321,9 +380,9 @@ def test_descending_table_order_handles_identity_prefix_unicode_and_missing_date
         "name": [
             "/gallery/unicode-é",
             "/gallery/unicode-z",
-            "/gallery/a",
-            "/gallery/aa",
             "/gallery/recent",
+            "/gallery/aa",
+            "/gallery/a",
         ],
         "added": [
             "/gallery/recent",
@@ -486,7 +545,7 @@ def test_sidecar_updates_change_only_relevant_dependency_generations() -> None:
             True,
             0,
             100,
-            BrowseFilterAst((StarsInFilter((0, 5)), NameContainsFilter("item 0"))),
+            BrowseFilterAst((StarsInFilter((0, 5)), NameContainsFilter("image-0"))),
             BuiltinSortSpec("name", "asc"),
         ),
         BrowseQuerySpec(

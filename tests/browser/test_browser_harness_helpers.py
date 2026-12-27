@@ -298,12 +298,9 @@ def _mobile_drawer_snapshot(
     *,
     missing: str | None = None,
     blocked: str | None = None,
-    include_upload: bool = False,
 ) -> dict:
     required = set(responsive_evidence.REQUIRED_DRAWER_CONTROLS)
-    required.add("drawer-select")
-    if include_upload:
-        required.add("drawer-upload")
+    required.update(("drawer-sort", "drawer-sort-dir", "drawer-filters"))
     if missing is not None:
         required.remove(missing)
     controls = [
@@ -317,6 +314,7 @@ def _mobile_drawer_snapshot(
     return {
         "name": "phone",
         "layout": {"mobileDrawerOpen": "true"},
+        "refreshEnabled": False,
         "viewport": {"width": 390},
         "toolbarControls": controls,
     }
@@ -325,7 +323,8 @@ def _mobile_drawer_snapshot(
 def test_responsive_mobile_search_drawer_and_theme_assertions() -> None:
     search_snapshot = {
         "name": "phone-search",
-        "cssVars": {"toolbarHeight": "104px"},
+        "viewport": {"width": 390},
+        "cssVars": {"toolbarHeight": "96px"},
         "rects": {
             "toolbar": {"bottom": 90},
             "gridShell": {"top": 92},
@@ -336,11 +335,28 @@ def test_responsive_mobile_search_drawer_and_theme_assertions() -> None:
     theme_snapshot = {
         "name": "theme",
         "rects": {"themeMenu": {"left": 0, "right": 200}},
-        "themeMenu": {"labels": ["Autoload image metadata", "Order compare by selection"]},
+        "themeMenu": {"labels": ["Load metadata automatically", "Compare in selection order"]},
     }
 
     responsive_evidence.assert_mobile_search_reserved(search_snapshot)
+    narrow = {
+        **search_snapshot,
+        "name": "narrow-search",
+        "viewport": {"width": 640},
+        "cssVars": {"toolbarHeight": "48px"},
+        "toolbarControls": [_toolbar_control("search-desktop")],
+    }
+    responsive_evidence.assert_mobile_search_reserved(narrow)
+    with pytest.raises(responsive_evidence.ResponsiveGeometryFailure):
+        responsive_evidence.assert_mobile_search_reserved({**narrow, "cssVars": {"toolbarHeight": "96px"}})
     responsive_evidence.assert_mobile_drawer_reachable(_mobile_drawer_snapshot())
+    refresh = {**_mobile_drawer_snapshot(), "refreshEnabled": True}
+    with pytest.raises(responsive_evidence.ResponsiveGeometryFailure, match="drawer-refresh"):
+        responsive_evidence.assert_mobile_drawer_reachable(refresh)
+    refresh["toolbarControls"].append(_toolbar_control("drawer-refresh"))
+    responsive_evidence.assert_mobile_drawer_reachable(refresh)
+    with pytest.raises(responsive_evidence.ResponsiveGeometryFailure, match="Refresh unavailable"):
+        responsive_evidence.assert_mobile_drawer_reachable({**refresh, "refreshEnabled": False})
     responsive_evidence.assert_theme_settings_reachable(theme_snapshot)
 
     with pytest.raises(responsive_evidence.ResponsiveGeometryFailure, match="missing"):
@@ -348,9 +364,7 @@ def test_responsive_mobile_search_drawer_and_theme_assertions() -> None:
     with pytest.raises(responsive_evidence.ResponsiveGeometryFailure, match="not pointer/keyboard reachable"):
         responsive_evidence.assert_mobile_drawer_reachable(_mobile_drawer_snapshot(blocked="drawer-sort"))
     with pytest.raises(responsive_evidence.ResponsiveGeometryFailure, match="not pointer/keyboard reachable"):
-        responsive_evidence.assert_mobile_drawer_reachable(
-            _mobile_drawer_snapshot(blocked="drawer-upload", include_upload=True)
-        )
+        responsive_evidence.assert_mobile_drawer_reachable(_mobile_drawer_snapshot(blocked="drawer-theme"))
 
 
 def _overlay_snapshot(*, active_in_browse_shell: bool = False) -> dict:

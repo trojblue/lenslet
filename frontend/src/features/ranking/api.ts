@@ -1,7 +1,8 @@
-import { apiUrl } from '../../api/base'
-import { fetchJSON } from '../../lib/fetcher'
+import { apiUrl, workspaceResourceUrl } from '../../api/base'
+import { FetchError, fetchJSON } from '../../lib/fetcher'
 import type {
   RankingDatasetResponse,
+  RankingExportEntry,
   RankingExportResponse,
   RankingProgressResponse,
   RankingSaveRequest,
@@ -12,9 +13,19 @@ function rankUrl(path: string): string {
   return apiUrl(`/rank${path}`)
 }
 
+export function rankingConflict(error: unknown): RankingExportEntry | null | undefined {
+  if (!(error instanceof FetchError) || error.status !== 409) return undefined
+  const body = error.body as { error?: string, current?: RankingExportEntry | null } | null
+  return body?.error === 'ranking_changed' ? body.current : undefined
+}
+
 export const rankingApi = {
-  getDataset: (): Promise<RankingDatasetResponse> => {
-    return fetchJSON<RankingDatasetResponse>(rankUrl('/dataset')).promise
+  getDataset: async (): Promise<RankingDatasetResponse> => {
+    const dataset = await fetchJSON<RankingDatasetResponse>(rankUrl('/dataset')).promise
+    for (const instance of dataset.instances) {
+      for (const image of instance.images) image.url = workspaceResourceUrl(image.url)
+    }
+    return dataset
   },
 
   getProgress: (): Promise<RankingProgressResponse> => {

@@ -1,13 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 import hashlib
 import json
 import os
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, TypeAlias
+from typing import Any, TypeAlias
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -15,13 +15,14 @@ from PIL import Image
 
 from ...atomic_write import atomic_write_json, atomic_write_path
 from ...workspace import Workspace
-from ..image_media import read_dimensions_fast
+from ..image_media import image_display_dimensions, local_image_identity, read_dimensions_fast
+from ..local_io import map_local_io
 from ..progress import ProgressBar
 from ..source.backed import guess_mime
 from ..source.paths import normalize_item_path
-from ..table.storage import load_parquet_table as load_table_parquet
+from ..table.pyarrow_runtime import load_parquet_table
 
-PREINDEX_SCHEMA_VERSION = 1
+PREINDEX_SCHEMA_VERSION = 2  # Width and height include EXIF orientation.
 PREINDEX_PATH_COLUMN = "path"
 PREINDEX_SOURCE_COLUMN = "source"
 PREINDEX_COLUMNS = (
@@ -36,8 +37,6 @@ PREINDEX_COLUMNS = (
 )
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
-INDEX_WORKERS = 16
-INDEX_PARALLEL_MIN_IMAGES = 24
 _PREINDEX_META_READ_ERRORS = (OSError, json.JSONDecodeError, TypeError, ValueError)
 _IMAGE_PROBE_ERRORS = (Image.DecompressionBombError, OSError, SyntaxError, TypeError, ValueError)
 PREINDEX_SKIP_EXAMPLE_LIMIT = 5
@@ -45,14 +44,14 @@ PreindexRow: TypeAlias = dict[str, int | float | str]
 PreindexMeta: TypeAlias = dict[str, Any]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LocalImageEntry:
     rel_path: str
     abs_path: Path
     name: str
     size: int
     mtime: float
-    mtime_ns: int
+    fingerprint: bytes
 
 
 @dataclass(frozen=True)
@@ -160,49 +159,72 @@ def ensure_local_preindex(
     )
 
 
+def _list_directory(directory: str) -> tuple[list[str], list[str]]:
+    # Like os.walk(followlinks=False), check the path just before descending.
+    if os.path.islink(directory):
+        return [], []
+    children: list[str] = []
+    images: list[str] = []
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.startswith((".", "_")):
+                    continue
+                try:
+                    is_directory = entry.is_dir()
+                except OSError:
+                    # One unreadable link must not hide the rest of the directory.
+                    is_directory = False
+                if is_directory:
+                    children.append(entry.path)
+                elif entry.name.lower().endswith(IMAGE_EXTS):
+                    images.append(entry.path)
+    except OSError as exc:
+        print(f"[lenslet] Warning: skipped unreadable folder during preindex scan: {directory}: {exc}")
+    return children, images
+
+
+def _image_paths(root: Path) -> Iterator[str]:
+    # Read sibling directories together, even when the root itself is sparse.
+    level = [str(root)]
+    while level:
+        following: list[str] = []
+        for children, images in map_local_io(_list_directory, level, batch_size=1):
+            following.extend(children)
+            yield from images
+        level = following
+
+
 def scan_local_images(root: Path) -> list[LocalImageEntry]:
     root = root.resolve()
-    entries: list[LocalImageEntry] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not _should_skip_dir(d)]
-        for name in filenames:
-            if _should_skip_file(name):
-                continue
-            if not _is_supported_image(name):
-                continue
-            abs_path = Path(dirpath) / name
-            try:
-                stat = abs_path.stat()
-            except OSError as exc:
-                print(f"[lenslet] Warning: skipped unreadable image during preindex scan: {abs_path}: {exc}")
-                continue
-            rel_path = os.path.relpath(abs_path, root)
-            rel_path = normalize_item_path(rel_path)
-            if not rel_path:
-                continue
-            entries.append(
-                LocalImageEntry(
-                    rel_path=rel_path,
-                    abs_path=abs_path,
-                    name=name,
-                    size=stat.st_size,
-                    mtime=stat.st_mtime,
-                    mtime_ns=getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1e9)),
-                )
-            )
-    return entries
+
+    def describe(path: str) -> LocalImageEntry | None:
+        try:
+            stat = os.stat(path)
+        except OSError as exc:
+            print(f"[lenslet] Warning: skipped unreadable image during preindex scan: {path}: {exc}")
+            return None
+        abs_path = Path(path)
+        rel_path = normalize_item_path(str(abs_path.relative_to(root)))
+        # A replacement may preserve length and mtime but change the photo's orientation.
+        identity = local_image_identity(rel_path, stat)
+        return LocalImageEntry(
+            rel_path=rel_path,
+            abs_path=abs_path,
+            name=abs_path.name,
+            size=stat.st_size,
+            mtime=stat.st_mtime,
+            fingerprint=hashlib.sha256(identity.encode("utf-8")).digest(),
+        )
+
+    return [item for item in map_local_io(describe, _image_paths(root)) if item is not None]
 
 
 def compute_signature(root: Path, entries: Iterable[LocalImageEntry]) -> str:
     digest = hashlib.sha256()
     digest.update(str(root.resolve()).encode("utf-8"))
     for entry in entries:
-        digest.update(entry.rel_path.encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(str(entry.size).encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(str(entry.mtime_ns).encode("utf-8"))
-        digest.update(b"\n")
+        digest.update(entry.fingerprint)
     return digest.hexdigest()
 
 
@@ -216,36 +238,15 @@ def build_preindex_rows(
         return PreindexBuildResult(rows=[], skipped=())
 
     progress.update(0, total, "preindex")
-    rows: list[PreindexRow | None] = [None] * total
-    skipped: list[PreindexSkippedImage | None] = [None] * total
-    workers = _effective_workers(total)
-
-    if workers > 1:
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [
-                executor.submit(_entry_to_row, idx, entry)
-                for idx, entry in enumerate(entries)
-            ]
-            done = 0
-            for future in as_completed(futures):
-                idx, row, skip = future.result()
-                rows[idx] = row
-                skipped[idx] = skip
-                done += 1
-                progress.update(done, total, "preindex")
-    else:
-        done = 0
-        for idx, entry in enumerate(entries):
-            _, row, skip = _entry_to_row(idx, entry)
-            rows[idx] = row
-            skipped[idx] = skip
-            done += 1
-            progress.update(done, total, "preindex")
-
-    return PreindexBuildResult(
-        rows=[row for row in rows if row is not None],
-        skipped=tuple(skip for skip in skipped if skip is not None),
-    )
+    rows: list[PreindexRow] = []
+    skipped: list[PreindexSkippedImage] = []
+    for done, result in enumerate(map_local_io(_entry_to_row, entries), 1):
+        if isinstance(result, PreindexSkippedImage):
+            skipped.append(result)
+        else:
+            rows.append(result)
+        progress.update(done, total, "preindex")
+    return PreindexBuildResult(rows=rows, skipped=tuple(skipped))
 
 
 def write_preindex(rows: list[PreindexRow], paths: PreindexPaths) -> str:
@@ -307,17 +308,13 @@ def load_preindex_table(paths: PreindexPaths) -> tuple[object, str]:
     if fmt == "json" and paths.json_path.is_file():
         return _load_json_rows(paths.json_path), "json"
     if fmt == "parquet" and paths.parquet_path.is_file():
-        return _load_parquet_table(paths.parquet_path), "parquet"
+        return load_parquet_table(str(paths.parquet_path)), "parquet"
 
     if paths.parquet_path.is_file():
-        return _load_parquet_table(paths.parquet_path), "parquet"
+        return load_parquet_table(str(paths.parquet_path)), "parquet"
     if paths.json_path.is_file():
         return _load_json_rows(paths.json_path), "json"
     raise FileNotFoundError("preindex table missing")
-
-
-def _load_parquet_table(path: Path):
-    return load_table_parquet(str(path))
 
 
 def _load_json_rows(path: Path) -> list[PreindexRow]:
@@ -330,23 +327,20 @@ def _load_json_rows(path: Path) -> list[PreindexRow]:
     return [dict(row) for row in data]
 
 
-def _entry_to_row(
-    idx: int,
-    entry: LocalImageEntry,
-) -> tuple[int, PreindexRow | None, PreindexSkippedImage | None]:
+def _entry_to_row(entry: LocalImageEntry) -> PreindexRow | PreindexSkippedImage:
     dimensions, reason = _probe_dimensions(entry.abs_path)
     if dimensions is None:
-        return idx, None, PreindexSkippedImage(
+        return PreindexSkippedImage(
             path=entry.rel_path,
             reason=reason or "could not read image dimensions",
         )
     width, height = dimensions
     if width <= 0 or height <= 0:
-        return idx, None, PreindexSkippedImage(
+        return PreindexSkippedImage(
             path=entry.rel_path,
             reason="could not read image dimensions",
         )
-    row = {
+    return {
         PREINDEX_PATH_COLUMN: entry.rel_path,
         PREINDEX_SOURCE_COLUMN: entry.rel_path,
         "name": entry.name,
@@ -356,7 +350,6 @@ def _entry_to_row(
         "size": int(entry.size),
         "mtime": float(entry.mtime),
     }
-    return idx, row, None
 
 
 def _probe_dimensions(path: Path) -> tuple[tuple[int, int] | None, str | None]:
@@ -370,7 +363,7 @@ def _probe_dimensions(path: Path) -> tuple[tuple[int, int] | None, str | None]:
             return dims, None
     try:
         with Image.open(path) as im:
-            w, h = im.size
+            w, h = image_display_dimensions(im)
             if w > 0 and h > 0:
                 return (int(w), int(h)), None
     except _IMAGE_PROBE_ERRORS as exc:
@@ -440,22 +433,3 @@ def _resolve_preindex_workspace(root: Path, workspace: Workspace, signature: str
     temp_workspace = Workspace(root=temp_root, can_write=True, is_temp=True)
     temp_workspace.ensure()
     return temp_workspace
-
-
-def _effective_workers(total: int) -> int:
-    if total < INDEX_PARALLEL_MIN_IMAGES:
-        return 1
-    cpu = os.cpu_count() or 1
-    return max(1, min(INDEX_WORKERS, cpu, total))
-
-
-def _is_supported_image(name: str) -> bool:
-    return name.lower().endswith(IMAGE_EXTS)
-
-
-def _should_skip_dir(name: str) -> bool:
-    return name.startswith(".") or name.startswith("_")
-
-
-def _should_skip_file(name: str) -> bool:
-    return name.startswith((".", "_"))

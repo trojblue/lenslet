@@ -117,7 +117,7 @@ def test_presence_tracker_invariants_and_idempotence() -> None:
     assert any(c.gallery_id == "/animals/cats" and c.viewing == 0 for c in leave_counts_again)
 
     state = tracker.debug_state()
-    assert "client-a" not in state["clients"]
+    assert not state["leases"]
 
     lease_2, _ = tracker.join("/dogs", "client-b")
     with pytest.raises(PresenceLeaseError):
@@ -304,6 +304,97 @@ def test_presence_lifecycle_routes(tmp_path: Path) -> None:
     asyncio.run(_run_presence_lifecycle_api(app))
 
 
+def test_tabs_share_one_viewer_per_folder_but_move_and_leave_independently(tmp_path: Path) -> None:
+    app = _build_test_app(tmp_path, presence_view_ttl=30)
+
+    async def exercise() -> None:
+        async with _test_client(app) as client:
+            first = (await client.post("/presence/join", json={"gallery_id": "/one"})).json()
+            second = (await client.post("/presence/join", json={"gallery_id": "/one"})).json()
+            assert first["client_id"] == second["client_id"]
+            assert first["lease_id"] != second["lease_id"]
+            assert first["viewing"] == second["viewing"] == 1
+
+            moved = await client.post("/presence/move", json={
+                "from_gallery_id": "/one", "to_gallery_id": "/two", "lease_id": second["lease_id"],
+            })
+            assert moved.json()["from_scope"]["viewing"] == moved.json()["to_scope"]["viewing"] == 1
+            for gallery, tab in (("/one", first), ("/two", second)):
+                payload = {"gallery_id": gallery, "lease_id": tab["lease_id"]}
+                renewed = (await client.post("/presence/join", json=payload)).json()
+                assert renewed["lease_id"] == tab["lease_id"]
+                assert renewed["viewing"] == 1
+
+            runtime = get_app_runtime(app)
+            assert runtime.presence.diagnostics()["active_clients"] == 1
+            assert runtime.presence.diagnostics()["active_scopes"] == 2
+            for gallery, tab in (("/two", second), ("/one", first)):
+                response = await client.post("/presence/leave", json={"gallery_id": gallery, "lease_id": tab["lease_id"]})
+                assert response.json()["viewing"] == 0
+                assert _latest_presence_for_gallery(runtime.broker.replay(0), gallery)["viewing"] == 0
+            assert runtime.presence.snapshot_counts() == {}
+            assert runtime.presence_metrics.snapshot()["invalid_lease_total"] == 0
+
+    asyncio.run(exercise())
+
+
+def test_expired_or_foreign_leases_cannot_remove_another_tab(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr("lenslet.web.sync.presence.time.monotonic", clock.monotonic)
+    tracker = PresenceTracker(view_ttl=10, edit_ttl=5)
+    stale, _ = tracker.join("/one", "a")
+    active, _ = tracker.join("/one", "a")
+    tracker.touch_edit("/one", "a", stale)
+    tracker.touch_edit("/one", "a", active)
+    assert tracker.snapshot_counts()["/one"].editing == 1
+    clock.advance(7)
+    tracker.join("/one", "a", active)
+    other, _ = tracker.join("/one", "b")
+    clock.advance(4)
+    current = tracker.snapshot_counts()["/one"]
+    assert current.viewing == 2 and current.editing == 0
+    assert tracker.diagnostics()["stale_pruned_total"] == 1
+    for client_id, invalid in (("a", stale), ("a", other), ("b", active)):
+        with pytest.raises(PresenceLeaseError):
+            tracker.join("/one", client_id, invalid)
+        with pytest.raises(PresenceLeaseError):
+            tracker.leave("/one", client_id, invalid)
+    assert tracker.snapshot_counts()["/one"].viewing == 2
+    tracker.leave("/one", "b", other)
+    assert tracker.snapshot_counts()["/one"].viewing == 1
+    clock.advance(7)
+    assert tracker.snapshot_counts() == {}
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_page_exit_during_gallery_move(tmp_path: Path, moved: bool) -> None:
+    app = _build_test_app(tmp_path)
+
+    async def exercise() -> None:
+        async with _test_client(app) as client:
+            join = await client.post("/presence/join", json={"gallery_id": "/one"})
+            lease = join.json()["lease_id"]
+            move = {"from_gallery_id": "/one", "to_gallery_id": "/two", "lease_id": lease}
+            if moved:
+                assert (await client.post("/presence/move", json=move)).status_code == 200
+
+            leave = {"gallery_id": "/one", "pending_gallery_id": "/two", "lease_id": lease}
+            unrelated = {**leave, "gallery_id": "/other", "pending_gallery_id": "/third"}
+            rejected = await client.post("/presence/leave", json=unrelated)
+            assert rejected.status_code == 409
+            assert rejected.json()["error"] == "scope_mismatch"
+            response = await client.post("/presence/leave", json=leave)
+            assert response.status_code == 200
+            assert response.json()["removed"] is True
+            if not moved:
+                late = await client.post("/presence/move", json=move)
+                assert late.status_code == 409
+                assert late.json()["error"] == "invalid_lease"
+            assert get_app_runtime(app).presence.snapshot_counts() == {}
+
+    asyncio.run(exercise())
+
+
 def _json_response_schema_ref(operation: dict, status_code: str) -> str:
     return operation["responses"][status_code]["content"]["application/json"]["schema"]["$ref"]
 
@@ -485,17 +576,14 @@ def test_presence_tracker_race_move_leave_touch_is_consistent() -> None:
         assert count.viewing >= 0
         assert count.editing >= 0
 
-    state = tracker.debug_state()
-    client_state = state["clients"].get(client_id)
-    if client_state is not None:
-        gallery_id = client_state["gallery_id"]
-        assert client_id in state["scopes"].get(gallery_id, [])
-
-    memberships: dict[str, int] = {}
-    for members in state["scopes"].values():
-        for member in members:
-            memberships[member] = memberships.get(member, 0) + 1
-    assert all(count == 1 for count in memberships.values())
+    leases = tracker.debug_state()["leases"]
+    assert all(session["client_id"] == client_id for session in leases.values())
+    assert set(snapshot) == {session["gallery_id"] for session in leases.values()}
+    assert all(count.viewing == 1 and count.editing <= 1 for count in snapshot.values())
+    for lease, session in leases.items():
+        removed, _ = tracker.leave(session["gallery_id"], client_id, lease)
+        assert removed
+    assert not tracker.snapshot_counts()
 
 
 async def _run_presence_diagnostics_counters(app) -> None:

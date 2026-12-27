@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
@@ -20,18 +20,18 @@ from ..browse import (
     build_table_query_item_payload,
     categoricals_for_cached_item,
 )
+from ..cache.browse_snapshot import RecursiveCachedItemSnapshot
 from ..context import get_app_context, get_request_context
 from ..models import ErrorResponse, HealthResponse, LaunchSessionPayload, RefreshResponse
 from ..permissions import deny_if_mutation_forbidden
 from ..paths import canonical_path
-from .base import create_api_app
+from .base import browse_workspace_id, create_api_app
 from .builder import BrowseAppAdapters, BrowseAppAssembly, BrowseAppContextInputs, finalize_browse_app
 from .health import (
     REFRESH_NOTE_DATASET_STATIC,
     REFRESH_NOTE_TABLE_STATIC,
     _base_health_payload,
     _indexing_health_payload,
-    _workspace_id_for_browse_storage,
 )
 from .options import StorageAppOptions, StorageMode, StorageRefreshMode
 from .shared import (
@@ -62,13 +62,20 @@ def create_storage_app(
 ) -> FastAPI:
     """Create a browse app around an already-built storage backend."""
     options = options or StorageAppOptions()
+    show_source = options.show_source
+    if isinstance(storage, (TableStorage, DatasetStorage)):
+        if not show_source:
+            storage = storage.with_hidden_sources()
+        show_source = storage.show_source
     browse_options = options.browse
     embedding_options = options.embedding
-    app = create_api_app(description="Lightweight image gallery server (browse mode)")
-
     workspace = options.workspace
     if workspace is None:
         workspace = Workspace.for_dataset(None, can_write=False)
+    app = create_api_app(
+        description="Lightweight image gallery server (browse mode)",
+        workspace_id=browse_workspace_id(storage, workspace),
+    )
     set_mutation_policy(
         app,
         mutation_policy_for_workspace(
@@ -107,7 +114,7 @@ def create_storage_app(
         )
     adapters = build_storage_browse_adapters(
         app,
-        show_source=options.show_source,
+        show_source=show_source,
         launch_session=options.launch_session,
         record_update=build_record_update(app),
         register_refresh_routes=storage_refresh_registrar(identity),
@@ -231,12 +238,18 @@ def build_storage_browse_adapters(
             and cached.sidecar_snapshot is not None
         ):
             return build_table_query_item_payload(cached, show_source=show_source)
+        if isinstance(storage, TableStorage) and isinstance(cached, RecursiveCachedItemSnapshot):
+            # A recursive listing can outlive a measurement made on inspection.
+            # Read the pinned column's live media fields without probing the file.
+            width, height = storage.get_dimensions(cached.path)
+            size = storage.size(cached.path)
+            if (width, height, size) != (cached.width, cached.height, cached.size):
+                cached = replace(cached, width=width, height=height, size=size)
         sidecar_state = storage.get_sidecar_readonly(cached.path)
-        source = getattr(cached, "source", None) if show_source else None
         return build_item_payload(
             cached,
             sidecar_state,
-            source=source,
+            show_source=show_source,
             categoricals=categoricals_for_cached_item(storage, cached),
         )
 
@@ -245,7 +258,7 @@ def build_storage_browse_adapters(
         return _base_health_payload(
             request=request,
             mode=context.storage_mode,
-            workspace_id=_workspace_id_for_browse_storage(context.storage, context.workspace),
+            workspace_id=app.state.workspace_id,
             storage_origin=context.storage_origin,
             storage=context.storage,
             workspace=context.workspace,

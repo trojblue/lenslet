@@ -49,6 +49,8 @@ assert hasattr(browse, "_main_browse")
 for name in (
     "unibox",
     "uvicorn",
+    "watchfiles",
+    "lenslet.web.serve",
     "lenslet.embeddings.embedder",
     "lenslet.storage.local.preindex",
     "lenslet.web.og.rendering",
@@ -60,6 +62,16 @@ pil_modules = [name for name in sys.modules if name == "PIL" or name.startswith(
 assert pil_modules == [], pil_modules
 """
     )
+
+
+def test_browse_parser_uses_thumbnail_defaults_and_respects_overrides() -> None:
+    parser = cli_browse_args._build_browse_parser()
+    defaults = cli_browse_args.BrowseCliArgs.from_namespace(parser.parse_args(["/tmp/gallery"]))
+    custom = cli_browse_args.BrowseCliArgs.from_namespace(
+        parser.parse_args(["/tmp/gallery", "--thumb-size", "256", "--thumb-quality", "86"])
+    )
+    assert (defaults.thumb_size, defaults.thumb_quality) == (384, 70)
+    assert (custom.thumb_size, custom.thumb_quality) == (256, 86)
 
 
 def test_browse_parser_populates_table_path_column() -> None:

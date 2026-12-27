@@ -9,7 +9,9 @@ from ...browse.query import (
     derived_metric_key,
     normalize_derived_metric_spec,
 )
+from ...browse.ratings import rating_counts
 from ...diagnostics import request_phase
+from ...metrics import histogram_summary
 from .query_engine import TableFilterAnalysis, TableQueryEngine
 
 
@@ -38,6 +40,7 @@ def build_table_query_facet_summary(
 ) -> dict[str, Any]:
     metric_key_list = list(metric_keys)
     categorical_key_list = list(categorical_keys)
+    domains = dict(spec.facet_fields.histogram_domains) if spec.facet_fields else {}
 
     with request_phase("facet"):
         metric_values = {
@@ -57,6 +60,11 @@ def build_table_query_facet_summary(
             "generated_at": generated_at,
             "analysis_query_key": browse_analysis_query_key(spec),
             "total_items": len(analysis.row_ids),
+            "rating_counts": (
+                rating_counts(engine.iter_ratings(analysis))
+                if spec.facet_fields and spec.facet_fields.include_ratings
+                else None
+            ),
             "count_provenance": {
                 "scope_total": scope_total,
                 "query_filtered_total": len(analysis.row_ids),
@@ -67,7 +75,7 @@ def build_table_query_facet_summary(
             "categorical_keys": categorical_keys_out,
             "metrics": {
                 key: {
-                    "histogram": histogram_summary(values, bins),
+                    "histogram": histogram_summary(values, bins, domain=domains.get(key)),
                     "categories": [],
                 }
                 for key, values in metric_values.items()
@@ -87,24 +95,3 @@ def build_table_query_facet_summary(
                 if counts
             },
         }
-
-
-def histogram_summary(values: list[float], bins: int) -> dict[str, Any] | None:
-    if not values:
-        return None
-    safe_bins = max(1, bins)
-    min_value = min(values)
-    max_value = max(values)
-    if min_value == max_value:
-        max_value = min_value + 1
-    counts = [0] * safe_bins
-    scale = safe_bins / (max_value - min_value)
-    for value in values:
-        idx = max(0, min(safe_bins - 1, int((value - min_value) * scale)))
-        counts[idx] += 1
-    return {
-        "bins": counts,
-        "min": min_value,
-        "max": max_value,
-        "count": len(values),
-    }

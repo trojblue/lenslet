@@ -7,15 +7,20 @@ describe('path utilities', () => {
     expect(sanitizePath('/gallery/@owner/item.png')).toBe('/gallery/@owner/item.png')
   })
 
-  it('preserves Unicode names and spaces in folder paths and URL hashes', () => {
-    const path = '/3 高/アニメ/한글/画面.webp'
-    expect(sanitizePath(path)).toBe(path)
-    expect(sanitizePath(encodeURI(path))).toBe(path)
+  it('preserves literal gallery names without interpreting percent escapes', () => {
+    for (const path of ['/3 高/アニメ/한글/画面.webp', '/A # B/100% natural.jpg', '/A %23 B/100%20natural.jpg']) {
+      expect(sanitizePath(path)).toBe(path)
+    }
   })
 
-  it('falls back to root for unsafe paths', () => {
-    expect(sanitizePath('/gallery/line\nbreak')).toBe('/')
-    expect(sanitizePath('%E0%A4%A')).toBe('/')
+  it('rejects unsafe segments, source locations and control characters', () => {
+    for (const path of [
+      '/gallery/line\nbreak', '/a/./b', '../b', '/a/..', '/a/..\\b', '/a/\0b',
+      '/a/\u202eb', 'https://example.invalid/image.jpg', 'C:/photos/image.jpg', '///C:/private.jpg',
+      '/a/\uD800', '/'.padEnd(4097, 'a'),
+    ]) {
+      expect(sanitizePath(path)).toBe('/')
+    }
   })
 
   it('joins path segments with one leading slash', () => {

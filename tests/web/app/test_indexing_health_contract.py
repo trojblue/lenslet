@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import threading
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -319,3 +321,35 @@ def test_table_workspace_id_differs_for_distinct_tables_with_same_base_dir(tmp_p
         workspace_id_b = client_b.get("/health").json()["workspace_id"]
 
     assert workspace_id_a != workspace_id_b
+
+
+def test_browser_scope_rejects_stale_requests_and_survives_source_switch(tmp_path: Path) -> None:
+    _make_image(tmp_path / "a.jpg")
+    _make_image(tmp_path / "b.jpg")
+    app = create_app_from_table(
+        [{"path": "photo.jpg", "original": "a.jpg", "alternate": "b.jpg"}],
+        options=TableAppOptions(base_dir=str(tmp_path), source_column="original", path_column="path"),
+    )
+
+    async def check() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            initial = (await client.get("/health")).json()
+            client.headers["X-Lenslet-Workspace"] = "another-workspace"
+            change = {"source_column": "alternate"}
+            stale = await client.post("/table/source-column", json=change)
+            assert stale.status_code == 409
+            assert stale.json()["error"] == "workspace_changed"
+            assert (await client.get("/file?path=/photo.jpg")).status_code == 409
+            assert (await client.patch("/item?path=/photo.jpg", content=b"invalid")).status_code == 409
+            del client.headers["X-Lenslet-Workspace"]
+            events = await client.get("/events?lenslet_workspace=stale")
+            assert events.text == "event: workspace-changed\ndata: {}\n\n"
+            client.headers["X-Lenslet-Workspace"] = initial["workspace_id"]
+            assert (await client.get("/table/source-columns")).json()["current"] == "original"
+            assert (await client.post("/table/source-column", json=change)).status_code == 200
+            refreshed = (await client.get("/health")).json()
+            assert refreshed["workspace_id"] == initial["workspace_id"]
+            assert refreshed["table_launch_status"]["source_column"] == "alternate"
+
+    asyncio.run(check())

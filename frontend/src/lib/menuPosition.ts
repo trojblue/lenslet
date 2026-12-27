@@ -124,9 +124,13 @@ export function getDropdownPanelPosition({
         ? 'above'
         : 'below'
   )
-  const availableHeight = Math.max(1, side === 'above'
-    ? availableAboveHeight
-    : availableBelowHeight)
+  // Pinch zoom and scrolling can move the trigger outside the visual viewport.
+  // Keep the entire scrollable panel inside the remaining visible area.
+  const availableHeight = clamp(
+    side === 'above' ? availableAboveHeight : availableBelowHeight,
+    1,
+    bounds.height - margin * 2,
+  )
   const constrainedHeight = Math.min(menuSize.height, availableHeight)
   const desiredY = side === 'above'
     ? anchorRect.top - constrainedHeight - sideOffset

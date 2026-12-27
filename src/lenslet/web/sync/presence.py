@@ -16,8 +16,8 @@ class PresenceCount:
 
 @dataclass
 class _PresenceSession:
+    client_id: str
     gallery_id: str
-    lease_id: str
     last_view: float
     last_edit: float = 0.0
 
@@ -52,8 +52,9 @@ class PresenceTracker:
         self._view_ttl = view_ttl
         self._edit_ttl = edit_ttl
         self._lock = threading.Lock()
-        self._sessions: dict[str, _PresenceSession] = {}
-        self._clients_by_scope: dict[str, set[str]] = {}
+        # Pages renew, move and leave independently. A browser's cookie
+        # identifies the owner of each lease and counts once in each folder.
+        self._leases: dict[str, _PresenceSession] = {}
         self._stale_pruned_total = 0
 
     @property
@@ -64,28 +65,6 @@ class PresenceTracker:
     def edit_ttl_seconds(self) -> float:
         return self._edit_ttl
 
-    def _new_lease(self) -> str:
-        return uuid4().hex
-
-    def _scope_add_locked(self, gallery_id: str, client_id: str) -> None:
-        members = self._clients_by_scope.setdefault(gallery_id, set())
-        members.add(client_id)
-
-    def _scope_remove_locked(self, gallery_id: str, client_id: str) -> None:
-        members = self._clients_by_scope.get(gallery_id)
-        if members is None:
-            return
-        members.discard(client_id)
-        if not members:
-            self._clients_by_scope.pop(gallery_id, None)
-
-    def _remove_client_locked(self, client_id: str) -> str | None:
-        session = self._sessions.pop(client_id, None)
-        if session is None:
-            return None
-        self._scope_remove_locked(session.gallery_id, client_id)
-        return session.gallery_id
-
     def _is_viewing(self, session: _PresenceSession, now: float) -> bool:
         return (now - session.last_view) <= self._view_ttl
 
@@ -95,84 +74,31 @@ class PresenceTracker:
         return (now - session.last_edit) <= self._edit_ttl
 
     def _prune_stale_locked(self, now: float) -> set[str]:
-        affected: set[str] = set()
-        if not self._sessions:
-            return affected
-        stale_clients: list[str] = []
-        for client_id, session in self._sessions.items():
-            if self._is_viewing(session, now) or self._is_editing(session, now):
-                continue
-            stale_clients.append(client_id)
-        for client_id in stale_clients:
-            removed_scope = self._remove_client_locked(client_id)
-            if removed_scope is not None:
-                self._stale_pruned_total += 1
-                affected.add(removed_scope)
-        return affected
-
-    def _counts_locked(self, gallery_id: str, now: float) -> tuple[int, int]:
-        members = self._clients_by_scope.get(gallery_id)
-        if not members:
-            return 0, 0
-        viewing = 0
-        editing = 0
-        for client_id in tuple(members):
-            session = self._sessions.get(client_id)
-            if session is None or session.gallery_id != gallery_id:
-                self._scope_remove_locked(gallery_id, client_id)
-                continue
-            if self._is_viewing(session, now):
-                viewing += 1
-            if self._is_editing(session, now):
-                editing += 1
-        return viewing, editing
+        stale = [
+            lease for lease, session in self._leases.items()
+            if not self._is_viewing(session, now) and not self._is_editing(session, now)
+        ]
+        self._stale_pruned_total += len(stale)
+        return {self._leases.pop(lease).gallery_id for lease in stale}
 
     def _counts_payloads_locked(self, scopes: set[str], now: float) -> list[PresenceCount]:
-        payloads: list[PresenceCount] = []
-        for gallery_id in sorted(scopes):
-            viewing, editing = self._counts_locked(gallery_id, now)
-            payloads.append(PresenceCount(gallery_id=gallery_id, viewing=viewing, editing=editing))
-        return payloads
+        viewers: dict[str, set[str]] = {scope: set() for scope in scopes}
+        editors: dict[str, set[str]] = {scope: set() for scope in scopes}
+        for session in self._leases.values():
+            scope = session.gallery_id
+            if scope not in scopes:
+                continue
+            if self._is_viewing(session, now):
+                viewers[scope].add(session.client_id)
+            if self._is_editing(session, now):
+                editors[scope].add(session.client_id)
+        return [PresenceCount(scope, len(viewers[scope]), len(editors[scope])) for scope in sorted(scopes)]
 
     def _session_for_lease_locked(self, client_id: str, lease_id: str) -> _PresenceSession:
-        session = self._sessions.get(client_id)
-        if session is None or session.lease_id != lease_id:
+        session = self._leases.get(lease_id)
+        if session is None or session.client_id != client_id:
             raise PresenceLeaseError("invalid lease")
         return session
-
-    def _resolve_session_locked(
-        self,
-        gallery_id: str,
-        client_id: str,
-        now: float,
-        lease_id: str | None = None,
-    ) -> tuple[str, set[str]]:
-        affected: set[str] = {gallery_id}
-        session = self._sessions.get(client_id)
-        if session is None:
-            lease = self._new_lease()
-            self._sessions[client_id] = _PresenceSession(
-                gallery_id=gallery_id,
-                lease_id=lease,
-                last_view=now,
-                last_edit=0.0,
-            )
-            self._scope_add_locked(gallery_id, client_id)
-            return lease, affected
-
-        if lease_id and session.lease_id != lease_id:
-            raise PresenceLeaseError("invalid lease")
-
-        lease = session.lease_id
-        if session.gallery_id != gallery_id:
-            old_gallery = session.gallery_id
-            self._scope_remove_locked(old_gallery, client_id)
-            session.gallery_id = gallery_id
-            session.last_edit = 0.0
-            self._scope_add_locked(gallery_id, client_id)
-            affected.add(old_gallery)
-        session.last_view = now
-        return lease, affected
 
     def _touch_locked(
         self,
@@ -184,28 +110,24 @@ class PresenceTracker:
         editing: bool,
     ) -> tuple[str, list[PresenceCount]]:
         affected = self._prune_stale_locked(now)
-        lease, touched = self._resolve_session_locked(gallery_id, client_id, now, lease_id=lease_id)
+        affected.add(gallery_id)
+        if lease_id is None:
+            lease_id = uuid4().hex
+            session = _PresenceSession(client_id, gallery_id, last_view=now)
+            self._leases[lease_id] = session
+        else:
+            session = self._session_for_lease_locked(client_id, lease_id)
+            if session.gallery_id != gallery_id:
+                affected.add(session.gallery_id)
+                session.gallery_id = gallery_id
+                session.last_edit = 0.0
+            session.last_view = now
         if editing:
-            self._sessions[client_id].last_edit = now
-        affected.update(touched)
-        return lease, self._counts_payloads_locked(affected, now)
+            session.last_edit = now
+        return lease_id, self._counts_payloads_locked(affected, now)
 
     def join(self, gallery_id: str, client_id: str, lease_id: str | None = None) -> tuple[str, list[PresenceCount]]:
-        now = time.monotonic()
-        with self._lock:
-            affected = self._prune_stale_locked(now)
-            existing = self._sessions.get(client_id)
-            reuse_existing_lease = existing is not None and lease_id == existing.lease_id
-            if existing is not None and lease_id and not reuse_existing_lease:
-                raise PresenceLeaseError("invalid lease")
-            if existing is not None and not reuse_existing_lease:
-                removed_scope = self._remove_client_locked(client_id)
-                if removed_scope is not None:
-                    affected.add(removed_scope)
-            resolved_lease = lease_id if reuse_existing_lease else None
-            lease, touched = self._resolve_session_locked(gallery_id, client_id, now, lease_id=resolved_lease)
-            affected.update(touched)
-            return lease, self._counts_payloads_locked(affected, now)
+        return self.touch_view(gallery_id, client_id, lease_id)
 
     def touch_view(
         self,
@@ -245,11 +167,9 @@ class PresenceTracker:
                 return self._counts_payloads_locked(affected, now)
             if current != from_gallery_id:
                 raise PresenceScopeError(expected_gallery_id=from_gallery_id, actual_gallery_id=current)
-            self._scope_remove_locked(current, client_id)
             session.gallery_id = to_gallery_id
             session.last_view = now
             session.last_edit = 0.0
-            self._scope_add_locked(to_gallery_id, client_id)
             affected.add(current)
             affected.add(to_gallery_id)
             return self._counts_payloads_locked(affected, now)
@@ -259,55 +179,51 @@ class PresenceTracker:
         gallery_id: str,
         client_id: str,
         lease_id: str,
+        *,
+        pending_gallery_id: str | None = None,
     ) -> tuple[bool, list[PresenceCount]]:
         now = time.monotonic()
         with self._lock:
             affected = self._prune_stale_locked(now)
             affected.add(gallery_id)
-            session = self._sessions.get(client_id)
-            if session is None:
+            if lease_id not in self._leases and not any(s.client_id == client_id for s in self._leases.values()):
                 return False, self._counts_payloads_locked(affected, now)
-            if session.lease_id != lease_id:
-                raise PresenceLeaseError("invalid lease")
-            if session.gallery_id != gallery_id:
+            session = self._session_for_lease_locked(client_id, lease_id)
+            # An unload beacon may arrive on either side of the last move.
+            # Check its endpoints and the exact lease in one critical section.
+            if session.gallery_id not in (gallery_id, pending_gallery_id):
                 raise PresenceScopeError(expected_gallery_id=gallery_id, actual_gallery_id=session.gallery_id)
-            removed_scope = self._remove_client_locked(client_id)
-            if removed_scope is not None:
-                affected.add(removed_scope)
+            affected.add(session.gallery_id)
+            del self._leases[lease_id]
             return True, self._counts_payloads_locked(affected, now)
 
     def snapshot_counts(self) -> dict[str, PresenceCount]:
         now = time.monotonic()
         with self._lock:
             self._prune_stale_locked(now)
-            out: dict[str, PresenceCount] = {}
-            for gallery_id in sorted(self._clients_by_scope):
-                viewing, editing = self._counts_locked(gallery_id, now)
-                out[gallery_id] = PresenceCount(gallery_id=gallery_id, viewing=viewing, editing=editing)
-            return out
+            scopes = {session.gallery_id for session in self._leases.values()}
+            return {count.gallery_id: count for count in self._counts_payloads_locked(scopes, now)}
 
     def debug_state(self) -> dict[str, Any]:
         with self._lock:
-            clients = {
-                client_id: {
+            leases = {
+                lease_id: {
+                    "client_id": session.client_id,
                     "gallery_id": session.gallery_id,
-                    "lease_id": session.lease_id,
                     "last_view": session.last_view,
                     "last_edit": session.last_edit,
                 }
-                for client_id, session in self._sessions.items()
+                for lease_id, session in self._leases.items()
             }
-            scopes = {gallery_id: sorted(members) for gallery_id, members in self._clients_by_scope.items()}
             return {
-                "clients": clients,
-                "scopes": scopes,
+                "leases": leases,
                 "stale_pruned_total": self._stale_pruned_total,
             }
 
     def diagnostics(self) -> dict[str, int]:
         with self._lock:
             return {
-                "active_clients": len(self._sessions),
-                "active_scopes": len(self._clients_by_scope),
+                "active_clients": len({session.client_id for session in self._leases.values()}),
+                "active_scopes": len({session.gallery_id for session in self._leases.values()}),
                 "stale_pruned_total": self._stale_pruned_total,
             }

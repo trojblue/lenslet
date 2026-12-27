@@ -27,8 +27,14 @@ def register_event_routes(app: FastAPI) -> None:
 
         async def event_stream() -> AsyncIterator[str]:
             try:
-                for record in broker.replay(last_event_id):
+                replayed_through = None
+                for record in broker.replay(last_event_id, epoch=request.query_params.get("epoch")):
+                    replayed_through = record["id"]
                     yield format_sse(record)
+                if replayed_through is None:
+                    # Browsers can wait for the first body bytes before onopen.
+                    # Let idle clients reconcile immediately without an event.
+                    yield ": connected\n\n"
                 while True:
                     if await request.is_disconnected():
                         break
@@ -37,7 +43,11 @@ def register_event_routes(app: FastAPI) -> None:
                     except asyncio.TimeoutError:
                         yield ": ping\n\n"
                         continue
-                    yield format_sse(record)
+                    if record is None:
+                        break
+                    # A change between queue registration and replay can be in both.
+                    if replayed_through is None or record["id"] > replayed_through:
+                        yield format_sse(record)
             finally:
                 broker.unregister(queue)
 

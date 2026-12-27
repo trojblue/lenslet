@@ -1,3 +1,5 @@
+import { withAbortSignal } from './fetcher'
+
 // Shared by hover preview, viewer, compare, and prefetch flows so cache
 // eviction, request deduplication, and abort ownership stay centralized.
 
@@ -6,16 +8,13 @@ interface CacheEntry {
   size: number
 }
 
-interface InflightEntry {
-  promise: Promise<Blob>
-  abort?: () => void
-}
-
 type AbortableBlobFetchResult = {
   promise: Promise<Blob>
   abort?: () => void
 }
 
+type InflightEntry = AbortableBlobFetchResult & { consumers: number }
+type BlobRequest = { cacheLimit?: number; signal?: AbortSignal }
 type BlobFetchResult = Promise<Blob> | AbortableBlobFetchResult
 type BlobFetcher = () => BlobFetchResult
 
@@ -23,19 +22,10 @@ function isAbortableBlobFetchResult(result: BlobFetchResult): result is Abortabl
   return typeof result === 'object' && result !== null && 'promise' in result
 }
 
-function inflightEntryFromFetchResult(result: BlobFetchResult): InflightEntry {
-  if (isAbortableBlobFetchResult(result)) {
-    return {
-      promise: result.promise,
-      abort: result.abort,
-    }
-  }
-  return { promise: result }
-}
-
 export class BlobLRUCache {
   private readonly store = new Map<string, CacheEntry>()
   private readonly inflight = new Map<string, InflightEntry>()
+  private readonly listeners = new Map<string, Set<() => void>>()
   private totalBytes = 0
 
   constructor(private readonly maxBytes: number) {}
@@ -56,8 +46,15 @@ export class BlobLRUCache {
     return this.store.has(key)
   }
 
-  isInflight(key: string): boolean {
-    return this.inflight.has(key)
+  // Only failed surfaces listen. A successful retry elsewhere lets them
+  // decode the fresh bytes without starting another network request.
+  onAvailable(key: string, listener: () => void): () => void {
+    const listeners = this.listeners.get(key) ?? new Set<() => void>()
+    this.listeners.set(key, listeners)
+    listeners.add(listener)
+    return () => {
+      if (listeners.delete(listener) && !listeners.size) this.listeners.delete(key)
+    }
   }
 
   get(key: string): Blob | undefined {
@@ -97,17 +94,36 @@ export class BlobLRUCache {
     this.evictIfNeeded(size)
     this.store.set(key, { blob, size })
     this.totalBytes += size
+    this.listeners.get(key)?.forEach(listener => listener())
   }
 
-  getOrFetch(
-    key: string,
-    fetcher: BlobFetcher
-  ): Promise<Blob> {
+  private retire(key: string, entry: InflightEntry): void {
+    if (this.inflight.get(key) !== entry) return
+    this.inflight.delete(key)
+    try { entry.abort?.() } catch { /* A late completion is already detached. */ }
+  }
+
+  private consume(key: string, entry: InflightEntry, signal?: AbortSignal): Promise<Blob> {
+    entry.consumers++
+    if (!signal) return entry.promise
+    return withAbortSignal(entry.promise, signal, () => {
+      if (--entry.consumers) return
+      // Responsive relayout can transfer the same image to a new row in
+      // this commit. Give its next owner a chance to join the download.
+      queueMicrotask(() => {
+        if (!entry.consumers) this.retire(key, entry)
+      })
+    })
+  }
+
+  getOrFetch(key: string, fetcher: BlobFetcher, options: BlobRequest = {}): Promise<Blob> {
+    const { cacheLimit = this.maxBytes, signal } = options
+    if (signal?.aborted) return Promise.reject(signal.reason)
     const cached = this.get(key)
     if (cached) return Promise.resolve(cached)
 
     const existing = this.inflight.get(key)
-    if (existing) return existing.promise
+    if (existing) return this.consume(key, existing, signal)
 
     let fetchResult: BlobFetchResult
     try {
@@ -115,69 +131,37 @@ export class BlobLRUCache {
     } catch (error) {
       return Promise.reject(error)
     }
-    const { promise, abort } = inflightEntryFromFetchResult(fetchResult)
+    const { promise, abort } = isAbortableBlobFetchResult(fetchResult) ? fetchResult : { promise: fetchResult }
 
-    const wrappedPromise = promise
-      .then((blob: Blob) => {
-        this.set(key, blob)
+    // A refresh can retire a request and start a replacement with the same
+    // path. Late responses must neither populate nor delete the new entry.
+    const current = () => this.inflight.get(key)?.promise === wrappedPromise
+    const wrappedPromise: Promise<Blob> = promise
+      .then((blob) => {
+        if (entry.consumers && current() && blob.size <= cacheLimit) this.set(key, blob)
         return blob
       })
       .finally(() => {
-        this.inflight.delete(key)
+        if (current()) this.inflight.delete(key)
       })
 
-    this.inflight.set(key, { promise: wrappedPromise, abort })
-    return wrappedPromise
+    const entry: InflightEntry = { promise: wrappedPromise, abort, consumers: 0 }
+    this.inflight.set(key, entry)
+    return this.consume(key, entry, signal)
   }
 
-  prefetch(
-    key: string,
-    fetcher: BlobFetcher
-  ): void {
-    if (this.store.has(key) || this.inflight.has(key)) return
-
-    const fetchResult = fetcher()
-    const { promise, abort } = inflightEntryFromFetchResult(fetchResult)
-
-    const wrappedPromise = promise
-      .then((blob: Blob) => {
-        this.set(key, blob)
-        return blob
-      })
-      .catch(() => {
-        // Silently ignore prefetch errors - they're non-critical
-        return new Blob()
-      })
-      .finally(() => {
-        this.inflight.delete(key)
-      })
-
-    this.inflight.set(key, { promise: wrappedPromise, abort })
-  }
-
-  cancelPrefetch(key: string): void {
-    const entry = this.inflight.get(key)
-    if (entry?.abort) {
-      try {
-        entry.abort()
-      } catch {
-        // Ignore abort errors
-      }
+  async prefetch(key: string, fetcher: BlobFetcher, options: BlobRequest = {}): Promise<void> {
+    if (this.store.has(key) || (!options.signal && this.inflight.has(key))) return
+    try {
+      await this.getOrFetch(key, fetcher, options)
+    } catch {
+      // Only the speculative caller ignores errors. A viewer sharing the
+      // same download still receives its original error and retry action.
     }
-    this.inflight.delete(key)
   }
 
   clear(): void {
-    for (const [key, entry] of this.inflight) {
-      if (entry.abort) {
-        try {
-          entry.abort()
-        } catch {
-          // Ignore abort errors
-        }
-      }
-    }
-    this.inflight.clear()
+    for (const [key, entry] of this.inflight) this.retire(key, entry)
     this.store.clear()
     this.totalBytes = 0
   }
@@ -203,16 +187,7 @@ export class BlobLRUCache {
     }
 
     for (const [key, entry] of Array.from(this.inflight.entries())) {
-      if (matches(key)) {
-        if (entry.abort) {
-          try {
-            entry.abort()
-          } catch {
-            /* ignore abort errors */
-          }
-        }
-        this.inflight.delete(key)
-      }
+      if (matches(key)) this.retire(key, entry)
     }
 
     if (this.totalBytes < 0) {

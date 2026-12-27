@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from scripts.browser.gui_jitter.fixtures import jpeg_payload
-from scripts.browser.gui_jitter.shared import wait_for_grid
+from scripts.browser.gui_jitter.shared import wait_for_grid, wait_for_selectable_cell
 
 COMPARE_EXPECTED_RGB = {
     "/quick_00_meta.png": (72, 36, 120),
@@ -95,7 +95,7 @@ def _rgb_matches(pixel: Any, expected: tuple[int, int, int]) -> bool:
     return max(abs(int(pixel[index]) - expected[index]) for index in range(3)) <= PIXEL_TOLERANCE
 
 
-def _compare_pixel_mismatch(frame: dict[str, Any]) -> bool:
+def _compare_pixel_mismatch(frame: dict[str, Any], source_column: str) -> bool:
     paths = [frame.get("presentedA"), frame.get("presentedB")]
     pixels = frame.get("pixels")
     if not isinstance(pixels, list) or len(pixels) != 2:
@@ -103,7 +103,10 @@ def _compare_pixel_mismatch(frame: dict[str, Any]) -> bool:
     for path, pixel in zip(paths, pixels, strict=True):
         if path is None:
             continue
+        # The grid probe has already switched the workspace's image column.
         expected = COMPARE_EXPECTED_RGB.get(str(path))
+        if path == "/quick_01_meta.png" and source_column == "source_alt":
+            expected = (188, 42, 116)
         if expected is None or not _rgb_matches(pixel, expected):
             return True
     return False
@@ -167,6 +170,7 @@ def _exercise_compare_media(
     browser: Any,
     base_url: str,
     browser_timeout_ms: float,
+    source_column: str,
 ) -> dict[str, Any]:
     context = browser.new_context(viewport={"width": 1280, "height": 900})
     context.add_init_script(
@@ -174,8 +178,16 @@ def _exercise_compare_media(
         + "\nlocalStorage.setItem('compareOrderMode', 'selection');"
         + "\nwindow.__lensletMediaDelays['/file\\u0000/quick_01_meta.png'] = 600;"
         + "\nwindow.__lensletMediaFailures['/file\\u0000/quick_01_meta.png'] = true;"
-        + "\nwindow.__lensletMediaDelays['/thumb\\u0000/sample_001.jpg'] = 1800;"
-        + "\nwindow.__lensletMediaDelays['/file\\u0000/sample_001.jpg'] = 1800;"
+        # The gallery can cache the thumbnail before Compare opens. Hold
+        # both Compare resources at decode, independent of their fetch time.
+        + """
+        const compareReady = new Promise(resolve => { window.releaseCompare = resolve });
+        const decode = HTMLImageElement.prototype.decode;
+        HTMLImageElement.prototype.decode = async function() {
+          await decode.call(this);
+          if (this.dataset.currentPath === '/sample_001.jpg') await compareReady;
+        };
+        """
     )
     try:
         page = context.new_page()
@@ -193,7 +205,7 @@ def _exercise_compare_media(
                     if at_top
                     else "element => { element.scrollTop = element.scrollHeight; }"
                 )
-                cell.wait_for(state="visible", timeout=browser_timeout_ms)
+            wait_for_selectable_cell(cell)
             cell.click(modifiers=["Control"])
 
         for path in ("/quick_01_meta.png", "/quick_00_meta.png", "/sample_001.jpg"):
@@ -206,7 +218,7 @@ def _exercise_compare_media(
             """() => JSON.parse(document.querySelector('[data-browse-shell]')?.getAttribute('data-selected-paths') || '[]')"""
         )
         failure_identity = "/file\u0000/quick_01_meta.png"
-        page.get_by_label("Compare selected images").first.click()
+        page.get_by_role("button", name="Compare selection", exact=True).click()
         dialog = page.locator('[role="dialog"][aria-label="Compare images"]').first
         dialog.wait_for(state="visible", timeout=browser_timeout_ms)
         page.wait_for_function(
@@ -272,17 +284,19 @@ def _exercise_compare_media(
         )
         dialog.get_by_text("Next", exact=True).click()
         page.wait_for_function(
+            """identity => window.__lensletMediaFailureDeliveries.includes(identity)
+              && window.__lensletCompareMediaFrames.filter(frame => frame.targetB === '/sample_001.jpg').length >= 12""",
+            arg=failure_identity,
+            timeout=browser_timeout_ms,
+        )
+        page.evaluate("() => window.releaseCompare()")
+        page.wait_for_function(
             """() => {
               const dialog = document.querySelector('[aria-label="Compare images"]');
               return dialog
                 && dialog.getAttribute('data-compare-target-a-path') === dialog.getAttribute('data-compare-a-path')
                 && dialog.getAttribute('data-compare-target-b-path') === dialog.getAttribute('data-compare-b-path');
             }""",
-            timeout=browser_timeout_ms,
-        )
-        page.wait_for_function(
-            "identity => window.__lensletMediaFailureDeliveries.includes(identity)",
-            arg=failure_identity,
             timeout=browser_timeout_ms,
         )
         page.wait_for_timeout(80)
@@ -307,7 +321,7 @@ def _exercise_compare_media(
             or frame.get("images") != [frame.get("presentedA"), frame.get("presentedB")]
             or int(frame.get("errorCount", 0)) > 0
         ]
-        pixel_mixed = [frame for frame in frames if _compare_pixel_mismatch(frame)]
+        pixel_mixed = [frame for frame in frames if _compare_pixel_mismatch(frame, source_column)]
         retained = [
             frame
             for frame in frames
@@ -318,6 +332,7 @@ def _exercise_compare_media(
             frame for frame in frames if int(frame.get("failureDeliveryCount", 0)) > 0
         ]
         return {
+            "source_column": source_column,
             "initial_pair": initial_pair,
             "selected_paths": selected_paths,
             "final_pair": final_pair,
@@ -337,9 +352,10 @@ def exercise_sprint6_browse_media(
     browser: Any,
     base_url: str,
     browser_timeout_ms: float,
+    source_column: str,
 ) -> dict[str, Any]:
     cold = _exercise_cold_thumbnail(browser, base_url, browser_timeout_ms)
-    compare = _exercise_compare_media(browser, base_url, browser_timeout_ms)
+    compare = _exercise_compare_media(browser, base_url, browser_timeout_ms, source_column)
     pending = cold["pending"]
     decoded = cold["decoded"]
     final_pair = compare["final_pair"]
@@ -401,6 +417,7 @@ def install_ranking_probe_routes(context: Any) -> None:
                 json={
                     "ok": True,
                     "mode": "ranking",
+                    "workspace_id": "ranking-probe",
                     "can_write": True,
                     "dataset_path": "/probe/ranking.json",
                     "results_path": "/probe/results.jsonl",
@@ -430,7 +447,7 @@ def install_ranking_probe_routes(context: Any) -> None:
         elif url.path == "/rank/save":
             route.fulfill(status=500, json={"detail": "forced ranking save failure"})
         elif url.path == "/rank/image":
-            probe_id = url.query.rsplit("=", 1)[-1]
+            probe_id = parse_qs(url.query)["probe_id"][0]
             route.fulfill(body=image_payloads[probe_id], content_type="image/jpeg")
         else:
             route.continue_()
@@ -578,6 +595,12 @@ def exercise_sprint6_ranking(
         )
         page.keyboard.press("Escape")
         page.locator(".ranking-fullscreen").wait_for(state="detached", timeout=browser_timeout_ms)
+        rank_disabled = page.get_by_role("button", name="Assign rank 1", exact=True).is_disabled()
+        page.keyboard.press("1")
+        failed_still_unranked = page.locator(
+            '.ranking-column-unranked .ranking-card.is-selected[data-image-id="2"]'
+        ).is_visible()
+        page.keyboard.press("ArrowLeft")
         page.keyboard.press("1")
         page.locator(".ranking-save-error").wait_for(state="visible", timeout=browser_timeout_ms)
         failed_layout = _ranking_layout(page)
@@ -633,6 +656,8 @@ def exercise_sprint6_ranking(
             violations.append(f"ranking fullscreen painted wrong/blank pixels in {len(pixel_mixed)} frames")
         if failed_target != {"target": "2", "presented": "1", "error": "2"}:
             violations.append("ranking decode failure did not retain decoded identity under target error")
+        if not rank_disabled or not failed_still_unranked:
+            violations.append("ranking board allowed assignment of a failed image")
         for key in ("header", "exportButton", "nextButton"):
             before = layout[key]
             after = failed_layout[key]

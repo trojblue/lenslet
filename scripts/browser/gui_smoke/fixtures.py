@@ -4,21 +4,25 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
+from PIL import ExifTags, Image
 
 
 def build_fixture_dataset(root: Path) -> None:
-    payload = _build_jpeg_payload()
+    # Equal-size JPEGs with different fields exercise missing cells in a wide comparison.
+    payloads = (
+        _build_jpeg_payload(ExifTags.Base.ImageDescription),
+        _build_jpeg_payload(ExifTags.Base.Artist),
+    )
     alpha_count = 1_600
     beta_count = 1_200
     tree_dirs = 90
 
     for idx in range(alpha_count):
-        _write_image(root / "alpha" / f"alpha_{idx:04d}.jpg", payload)
+        _write_image(root / "alpha" / f"alpha_{idx:04d}.jpg", payloads[idx % 2])
     for idx in range(beta_count):
-        _write_image(root / "beta" / f"beta_{idx:04d}.jpg", payload)
+        _write_image(root / "beta" / f"beta_{idx:04d}.jpg", payloads[idx % 2])
     for idx in range(tree_dirs):
-        _write_image(root / f"tree_{idx:03d}" / f"tree_{idx:03d}_sample.jpg", payload)
+        _write_image(root / f"tree_{idx:03d}" / f"tree_{idx:03d}_sample.jpg", payloads[idx % 2])
 
 
 def build_derived_metric_table_fixture(root: Path, row_count: int = 5_006) -> Path:
@@ -112,9 +116,17 @@ def _backend_browse_filter_rows(row_count: int) -> dict[str, list[Any]]:
     return rows
 
 
-def _build_jpeg_payload() -> bytes:
+def _build_jpeg_payload(
+    field: ExifTags.Base | None = None,
+    color: tuple[int, int, int] = (44, 88, 132),
+) -> bytes:
     buf = BytesIO()
-    Image.new("RGB", (24, 18), color=(44, 88, 132)).save(buf, format="JPEG", quality=80)
+    tags = Image.Exif()
+    if field is not None:
+        tags[field] = "Lenslet"
+    Image.new("RGB", (24, 18), color=color).save(
+        buf, format="JPEG", quality=80, exif=tags.tobytes() if tags else b""
+    )
     return buf.getvalue()
 
 

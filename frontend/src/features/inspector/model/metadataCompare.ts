@@ -1,12 +1,30 @@
+export const metadataNameOrder = new Intl.Collator(undefined, { numeric: true })
+
 export interface CompareMetadataColumn {
   path: string
   label: string
 }
 
+// Retain the shortest directory suffix that identifies a repeated filename.
+export function compareImageLabel(path: string, paths: readonly string[]): string {
+  const parts = path.split(/[/\\]/).filter(Boolean)
+  const others = paths.filter((candidate) => candidate !== path).map((candidate) => `/${candidate.replaceAll('\\', '/')}`)
+  let label = parts.pop() || path
+  while (parts.length && others.some((other) => other.endsWith(`/${label}`))) {
+    label = `${parts.pop()}/${label}`
+  }
+  return label
+}
+
 export interface CompareMetadataMatrixRow {
   key: string
-  values: string[]
+  values: (CompareMetadataValue | null)[]
   missingCount: number
+}
+
+export interface CompareMetadataValue {
+  text: string
+  copyText: string
 }
 
 export interface CompareMetadataMatrixSummary {
@@ -19,7 +37,6 @@ export interface CompareMetadataMatrixResult {
   columns: CompareMetadataColumn[]
   rows: CompareMetadataMatrixRow[]
   summary: CompareMetadataMatrixSummary
-  truncatedRowCount: number
 }
 
 export interface CompareMetadataMatrixInput {
@@ -36,7 +53,6 @@ export interface CompareMetadataNormalizedMatrixInput {
 
 export interface BuildCompareMetadataMatrixOptions {
   includePilInfo: boolean
-  limit: number
   maxDepth: number
   maxArray: number
 }
@@ -103,44 +119,27 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
-function isPilInfoPath(path: string): boolean {
-  return path === 'pil_info' || path.startsWith('pil_info.') || path.startsWith('pil_info[')
-}
-
 function appendPath(base: string, key: string | number): string {
   if (typeof key === 'number') {
     return base ? `${base}[${key}]` : `[${key}]`
   }
-  const safe = /^[A-Za-z0-9_$-]+$/.test(key)
-  if (!base) return safe ? key : `["${key}"]`
-  return safe ? `${base}.${key}` : `${base}["${key}"]`
+  if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key)) return `${base}[${JSON.stringify(key)}]`
+  return base ? `${base}.${key}` : key
 }
 
 function toComparableString(value: unknown): string {
-  if (value == null) return String(value)
-  if (typeof value === 'string') return value
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
-  if (Array.isArray(value)) {
-    return `[${value.map(toComparableString).join(',')}]`
-  }
-  if (typeof value === 'object') {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([key, val]) => `${key}:${toComparableString(val)}`)
-    return `{${entries.join(',')}}`
-  }
-  return String(value)
+  // Large arrays and deep objects stay in one cell. Compare their JSON values
+  // independent of object key order, preserving types and escaped delimiters.
+  return JSON.stringify(value, (_, child: unknown) => isPlainObject(child)
+    ? Object.fromEntries(Object.keys(child).sort().map((key) => [key, child[key]]))
+    : child)
 }
 
-function formatMetaValue(value: unknown): string {
-  if (value == null) return '—'
-  if (typeof value === 'string') return value
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
-  try {
-    return JSON.stringify(value, null, 1)
-  } catch {
-    return String(value)
-  }
+function comparisonValue(value: unknown, mixedTypes: boolean): CompareMetadataValue | null {
+  if (value === undefined) return null
+  const copyText = formatCopyValue(value)
+  const quoted = typeof value === 'string' && (mixedTypes || !value.trim() || value === '—')
+  return { text: quoted ? JSON.stringify(value) : copyText, copyText }
 }
 
 function flattenMeta(
@@ -148,10 +147,8 @@ function flattenMeta(
   basePath: string,
   out: Map<string, unknown>,
   depth: number,
-  opts: { maxDepth: number; maxArray: number; skipPilInfo: boolean }
+  opts: { maxDepth: number; maxArray: number }
 ): void {
-  if (opts.skipPilInfo && isPilInfoPath(basePath)) return
-
   const rootKey = basePath || '(root)'
 
   if (depth >= opts.maxDepth) {
@@ -173,13 +170,12 @@ function flattenMeta(
   }
 
   if (isPlainObject(value)) {
-    const keys = Object.keys(value).sort((a, b) => a.localeCompare(b))
+    const keys = Object.keys(value)
     if (!keys.length) {
       out.set(basePath || '(root)', {})
       return
     }
     for (const key of keys) {
-      if (opts.skipPilInfo && !basePath && key === 'pil_info') continue
       flattenMeta(value[key], appendPath(basePath, key), out, depth + 1, opts)
     }
     return
@@ -188,12 +184,18 @@ function flattenMeta(
   out.set(rootKey, value)
 }
 
+// Keep the original record intact for Copy all. The same immutable record
+// can be read by Quick View, the JSON viewer and multiple comparisons.
+const normalizedRecords = new WeakMap<Record<string, unknown>, unknown>()
+const MAX_METADATA_DEPTH = 100
+
 // Try to turn JSON-looking strings (common in PNG text chunks) back into objects.
-export function normalizeMetadata(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(normalizeMetadata)
+export function normalizeMetadata(value: unknown, depth = 0): unknown {
+  if (depth > MAX_METADATA_DEPTH) throw new Error('Metadata is nested too deeply to display.')
+  if (Array.isArray(value)) return value.map((item) => normalizeMetadata(item, depth + 1))
   if (value && typeof value === 'object') {
     return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, normalizeMetadata(v)]),
+      Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, normalizeMetadata(v, depth + 1)]),
     )
   }
   if (typeof value === 'string') {
@@ -206,7 +208,7 @@ export function normalizeMetadata(value: unknown): unknown {
     if (looksJson) {
       try {
         const parsed = JSON.parse(trimmed)
-        return normalizeMetadata(parsed)
+        return normalizeMetadata(parsed, depth + 1)
       } catch {
         return value
       }
@@ -217,24 +219,35 @@ export function normalizeMetadata(value: unknown): unknown {
 
 export function normalizeMetadataRecord(meta: Record<string, unknown> | null): unknown | null {
   if (!meta) return null
-  return normalizeMetadata(meta)
+  if (!normalizedRecords.has(meta)) normalizedRecords.set(meta, normalizeMetadata(meta))
+  return normalizedRecords.get(meta)
+}
+
+function containsMetadata(value: unknown): boolean {
+  if (value == null || value === '') return false
+  if (typeof value === 'object') return Object.keys(value).length > 0
+  return true
+}
+
+// The server always supplies these format-specific containers, including
+// empty Quick View defaults for a PNG with no embedded text.
+function isEmptyContainer(key: string, value: unknown): boolean {
+  if (key === 'quick_view_defaults' && isPlainObject(value)) {
+    return !Object.values(value).some(containsMetadata)
+  }
+  return ['found_text_chunks', 'quick_fields', 'pil_info', 'exif', 'xmp'].includes(key)
+    && !containsMetadata(value)
 }
 
 export function buildDisplayMetadataFromNormalized(
   normalizedMeta: unknown | null,
   showPilInfo: boolean,
 ): unknown | null {
-  if (!normalizedMeta) return null
-  if (!showPilInfo && isPlainObject(normalizedMeta) && 'pil_info' in normalizedMeta) {
-    const ordered: Record<string, unknown> = {}
-    for (const [key, value] of Object.entries(normalizedMeta)) {
-      ordered[key] = key === 'pil_info'
-        ? 'Hidden (toggle Show PIL info to expand)'
-        : value
-    }
-    return ordered
-  }
-  return normalizedMeta
+  if (!isPlainObject(normalizedMeta)) return normalizedMeta
+  const entries = Object.entries(normalizedMeta).filter(
+    ([key, value]) => (showPilInfo || key !== 'pil_info') && !isEmptyContainer(key, value),
+  )
+  return entries.length ? Object.fromEntries(entries) : null
 }
 
 export function buildDisplayMetadata(
@@ -289,15 +302,18 @@ export function formatPathLabel(path: Array<string | number>): string {
   return current || '(root)'
 }
 
-export function getValueAtPath(root: unknown, path: Array<string | number>): unknown {
+export function getValueAtPath(root: unknown, path: readonly MetadataPathSegment[]): unknown {
   let current: unknown = root
   for (const segment of path) {
+    // Quick View starts with the original record. Descend through embedded
+    // JSON just as the metadata viewer does, keeping a string leaf verbatim.
+    if (typeof current === 'string') current = normalizeMetadata(current)
     if (typeof segment === 'number') {
       if (!Array.isArray(current)) return undefined
       current = current[segment]
       continue
     }
-    if (!isPlainObject(current)) return undefined
+    if (!isPlainObject(current) || !Object.prototype.hasOwnProperty.call(current, segment)) return undefined
     current = current[segment]
   }
   return current
@@ -306,7 +322,7 @@ export function getValueAtPath(root: unknown, path: Array<string | number>): unk
 export function formatCopyValue(value: unknown): string {
   if (value === undefined) return 'undefined'
   if (value === null) return 'null'
-  if (typeof value === 'string') return value
+  if (typeof value === 'string') return value || '""'
   try {
     return JSON.stringify(value, null, 1)
   } catch {
@@ -331,7 +347,7 @@ export function buildMetadataPathCopyPayload(
 }
 
 export function hasPilInfoMetadata(meta: Record<string, unknown> | null): boolean {
-  return !!meta && isPlainObject(meta) && 'pil_info' in meta
+  return containsMetadata(meta?.pil_info)
 }
 
 export function buildCompareMetadataMatrix(
@@ -358,15 +374,11 @@ export function buildCompareMetadataMatrixFromNormalized(
     path: entry.path,
     label: entry.label,
   }))
-  const flattenOptions = {
-    maxDepth: options.maxDepth,
-    maxArray: options.maxArray,
-    skipPilInfo: !options.includePilInfo,
-  }
   const maps: Array<Map<string, unknown>> = entries.map((entry) => {
     const out = new Map<string, unknown>()
-    if (entry.normalizedMeta != null) {
-      flattenMeta(entry.normalizedMeta, '', out, 0, flattenOptions)
+    const displayed = buildDisplayMetadataFromNormalized(entry.normalizedMeta, options.includePilInfo)
+    if (displayed != null) {
+      flattenMeta(displayed, '', out, 0, options)
     }
     return out
   })
@@ -376,44 +388,31 @@ export function buildCompareMetadataMatrixFromNormalized(
       allKeys.add(key)
     }
   }
-  const sortedKeys = Array.from(allKeys).sort((a, b) => a.localeCompare(b))
+  const sortedKeys = Array.from(allKeys).sort(metadataNameOrder.compare)
 
-  const allRows: CompareMetadataMatrixRow[] = []
+  const rows: CompareMetadataMatrixRow[] = []
   let missingValues = 0
   for (const key of sortedKeys) {
-    if (flattenOptions.skipPilInfo && isPilInfoPath(key)) continue
-    const values = maps.map((map) => (map.has(key) ? map.get(key) : undefined))
-    let missingCount = 0
-    for (const value of values) {
-      if (value === undefined) {
-        missingCount += 1
-      }
-    }
-    const comparableValues = values
-      .filter((value): value is unknown => value !== undefined)
-      .map((value) => toComparableString(value))
-    const uniqueComparable = new Set(comparableValues)
-    const differs = uniqueComparable.size > 1 || (missingCount > 0 && uniqueComparable.size > 0)
-    if (!differs) continue
-    allRows.push({
+    const values = maps.map((map) => map.get(key))
+    const present = values.filter((value) => value !== undefined)
+    const missingCount = values.length - present.length
+    if (!missingCount && new Set(present.map(toComparableString)).size < 2) continue
+    const mixedTypes = present.some((value) => typeof value !== typeof present[0])
+    rows.push({
       key,
-      values: values.map((value) => (value === undefined ? '—' : formatMetaValue(value))),
+      values: values.map((value) => comparisonValue(value, mixedTypes)),
       missingCount,
     })
     missingValues += missingCount
   }
 
-  const differingRows = allRows.length
-  const truncatedRowCount = Math.max(0, differingRows - options.limit)
-  const rows = truncatedRowCount > 0 ? allRows.slice(0, options.limit) : allRows
   return {
     columns,
     rows,
     summary: {
-      differingRows,
+      differingRows: rows.length,
       missingValues,
-      totalRows: differingRows,
+      totalRows: allKeys.size,
     },
-    truncatedRowCount,
   }
 }

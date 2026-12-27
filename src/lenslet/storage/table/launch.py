@@ -15,6 +15,7 @@ from .categoricals import (
     is_categorical_identifier_column,
 )
 from ...embeddings.config import EmbeddingConfig
+from ..image_media import DEFAULT_THUMB_QUALITY, DEFAULT_THUMB_SIZE
 from .display import is_internal_metric_key
 from .dimension_cache import (
     TableDimensionCacheRow,
@@ -29,7 +30,13 @@ from .launch_sources import (
     path_is_within_root,
     source_column_score,
 )
-from .pyarrow_runtime import pyarrow_exception_types, require_pyarrow, require_pyarrow_parquet
+from .pyarrow_runtime import (
+    load_parquet_schema,
+    load_parquet_table,
+    pyarrow_exception_types,
+    require_pyarrow,
+    require_pyarrow_parquet,
+)
 from .schema import resolve_column, resolve_named_column, resolve_path_column
 from .source_refresh import (
     TABLE_SOURCE_CHANGED_MESSAGE,
@@ -104,18 +111,6 @@ if not TYPE_CHECKING:
     TableStorageOptions = _LazyTableStorageOptions()
 
 
-def load_parquet_table(path: str, columns: list[str] | None = None) -> Any:
-    from .storage import load_parquet_table as real_load_parquet_table
-
-    return real_load_parquet_table(path, columns=columns)
-
-
-def load_parquet_schema(path: str) -> Any:
-    from .storage import load_parquet_schema as real_load_parquet_schema
-
-    return real_load_parquet_schema(path)
-
-
 @dataclass(frozen=True, slots=True)
 class TableLaunchNotice:
     kind: str
@@ -142,8 +137,8 @@ class TableLaunchRequest:
     dimension_cache_dir: Path | None = None
     embedding_config: EmbeddingConfig | None = None
     auto_detect_root: bool = False
-    thumb_size: int = 256
-    thumb_quality: int = 70
+    thumb_size: int = DEFAULT_THUMB_SIZE
+    thumb_quality: int = DEFAULT_THUMB_QUALITY
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,7 +252,7 @@ def prepare_table_launch(request: TableLaunchRequest) -> TableLaunchResult:
             categorical_columns=browse_columns.categorical_columns,
             categorical_row_provider=categorical_row_provider,
             browse_signature_seed=parquet_browse_signature_seed(parquet_path),
-            dimension_overrides=dimension_overrides,
+            dimension_overrides=dimension_overrides if workspace_dimension_cache_enabled else None,
             dimension_cache_policy=_dimension_cache_policy(request),
             dimension_write_policy=_dimension_write_policy(request),
             launch_warnings=tuple(notice.message for notice in (
@@ -286,7 +281,7 @@ def prepare_table_launch(request: TableLaunchRequest) -> TableLaunchResult:
         *cache_workspace_dimensions(
             dimension_cache_dir=request.dimension_cache_dir,
             dimension_cache_identity=dimension_cache_identity,
-            rows=storage.dimension_cache_rows(),
+            rows=storage.take_launch_dimension_rows() if workspace_dimension_cache_enabled else [],
         ),
     ]
     if dimension_cache_result.rewritten_table is not None:
@@ -651,10 +646,9 @@ def select_categorical_columns(
         return ()
 
     try:
-        _pyarrow, parquet = require_pyarrow()
         import pyarrow.compute as compute
 
-        categorical_table = parquet.read_table(str(parquet_path), columns=candidates)
+        categorical_table = load_parquet_table(str(parquet_path), columns=candidates)
     except _table_schema_errors():
         return ()
 

@@ -14,7 +14,36 @@ from scripts.browser.gui_jitter.grid_dom import (
     snapshot_grid,
     visible_grid_paths,
 )
+from scripts.browser.gui_jitter.grid_filters import exercise_filter_chips
+from scripts.browser.gui_jitter.grid_folders import exercise_folder_switch
 from scripts.browser.gui_jitter.grid_hover_preview import exercise_hover_preview_continuity
+from scripts.browser.gui_jitter.grid_image_column import check_column_review, choose_image_column, prepare_column_review
+from scripts.browser.gui_jitter.grid_media_window import exercise_anchor_refill, exercise_grid_media_window
+from scripts.browser.gui_jitter.grid_order import exercise_grid_order
+from scripts.browser.gui_jitter.grid_sort import exercise_review_order
+from scripts.browser.gui_jitter.grid_preferences import exercise_grid_preferences
+from scripts.browser.gui_jitter.grid_resize import exercise_grid_resize
+from scripts.browser.gui_jitter.grid_selection import (
+    exercise_anchor_removal,
+    exercise_filtered_viewer_paging,
+    exercise_off_page_selection,
+    exercise_queued_rating,
+    exercise_similarity_comparison,
+)
+from scripts.browser.gui_jitter.grid_trace import (
+    check_compare_during_search,
+    browse_query_request_count,
+    configure_browse_queries,
+    install_browse_query_controller,
+    read_filter_rating_counts,
+    restore_compare_search,
+    start_browse_frame_trace,
+    stop_browse_frame_trace,
+    wait_for_browse_query,
+    wait_for_steady_count,
+    wait_for_steady_presentation,
+)
+from scripts.browser.gui_jitter.fixtures import register_embedding_fixture
 from scripts.browser.gui_jitter.shared import (
     ProbeResult,
     set_local_storage,
@@ -27,8 +56,8 @@ from scripts.browser.gui_jitter.sprint6_evidence import (
 )
 from scripts.smoke_harness import SmokeFailure, import_playwright
 
-SORT_PANEL_SELECTOR = '.dropdown-panel[role="listbox"][aria-label="Sort and layout"]'
-BUILTIN_SORT_OPTIONS = {"Grid", "Justified rows", "Date added", "Filename", "Random"}
+SORT_PANEL_SELECTOR = '.dropdown-panel[aria-label="Sort by"]'
+BUILTIN_SORT_OPTIONS = {"Date added", "Filename", "Table order", "Star rating", "Random"}
 
 
 class GridProbeFailure(SmokeFailure):
@@ -49,6 +78,7 @@ class GridProbeConfig:
     metric_filter_min: float | None = None
     metric_filter_max: float | None = None
     fixture_profile: str = "default"
+    generated_fixture: bool = False
 
     @property
     def uses_metric_filter(self) -> bool:
@@ -76,7 +106,7 @@ class GridProbeSnapshots:
 
 def ensure_sort_trigger(page: Any, browser_timeout_ms: float) -> Any:
     del browser_timeout_ms
-    trigger = page.locator('button[aria-label="Sort and layout"]').first
+    trigger = page.locator('button[aria-label^="Sort by "]').first
     if trigger.count() == 0:
         raise SmokeFailure("Sort dropdown trigger is missing.")
     if trigger.is_disabled():
@@ -120,16 +150,18 @@ def reload_with_state(page: Any, payload: dict[str, Any], browser_timeout_ms: fl
 def wait_for_sort_state(page: Any, label: str, direction: str, browser_timeout_ms: float) -> None:
     page.wait_for_function(
         """(expected) => {
-          const trigger = document.querySelector('button[aria-label="Sort and layout"]');
+          const trigger = document.querySelector('button[aria-label^="Sort by "]');
           const direction = document.querySelector('button[aria-label="Toggle sort direction"]');
           return trigger instanceof HTMLButtonElement
             && direction instanceof HTMLButtonElement
             && (trigger.textContent || '').trim() === expected.label
+            && direction.dataset.sortDirection === expected.direction
             && direction.title === expected.directionTitle;
         }""",
         arg={
             "label": label,
-            "directionTitle": f"Sort {'descending' if direction == 'desc' else 'ascending'}",
+            "direction": direction,
+            "directionTitle": f"Sort {'ascending' if direction == 'desc' else 'descending'}",
         },
         timeout=browser_timeout_ms,
     )
@@ -200,10 +232,8 @@ def enable_unrated_filter(
     wait_for_filters_band(page, hidden=False, browser_timeout_ms=browser_timeout_ms)
 
 
-def clear_filter_chips(page: Any, browser_timeout_ms: float) -> None:
-    clear_button = page.locator('[data-grid-top-rail] button:has-text("Clear all")').first
-    if clear_button.count() > 0:
-        clear_button.click()
+def clear_unrated_filter(page: Any, browser_timeout_ms: float) -> None:
+    page.locator('[data-grid-top-rail] button[aria-label^="Clear filter "]').click()
     wait_for_filters_band(page, hidden=True, browser_timeout_ms=browser_timeout_ms)
 
 
@@ -263,9 +293,9 @@ def exercise_top_rail(
         timeout=config.browser_timeout_ms,
     )
     active = snapshot_grid(page)
-    clear_button = page.locator('[data-grid-top-rail] button:has-text("Clear all")').first
-    clear_button.focus()
-    clear_button.evaluate("node => node.scrollIntoView({ block: 'nearest', inline: 'end' })")
+    clear_button = page.locator('[data-grid-top-stack] button:has-text("Clear all")').first
+    last_chip = page.locator('[data-grid-top-rail] .filter-chip').last
+    last_chip.focus()
     page.wait_for_function(
         """() => {
           const rail = document.querySelector('[data-grid-top-rail]');
@@ -280,6 +310,13 @@ def exercise_top_rail(
         timeout=config.browser_timeout_ms,
     )
     focused = snapshot_grid(page)
+    if not clear_button.evaluate("""button => {
+      const controls = button.parentElement;
+      const rail = controls.querySelector('[data-grid-top-rail]').getBoundingClientRect();
+      const box = button.getBoundingClientRect();
+      return box.left >= rail.right && box.right <= controls.getBoundingClientRect().right;
+    }"""):
+        raise SmokeFailure("Clear all was clipped or covered the scrolled filter chips")
     cdp_session = page.context.new_cdp_session(page)
     cdp_session.send(
         "Emulation.setDeviceMetricsOverride",
@@ -348,6 +385,8 @@ def exercise_top_rail(
         timeout=config.browser_timeout_ms,
     )
     similarity_cleared = snapshot_grid(page)
+    # Detaching resets the device scale and removes the zoom warning.
+    status_visible = page.locator('.grid-top-status-list').is_visible()
     cdp_session.detach()
 
     return {
@@ -359,7 +398,7 @@ def exercise_top_rail(
         "action_cleared": action_cleared,
         "similarity": similarity,
         "similarity_cleared": similarity_cleared,
-        "status_visible": page.locator('.grid-top-status-list').count() > 0,
+        "status_visible": status_visible,
     }
 
 
@@ -397,230 +436,6 @@ def apply_metric_filter_if_requested(
     return read_toolbar_counts(page)
 
 
-def install_browse_query_controller(page: Any) -> None:
-    page.evaluate(
-        """() => {
-          if (window.__lensletBrowseQueryController) return;
-          const originalFetch = window.fetch.bind(window);
-          const controller = {
-            nextDelayMs: 0,
-            textDelays: {},
-            pathDelays: {},
-            errorText: null,
-            requests: [],
-          };
-          window.__lensletBrowseQueryController = controller;
-          window.fetch = async (...args) => {
-            const input = args[0];
-            const init = args[1] || {};
-            const rawUrl = input instanceof Request ? input.url : String(input);
-            const pathname = new URL(rawUrl, location.href).pathname;
-            if (pathname !== '/folders/query') return originalFetch(...args);
-            let payload = {};
-            try {
-              const rawBody = input instanceof Request ? await input.clone().text() : init.body;
-              payload = rawBody ? JSON.parse(String(rawBody)) : {};
-            } catch {}
-            const textQuery = payload.text_query || '';
-            const scopePath = payload.path || '/';
-            const delayMs = controller.nextDelayMs
-              || controller.textDelays[textQuery]
-              || controller.pathDelays[scopePath]
-              || 0;
-            controller.nextDelayMs = 0;
-            controller.requests.push({
-              at: performance.now(),
-              textQuery,
-              scopePath,
-              sort: payload.sort || null,
-              filters: payload.filters || null,
-              delayMs,
-            });
-            const response = await originalFetch(...args);
-            if (delayMs > 0) {
-              await new Promise(resolve => setTimeout(resolve, delayMs));
-            }
-            if (controller.errorText === textQuery) {
-              return new Response(JSON.stringify({ detail: 'forced browse probe failure' }), {
-                status: 503,
-                headers: { 'Content-Type': 'application/json' },
-              });
-            }
-            return response;
-          };
-        }"""
-    )
-
-
-def configure_browse_queries(page: Any, **updates: Any) -> None:
-    page.evaluate(
-        """updates => {
-          const controller = window.__lensletBrowseQueryController;
-          if (!controller) throw new Error('browse query controller is not installed');
-          Object.assign(controller, updates);
-        }""",
-        updates,
-    )
-
-
-def browse_query_request_count(page: Any) -> int:
-    return int(page.evaluate("() => window.__lensletBrowseQueryController?.requests.length || 0"))
-
-
-def wait_for_browse_query(page: Any, previous_count: int, timeout_ms: float) -> None:
-    page.wait_for_function(
-        """previous => (
-          (window.__lensletBrowseQueryController?.requests.length || 0) > previous
-        )""",
-        arg=previous_count,
-        timeout=timeout_ms,
-    )
-
-
-def start_browse_frame_trace(page: Any) -> None:
-    page.evaluate(
-        """() => {
-          const frames = [];
-          let active = true;
-          const sample = now => {
-            const grid = document.querySelector('[role="grid"][aria-label="Gallery"]');
-            const shell = document.querySelector('[data-browse-shell]');
-            const countLabel = document.querySelector('.toolbar-count');
-            const rail = document.querySelector('[data-metric-rail-slot]');
-            const railContent = rail?.querySelector('[data-metric-rail]');
-            let ratingCounts = {};
-            let selectedPaths = [];
-            try {
-              ratingCounts = JSON.parse(shell?.getAttribute('data-browse-rating-counts') || '{}');
-            } catch {}
-            try {
-              selectedPaths = JSON.parse(shell?.getAttribute('data-selected-paths') || '[]');
-            } catch {}
-            const filterDialog = document.querySelector('[role="dialog"][aria-label="Filters"]');
-            for (const button of filterDialog?.querySelectorAll('button.dropdown-item') || []) {
-              const spans = button.querySelectorAll('span');
-              if (spans.length < 2) continue;
-              const label = (spans[0].textContent || '').trim();
-              const count = Number.parseInt((spans[spans.length - 1].textContent || '').trim(), 10);
-              if (!Number.isFinite(count)) continue;
-              if (label === 'Unrated') ratingCounts['0'] = count;
-              else if (label.includes('★')) ratingCounts[String((label.match(/★/g) || []).length)] = count;
-            }
-            const filteredLabels = [];
-            for (const card of document.querySelectorAll(
-              '[data-metric-histogram-card], [data-categorical-card], [data-metric-category-card]'
-            )) {
-              for (const span of card.querySelectorAll('span')) {
-                const text = (span.textContent || '').trim();
-                if (/^Filtered:\\s*[\\d,]+$/.test(text)) filteredLabels.push(text);
-              }
-            }
-            const paths = Array.from(grid?.querySelectorAll('[role="gridcell"][id^="cell-"]') || [])
-              .map(cell => {
-                try { return decodeURIComponent(cell.id.slice(5)); } catch { return ''; }
-              })
-              .filter(Boolean);
-            frames.push({
-              now,
-              phase: grid?.getAttribute('data-grid-presentation-phase') || null,
-              gridState: document.querySelector('[data-grid-state]')?.getAttribute('data-grid-state') || null,
-              interactionDisabled: grid?.getAttribute('data-grid-interaction-disabled') === 'true',
-              loadedCount: Number(grid?.getAttribute('data-grid-loaded-count') || 0),
-              cellCount: paths.length,
-              paths,
-              countLabel: (countLabel?.textContent || '').trim() || null,
-              railActive: rail?.getAttribute('data-metric-rail-active') === 'true',
-              railInteractionDisabled:
-                rail?.getAttribute('data-metric-rail-interaction-disabled') === 'true',
-              railIdentity: railContent ? {
-                key: railContent.getAttribute('data-metric-rail'),
-                state: railContent.getAttribute('data-metric-rail-state'),
-                count: Number(railContent.getAttribute('data-metric-rail-count') || 0),
-                min: Number(railContent.getAttribute('data-metric-rail-min') || 0),
-                max: Number(railContent.getAttribute('data-metric-rail-max') || 0),
-                bins: railContent.getAttribute('data-metric-rail-bins'),
-                quantiles: railContent.getAttribute('data-metric-rail-quantiles'),
-              } : null,
-              ratingCounts,
-              selectedPaths,
-              inspectorPath: document.querySelector('[data-inspector-panel]')
-                ?.getAttribute('data-inspector-path') || null,
-              compareOpen: Boolean(document.querySelector('[role="dialog"][aria-label="Compare images"]')),
-              filteredLabels,
-              presentedTarget: shell?.getAttribute('data-browse-presentation-target') || null,
-              requestedTarget: shell?.getAttribute('data-browse-requested-target') || null,
-              epoch: Number(shell?.getAttribute('data-browse-presentation-epoch') || 0),
-            });
-            if (active) requestAnimationFrame(sample);
-          };
-          window.__lensletBrowseFrameTrace = { frames, stop: () => { active = false; } };
-          requestAnimationFrame(sample);
-        }"""
-    )
-
-
-def stop_browse_frame_trace(page: Any) -> list[dict[str, Any]]:
-    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
-    frames = page.evaluate(
-        """() => {
-          const trace = window.__lensletBrowseFrameTrace;
-          trace?.stop();
-          const frames = trace?.frames || [];
-          delete window.__lensletBrowseFrameTrace;
-          return frames;
-        }"""
-    )
-    if not isinstance(frames, list):
-        raise SmokeFailure("Failed to capture browse presentation frames.")
-    return [frame for frame in frames if isinstance(frame, dict)]
-
-
-def wait_for_steady_count(page: Any, current: int, timeout_ms: float) -> None:
-    page.wait_for_function(
-        """expected => {
-          const grid = document.querySelector('[role="grid"][aria-label="Gallery"]');
-          const label = (document.querySelector('.toolbar-count')?.textContent || '').trim();
-          const parsed = Number.parseInt(label.replaceAll(',', ''), 10);
-          return grid?.getAttribute('data-grid-presentation-phase') === 'steady'
-            && grid.getAttribute('aria-busy') !== 'true'
-            && parsed === expected;
-        }""",
-        arg=current,
-        timeout=timeout_ms,
-    )
-
-
-def wait_for_steady_presentation(page: Any, timeout_ms: float) -> None:
-    page.wait_for_function(
-        """() => {
-          const grid = document.querySelector('[role="grid"][aria-label="Gallery"]');
-          return grid?.getAttribute('data-grid-presentation-phase') === 'steady'
-            && grid.getAttribute('aria-busy') !== 'true';
-        }""",
-        timeout=timeout_ms,
-    )
-
-
-def read_filter_rating_counts(page: Any) -> dict[str, int]:
-    result = page.evaluate(
-        """() => {
-          const counts = {};
-          const dialog = document.querySelector('[role="dialog"][aria-label="Filters"]');
-          for (const button of dialog?.querySelectorAll('button.dropdown-item') || []) {
-            const spans = button.querySelectorAll('span');
-            if (spans.length < 2) continue;
-            const label = (spans[0].textContent || '').trim();
-            const count = Number.parseInt((spans[spans.length - 1].textContent || '').trim(), 10);
-            if (!Number.isFinite(count)) continue;
-            if (label === 'Unrated') counts['0'] = count;
-            else if (label.includes('★')) counts[String((label.match(/★/g) || []).length)] = count;
-          }
-          return counts;
-        }"""
-    )
-    return {str(key): int(value) for key, value in result.items()}
-
-
 def exercise_atomic_browse_continuity(
     page: Any,
     config: GridProbeConfig,
@@ -628,11 +443,13 @@ def exercise_atomic_browse_continuity(
 ) -> dict[str, Any]:
     timeout_ms = config.browser_timeout_ms
     install_browse_query_controller(page)
+    wait_for_steady_presentation(page, timeout_ms)
     baseline_counts = read_toolbar_counts(page)
 
-    first_cell = page.locator('[role="gridcell"][id^="cell-"]').first
     selected_path = visible_grid_paths(page, limit=1)[0]
+    first_cell = page.locator(f'[id="cell-{quote(selected_path, safe="")}"]')
     first_cell.click()
+    page.locator(f'[id="cell-{quote(selected_path, safe="")}"][aria-selected="true"]').wait_for(timeout=timeout_ms)
     five_star = page.locator('.app-right-panel button[aria-label="5 stars"]').first
     five_star.wait_for(state="visible", timeout=timeout_ms)
 
@@ -646,12 +463,7 @@ def exercise_atomic_browse_continuity(
           ?.getAttribute('data-grid-presentation-phase') === 'grace'""",
         timeout=timeout_ms,
     )
-    five_star.click()
-    page.wait_for_function(
-        """() => document.querySelector('.app-right-panel button[aria-label="5 stars"]')
-          ?.getAttribute('aria-pressed') === 'true'""",
-        timeout=timeout_ms,
-    )
+    exercise_queued_rating(page, five_star, timeout_ms)
     wait_for_sort_state(page, metric_sort_label, "asc", timeout_ms)
     wait_for_steady_presentation(page, timeout_ms)
     wait_for_metric_rail(page, active=True, browser_timeout_ms=timeout_ms)
@@ -701,6 +513,10 @@ def exercise_atomic_browse_continuity(
 
     select_sort_option(page, "Date added", timeout_ms)
     wait_for_sort_state(page, "Date added", "desc", timeout_ms)
+    wait_for_steady_presentation(page, timeout_ms)
+    # Unrated excluded the original selection. Explicitly select that same
+    # image again before testing a search which should keep it selected.
+    page.locator(f'[id="cell-{quote(selected_path, safe="")}"]').click()
     search = page.get_by_label("Search filename, tags, notes").first
 
     matching_term = selected_path.rsplit("/", 1)[-1].split(".", 1)[0]
@@ -794,26 +610,18 @@ def exercise_atomic_browse_continuity(
         raise SmokeFailure("Compare continuity probe could not find two sample images.")
     page.locator(f'[id="{sample_ids[0]}"]').click()
     page.locator(f'[id="{sample_ids[1]}"]').click(modifiers=["Control"])
-    compare_button = page.get_by_label("Compare selected images").first
+    compare_button = page.get_by_role("button", name="Compare selection", exact=True)
     compare_button.wait_for(state="visible", timeout=timeout_ms)
     page.wait_for_function(
-        """() => !document.querySelector('button[aria-label="Compare selected images"]')?.disabled""",
+        """() => document.querySelector('button[aria-label="Compare selection"]')?.disabled === false""",
         timeout=timeout_ms,
     )
-    compare_request_count = browse_query_request_count(page)
-    configure_browse_queries(page, textDelays={"sample_0": 1_100})
-    start_browse_frame_trace(page)
-    search.fill("sample_0")
-    compare_button.click()
-    page.wait_for_selector(
-        '[role="dialog"][aria-label="Compare images"]',
-        timeout=timeout_ms,
-    )
-    wait_for_browse_query(page, compare_request_count, timeout_ms)
+    check_compare_during_search(page, search, compare_button, timeout_ms)
+    restore_compare_search(page, compare_button, "sample_0", timeout_ms)
     wait_for_steady_presentation(page, timeout_ms)
     page.wait_for_timeout(100)
     compare_frames = stop_browse_frame_trace(page)
-    page.get_by_role("button", name="Close").first.click()
+    page.get_by_role("button", name="Back to grid").first.click()
     page.wait_for_selector(
         '[role="dialog"][aria-label="Compare images"]',
         state="detached",
@@ -821,19 +629,10 @@ def exercise_atomic_browse_continuity(
     )
 
     page.wait_for_function(
-        """() => !document.querySelector('button[aria-label="Compare selected images"]')?.disabled""",
+        """() => document.querySelector('button[aria-label="Compare selection"]')?.disabled === false""",
         timeout=timeout_ms,
     )
-    excluding_compare_request_count = browse_query_request_count(page)
-    configure_browse_queries(page, textDelays={"no-compare-terminal-match": 1_100})
-    start_browse_frame_trace(page)
-    search.fill("no-compare-terminal-match")
-    compare_button.click()
-    page.wait_for_selector(
-        '[role="dialog"][aria-label="Compare images"]',
-        timeout=timeout_ms,
-    )
-    wait_for_browse_query(page, excluding_compare_request_count, timeout_ms)
+    restore_compare_search(page, compare_button, "no-compare-terminal-match", timeout_ms)
     page.wait_for_function(
         """() => {
           const gridState = document.querySelector('[data-grid-state]')
@@ -851,19 +650,29 @@ def exercise_atomic_browse_continuity(
     search.fill("")
     wait_for_steady_count(page, baseline_counts["current"], timeout_ms)
 
+    scope_request_count = browse_query_request_count(page)
     configure_browse_queries(page, pathDelays={"/scope_a": 450})
     start_browse_frame_trace(page)
     page.evaluate("() => { window.location.hash = '#/scope_a'; }")
     wait_for_steady_count(page, 2, timeout_ms)
-    scope_reset_frames = stop_browse_frame_trace(page)
+    folder_change_frames = stop_browse_frame_trace(page)
+    if browse_query_request_count(page) != scope_request_count + 1:
+        requests = page.evaluate("n => window.__lensletBrowseQueryController.requests.slice(n)", scope_request_count)
+        raise SmokeFailure(f"A folder switch should issue one browse query. Observed {requests!r}")
     page.evaluate("() => { window.location.hash = '#/'; }")
     wait_for_steady_count(page, baseline_counts["current"], timeout_ms)
     configure_browse_queries(page, pathDelays={})
 
+    review = prepare_column_review(page, timeout_ms)
+    page.locator('[role="gridcell"][id^="cell-"]').first.click()
+    five_star.wait_for(state="visible", timeout=timeout_ms)
     settings_button = page.get_by_label("Settings").first
     settings_button.click()
-    source_trigger = page.get_by_label("Image column").first
+    source_trigger = page.get_by_role("dialog", name="Settings").get_by_label("Image column")
     source_trigger.wait_for(state="visible", timeout=timeout_ms)
+    if not source_trigger.evaluate("""el =>
+        document.getElementById(el.getAttribute('aria-describedby'))?.innerText.includes('everyone')"""):
+        raise SmokeFailure("The image column picker did not explain the impact on other people.")
     current_source = source_trigger.get_attribute("title")
     next_source = "source_alt" if current_source != "source_alt" else "source"
     source_request_count = browse_query_request_count(page)
@@ -872,10 +681,11 @@ def exercise_atomic_browse_continuity(
     page.wait_for_timeout(50)
     source_trigger.click()
     source_panel = page.locator(
-        '.dropdown-panel[role="listbox"][aria-label="Image column"]'
+        '.dropdown-panel[aria-label="Image column"]'
     ).first
     source_panel.wait_for(state="visible", timeout=timeout_ms)
-    source_panel.locator("button.dropdown-item", has_text=next_source).first.click()
+    option = source_panel.get_by_role("option", name=next_source, exact=True)
+    switch_frames = choose_image_column(page, option, timeout_ms)
     wait_for_browse_query(page, source_request_count, timeout_ms)
     active_source = page.evaluate(
         """async () => {
@@ -890,6 +700,8 @@ def exercise_atomic_browse_continuity(
     wait_for_steady_count(page, baseline_counts["current"], timeout_ms)
     source_reset_frames = stop_browse_frame_trace(page)
     configure_browse_queries(page, pathDelays={})
+    column_review = check_column_review(*review)
+    column_review["switch_frames"] = switch_frames
 
     return {
         "baseline_counts": baseline_counts,
@@ -907,8 +719,10 @@ def exercise_atomic_browse_continuity(
         "compare_excluding_frames": excluding_compare_frames,
         "empty_frames": empty_frames,
         "error_frames": error_frames,
-        "scope_reset_frames": scope_reset_frames,
+        "folder_change_frames": folder_change_frames,
         "source_reset_frames": source_reset_frames,
+        "column_review": column_review,
+        "active_source": active_source,
     }
 
 
@@ -925,12 +739,12 @@ def exercise_grid_probe(
 
     enable_unrated_filter(page, browser_timeout_ms=config.browser_timeout_ms, playwright_error=playwright_error)
     warmup_filters_active = snapshot_grid(page)
-    clear_filter_chips(page, config.browser_timeout_ms)
+    clear_unrated_filter(page, config.browser_timeout_ms)
     builtin_initial = snapshot_grid(page)
 
     enable_unrated_filter(page, browser_timeout_ms=config.browser_timeout_ms, playwright_error=playwright_error)
     filters_active = snapshot_grid(page)
-    clear_filter_chips(page, config.browser_timeout_ms)
+    clear_unrated_filter(page, config.browser_timeout_ms)
     filters_cleared = snapshot_grid(page)
 
     sort_labels = list_metric_sort_labels(page, config.browser_timeout_ms)
@@ -988,8 +802,8 @@ def exercise_grid_probe(
 
 def grid_top_stack_deltas(snapshots: GridProbeSnapshots) -> dict[str, float]:
     return {
-        "baseline_to_filters_top_stack_delta": state_delta(
-            snapshots.builtin_initial,
+        "warmup_to_filters_top_stack_delta": state_delta(
+            snapshots.warmup_filters_active,
             snapshots.filters_active,
             "topStackHeight",
         ),
@@ -998,8 +812,8 @@ def grid_top_stack_deltas(snapshots: GridProbeSnapshots) -> dict[str, float]:
             snapshots.filters_cleared,
             "topStackHeight",
         ),
-        "baseline_to_filters_top_rail_delta": state_delta(
-            snapshots.builtin_initial,
+        "warmup_to_filters_top_rail_delta": state_delta(
+            snapshots.warmup_filters_active,
             snapshots.filters_active,
             "topRailHeight",
         ),
@@ -1055,10 +869,17 @@ def snapshot_mount_violations(snapshots: dict[str, dict[str, Any]]) -> list[str]
             violations.append(f"{name}: missing metric rail slot width measurement")
         if snapshot.get("topRailHeight") is None:
             violations.append(f"{name}: missing top rail measurement")
-        if snapshot.get("topRailTabIndex") != 0:
-            violations.append(f"{name}: top rail is not keyboard reachable")
+        has_context = snapshot.get("railHasContent")
+        height = snapshot.get("topStackHeight")
+        if has_context:
+            if snapshot.get("topRailTabIndex") != 0:
+                violations.append(f"{name}: filter and status rail is not keyboard reachable")
+            if not snapshot.get("railAtFoot") or height not in (36, 44):
+                violations.append(f"{name}: expected one compact line at the foot of the gallery")
+        elif height != 0 or snapshot.get("topRailTabIndex") != -1:
+            violations.append(f"{name}: empty filter and status rail occupies space or a tab stop")
         if snapshot.get("topRailAriaLabel") != "Gallery filters and status":
-            violations.append(f"{name}: top rail is missing its accessible label")
+            violations.append(f"{name}: context rail is missing its accessible label")
     return violations
 
 
@@ -1273,6 +1094,10 @@ def browse_continuity_violations(evidence: dict[str, Any]) -> list[str]:
         violations.append("matching search cleared selection while pending")
     if any(frame.get("inspectorPath") != selected_path for frame in matching_pending):
         violations.append("matching search changed Inspector ownership while pending")
+    if any(not frame.get("inspectorBlocked") for frame in matching_pending):
+        violations.append("matching search allowed edits before confirming membership")
+    if evidence["matching_search_frames"][-1].get("inspectorBlocked"):
+        violations.append("settled matching search left the selected photo uneditable")
     matching_final = matching_frames[-1]
     if selected_path not in matching_final.get("selectedPaths", []):
         violations.append("matching settled search did not retain selection")
@@ -1287,6 +1112,8 @@ def browse_continuity_violations(evidence: dict[str, Any]) -> list[str]:
         violations.append("excluding search cleared selection before settled membership")
     if any(frame.get("inspectorPath") != selected_path for frame in excluding_pending):
         violations.append("excluding search changed Inspector ownership before settlement")
+    if any(not frame.get("inspectorBlocked") for frame in excluding_pending):
+        violations.append("excluding search allowed edits on the departing photo")
     if excluding_frames[-1].get("selectedPaths"):
         violations.append("settled excluding search retained selection")
 
@@ -1324,11 +1151,25 @@ def browse_continuity_violations(evidence: dict[str, Any]) -> list[str]:
         violations.append("slow_sort: rated retained membership disappeared during grace")
     if evidence["rating_counts_before_filter"].get("5") != 1:
         violations.append("rating aggregate did not preserve the optimistic five-star update")
-    if evidence["rating_counts_after_filter"].get("5") != 0:
-        violations.append("settled unrated filter retained an excluded five-star aggregate")
-    fast_filter_steady = _phase_frames(transitions["fast_filter"], "steady")
-    if fast_filter_steady and selected_path in fast_filter_steady[-1].get("paths", []):
+    if evidence["rating_counts_after_filter"] != evidence["rating_counts_before_filter"]:
+        violations.append("settled rating choices lost alternatives after selecting Unrated")
+    if any(frame.get("ratingCounts", {}).get("5") != 1 for frame in transitions["fast_filter"]):
+        violations.append("rating menu lost the available five-star image during filtering")
+    fast_filter_steady = [
+        frame for frame in _phase_frames(transitions["fast_filter"], "steady")
+        if frame.get("countLabel") == filtered["label"]
+    ]
+    if not fast_filter_steady:
+        violations.append("unrated filter never painted its settled result")
+    if any(selected_path in frame.get("paths", []) for frame in fast_filter_steady):
         violations.append("settled unrated filter retained the rated item")
+    if any(
+        selected_path not in frame.get("selectedPaths", [])
+        for frame in transitions["fast_filter"] if frame.get("phase") in {"grace", "loading"}
+    ):
+        violations.append("pending unrated filter cleared selection before settling")
+    if any(selected_path in frame.get("selectedPaths", []) for frame in fast_filter_steady):
+        violations.append("settled unrated filter left a hidden item selected")
 
     rapid_frames = evidence["rapid_frames"]
     final_rapid_indexes = [
@@ -1367,11 +1208,14 @@ def browse_continuity_violations(evidence: dict[str, Any]) -> list[str]:
     if empty_final.get("presentedTarget") != empty_final.get("requestedTarget"):
         violations.append("terminal empty identity did not match the requested target")
 
-    scope_frames = evidence["scope_reset_frames"]
-    violations.extend(_reset_transition_violations("scope reset", scope_frames))
-    scope_final = scope_frames[-1]
-    if scope_final.get("gridState") != "ready" or not str(scope_final.get("countLabel")).startswith("2"):
-        violations.append("scope reset did not settle on the target scope membership and total")
+    folder_frames = evidence["folder_change_frames"]
+    violations.extend(_transition_identity_violations("folder change", folder_frames))
+    pending = [frame for frame in folder_frames if frame["phase"] in {"grace", "loading"}]
+    if not pending or any(frame.get("countLabel") != baseline["label"] for frame in pending):
+        violations.append("folder change did not retain the settled total until promotion")
+    folder_final = folder_frames[-1]
+    if folder_final.get("gridState") != "ready" or folder_final.get("countLabel") != "2 items":
+        violations.append("folder change did not settle on the destination items and total")
 
     source_frames = evidence["source_reset_frames"]
     violations.extend(_reset_transition_violations("source reset", source_frames))
@@ -1385,6 +1229,7 @@ def browse_continuity_violations(evidence: dict[str, Any]) -> list[str]:
         **transitions,
         "rapid": rapid_frames,
         "error": evidence["error_frames"],
+        "folder_change": folder_frames,
         "source_reset": source_frames,
     }.items():
         if _false_zero_frames(frames):
@@ -1404,7 +1249,7 @@ def browse_continuity_summary(evidence: dict[str, Any]) -> dict[str, Any]:
         "compare_excluding",
         "empty",
         "error",
-        "scope_reset",
+        "folder_change",
         "source_reset",
     )
     summaries: dict[str, Any] = {}
@@ -1474,6 +1319,10 @@ def grid_result(snapshots: GridProbeSnapshots, config: GridProbeConfig) -> Probe
         "baseline_counts": snapshots.baseline_counts,
         "filtered_counts": snapshots.filtered_counts,
         "browse_continuity": browse_continuity_summary(snapshots.continuity),
+        "folder_switch": snapshots.continuity.get("folder_switch"),
+        "grid_resize": snapshots.continuity.get("grid_resize"),
+        "grid_preferences": snapshots.continuity.get("grid_preferences"),
+        "similarity_comparison": snapshots.continuity.get("similarity_comparison"),
         "media_stability": media_stability,
         "hover_preview": hover_preview,
         "ranking_stability": ranking_stability,
@@ -1838,6 +1687,15 @@ def run_table_grid_probe(config: GridProbeConfig) -> ProbeResult:
                 page = context.new_page()
                 page.set_default_timeout(config.browser_timeout_ms)
                 checks = exercise_table_grid_probe(page, config)
+                checks["selection"] = exercise_off_page_selection(page, config.base_url)
+                checks["media_window"] = exercise_grid_media_window(page, config.base_url)
+                checks["grid_order"] = exercise_grid_order(page, config.base_url)
+                if config.generated_fixture:
+                    checks["anchor_removal"] = exercise_anchor_removal(page, config.base_url)
+                    checks["anchor_refill"] = exercise_anchor_refill(page, config.base_url)
+                    checks["filtered_viewer_paging"] = exercise_filtered_viewer_paging(page, config.base_url)
+                    checks["review_order"] = exercise_review_order(page, config.base_url)
+                    checks["filter_chips"] = exercise_filter_chips(page, config.base_url)
             finally:
                 context.close()
                 browser.close()
@@ -1861,6 +1719,10 @@ def run_grid_probe(config: GridProbeConfig) -> ProbeResult:
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
+            folder_switch = (
+                exercise_folder_switch(browser, config.base_url, config.browser_timeout_ms)
+                if config.generated_fixture else None
+            )
             context = browser.new_context(
                 viewport={"width": 1280, "height": 840},
                 device_scale_factor=1.0,
@@ -1871,31 +1733,40 @@ def run_grid_probe(config: GridProbeConfig) -> ProbeResult:
                     json={
                         "embedding": "probe_embedding",
                         "items": [
-                            {"row_index": 0, "path": "/sample_000.jpg", "score": 1.0},
-                            {"row_index": 1, "path": "/sample_001.jpg", "score": 0.9},
-                            {"row_index": 2, "path": "/sample_002.jpg", "score": 0.8},
+                            {
+                                "row_index": index,
+                                "path": f"/sample_{index:03d}.jpg",
+                                "name": f"sample_{index:03d}.jpg",
+                                "mime": "image/jpeg",
+                                "width": 48,
+                                "height": 32,
+                                "size": 653,
+                                "has_thumbnail": True,
+                                "has_metadata": True,
+                                "score": score,
+                            }
+                            for index, score in enumerate(
+                                (0.75, 0.65) if route.request.post_data_json.get("top_k") == 2 else (1.0, 0.9, 0.8)
+                            )
                         ],
                     }
                 ),
             )
-            context.route(
-                "**/embeddings",
-                lambda route: route.fulfill(
-                    json={
-                        "embeddings": [{
-                            "name": "probe_embedding",
-                            "dimension": 3,
-                            "dtype": "float32",
-                            "metric": "cosine",
-                        }],
-                        "rejected": [],
-                    }
-                ),
-            )
+            register_embedding_fixture(context, name="probe_embedding", dimension=3)
             page = context.new_page()
             page.set_default_timeout(config.browser_timeout_ms)
             snapshots = exercise_grid_probe(page, config, playwright_error)
+            snapshots.continuity["folder_switch"] = folder_switch
+            snapshots.continuity["similarity_comparison"] = exercise_similarity_comparison(page, config.base_url)
             context.close()
+            snapshots.continuity["grid_resize"] = exercise_grid_resize(
+                browser,
+                config.base_url,
+                config.browser_timeout_ms,
+            )
+            snapshots.continuity["grid_preferences"] = exercise_grid_preferences(
+                browser, config.base_url, config.browser_timeout_ms,
+            )
             snapshots.continuity["hover_preview"] = exercise_hover_preview_continuity(
                 browser,
                 config.base_url,
@@ -1905,6 +1776,7 @@ def run_grid_probe(config: GridProbeConfig) -> ProbeResult:
                 browser,
                 config.base_url,
                 config.browser_timeout_ms,
+                snapshots.continuity["active_source"],
             )
             snapshots.continuity["sprint6_ranking"] = exercise_sprint6_ranking(
                 browser,

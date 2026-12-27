@@ -19,7 +19,8 @@ from .probe import (
     probe_remote_dimensions,
 )
 from ..base import BrowseIndex, SidecarState
-from ..image_media import ImageMime, guess_image_mime, make_webp_thumbnail
+from ..image_media import ImageMime, guess_image_mime, image_display_dimensions, make_webp_thumbnail
+from ..thumbnail_cache import ThumbnailMemoryCache, local_thumbnail_cache_key
 
 
 def guess_mime(name: str) -> ImageMime:
@@ -54,7 +55,7 @@ class SourceBackedStorageBase(SidecarStateMixin, StorageProgressMixin, Generic[I
     _source_config: SourceBackedConfig
     _source_services: SourceBackedServices
     _include_source_in_search: bool
-    _thumbnails: dict[str, bytes]
+    _thumbnails: ThumbnailMemoryCache
     _source_catalog: SourceCatalog[ItemT]
     _media_reads: MediaReadService
     _index_state: SourceBackedIndexState[ItemT]
@@ -94,7 +95,7 @@ class SourceBackedStorageBase(SidecarStateMixin, StorageProgressMixin, Generic[I
         )
         self._bind_source_state(self._source_catalog.state)
         self._row_index_state = None
-        self._thumbnails = {}
+        self._thumbnails = ThumbnailMemoryCache()
         self._sidecars = {}
         self._media_reads = MediaReadService(
             remote_header_bytes=config.remote_header_bytes,
@@ -125,9 +126,6 @@ class SourceBackedStorageBase(SidecarStateMixin, StorageProgressMixin, Generic[I
         if item is None:
             raise FileNotFoundError(path)
         return item
-
-    def _path_candidates(self, path: str) -> tuple[str, ...]:
-        return self._source_catalog.path_candidates(path)
 
     def _lookup_source_path(self, path: str) -> str | None:
         return self._source_catalog.lookup_source_path(path)
@@ -225,9 +223,11 @@ class SourceBackedStorageBase(SidecarStateMixin, StorageProgressMixin, Generic[I
 
     def get_or_build_thumbnail(self, path: str) -> bytes:
         norm = self._normalize_source_item_path(path)
-        if norm in self._thumbnails:
-            return self._thumbnails[norm]
+        cached = self._thumbnails.get(norm, self.thumbnail_cache_key)
+        if cached is not None:
+            return cached
 
+        identity = self.thumbnail_cache_key(path)
         try:
             raw = self.read_bytes(norm)
         except FileNotFoundError:
@@ -244,7 +244,7 @@ class SourceBackedStorageBase(SidecarStateMixin, StorageProgressMixin, Generic[I
             )
         except Exception as exc:
             raise MediaDecodeError.from_exception(path, exc) from exc
-        self._thumbnails[norm] = thumb
+        self._thumbnails.put(norm, identity, thumb)
         if dims:
             self._dimensions[norm] = dims
             item = self._lookup_item(norm)
@@ -298,7 +298,7 @@ class SourceBackedStorageBase(SidecarStateMixin, StorageProgressMixin, Generic[I
             from PIL import Image
 
             with Image.open(BytesIO(raw)) as image:
-                width, height = image.size
+                width, height = image_display_dimensions(image)
         except (OSError, ValueError) as exc:
             raise MediaDecodeError.from_exception(path, exc) from exc
 
@@ -319,11 +319,8 @@ class SourceBackedStorageBase(SidecarStateMixin, StorageProgressMixin, Generic[I
         return self._source_catalog.source_for_path(logical_path)
 
     def get_cached_thumbnail(self, path: str) -> bytes | None:
-        for candidate in self._path_candidates(path):
-            thumb = self._thumbnails.get(candidate)
-            if thumb is not None:
-                return thumb
-        return None
+        norm = self._normalize_source_item_path(path)
+        return self._thumbnails.get(norm, self.thumbnail_cache_key)
 
     def load_recursive_index(self, path: str) -> BrowseIndex | None:
         return self.load_index(path)
@@ -331,17 +328,18 @@ class SourceBackedStorageBase(SidecarStateMixin, StorageProgressMixin, Generic[I
     def thumbnail_cache_key(self, path: str) -> str | None:
         try:
             source = self.get_source_path(path)
-        except FileNotFoundError:
+        except (OSError, ValueError):
             return None
-        parts = [source, str(self.thumb_size), str(self.thumb_quality)]
-        if not (self._source_is_s3_uri(source) or self._source_is_http_url(source)):
-            try:
-                etag = self.etag(path)
-            except Exception:
-                etag = None
-            if etag:
-                parts.append(str(etag))
-        return "|".join(parts)
+        return self._thumbnail_cache_key_for_source(source)
+
+    def _thumbnail_cache_key_for_source(self, source: str) -> str | None:
+        if self._source_is_s3_uri(source) or self._source_is_http_url(source):
+            return f"{source}|{self.thumb_size}|{self.thumb_quality}"
+        try:
+            resolved = self._source_services.resolve_local_source(source)
+        except (OSError, ValueError):
+            return None
+        return local_thumbnail_cache_key(resolved, self.thumb_size, self.thumb_quality)
 
     def resolve_local_file_path(self, path: str) -> str | None:
         try:

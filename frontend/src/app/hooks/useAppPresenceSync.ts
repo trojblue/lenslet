@@ -1,20 +1,17 @@
 import { useCallback, useMemo, useState } from 'react'
-import type { Dispatch, SetStateAction } from 'react'
 import type { QueryClient } from '@tanstack/react-query'
 import type { ConnectionStatus } from '../../api/client'
 import type {
   HealthMode,
-  BrowseItemPayload,
+  HealthResponse,
   LaunchSessionPayload,
   PresenceEvent,
-  StarRating,
   TableLaunchStatusPayload,
 } from '../../lib/types'
 import {
-  buildRecentSummary,
+  recentUpdatePaths,
   buildRecentTouchesDisplay,
   usePresenceActivity,
-  type RecentSummary,
   type RecentTouchDisplay,
 } from '../presenceActivity'
 import type { HealthIndexing } from './healthIndexing'
@@ -25,13 +22,12 @@ import { useRecentEditState } from './useRecentEditState'
 import type { ItemCacheUpdateOptions, ItemCacheUpdatePayload } from '../model/appShellStateSync'
 
 type UseAppPresenceSyncParams = {
+  initialHealth: HealthResponse
   current: string
   currentGalleryId: string
   itemPaths: string[]
-  items: BrowseItemPayload[]
   queryClient: QueryClient
   updateItemCaches: (payload: ItemCacheUpdatePayload, options?: ItemCacheUpdateOptions) => void
-  setLocalStarOverrides: Dispatch<SetStateAction<Record<string, StarRating>>>
 }
 
 type UseAppPresenceSyncResult = {
@@ -45,25 +41,23 @@ type UseAppPresenceSyncResult = {
   persistenceEnabled: boolean
   healthMode: HealthMode | null
   refreshEnabled: boolean
-  refreshDisabledReason: string | null
   indexing: HealthIndexing | null
   tableLaunchStatus: TableLaunchStatusPayload | null
   launchSession: LaunchSessionPayload | null
   highlightedPaths: Map<string, string>
   onVisiblePathsChange: (paths: Set<string>) => void
-  offViewSummary: RecentSummary | null
+  offViewPaths: string[]
   recentTouchesDisplay: RecentTouchDisplay[]
   clearOffViewActivity: () => void
 }
 
 export function useAppPresenceSync({
+  initialHealth,
   current,
   currentGalleryId,
   itemPaths,
-  items,
   queryClient,
   updateItemCaches,
-  setLocalStarOverrides,
 }: UseAppPresenceSyncParams): UseAppPresenceSyncResult {
   const [presenceByGallery, setPresenceByGallery] = useState<Record<string, PresenceEvent>>({})
   const {
@@ -87,11 +81,10 @@ export function useAppPresenceSync({
     persistenceEnabled,
     healthMode,
     refreshEnabled,
-    refreshDisabledReason,
     indexing,
     tableLaunchStatus,
     launchSession,
-  } = useAppHealthPolling()
+  } = useAppHealthPolling(initialHealth)
 
   const applyPresenceCounts = useCallback((counts: PresenceEvent[]) => {
     if (!counts.length) return
@@ -121,9 +114,11 @@ export function useAppPresenceSync({
   }, [])
 
   const connectionStatus = useAppSyncEvents({
+    // Boot health precedes browsing. Replay edits made before the stream opens.
+    initialEventId: initialHealth.presence?.replay_newest_event_id ?? 0,
+    initialEpoch: initialHealth.presence?.replay_epoch,
     queryClient,
     updateItemCaches,
-    setLocalStarOverrides,
     applyPresenceCounts,
     markRecentActivity,
     markRecentTouch,
@@ -131,6 +126,7 @@ export function useAppPresenceSync({
   })
 
   usePresenceLeaseLifecycle({
+    enabled: persistenceEnabled,
     currentGalleryId,
     connectionStatus,
     applyPresenceCounts,
@@ -141,13 +137,13 @@ export function useAppPresenceSync({
   const editingCount = presence?.editing ?? 0
   const connectionLabel = useMemo(() => getConnectionLabel(connectionStatus), [connectionStatus])
 
-  const offViewSummary = useMemo(
-    () => buildRecentSummary(offViewActivity, items),
-    [offViewActivity, items],
+  const offViewPaths = useMemo(
+    () => recentUpdatePaths(offViewActivity),
+    [offViewActivity],
   )
   const recentTouchesDisplay = useMemo(
-    () => buildRecentTouchesDisplay(recentTouches, items, lastEditedNow, formatTimestampLabel),
-    [items, lastEditedNow, recentTouches],
+    () => buildRecentTouchesDisplay(recentTouches, lastEditedNow, formatTimestampLabel),
+    [lastEditedNow, recentTouches],
   )
 
   return {
@@ -161,13 +157,12 @@ export function useAppPresenceSync({
     persistenceEnabled,
     healthMode,
     refreshEnabled,
-    refreshDisabledReason,
     indexing,
     tableLaunchStatus,
     launchSession,
     highlightedPaths,
     onVisiblePathsChange,
-    offViewSummary,
+    offViewPaths,
     recentTouchesDisplay,
     clearOffViewActivity,
   }

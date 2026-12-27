@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 
+from ..browse.ratings import normalize_rating
+from ..metrics import normalize_metric_mapping
 from .base import SidecarState
 
 
@@ -27,15 +29,18 @@ def default_sidecar_state(width: int = 0, height: int = 0) -> SidecarState:
     }
 
 
+def sidecar_version(sidecar: SidecarState) -> int:
+    version = sidecar.get("version")
+    return version if isinstance(version, int) else 1
+
+
 def ensure_sidecar_fields(sidecar: SidecarState) -> SidecarState:
     if "tags" not in sidecar or not isinstance(sidecar.get("tags"), list):
         sidecar["tags"] = []
     if "notes" not in sidecar or not isinstance(sidecar.get("notes"), str):
         sidecar["notes"] = ""
-    if "star" not in sidecar:
-        sidecar["star"] = None
-    if "version" not in sidecar or not isinstance(sidecar.get("version"), int):
-        sidecar["version"] = 1
+    sidecar["star"] = normalize_rating(sidecar.get("star"))
+    sidecar["version"] = sidecar_version(sidecar)
     if "updated_at" not in sidecar or not isinstance(sidecar.get("updated_at"), str):
         sidecar["updated_at"] = ""
     if "updated_by" not in sidecar or not isinstance(sidecar.get("updated_by"), str):
@@ -55,14 +60,26 @@ class SidecarStateMixin:
     def sidecar_items(self) -> list[tuple[str, SidecarState]]:
         return [(path, copy_sidecar_state(sidecar)) for path, sidecar in self._sidecars.items()]
 
-    def sidecar_snapshot_for_paths(self, paths: Iterable[str]) -> dict[str, SidecarState]:
-        snapshot: dict[str, SidecarState] = {}
+    def _stored_sidecars(self, paths: Iterable[str]) -> Iterator[tuple[str, SidecarState]]:
+        sidecars = self._sidecars
+        if not sidecars:
+            return
         for path in paths:
             key = self._sidecar_snapshot_key(path)
-            sidecar = self._sidecars.get(key)
+            sidecar = sidecars.get(key)
             if sidecar is not None:
-                snapshot[key] = copy_sidecar_state(sidecar)
-        return snapshot
+                yield key, sidecar
+
+    def sidecar_snapshot_for_paths(self, paths: Iterable[str]) -> dict[str, SidecarState]:
+        return {key: copy_sidecar_state(state) for key, state in self._stored_sidecars(paths)}
+
+    def sidecar_metric_keys_for_paths(self, paths: Iterable[str]) -> set[str]:
+        """Discover measured fields without copying every annotation into a snapshot."""
+        keys: set[str] = set()
+        for _, state in self._stored_sidecars(paths):
+            if metrics := state.get("metrics"):
+                keys.update(normalize_metric_mapping(metrics) or ())
+        return keys
 
     def replace_sidecars(self, sidecars: dict[str, SidecarState]) -> None:
         self._sidecars = {

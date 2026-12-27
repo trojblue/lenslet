@@ -12,6 +12,8 @@ import {
   setNameNotContainsFilter,
   setStarsInFilter,
   setStarsNotInFilter,
+  toggleRating,
+  withoutRatings,
   setUrlContainsFilter,
   setWidthCompareFilter,
 } from '../filters'
@@ -32,6 +34,16 @@ const baseItem = (overrides: Partial<BrowseItemPayload>): BrowseItemPayload => (
 })
 
 describe('filter AST', () => {
+  it('moves a rating between include and exclude while preserving other criteria', () => {
+    const base = setNameContainsFilter({ and: [] }, 'lake')
+    const excluded = toggleRating(base, 'exclude', 4)
+    const included = toggleRating(excluded, 'include', 4)
+    expect(included).toEqual(setStarsInFilter(base, [4]))
+    expect(toggleRating(included, 'exclude', 4)).toEqual(excluded)
+    expect(toggleRating(included, 'include', 4)).toEqual(base)
+    expect(withoutRatings(toggleRating(included, 'exclude', 0))).toEqual(base)
+  })
+
   it('filters by star ratings', () => {
     const items = [
       baseItem({ path: 'a', star: 5 }),
@@ -77,6 +89,24 @@ describe('filter AST', () => {
     expect(setMetricRangeFilter({ and: [] }, 'score', { min: Number.NaN, max: 1 })).toEqual({ and: [] })
   })
 
+  it('keeps an inclusive one-sided filter when a new folder contains lower values', () => {
+    const items = [0.24012, 0.24909, 0.3, 0.3001, null].map(score => baseItem({ metrics: { score } }))
+    const filters = setMetricRangeFilter({ and: [] }, 'score', { max: 0.3 })
+    expect(filters.and).toStrictEqual([{ metricRange: { key: 'score', max: 0.3 } }])
+    expect(applyFilterAst(items, filters)).toEqual(items.slice(0, 3))
+    const above = setMetricRangeFilter(filters, 'score', { min: 0.3 })
+    expect(above.and).toStrictEqual([{ metricRange: { key: 'score', min: 0.3 } }])
+    expect(applyFilterAst(items, above)).toEqual(items.slice(2, 4))
+    expect(setMetricRangeFilter(above, 'score', null)).toEqual({ and: [] })
+  })
+
+  it('rejects invalid endpoints instead of interpreting them as open or zero', () => {
+    const bad = [{}, { min: 2, max: 1 }, { min: null, max: 3 }, { min: 1, max: '' },
+      { min: '1', max: 3 }, { min: false }, { max: NaN }, { min: 0, max: Infinity }]
+    const and = bad.map(bounds => ({ metricRange: { key: 'score', ...bounds } }))
+    expect(normalizeFilterAst({ and })).toEqual({ and: [] })
+  })
+
   it('filters by categorical membership', () => {
     const items = [
       baseItem({ path: 'a', categoricals: { l0r_viewpoint_family: 'frontal' } }),
@@ -88,16 +118,16 @@ describe('filter AST', () => {
     expect(result.map((i) => i.path)).toEqual(['a'])
   })
 
-  it('filters by filename contains and not contains', () => {
+  it('filters by the visible filename, excluding source names and parent folders', () => {
     const items = [
-      baseItem({ path: 'a', name: 'draft-shot.png' }),
-      baseItem({ path: 'b', name: 'final-shot.png' }),
-      baseItem({ path: 'c', name: 'draft-v1.png' }),
+      baseItem({ path: '/set/Draft-shot.png', name: 'a.png' }),
+      baseItem({ path: '/draft/final-shot.png', name: 'draft.png' }),
+      baseItem({ path: '/set/draft-v1.png', name: 'c.png' }),
     ]
     let filters = setNameContainsFilter({ and: [] }, 'draft')
     filters = setNameNotContainsFilter(filters, 'v1')
     const result = applyFilterAst(items, filters)
-    expect(result.map((i) => i.path)).toEqual(['a'])
+    expect(result.map((i) => i.path)).toEqual(['/set/Draft-shot.png'])
   })
 
   it('filters by comments contains and not contains', () => {

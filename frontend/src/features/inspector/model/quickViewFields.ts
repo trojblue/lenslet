@@ -1,9 +1,12 @@
+import { formatCopyValue, getValueAtPath } from './metadataCompare'
+
 export type QuickViewPathSegment = string | number
 
 export interface QuickViewRow {
   id: string
   label: string
   value: string
+  copyText?: string
   sourcePath: string
 }
 
@@ -46,8 +49,8 @@ const QUICK_VIEW_DEFAULT_ROW_DEFINITIONS = [
   { key: 'lora', label: 'LoRA' },
 ] as const
 
-const QUICK_VIEW_IDENTIFIER_START = /[A-Za-z_]/
-const QUICK_VIEW_IDENTIFIER_CONTINUE = /[A-Za-z0-9_]/
+const QUICK_VIEW_IDENTIFIER_START = /[A-Za-z_$]/
+const QUICK_VIEW_IDENTIFIER_CONTINUE = /[A-Za-z0-9_$]/
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -55,13 +58,22 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
 
 function toQuickViewDisplayString(value: unknown): string {
   if (value === null || value === undefined) return ''
-  if (typeof value === 'string') return value.trim()
+  if (typeof value === 'string') return value.trim() ? value : ''
   if (typeof value === 'number' || typeof value === 'boolean') return String(value)
   try {
     return JSON.stringify(value)
   } catch {
     return String(value)
   }
+}
+
+function quickViewValue(value: unknown, custom = false): Pick<QuickViewRow, 'value' | 'copyText'> {
+  // A dash marks a missing field. Quote literal lookalikes for display only.
+  if (typeof value === 'string' && value && (!value.trim() || value === '—' || value === 'null')) {
+    return { value: JSON.stringify(value), copyText: value }
+  }
+  if (custom && (value === null || value === '')) return { value: formatCopyValue(value) }
+  return { value: toQuickViewDisplayString(value) }
 }
 
 function consumeIdentifier(path: string, startIdx: number): { value: string; nextIdx: number } | null {
@@ -78,43 +90,22 @@ function consumeIdentifier(path: string, startIdx: number): { value: string; nex
   }
 }
 
-function resolveQuickViewPathValue(
-  root: Record<string, unknown> | null,
-  segments: readonly QuickViewPathSegment[],
-): unknown {
-  let current: unknown = root
-  for (const segment of segments) {
-    if (typeof segment === 'number') {
-      if (!Array.isArray(current) || segment < 0 || segment >= current.length) return undefined
-      current = current[segment]
-      continue
-    }
-    if (!isObjectRecord(current) || !(segment in current)) return undefined
-    current = current[segment]
-  }
-  return current
-}
-
 export function parseQuickViewPath(rawPath: string): QuickViewPathParseResult {
   const path = rawPath.trim()
   if (!path) {
     return { ok: false, error: 'Path is empty.' }
   }
-  if (/\s/.test(path)) {
-    return { ok: false, error: 'Whitespace is not allowed in quick-view paths.' }
-  }
-
   const segments: QuickViewPathSegment[] = []
   const firstIdentifier = consumeIdentifier(path, 0)
-  if (!firstIdentifier) {
+  if (!firstIdentifier && !path.startsWith('["')) {
     return {
       ok: false,
-      error: 'Path must start with an identifier and only use dot / [index] syntax.',
+      error: 'Start with a field name or a quoted key such as ["Image title"].',
     }
   }
 
-  segments.push(firstIdentifier.value)
-  let cursor = firstIdentifier.nextIdx
+  if (firstIdentifier) segments.push(firstIdentifier.value)
+  let cursor = firstIdentifier?.nextIdx ?? 0
 
   while (cursor < path.length) {
     const currentChar = path[cursor]
@@ -123,7 +114,7 @@ export function parseQuickViewPath(rawPath: string): QuickViewPathParseResult {
       if (!nextIdentifier) {
         return {
           ok: false,
-          error: `Expected identifier after '.' at character ${cursor + 1}.`,
+          error: `Enter a field name after the dot at character ${cursor + 1}.`,
         }
       }
       segments.push(nextIdentifier.value)
@@ -132,18 +123,31 @@ export function parseQuickViewPath(rawPath: string): QuickViewPathParseResult {
     }
 
     if (currentChar === '[') {
+      if (path[cursor + 1] === '"') {
+        const quoted = /^\[("(?:[^"\\]|\\.)*")\]/.exec(path.slice(cursor))
+        if (quoted) {
+          try {
+            segments.push(JSON.parse(quoted[1]))
+            cursor += quoted[0].length
+            continue
+          } catch {
+            // Invalid escapes need the same correction as a missing quote.
+          }
+        }
+        return { ok: false, error: `Check the quoted field name at character ${cursor + 1}.` }
+      }
       const closeIdx = path.indexOf(']', cursor + 1)
       if (closeIdx < 0) {
         return {
           ok: false,
-          error: "Missing closing ']' for array index segment.",
+          error: "Add a closing ']'.",
         }
       }
       const indexRaw = path.slice(cursor + 1, closeIdx)
-      if (!/^\d+$/.test(indexRaw)) {
+      if (!/^\d+$/.test(indexRaw) || !Number.isSafeInteger(Number(indexRaw))) {
         return {
           ok: false,
-          error: 'Array index segments must be non-negative integers like [0].',
+          error: 'Use an index such as [0] or a quoted key such as ["Image title"].',
         }
       }
       segments.push(Number(indexRaw))
@@ -153,7 +157,7 @@ export function parseQuickViewPath(rawPath: string): QuickViewPathParseResult {
 
     return {
       ok: false,
-      error: `Unsupported token '${currentChar}'. Use only dot and [index] syntax.`,
+      error: `Use a dot or an opening bracket at character ${cursor + 1}.`,
     }
   }
 
@@ -282,14 +286,15 @@ export function shouldShowQuickViewSection({
 export function buildQuickViewRows(
   meta: Record<string, unknown> | null,
   customPaths: readonly string[],
+  unavailable = false,
 ): QuickViewRow[] {
   const defaults = readQuickViewDefaults(meta)
-  if (!defaults) return []
+  if (!defaults && !unavailable) return []
 
   const defaultRows: QuickViewRow[] = QUICK_VIEW_DEFAULT_ROW_DEFINITIONS.map(({ key, label }) => ({
     id: `default:${key}`,
     label,
-    value: defaults[key],
+    ...quickViewValue(defaults?.[key]),
     sourcePath: `quick_view_defaults.${key}`,
   }))
 
@@ -297,11 +302,11 @@ export function buildQuickViewRows(
   for (const customPath of customPaths) {
     const parsed = parseQuickViewPath(customPath)
     if (!parsed.ok) continue
-    const resolvedValue = resolveQuickViewPathValue(meta, parsed.segments)
+    const resolvedValue = getValueAtPath(meta, parsed.segments)
     customRows.push({
       id: `custom:${parsed.path}`,
       label: parsed.path,
-      value: toQuickViewDisplayString(resolvedValue),
+      ...quickViewValue(resolvedValue, true),
       sourcePath: parsed.path,
     })
   }

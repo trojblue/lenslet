@@ -12,13 +12,6 @@ import {
 
 const HEALTH_POLL_RUNNING_MS = 1_200
 const HEALTH_POLL_RETRY_MS = 3_000
-const REFRESH_UNAVAILABLE_FALLBACK = 'Refresh unavailable in current mode'
-
-type RefreshCapability = {
-  enabled: boolean
-  note: string | null
-}
-
 export function createLatestHealthRequestGuard() {
   let latestRequest = 0
   return {
@@ -34,40 +27,24 @@ export type AppHealthPollingState = {
   persistenceEnabled: boolean
   healthMode: HealthMode | null
   refreshEnabled: boolean
-  refreshDisabledReason: string | null
   indexing: HealthIndexing | null
   tableLaunchStatus: TableLaunchStatusPayload | null
   launchSession: LaunchSessionPayload | null
 }
 
-function normalizeHealthRefresh(health: HealthResponse | null | undefined): RefreshCapability {
-  const refresh = health?.refresh
-  if (refresh && typeof refresh.enabled === 'boolean') {
-    if (refresh.enabled) return { enabled: true, note: null }
-    const note = typeof refresh.note === 'string' && refresh.note.trim()
-      ? refresh.note
-      : REFRESH_UNAVAILABLE_FALLBACK
-    return { enabled: false, note }
+function readHealth(health: HealthResponse): AppHealthPollingState {
+  return {
+    persistenceEnabled: health?.can_write ?? health?.labels?.enabled ?? false,
+    healthMode: health?.mode ?? null,
+    refreshEnabled: health.refresh?.enabled === true,
+    indexing: normalizeHealthIndexing(health?.indexing),
+    tableLaunchStatus: health?.table_launch_status ?? null,
+    launchSession: health?.launch_session ?? null,
   }
-
-  const mode = health?.mode ?? null
-  if (mode === 'table' && health?.can_write === true) {
-    return { enabled: true, note: null }
-  }
-  if (mode === 'dataset' || mode === 'table') {
-    return { enabled: false, note: REFRESH_UNAVAILABLE_FALLBACK }
-  }
-  return { enabled: true, note: null }
 }
 
-export function useAppHealthPolling(): AppHealthPollingState {
-  const [persistenceEnabled, setPersistenceEnabled] = useState(true)
-  const [healthMode, setHealthMode] = useState<HealthMode | null>(null)
-  const [refreshEnabled, setRefreshEnabled] = useState(true)
-  const [refreshDisabledReason, setRefreshDisabledReason] = useState<string | null>(null)
-  const [indexing, setIndexing] = useState<HealthIndexing | null>(null)
-  const [tableLaunchStatus, setTableLaunchStatus] = useState<TableLaunchStatusPayload | null>(null)
-  const [launchSession, setLaunchSession] = useState<LaunchSessionPayload | null>(null)
+export function useAppHealthPolling(initialHealth: HealthResponse): AppHealthPollingState {
+  const [state, setState] = useState(() => readHealth(initialHealth))
 
   useEffect(() => {
     let cancelled = false
@@ -87,28 +64,27 @@ export function useAppHealthPolling(): AppHealthPollingState {
       }, ms)
     }
 
+    function observe(next: HealthResponse) {
+      if (next.labels?.persistence) {
+        labelPersistenceTracker.observeStatus(next.labels.persistence, 'health')
+      }
+      const indexing = normalizeHealthIndexing(next.indexing)
+      if (shouldContinueIndexingPoll(indexing)) {
+        schedulePoll(nextIndexingPollDelayMs(indexing, HEALTH_POLL_RUNNING_MS, HEALTH_POLL_RETRY_MS))
+      }
+    }
+
     const pollHealth = async () => {
       const request = requestGuard.begin()
       try {
-        const health = await api.getHealth()
+        const next = await api.getHealth()
         if (cancelled || !requestGuard.isCurrent(request)) return
-
-        setPersistenceEnabled(health?.labels?.enabled ?? true)
-        if (health?.labels?.persistence) {
-          labelPersistenceTracker.observeStatus(health.labels.persistence, 'health')
-        }
-        setHealthMode(health?.mode ?? null)
-        const refreshCapability = normalizeHealthRefresh(health)
-        setRefreshEnabled(refreshCapability.enabled)
-        setRefreshDisabledReason(refreshCapability.note)
-        setTableLaunchStatus(health?.table_launch_status ?? null)
-        setLaunchSession(health?.launch_session ?? null)
-        const nextIndexing = normalizeHealthIndexing(health?.indexing)
-        setIndexing((prev) => (indexingEquals(prev, nextIndexing) ? prev : nextIndexing))
-
-        if (shouldContinueIndexingPoll(nextIndexing)) {
-          schedulePoll(nextIndexingPollDelayMs(nextIndexing, HEALTH_POLL_RUNNING_MS, HEALTH_POLL_RETRY_MS))
-        }
+        const nextState = readHealth(next)
+        setState((previous) => ({
+          ...nextState,
+          indexing: indexingEquals(previous.indexing, nextState.indexing) ? previous.indexing : nextState.indexing,
+        }))
+        observe(next)
       } catch {
         if (cancelled || !requestGuard.isCurrent(request)) return
         schedulePoll(HEALTH_POLL_RETRY_MS)
@@ -118,21 +94,13 @@ export function useAppHealthPolling(): AppHealthPollingState {
     const unsubscribeHealthRefresh = subscribeHealthRefresh(() => {
       void pollHealth()
     })
-    void pollHealth()
+    observe(initialHealth)
     return () => {
       cancelled = true
       clearPollTimer()
       unsubscribeHealthRefresh()
     }
-  }, [])
+  }, [initialHealth])
 
-  return {
-    persistenceEnabled,
-    healthMode,
-    refreshEnabled,
-    refreshDisabledReason,
-    indexing,
-    tableLaunchStatus,
-    launchSession,
-  }
+  return state
 }

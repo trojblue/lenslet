@@ -11,6 +11,7 @@ from lenslet.storage.table.query_coordinator import (
     MAX_SESSION_ENTRIES,
     SESSION_TTL_SECONDS,
     AnalysisBusy,
+    AnalysisSuperseded,
     TableQueryCoordinator,
 )
 
@@ -221,7 +222,7 @@ def test_newer_revision_cancels_only_obsolete_session_subscribers() -> None:
             query_revision=2,
         ))
         await asyncio.sleep(0)
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(AnalysisSuperseded):
             await old_a
         assert not old_b.done()
         release.set()
@@ -290,6 +291,15 @@ def test_admitted_sessions_are_scheduled_round_robin() -> None:
             query_revision=1,
         ))
         await asyncio.to_thread(started.wait, 2)
+        # Reusing a canceled key must not give the replacement the abandoned
+        # session's earlier place in the queue.
+        stale = asyncio.create_task(coordinator.acquire(
+            "request", "b1", record("stale"), client_session="old", query_revision=1,
+        ))
+        await asyncio.sleep(0)
+        stale.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stale
         tasks = [
             asyncio.create_task(coordinator.acquire(
                 "request",

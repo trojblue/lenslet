@@ -4,6 +4,7 @@ export function getMetricDisplayName(
   key: string,
   displayNames?: MetricDisplayNames | null,
 ): string {
-  const label = displayNames?.[key]?.trim()
-  return label || key
+  if (!displayNames || !Object.prototype.hasOwnProperty.call(displayNames, key)) return key
+  const label = displayNames[key]
+  return typeof label === 'string' ? label.trim() || key : key
 }

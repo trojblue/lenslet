@@ -1,43 +1,130 @@
 import { useLayoutEffect, useRef } from 'react'
-import StatusBar, { statusBarContentKey, type StatusBarProps } from './StatusBar'
+import { ArrowLeft, ArrowUpToLine, CircleAlert, EqualApproximately, Search, SlidersHorizontal, X } from 'lucide-react'
+import { FilenameText } from '../../shared/ui/FilenameText'
+import { NumberText } from '../../shared/ui/NumberText'
+import { useDelayedVisibility } from '../../shared/hooks/useDelayedVisibility'
+import { GRID_PRESENTATION_GRACE_MS } from '../hooks/useGridPresentation'
+import StatusBar, { ActionNotice, statusBarContentKey, useRailItemFocus, type StatusBarProps } from './StatusBar'
 import type { ActionFeedback } from '../model/actionFeedback'
+import type { FilterChip, FilterSummary } from '../model/filterChips'
 
-export type GridTopFilterChip = {
-  id: string
-  label: string
-  onRemove: () => void
+function FilterChipSummary({ summary }: { summary: FilterSummary }) {
+  const unavailable = 'unavailable' in summary && summary.unavailable
+  return (
+    <span className="filter-summary" aria-hidden="true">
+      <span className="filter-field">
+        <span className={unavailable ? 'min-w-[10ch]' : undefined}>{summary.field}</span>
+        {unavailable && ' (unavailable)'}
+      </span>
+      {'bounds' in summary ? (
+        <span className="filter-bounds">
+          {summary.approximate && <EqualApproximately size={14} aria-hidden />}
+          {summary.operator && `${summary.operator} `}
+          <NumberText label={summary.bounds[0]} />
+          {summary.bounds[1] && (
+            <>
+              {summary.bounds[1].startsWith('-') ? ' to ' : '–'}
+              <NumberText label={summary.bounds[1]} />
+            </>
+          )}
+        </span>
+      ) : (
+        <span className="filter-options">
+          {summary.options.map((option, index) => (
+            <span className="truncate" key={index}>
+              {option.includes('/') ? option : <FilenameText name={option} />}
+            </span>
+          ))}
+          {summary.more > 0 && (
+            <>
+              <span>+{summary.more}</span>
+              <span className="filter-remaining">+{summary.options.length + summary.more - 1}</span>
+            </>
+          )}
+        </span>
+      )}
+    </span>
+  )
 }
 
 export type GridTopSimilarity = {
   embedding: string
-  topK: number
   minScore: number | null
-  queryLabel: string | null
-  countLabel: string | null
+  topK: number
+  queryPath: string | null
+}
+
+export type EarlierImages = {
+  offset: number
+  loaded: number
+  pending: boolean
+  loadingPrevious: boolean
+  failed: boolean
+  loadPrevious?: () => void
+  goToStart: () => void
+}
+
+function GalleryRange({ offset, loaded, pending, loadingPrevious, failed, loadPrevious, goToStart }: EarlierImages) {
+  const ref = useRailItemFocus()
+  const delayed = useDelayedVisibility(loadingPrevious, GRID_PRESENTATION_GRACE_MS)
+  const busy = loadingPrevious && delayed
+  const start = (offset + 1).toLocaleString()
+  const end = (offset + loaded).toLocaleString()
+  const retry = failed && !pending
+  return (
+    <div ref={ref} className="grid-top-context-item gallery-range" data-gallery-range
+      role="group" aria-label="Earlier images" aria-busy={pending || undefined}>
+      <span role="status" aria-atomic="true">
+        <span className="range-prefix">Loaded </span>{loaded === 1 ? start : `${start}–${end}`}
+        {retry && <span className="sr-only">. Couldn’t load previous images.</span>}
+      </span>
+      <button type="button" className="gallery-tool range-previous"
+        data-error={retry || undefined} data-loading={busy || undefined}
+        aria-disabled={pending || !loadPrevious || undefined} onClick={pending ? undefined : loadPrevious}
+        aria-label={retry ? 'Retry loading previous images' : busy ? 'Loading previous images' : undefined}>
+        {retry ? <><CircleAlert size={15} aria-hidden />Retry</> : busy ? 'Loading…' : 'Load previous'}
+      </button>
+      <button type="button" className="gallery-tool range-start" aria-label="Go to start" title="Go to start"
+        aria-disabled={pending || undefined} onClick={pending ? undefined : goToStart}>
+        <ArrowUpToLine size={16} aria-hidden /><span>Go to start</span>
+      </button>
+    </div>
+  )
 }
 
 type GridTopStackProps = {
   statusBarProps: StatusBarProps
+  earlierImages?: EarlierImages | null
+  onReturnToGrid: () => void
   actionFeedback: ActionFeedback | null
   onDismissActionFeedback?: () => void
   similarity: GridTopSimilarity | null
+  similarityPending?: boolean
+  onAdjustSearch?: () => void
   onExitSimilarity: () => void
-  filterChips: GridTopFilterChip[]
+  collapsedSearch?: { value: string; onClear: () => void }
+  filterChips: FilterChip[]
   onClearFilters: () => void
 }
 
 export default function GridTopStack({
   statusBarProps,
+  earlierImages,
+  onReturnToGrid,
   actionFeedback,
   onDismissActionFeedback,
   similarity,
+  similarityPending = false,
+  onAdjustSearch,
   onExitSimilarity,
+  collapsedSearch,
   filterChips,
   onClearFilters,
 }: GridTopStackProps): JSX.Element {
   const railRef = useRef<HTMLDivElement>(null)
   const previousContextRef = useRef({
     status: '',
+    range: false,
     action: null as string | null,
     similarity: null as string | null,
   })
@@ -46,8 +133,15 @@ export default function GridTopStack({
     ? `${actionFeedback.kind}\u0000${actionFeedback.message}`
     : null
   const similarityKey = similarity
-    ? `${similarity.embedding}\u0000${similarity.queryLabel ?? ''}`
+    ? `${similarity.embedding}\u0000${similarity.queryPath ?? ''}`
     : null
+  const seed = similarity?.queryPath?.replace(/^\//, '')
+  const range = earlierImages && earlierImages.offset > 0 && earlierImages.loaded > 0 ? earlierImages : null
+  const hasRange = Boolean(range)
+  const otherContext = Boolean(
+    statusKey || actionFeedback || similarity || similarityPending || collapsedSearch || filterChips.length
+  )
+  const hasContext = hasRange || otherContext
 
   useLayoutEffect(() => {
     const previous = previousContextRef.current
@@ -58,11 +152,21 @@ export default function GridTopStack({
     )
     previousContextRef.current = {
       status: statusKey,
+      range: hasRange,
       action: actionKey,
       similarity: similarityKey,
     }
     const rail = railRef.current
     if (!rail) return
+    if (!hasContext && document.activeElement === rail) {
+      if (previous.range) {
+        // A final prepend can replace the old tab stop while the grid restores its scroll position.
+        queueMicrotask(() => {
+          if (rail.isConnected && rail.tabIndex === -1 && document.activeElement === rail) onReturnToGrid()
+        })
+      } else onReturnToGrid()
+      return
+    }
     const introducedContext = similarityIntroduced
       ? rail.querySelector<HTMLElement>('[data-grid-top-similarity]')
       : actionIntroduced
@@ -70,14 +174,22 @@ export default function GridTopStack({
         : null
     if (introducedContext) {
       introducedContext.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      if (similarityIntroduced) introducedContext.querySelector('button')?.focus({ preventScroll: true })
     } else if (statusIntroduced) {
       rail.scrollLeft = 0
     }
-  }, [actionKey, similarityKey, statusKey])
+  }, [actionKey, hasContext, hasRange, onReturnToGrid, similarityKey, statusKey])
 
+  const clear = (action: () => void) => {
+    const rail = railRef.current
+    if (rail?.parentElement?.contains(document.activeElement)) rail.focus({ preventScroll: true })
+    action()
+  }
   return (
     <div
+      hidden={!hasContext}
       data-grid-top-stack
+      data-range-only={hasRange && !otherContext || undefined}
       data-filter-count={filterChips.length}
       className="grid-top-stack"
     >
@@ -87,71 +199,92 @@ export default function GridTopStack({
         className="grid-top-rail scrollbar-thin"
         role="region"
         aria-label="Gallery filters and status"
-        tabIndex={0}
+        tabIndex={hasContext ? 0 : -1}
+        onFocus={({ target }) => {
+          if (target.matches('.filter-chip:focus-visible')) {
+            target.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+          }
+        }}
       >
         <StatusBar {...statusBarProps} />
-        {actionFeedback && (
-          <div
-            data-grid-top-action
-            className={`grid-top-context-item ui-banner ${actionFeedback.kind === 'error' ? 'ui-banner-danger' : 'ui-banner-accent'} text-xs flex items-center justify-between gap-3`}
-            role="status"
-          >
-            <span>{actionFeedback.message}</span>
-            {onDismissActionFeedback && (
-              <button
-                type="button"
-                className="text-muted hover:text-text transition-colors text-base leading-none shrink-0"
-                onClick={onDismissActionFeedback}
-                aria-label="Dismiss action status"
-              >
-                ×
-              </button>
-            )}
-          </div>
-        )}
-        {similarity && (
-          <div
-            data-grid-top-similarity
-            className="grid-top-context-item ui-banner ui-banner-accent text-xs flex items-center gap-2"
-          >
-            <span className="font-semibold">Similarity mode</span>
-            <span className="text-muted">Embedding: {similarity.embedding}</span>
-            {similarity.queryLabel && (
-              <span className="text-muted">Query: {similarity.queryLabel}</span>
-            )}
-            {similarity.countLabel && (
-              <span className="text-muted">Results: {similarity.countLabel}</span>
-            )}
-            <span className="text-muted">Top K: {similarity.topK}</span>
-            {similarity.minScore != null && (
-              <span className="text-muted">Min score: {similarity.minScore}</span>
-            )}
-            <button className="btn btn-sm" onClick={onExitSimilarity}>
-              Exit similarity
-            </button>
-          </div>
-        )}
-        <span className="grid-top-filter-label text-[11px] uppercase tracking-wide text-muted">
-          Filters
-        </span>
-        {filterChips.map((chip) => (
-          <span key={chip.id} className="filter-chip">
-            <span className="truncate max-w-[240px]" title={chip.label}>{chip.label}</span>
-            <button
-              className="filter-chip-remove"
-              aria-label={`Clear filter ${chip.label}`}
-              onClick={chip.onRemove}
-            >
-              ×
-            </button>
-          </span>
-        ))}
-        {filterChips.length > 0 && (
-          <button className="btn btn-sm btn-ghost text-xs shrink-0" onClick={onClearFilters}>
-            Clear all
+        {actionFeedback && <ActionNotice feedback={actionFeedback} onDismiss={onDismissActionFeedback} />}
+        {range && <GalleryRange {...range} />}
+        {similarityPending && !similarity && (
+          <button type="button" className="gallery-tool" onClick={() => clear(onExitSimilarity)}>
+            <X size={16} aria-hidden />Cancel similarity search
           </button>
         )}
+        {similarity && (
+          <div data-grid-top-similarity className="grid-top-context-item gallery-similarity">
+            <button
+              type="button"
+              className="gallery-tool"
+              aria-label="Exit similarity"
+              disabled={similarityPending}
+              title="Back to gallery"
+              onClick={() => clear(onExitSimilarity)}
+            >
+              <ArrowLeft size={17} aria-hidden /><span>Exit similarity</span>
+            </button>
+            <h1>
+              {seed ? (
+                <button
+                  type="button"
+                  className="gallery-tool gallery-seed"
+                  aria-label={`Similar to ${seed}, adjust search`}
+                  aria-haspopup="dialog"
+                  title={`Adjust search\n${similarity.queryPath}`}
+                  disabled={!onAdjustSearch || similarityPending}
+                  onClick={onAdjustSearch}
+                >
+                  <span className="gallery-seed-prefix">Similar to</span>
+                  <span className="gallery-seed-name"><FilenameText name={seed} /></span>
+                  <SlidersHorizontal size={15} aria-hidden />
+                </button>
+              ) : 'Private vector search'}
+            </h1>
+            <span className="gallery-similarity-scope">All folders</span>
+            <span className="gallery-similarity-detail">{similarity.embedding}</span>
+            <span className="gallery-similarity-detail">Limit {similarity.topK}</span>
+            {similarity.minScore != null && (
+              <span className="gallery-similarity-detail">Minimum score {similarity.minScore}</span>
+            )}
+          </div>
+        )}
+        {collapsedSearch && (
+          <button
+            type="button"
+            className="filter-chip"
+            aria-label={`Clear search for “${collapsedSearch.value}”`}
+            title={`Clear search for “${collapsedSearch.value}”`}
+            onClick={() => clear(collapsedSearch.onClear)}
+          >
+            <Search size={15} aria-hidden />
+            <span className="truncate">{collapsedSearch.value}</span>
+            <X size={15} aria-hidden />
+          </button>
+        )}
+        {filterChips.map((chip) => (
+          <button
+            type="button"
+            key={chip.id}
+            className="filter-chip"
+            aria-label={`Clear filter ${chip.label}`}
+            title={`Clear filter ${chip.label}`}
+            onClick={() => clear(chip.onRemove)}
+          >
+            {chip.summary
+              ? <FilterChipSummary summary={chip.summary} />
+              : <span className="truncate">{chip.label}</span>}
+            <X size={15} aria-hidden />
+          </button>
+        ))}
       </div>
+      {filterChips.length > 1 && (
+        <button type="button" className="gallery-tool" onClick={() => clear(onClearFilters)}>
+          {collapsedSearch ? 'Clear filters' : 'Clear all'}
+        </button>
+      )}
     </div>
   )
 }

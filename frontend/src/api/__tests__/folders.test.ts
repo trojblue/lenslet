@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { QueryClient } from '@tanstack/react-query'
+import { bindWorkspace } from '../../lib/workspace'
 import { api, buildFolderQuery } from '../client'
 import {
   cancelBrowseRequests,
@@ -13,9 +14,12 @@ import {
   buildBrowseQueryRequest,
   buildFacetFieldQueryStates,
   facetFieldBatches,
+  folderCountQueryOptions,
   folderFacetsQueryKey,
   folderQueryKey,
+  folderQueryOptions,
   mergeBrowseFacetPayloads,
+  projectedWindowSeed,
   pruneBrowseQueryVariants,
   resetSemanticQueryRevisionForTests,
   semanticQueryRevision,
@@ -23,7 +27,6 @@ import {
   shouldRetainRecursiveFolderQuery,
   windowRequestToken,
   type BrowseQueryOptions,
-  type UseFolderOptions,
 } from '../folders'
 
 afterEach(() => {
@@ -34,6 +37,34 @@ afterEach(() => {
 })
 
 describe('folder api query helpers', () => {
+  it('binds every gallery projection and similarity lookup to the displayed image column', async () => {
+    vi.stubGlobal('window', { location: new URL('http://gallery.test') })
+    const unbind = bindWorkspace('gallery', 'http://gallery.test', vi.fn(), () => 'original')
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ items: [], folders: [], total_items: 0 }), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      }),
+    )
+    const query = buildBrowseQueryRequest({
+      path: '/', recursive: true, filters: { and: [] }, sort: { kind: 'builtin', key: 'name', dir: 'asc' },
+    })
+    try {
+      await Promise.all([
+        api.getFolder('/'), api.getFolderCount('/'), api.getFolderFields('/'), api.getFolderPaths(),
+        api.getFolderFacets('/'), api.queryFolderFacets(query), api.queryFolder(query),
+        api.search('photo', '/'),
+        api.searchEmbeddings({ embedding: 'clip', query: { kind: 'path', path: '/photo.png' } }),
+      ])
+      expect(fetchSpy).toHaveBeenCalledTimes(9)
+      for (const [, init] of fetchSpy.mock.calls) {
+        expect(new Headers(init?.headers).get('X-Lenslet-Image-Column')).toBe('original')
+      }
+    } finally {
+      unbind()
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('builds recursive query params', () => {
     const query = buildFolderQuery('/shots', { recursive: true })
     const params = new URLSearchParams(query)
@@ -172,6 +203,12 @@ describe('folder api query helpers', () => {
 
     expect(buildBrowseQueryRequest(anchored, 0).anchor_path).toBe('/shots/img0792.jpg')
     expect(buildBrowseQueryRequest(anchored, 1000).anchor_path).toBeUndefined()
+    const prefix = buildBrowseQueryRequest(anchored, { before: 701 })
+    expect(prefix).toMatchObject({ offset: 0, limit: 701 })
+    expect(prefix.anchor_path).toBeUndefined()
+    expect(buildBrowseQueryRequest(anchored, { before: 28500 })).toMatchObject({
+      offset: 27500, limit: 1000,
+    })
     expect(analysisQueryKey(anchored)).toEqual(analysisQueryKey(base))
     expect(folderFacetsQueryKey(anchored)).toEqual(folderFacetsQueryKey(base))
     expect(windowRequestToken(anchored, 0)).not.toEqual(windowRequestToken(base, 0))
@@ -270,6 +307,47 @@ describe('folder api query helpers', () => {
     )
   })
 
+  it('keys the histogram scale by batch without starting a new gallery analysis', () => {
+    const base: BrowseQueryOptions = {
+      path: '/runs',
+      filters: { and: [{ metricRange: { key: 'score3', max: 1 } }] },
+      sort: { kind: 'builtin', key: 'added', dir: 'desc' },
+    }
+    const keys = Array.from({ length: 25 }, (_, index) => `score${index}`)
+    const fields = {
+      metric_keys: keys,
+      categorical_keys: [],
+      histogram_domains: Object.fromEntries([...keys, 'other'].map(key => [key, { min: -2, max: 7 }])),
+    }
+    const batches = facetFieldBatches(fields)
+    expect(batches).toHaveLength(2)
+    for (const batch of batches) {
+      expect(Object.keys(batch?.histogram_domains ?? {})).toEqual(batch?.metric_keys)
+    }
+    const scaled = { ...base, facetFields: fields }
+    const unscaled = { ...base, facetFields: { ...fields, histogram_domains: undefined } }
+    expect(analysisQueryKey(scaled)).toEqual(analysisQueryKey(unscaled))
+    expect(folderFacetsQueryKey(scaled)).not.toEqual(folderFacetsQueryKey(unscaled))
+    expect(buildBrowseQueryRequest(scaled).facet_fields?.histogram_domains?.score3).toEqual({ min: -2, max: 7 })
+  })
+
+  it('caches separate histogram scales for a literal __proto__ column', () => {
+    const client = new QueryClient()
+    const key = (max: number) => folderFacetsQueryKey({
+      path: '/runs',
+      filters: { and: [] },
+      sort: { kind: 'builtin', key: 'added', dir: 'desc' },
+      facetFields: {
+        metric_keys: ['__proto__'], categorical_keys: [],
+        histogram_domains: { ['__proto__']: { min: 0, max } },
+      },
+    })
+    client.setQueryData(key(1), 'unit')
+    client.setQueryData(key(2), 'double')
+    expect(client.getQueryData(key(1))).toBe('unit')
+    client.clear()
+  })
+
   it('splits and merges facet batches at the 24-field boundary', () => {
     const batches = facetFieldBatches({
       metric_keys: Array.from({ length: 30 }, (_, index) => `q${index}`),
@@ -304,11 +382,15 @@ describe('folder api query helpers', () => {
     expect(merged?.categorical_keys).toEqual(['split'])
     expect(Object.keys(merged?.metrics ?? {})).toEqual(['q1', 'q2'])
     expect(merged?.categoricals.split.values).toHaveLength(1)
+
+    const literal = mergeBrowseFacetPayloads([payload('__proto__'), payload('constructor', '__proto__')])
+    expect(Object.keys(literal?.metrics ?? {})).toEqual(['__proto__', 'constructor'])
+    expect(Object.keys(literal?.categoricals ?? {})).toEqual(['__proto__'])
   })
 
   it('tracks facet readiness per requested batch without retaining cross-field data', () => {
     const batches = [
-      { metric_keys: ['q1'], categorical_keys: ['source'] },
+      { metric_keys: ['q1', '__proto__'], categorical_keys: ['source'] },
       { metric_keys: ['q2'], categorical_keys: ['group'] },
       { metric_keys: ['q3'], categorical_keys: [] },
     ]
@@ -318,19 +400,23 @@ describe('folder api query helpers', () => {
       {},
       { isError: true },
     ])).toEqual({
-      metrics: { q1: 'settled', q2: 'pending', q3: 'error' },
+      metrics: { q1: 'settled', ['__proto__']: 'settled', q2: 'pending', q3: 'error' },
       categoricals: { source: 'settled', group: 'pending' },
     })
   })
 
-  it('returns an errored facet field to pending while a retry is fetching', () => {
-    const batches = [{ metric_keys: ['q1'], categorical_keys: [] }]
+  it('marks retrying fields pending while preserving settled values after a failed refresh', () => {
+    const batches = [
+      { metric_keys: ['q1'], categorical_keys: [] },
+      { metric_keys: [], categorical_keys: ['group'] },
+    ]
 
     expect(buildFacetFieldQueryStates(batches, [
       { isError: true, isFetching: true },
+      { isError: true, data: { version: 1 } },
     ])).toEqual({
       metrics: { q1: 'pending' },
-      categoricals: {},
+      categoricals: { group: 'settled' },
     })
   })
 
@@ -378,6 +464,32 @@ describe('folder api query helpers', () => {
     expect(folderFacetsQueryKey({ ...base, generationToken: 'gen-2' })).not.toEqual(
       folderFacetsQueryKey(base),
     )
+  })
+
+  it('keeps the loaded page span only when adding fields to the same browse window', () => {
+    const client = new QueryClient()
+    const options: BrowseQueryOptions = {
+      path: '/set',
+      recursive: true,
+      filters: { and: [] },
+      sort: { kind: 'builtin', key: 'added', dir: 'desc' },
+      generationToken: 'session-1',
+    }
+    const window = { pageParams: [0, 1000], pages: [{ offset: 0 }, { offset: 1000 }] }
+    client.setQueryData(browseQueryKey(options), window)
+    const projected = { ...options, projection: { metric_keys: ['composition'], categorical_keys: [] } }
+    const seed = (overrides: Partial<BrowseQueryOptions>) => projectedWindowSeed(
+      client, browseQueryKey({ ...projected, ...overrides }),
+    )
+    expect(seed({})).toEqual(window)
+    expect(seed({ path: '/other' })).toBeUndefined()
+    expect(seed({ textQuery: 'landscape' })).toBeUndefined()
+    expect(seed({ generationToken: 'session-2' })).toBeUndefined()
+    expect(seed({ anchorPath: '/set/test.jpg' })).toBeUndefined()
+    expect(seed({ limit: 100 })).toBeUndefined()
+    client.getQueryCache().find({ queryKey: browseQueryKey(options) })!.invalidate()
+    expect(seed({})).toBeUndefined()
+    client.clear()
   })
 
   it('increments semantic revisions independently from pagination and projection', () => {
@@ -583,22 +695,16 @@ describe('folder api query helpers', () => {
       'items',
     ])
     expect(folderQueryKey('/shots', { recursive: false })).toEqual(['folder', '/shots'])
+    expect(folderQueryKey('/shots', { countOnly: true })).toEqual(['folder', '/shots', 'count'])
   })
 
-  it('keeps useFolder options scoped to recursive loading and query enablement', () => {
-    const options = {
-      recursive: true,
-      enabled: false,
-    } satisfies UseFolderOptions
-
-    expect(folderQueryKey('/shots', options)).toEqual([
-      'folder',
-      '/shots',
-      'recursive',
-      0,
-      null,
-      'items',
-    ])
+  it('retains folder and count cache keys when a branch stops fetching', () => {
+    const folder = folderQueryOptions('/shots', false, { recursive: true, enabled: false })
+    const count = folderCountQueryOptions('/shots', false, { enabled: false })
+    expect(folder.queryKey).toEqual(['folder', '/shots', 'recursive', 0, null, 'items'])
+    expect(count.queryKey).toEqual(['folder-count', '/shots'])
+    expect(folder.enabled).toBe(false)
+    expect(count.enabled).toBe(false)
   })
 
   it('retains only current/root recursive queries', () => {

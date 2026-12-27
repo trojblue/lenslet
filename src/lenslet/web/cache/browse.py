@@ -13,14 +13,16 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Literal
 
 from ...atomic_write import atomic_write_gzip_json
+from ..paths import canonical_path as _canonical_scope
 from .browse_snapshot import (
     RecursiveCachedItemSnapshot,
     RecursiveSnapshotWindow,
-    canonical_scope as _canonical_scope,
 )
 from .signals import BestEffortCacheMixin
 
-CACHE_SCHEMA_VERSION = 1
+# v2 stored display dimensions after EXIF orientation. v3 preserves literal
+# gallery paths so a cached row cannot point at a whitespace-distinct sibling.
+CACHE_SCHEMA_VERSION = 3
 DEFAULT_BROWSE_CACHE_CAP_BYTES = 200 * 1024 * 1024
 DEFAULT_BROWSE_MEMORY_ENTRY_LIMIT = 6
 RecursiveCachePersistStatus = Literal["written", "queued", "skipped"]

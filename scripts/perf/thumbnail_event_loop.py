@@ -117,21 +117,29 @@ async def _read_one_sse_event(app: FastAPI) -> str:
     )
     response = await _events_endpoint(app)(request)
     iterator = response.body_iterator
-    next_chunk = asyncio.create_task(anext(iterator))
-    await asyncio.sleep(0)
-    get_app_runtime(app).broker.publish(
+
+    async def first_event() -> str:
+        # The stream starts with a connection comment on idle workspaces.
+        # Measure delivery of the event itself, including any time spent waiting.
+        async for chunk in iterator:
+            text = chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk)
+            if not text.startswith(":"):
+                return text
+        raise RuntimeError("event stream closed before delivering an event")
+
+    event_id = get_app_runtime(app).broker.publish(
         "presence",
         {"gallery_id": "thumbnail-probe", "viewing": 1, "editing": 0},
     )
     try:
-        chunk = await asyncio.wait_for(next_chunk, timeout=0.25)
+        event = await asyncio.wait_for(first_event(), timeout=0.25)
+        if f"\nid: {event_id}\n" not in event:
+            raise RuntimeError("received a different event during the thumbnail probe")
+        return event
     finally:
         close = getattr(iterator, "aclose", None)
         if close is not None:
             await close()
-    if isinstance(chunk, bytes):
-        return chunk.decode("utf-8")
-    return str(chunk)
 
 
 async def _timed(awaitable) -> tuple[Any, float]:

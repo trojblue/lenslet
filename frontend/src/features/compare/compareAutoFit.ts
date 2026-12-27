@@ -1,22 +1,31 @@
-export type CompareAutoFitState = {
-  aPath: string | null
-  bPath: string | null
-  loadedAPath: string | null
-  loadedBPath: string | null
-  fittedPairKey: string | null
-  userInteracted: boolean
-}
+import type { Size } from '../../lib/imageTransform'
 
 export function buildComparePairKey(aPath: string | null, bPath: string | null): string | null {
   if (!aPath || !bPath) return null
   return `${aPath}\u0000${bPath}`
 }
 
-export function shouldAutoFitComparePair(state: CompareAutoFitState): boolean {
-  const pairKey = buildComparePairKey(state.aPath, state.bPath)
-  return pairKey !== null
-    && state.fittedPairKey !== pairKey
-    && !state.userInteracted
-    && state.loadedAPath === state.aPath
-    && state.loadedBPath === state.bPath
+// Use the same bounds after a resize and during the next gesture. Otherwise
+// a horizontal pan can snap both photos vertically after a rotation.
+export function comparePanBounds(scale: number) {
+  return { panSlack: scale > 1 }
+}
+
+// Use the original's coordinates for previews when the metadata is reliable.
+// A table may report raw dimensions before the image was rotated for display.
+export function compareImageSize(
+  kind: 'thumbnail' | 'full',
+  decoded: Size,
+  original?: Size | null,
+): Size {
+  if (kind === 'full' || !original) return decoded
+  const rotated = (original.width - original.height) * (decoded.width - decoded.height) < 0
+  const width = rotated ? original.height : original.width
+  const height = rotated ? original.width : original.height
+  if (width < decoded.width || height < decoded.height) return decoded
+
+  // Allow one thumbnail pixel of rounding. With contradictory dimensions,
+  // show the undistorted preview at its own size.
+  const error = Math.abs(width * decoded.height - height * decoded.width)
+  return error <= Math.max(width, height) ? { width, height } : decoded
 }

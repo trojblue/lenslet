@@ -1,15 +1,28 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { BrowseItemPayload } from '../../lib/types'
+import { createFieldRecord } from '../../lib/metrics'
 import type {
   MetricRailHistogram,
   MetricRailState,
 } from '../../features/browse/model/metricRail'
+import { useGridMedia, type GridMedia } from '../../features/browse/hooks/useGridMedia'
 import type { GridStatus } from '../model/loadingState'
-import { browseEntityStore } from '../model/browseEntityStore'
+import { browseEntityStore, indexBrowseItems } from '../model/browseEntityStore'
+import { useBrowseEntityVersion } from './useBrowseEntities'
 
 export const GRID_PRESENTATION_GRACE_MS = 800
 
 export type GridPresentationPhase = 'steady' | 'grace' | 'loading'
+
+// Keep gallery controls and selection on the same identity as the rows.
+// Only the rendered value is retained. Requests still follow the target.
+export function usePresentedValue<T>(current: T, retained: boolean): T {
+  const last = useRef(current)
+  useLayoutEffect(() => {
+    if (!retained) last.current = current
+  }, [current, retained])
+  return retained ? last.current : current
+}
 
 export type PresentedBrowseSnapshot = {
   targetKey: string | null
@@ -21,8 +34,8 @@ export type PresentedBrowseSnapshot = {
   items: BrowseItemPayload[]
   ratingItems: BrowseItemPayload[]
   filteredCount: number | null
-  displayItemCount: number | null
-  displayTotalCount: number | null
+  scopeTotal: number | null
+  windowOffset: number
   metricsPopulationItemsComplete: boolean
   metricsFilteredItemsComplete: boolean
   metricRailState: MetricRailState
@@ -39,8 +52,8 @@ export type BrowseSnapshotTarget = {
   membershipPaths: string[]
   ratingPaths: string[]
   filteredCount: number
-  displayItemCount: number
-  displayTotalCount: number
+  scopeTotal: number
+  windowOffset: number
   metricsPopulationItemsComplete: boolean
   metricsFilteredItemsComplete: boolean
   metricRailState: MetricRailState
@@ -58,6 +71,24 @@ export type CommittedBrowseSnapshot = Omit<
 
 type ResolvedBrowseSnapshot = Omit<PresentedBrowseSnapshot, 'items' | 'ratingItems'>
 
+type PageDirection = 'before' | 'after'
+
+// An extension leaves today's page usable while preparing a new neighbor.
+// A live replacement can change what an action on that page would mean.
+export function galleryWindowChange(
+  previous: Pick<CommittedBrowseSnapshot, 'membershipPaths' | 'windowOffset'>,
+  paths: readonly string[],
+  offset: number,
+): PageDirection | 'same' | 'replace' {
+  const before = previous.membershipPaths
+  const start = previous.windowOffset - offset
+  const added = paths.length - before.length
+  if (!before.length || added < 0 || (start !== 0 && start !== added)) return 'replace'
+  if (before !== paths && !before.every((path, index) => paths[start + index] === path)) return 'replace'
+  if (!added) return 'same'
+  return start ? 'before' : 'after'
+}
+
 function targetSnapshot(
   target: BrowseSnapshotTarget,
   previous: CommittedBrowseSnapshot | null,
@@ -74,8 +105,8 @@ function targetSnapshot(
     membershipPaths: target.membershipPaths,
     ratingPaths: target.ratingPaths,
     filteredCount: countsReady ? target.filteredCount : null,
-    displayItemCount: countsReady ? target.displayItemCount : null,
-    displayTotalCount: countsReady ? target.displayTotalCount : null,
+    scopeTotal: countsReady ? target.scopeTotal : null,
+    windowOffset: countsReady ? target.windowOffset : 0,
     metricsPopulationItemsComplete: countsReady && target.metricsPopulationItemsComplete,
     metricsFilteredItemsComplete: countsReady && target.metricsFilteredItemsComplete,
     metricRailState: browseFailed ? 'error' : countsReady ? target.metricRailState : 'pending',
@@ -106,9 +137,8 @@ export function resolvePresentedBrowseSnapshot({
     }
   }
 
-  const canRetain = previous?.resetKey === target.resetKey
-    && previous.membershipPaths.length > 0
-  if (canRetain) {
+  // Empty and failed results also own a settled count and recovery action.
+  if (previous?.resetKey === target.resetKey) {
     return {
       ...previous,
       requestedTargetKey: target.targetKey,
@@ -125,8 +155,8 @@ export function resolvePresentedBrowseSnapshot({
     membershipPaths: [],
     ratingPaths: [],
     filteredCount: null,
-    displayItemCount: null,
-    displayTotalCount: null,
+    scopeTotal: null,
+    windowOffset: 0,
     metricsPopulationItemsComplete: false,
     metricsFilteredItemsComplete: false,
     metricRailState: 'pending',
@@ -146,8 +176,8 @@ function committedSnapshot(snapshot: ResolvedBrowseSnapshot): CommittedBrowseSna
     membershipPaths: snapshot.membershipPaths,
     ratingPaths: snapshot.ratingPaths,
     filteredCount: snapshot.filteredCount,
-    displayItemCount: snapshot.displayItemCount,
-    displayTotalCount: snapshot.displayTotalCount,
+    scopeTotal: snapshot.scopeTotal,
+    windowOffset: snapshot.windowOffset,
     metricsPopulationItemsComplete: snapshot.metricsPopulationItemsComplete,
     metricsFilteredItemsComplete: snapshot.metricsFilteredItemsComplete,
     metricRailState: snapshot.metricRailState,
@@ -163,7 +193,7 @@ export function overlayLiveBrowseEntity(
 ): BrowseItemPayload | undefined {
   if (!base) return live
   if (!live || base === live) return base
-  const metrics = { ...(base.metrics ?? {}) }
+  const metrics = createFieldRecord(base.metrics)
   for (const key of base.mutable_metric_keys ?? []) delete metrics[key]
   for (const key of live.mutable_metric_keys ?? []) {
     const value = live.metrics?.[key]
@@ -171,8 +201,10 @@ export function overlayLiveBrowseEntity(
   }
   return {
     ...base,
+    version: live.version,
     star: live.star,
     notes: live.notes,
+    tags: live.tags,
     metrics: Object.keys(metrics).length ? metrics : undefined,
     mutable_metric_keys: live.mutable_metric_keys,
   }
@@ -180,57 +212,31 @@ export function overlayLiveBrowseEntity(
 
 function useLivePresentedItems(
   snapshot: ResolvedBrowseSnapshot,
-  targetKey: string,
-  targetItems: BrowseItemPayload[],
-  targetRatingItems: BrowseItemPayload[],
-  committedItemsByPath: Map<string, BrowseItemPayload>,
+  presentedItemsByPath: ReadonlyMap<string, BrowseItemPayload>,
 ): { items: BrowseItemPayload[]; ratingItems: BrowseItemPayload[] } {
-  const ownerRef = useRef<object>({})
-  const [version, setVersion] = useState(0)
   const subscribedPaths = useMemo(
-    () => Array.from(new Set([...snapshot.membershipPaths, ...snapshot.ratingPaths])),
+    () => snapshot.membershipPaths === snapshot.ratingPaths
+      ? snapshot.membershipPaths
+      : [...snapshot.membershipPaths, ...snapshot.ratingPaths],
     [snapshot.membershipPaths, snapshot.ratingPaths],
   )
-  const subscribedPathKey = subscribedPaths.join('\u0000')
-
-  useLayoutEffect(() => {
-    const owner = ownerRef.current
-    browseEntityStore.seed([...targetRatingItems, ...targetItems])
-    browseEntityStore.setActivePaths(owner, subscribedPaths)
-    const unsubscribers = subscribedPaths.map((path) => (
-      browseEntityStore.subscribe(path, () => setVersion((current) => current + 1))
-    ))
-    setVersion((current) => current + 1)
-    return () => {
-      for (const unsubscribe of unsubscribers) unsubscribe()
-      browseEntityStore.release(owner)
-    }
-  }, [subscribedPathKey]) // eslint-disable-line react-hooks/exhaustive-deps
-
-  const targetByPath = useMemo(() => {
-    const byPath = new Map<string, BrowseItemPayload>()
-    for (const item of targetRatingItems) byPath.set(item.path, item)
-    for (const item of targetItems) byPath.set(item.path, item)
-    return byPath
-  }, [targetItems, targetRatingItems])
-  const useTargetItems = snapshot.targetKey === targetKey && !snapshot.retained
-
+  const version = useBrowseEntityVersion(subscribedPaths, presentedItemsByPath)
   return useMemo(() => {
-    const resolve = (paths: string[]) => paths.flatMap((path) => {
-      const base = useTargetItems ? targetByPath.get(path) : committedItemsByPath.get(path)
-      const item = overlayLiveBrowseEntity(base, browseEntityStore.get(path))
-      return item ? [item] : []
-    })
-    return {
-      items: resolve(snapshot.membershipPaths),
-      ratingItems: resolve(snapshot.ratingPaths),
+    const resolve = (paths: string[]) => {
+      const result: BrowseItemPayload[] = []
+      for (const path of paths) {
+        const item = overlayLiveBrowseEntity(presentedItemsByPath.get(path), browseEntityStore.get(path))
+        if (item) result.push(item)
+      }
+      return result
     }
+    const items = resolve(snapshot.membershipPaths)
+    const ratingItems = snapshot.ratingPaths === snapshot.membershipPaths ? items : resolve(snapshot.ratingPaths)
+    return { items, ratingItems }
   }, [
     snapshot.membershipPaths,
     snapshot.ratingPaths,
-    committedItemsByPath,
-    targetByPath,
-    useTargetItems,
+    presentedItemsByPath,
     version,
   ])
 }
@@ -241,15 +247,18 @@ export function useGridPresentation({
   targetItems,
   targetRatingItems,
   targetFilteredCount,
-  targetDisplayItemCount,
-  targetDisplayTotalCount,
+  targetScopeTotal,
+  targetWindowOffset,
   targetMetricsPopulationItemsComplete,
   targetMetricsFilteredItemsComplete,
   targetMetricRailState,
   targetMetricRailHistogram,
   targetMetricRailKey,
   targetMetricRailSortDir,
-  targetSettled,
+  targetSettled: dataSettled,
+  waitForDetails,
+  prepareOnEntry,
+  searchPending,
   targetStatus,
 }: {
   targetKey: string
@@ -257,8 +266,8 @@ export function useGridPresentation({
   targetItems: BrowseItemPayload[]
   targetRatingItems: BrowseItemPayload[]
   targetFilteredCount: number
-  targetDisplayItemCount: number
-  targetDisplayTotalCount: number
+  targetScopeTotal: number
+  targetWindowOffset: number
   targetMetricsPopulationItemsComplete: boolean
   targetMetricsFilteredItemsComplete: boolean
   targetMetricRailState: MetricRailState
@@ -266,22 +275,43 @@ export function useGridPresentation({
   targetMetricRailKey: string | null
   targetMetricRailSortDir: 'asc' | 'desc'
   targetSettled: boolean
+  waitForDetails: boolean
+  prepareOnEntry: boolean
+  searchPending: boolean
   targetStatus: GridStatus
-}): PresentedBrowseSnapshot {
+}): PresentedBrowseSnapshot & { media: GridMedia; preparingPage: PageDirection | null } {
   const committedRef = useRef<CommittedBrowseSnapshot | null>(null)
-  const committedItemsRef = useRef(new Map<string, BrowseItemPayload>())
+  const targetByPath = useMemo(
+    () => indexBrowseItems(targetRatingItems, targetItems),
+    [targetRatingItems, targetItems],
+  )
+  const committedItemsRef = useRef(targetByPath)
   const latestTargetKeyRef = useRef(targetKey)
   const [expiredTargetKey, setExpiredTargetKey] = useState<string | null>(null)
   latestTargetKeyRef.current = targetKey
 
+  // During debounce the currently presented query still owns its controls.
+  // A different result that finishes in this interval is already superseded,
+  // including an empty result or a request that ends in an error.
+  const previous = committedRef.current
+  const superseded = searchPending && (previous?.targetKey !== targetKey || previous.resetKey !== resetKey)
+  const targetSettled = dataSettled && !superseded
+  const statusKind = superseded ? 'loading' : targetStatus.kind
+  // Browse pages share one ordered set. Similarity keeps a wider population
+  // for rating filters even when only a subset is shown in the gallery.
+  const membershipPaths = useMemo(() => targetItems.map(item => item.path), [targetItems])
+  const ratingPaths = useMemo(
+    () => targetRatingItems === targetItems ? membershipPaths : targetRatingItems.map(item => item.path),
+    [membershipPaths, targetItems, targetRatingItems],
+  )
   const target = useMemo<BrowseSnapshotTarget>(() => ({
     targetKey,
     resetKey,
-    membershipPaths: targetItems.map((item) => item.path),
-    ratingPaths: targetRatingItems.map((item) => item.path),
+    membershipPaths,
+    ratingPaths,
     filteredCount: targetFilteredCount,
-    displayItemCount: targetDisplayItemCount,
-    displayTotalCount: targetDisplayTotalCount,
+    scopeTotal: targetScopeTotal,
+    windowOffset: targetWindowOffset,
     metricsPopulationItemsComplete: targetMetricsPopulationItemsComplete,
     metricsFilteredItemsComplete: targetMetricsFilteredItemsComplete,
     metricRailState: targetMetricRailState,
@@ -289,13 +319,13 @@ export function useGridPresentation({
     metricRailKey: targetMetricRailKey,
     metricRailSortDir: targetMetricRailSortDir,
     settled: targetSettled,
-    statusKind: targetStatus.kind,
+    statusKind,
   }), [
     resetKey,
-    targetDisplayItemCount,
-    targetDisplayTotalCount,
+    targetScopeTotal,
+    targetWindowOffset,
     targetFilteredCount,
-    targetItems,
+    membershipPaths,
     targetKey,
     targetMetricRailState,
     targetMetricRailHistogram,
@@ -303,54 +333,59 @@ export function useGridPresentation({
     targetMetricRailSortDir,
     targetMetricsPopulationItemsComplete,
     targetMetricsFilteredItemsComplete,
-    targetRatingItems,
+    ratingPaths,
     targetSettled,
-    targetStatus.kind,
+    statusKind,
   ])
+  const sameQuery = previous?.resetKey === resetKey && previous.targetKey === targetKey
+  const change = sameQuery ? galleryWindowChange(previous, membershipPaths, targetWindowOffset) : 'replace'
+  const needsWindow = previous?.resetKey === resetKey ? change !== 'same' : prepareOnEntry
+  const prepare = needsWindow && targetSettled && targetItems.length > 0
+    && statusKind !== 'failed' && statusKind !== 'unsupported'
+  const media = useGridMedia(targetKey, resetKey, targetItems, targetWindowOffset, prepare, waitForDetails)
+  const preparingPage = media.candidate && !waitForDetails && (change === 'before' || change === 'after')
+    && previous?.filteredCount === targetFilteredCount && previous.scopeTotal === targetScopeTotal ? change : null
+  // An edit beyond the loaded page can change the total without changing
+  // a single visible path. Its chart still belongs to the same promotion.
+  const awaitingCounts = waitForDetails && previous?.resetKey === resetKey
+    && (previous.filteredCount !== targetFilteredCount || previous.scopeTotal !== targetScopeTotal)
   const resolved = resolvePresentedBrowseSnapshot({
-    target,
-    previous: committedRef.current,
+    target: media.candidate || awaitingCounts ? { ...target, settled: false } : target,
+    previous,
     expiredTargetKey,
   })
   const liveItems = useLivePresentedItems(
     resolved,
-    targetKey,
-    targetItems,
-    targetRatingItems,
-    committedItemsRef.current,
+    resolved.retained ? committedItemsRef.current : targetByPath,
   )
-  const targetPending = !targetSettled
-    && targetStatus.kind !== 'failed'
-    && targetStatus.kind !== 'unsupported'
-  const canRetain = targetPending
-    && committedRef.current?.resetKey === resetKey
-    && (committedRef.current?.membershipPaths.length ?? 0) > 0
-
   useLayoutEffect(() => {
     setExpiredTargetKey(null)
   }, [resetKey, targetKey])
 
   useEffect(() => {
-    if (!canRetain) return
+    if (!resolved.retained || preparingPage) return
     const timeoutId = window.setTimeout(() => {
       if (latestTargetKeyRef.current === targetKey) setExpiredTargetKey(targetKey)
     }, GRID_PRESENTATION_GRACE_MS)
     return () => window.clearTimeout(timeoutId)
-  }, [canRetain, resetKey, targetKey])
+  }, [resolved.retained, preparingPage, resetKey, targetKey])
 
   useLayoutEffect(() => {
     if (resolved.phase !== 'steady') return
     if (latestTargetKeyRef.current !== targetKey) return
-    setExpiredTargetKey((current) => current === targetKey ? null : current)
+    if (expiredTargetKey === targetKey) setExpiredTargetKey(null)
     committedRef.current = committedSnapshot(resolved)
-    const itemsByPath = new Map<string, BrowseItemPayload>()
-    for (const item of targetRatingItems) itemsByPath.set(item.path, item)
-    for (const item of targetItems) itemsByPath.set(item.path, item)
-    committedItemsRef.current = itemsByPath
-  }, [resolved, targetItems, targetKey, targetRatingItems])
+    committedItemsRef.current = targetByPath
+  }, [expiredTargetKey, resolved, targetByPath, targetKey])
 
   return {
     ...resolved,
     ...liveItems,
+    // Treat the decode as part of the page read. Keep keyboard focus,
+    // selection and editing on the current rows until the new ones join.
+    phase: preparingPage ? 'steady' : resolved.phase,
+    retained: !preparingPage && resolved.retained,
+    preparingPage,
+    media,
   }
 }

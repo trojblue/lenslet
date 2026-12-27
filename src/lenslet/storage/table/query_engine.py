@@ -11,6 +11,7 @@ from time import monotonic
 from types import MappingProxyType
 from typing import Protocol
 
+from ...browse.names import filename_contains, sort_by_filename
 from ...browse.query import (
     DERIVED_METRIC_ID_RE,
     BrowseFilterAst,
@@ -22,7 +23,6 @@ from ...browse.query import (
     DescendingTextSortKey,
     DerivedMetricSpec,
     DerivedMetricStatus,
-    DerivedMetricZStat,
     HeightCompareFilter,
     MetricRangeFilter,
     MetricSortSpec,
@@ -45,8 +45,15 @@ from ...browse.query import (
     parse_query_date_bound,
     query_dependency_manifest,
 )
-from ...metrics import coerce_finite_metric_value, normalize_metric_mapping
+from ...browse.ratings import normalize_rating, sort_by_rating
+from ...metrics import (
+    DerivedMetricZStat,
+    ZScoreAccumulator,
+    coerce_finite_metric_value,
+    normalize_metric_mapping,
+)
 from ..base import SidecarState
+from ..sidecar_state import sidecar_version
 from ..search_text import build_search_haystack, sidecar_source_fields
 from ..source.paths import normalize_item_path
 from .categoricals import normalize_categorical_value
@@ -105,6 +112,7 @@ class TableColumnStore:
     metrics: Mapping[str, _NumericColumn]
     categoricals: Mapping[str, tuple[str | None, ...]]
     include_source_in_search: bool
+    show_source: bool
     buffer_nbytes: int
     _row_to_slot: Mapping[int, int] = field(repr=False)
     _path_to_slot: Mapping[str, int] = field(repr=False)
@@ -120,6 +128,7 @@ class TableColumnStore:
         metrics_for_row: Callable[[int], Mapping[str, object]],
         categoricals_for_row: Callable[[int], Mapping[str, object]],
         include_source_in_search: bool,
+        show_source: bool = True,
     ) -> TableColumnStore:
         row_ids = tuple(row_store.path_to_row[path] for path in row_store.paths)
         metric_names = _normalized_keys(metric_keys)
@@ -151,6 +160,9 @@ class TableColumnStore:
             paths.append(path)
             identities.append(canonical)
             names.append(name)
+            # URL clauses use these columns directly, independent of text search.
+            if not show_source:
+                source = url = None
             sources.append(source)
             urls.append(url)
             added_ms.append(mtime * 1000.0 if math.isfinite(mtime) and mtime > 0 else 0.0)
@@ -219,6 +231,7 @@ class TableColumnStore:
             metrics=MappingProxyType(numeric_columns),
             categoricals=MappingProxyType(categorical_columns),
             include_source_in_search=include_source_in_search,
+            show_source=show_source,
             buffer_nbytes=numeric_nbytes + reference_slots * _POINTER_BYTES,
             _row_to_slot=MappingProxyType({row_id: slot for slot, row_id in enumerate(row_ids)}),
             _path_to_slot=MappingProxyType({
@@ -257,8 +270,10 @@ class TableDependencyStamp:
 
 @dataclass(frozen=True, slots=True)
 class _MutableSnapshot:
+    versions: tuple[int, ...]
     stars: tuple[int | None, ...]
     notes: tuple[str, ...]
+    tags: tuple[tuple[str, ...], ...]
     search_text: tuple[str, ...]
     dimension_overrides: tuple[tuple[float | None, float | None] | None, ...]
     dynamic_metrics: tuple[tuple[tuple[str, float], ...], ...]
@@ -276,8 +291,10 @@ class _MutableColumns:
     def __init__(self, store: TableColumnStore) -> None:
         self._store = store
         self._lock = RLock()
+        self._versions = [1] * len(store.row_ids)
         self._stars: list[int | None] = [None] * len(store.row_ids)
         self._notes = [""] * len(store.row_ids)
+        self._tags: list[tuple[str, ...]] = [()] * len(store.row_ids)
         self._search_text = list(store.static_search_text)
         self._dimension_overrides: list[tuple[float | None, float | None] | None] = [
             None for _row_id in store.row_ids
@@ -296,15 +313,18 @@ class _MutableColumns:
         slot = self._store.slot_for_path(path)
         if slot is None:
             return False
-        star, notes, search_text, metrics = _sidecar_columns(self._store, slot, sidecar)
+        star, notes, tags, search_text, metrics = _sidecar_columns(self._store, slot, sidecar)
         with self._lock:
-            changed = False
+            version = sidecar_version(sidecar)
+            changed = self._versions[slot] != version
+            self._versions[slot] = version
             if self._stars[slot] != star:
                 self._stars[slot] = star
                 self._star_generation += 1
                 changed = True
-            if self._notes[slot] != notes or self._search_text[slot] != search_text:
+            if self._notes[slot] != notes or self._tags[slot] != tags or self._search_text[slot] != search_text:
                 self._notes[slot] = notes
+                self._tags[slot] = tags
                 self._search_text[slot] = search_text
                 self._text_generation += 1
                 changed = True
@@ -329,15 +349,18 @@ class _MutableColumns:
         return True
 
     def replace(self, sidecars: Mapping[str, SidecarState]) -> None:
+        versions = [1] * len(self._store.row_ids)
         stars: list[int | None] = [None] * len(self._store.row_ids)
         notes = [""] * len(self._store.row_ids)
+        tags: list[tuple[str, ...]] = [()] * len(self._store.row_ids)
         search_text = list(self._store.static_search_text)
         metrics: list[tuple[tuple[str, float], ...]] = [() for _row_id in self._store.row_ids]
         for path, sidecar in sidecars.items():
             slot = self._store.slot_for_path(path)
             if slot is None:
                 continue
-            stars[slot], notes[slot], search_text[slot], metrics[slot] = _sidecar_columns(
+            versions[slot] = sidecar_version(sidecar)
+            stars[slot], notes[slot], tags[slot], search_text[slot], metrics[slot] = _sidecar_columns(
                 self._store,
                 slot,
                 sidecar,
@@ -345,7 +368,7 @@ class _MutableColumns:
 
         with self._lock:
             star_changed = stars != self._stars
-            text_changed = notes != self._notes or search_text != self._search_text
+            text_changed = notes != self._notes or tags != self._tags or search_text != self._search_text
             if star_changed:
                 self._star_generation += 1
             if text_changed:
@@ -353,10 +376,12 @@ class _MutableColumns:
             changed_metric_keys = _changed_metric_keys(self._dynamic_metrics, metrics)
             for key in changed_metric_keys:
                 self._metric_generations[key] = self._metric_generations.get(key, 0) + 1
-            if star_changed or text_changed or changed_metric_keys:
+            if star_changed or text_changed or changed_metric_keys or versions != self._versions:
                 self._mutation_generation += 1
+            self._versions = versions
             self._stars = stars
             self._notes = notes
+            self._tags = tags
             self._search_text = search_text
             self._dynamic_metrics = metrics
             self._dynamic_metric_counts = _metric_counts(metrics)
@@ -366,8 +391,10 @@ class _MutableColumns:
         with self._lock:
             stamp = self._dependency_stamp_locked(*requirements)
             return _MutableSnapshot(
+                versions=tuple(self._versions),
                 stars=tuple(self._stars),
                 notes=tuple(self._notes),
+                tags=tuple(self._tags),
                 search_text=tuple(self._search_text),
                 dimension_overrides=tuple(self._dimension_overrides),
                 dynamic_metrics=tuple(self._dynamic_metrics),
@@ -458,6 +485,7 @@ class TableWindowKey:
     metric_keys: tuple[str, ...] = ()
     categorical_keys: tuple[str, ...] = ()
     anchor_path: str | None = None
+    window_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -505,6 +533,7 @@ class TableQueryEngine:
         metrics_for_row: Callable[[int], Mapping[str, object]],
         categoricals_for_row: Callable[[int], Mapping[str, object]],
         include_source_in_search: bool,
+        show_source: bool = True,
         sidecars: Mapping[str, SidecarState] | None = None,
         clock: Callable[[], float] = monotonic,
     ) -> TableQueryEngine:
@@ -516,6 +545,7 @@ class TableQueryEngine:
             metrics_for_row=metrics_for_row,
             categoricals_for_row=categoricals_for_row,
             include_source_in_search=include_source_in_search,
+            show_source=show_source,
         )
         return cls(columns, sidecars=sidecars, clock=clock)
 
@@ -563,6 +593,7 @@ class TableQueryEngine:
             metric_keys=_normalized_keys(metric_keys),
             categorical_keys=_normalized_keys(categorical_keys),
             anchor_path=spec.anchor_path,
+            window_paths=tuple(sorted(set(spec.window_paths))),
         )
 
     def refresh_analysis(
@@ -611,8 +642,10 @@ class TableQueryEngine:
     ) -> SidecarState:
         slot = self.columns.slot_for_row(row_id)
         return {
+            "version": analysis._mutable.versions[slot],
             "star": analysis._mutable.stars[slot],
             "notes": analysis._mutable.notes[slot],
+            "tags": list(analysis._mutable.tags[slot]),
         }
 
     def project_categoricals(
@@ -638,6 +671,10 @@ class TableQueryEngine:
             int(self._dimension_value(slot, "width", analysis._mutable) or 0),
             int(self._dimension_value(slot, "height", analysis._mutable) or 0),
         )
+
+    def iter_ratings(self, analysis: TableFilterAnalysis) -> Iterator[int | None]:
+        for row_id in analysis.row_ids:
+            yield analysis._mutable.stars[self.columns.slot_for_row(row_id)]
 
     def iter_metric_values(
         self,
@@ -757,10 +794,18 @@ class TableQueryEngine:
                 ),
             )
         elif sort.key == "name":
-            sort_key = (
-                self._descending_name_sort_key if sort.direction == "desc" else self._name_sort_key
+            ordered = sort_by_filename(rows, self._identity, descending=sort.direction == "desc")
+        elif sort.key == "row":
+            # Folder traversal yields path order. Row IDs retain the physical
+            # source position even when unusable rows left gaps in the table.
+            ordered = sorted(rows, reverse=sort.direction == "desc")
+        elif sort.key == "rating":
+            ordered = sort_by_rating(
+                rows,
+                self._identity,
+                lambda row: analysis._mutable.stars[self.columns.slot_for_row(row)],
+                descending=sort.direction == "desc",
             )
-            ordered = sorted(rows, key=sort_key)
         else:
             sort_key = (
                 self._descending_added_sort_key
@@ -828,9 +873,9 @@ class TableQueryEngine:
         if isinstance(clause, StarsNotInFilter):
             return (mutable.stars[slot] if mutable.stars[slot] is not None else 0) not in clause.values
         if isinstance(clause, NameContainsFilter):
-            return clause.value.lower() in self.columns.names[slot].lower()
+            return filename_contains(self.columns.paths[slot], clause.value)
         if isinstance(clause, NameNotContainsFilter):
-            return clause.value.lower() not in self.columns.names[slot].lower()
+            return not filename_contains(self.columns.paths[slot], clause.value)
         if isinstance(clause, NotesContainsFilter):
             notes = mutable.notes[slot]
             return bool(notes) and clause.value.lower() in notes.lower()
@@ -857,7 +902,7 @@ class TableQueryEngine:
                 value = derived_scores.get(row_id) if derived_scores and clause.key == derived_key else None
             else:
                 value = self._metric_value(slot, clause.key, mutable)
-            return value is not None and clause.min_value <= value <= clause.max_value
+            return clause.matches(value)
         if isinstance(clause, CategoricalInFilter):
             value = self.columns.categorical_value(slot, clause.key)
             return bool(value) and value in clause.values
@@ -946,28 +991,17 @@ class TableQueryEngine:
         checkpoint: _CancellationCheckpoint,
     ) -> dict[str, DerivedMetricZStat]:
         keys = {term.key for term in spec.numeric_terms if term.z_normalize}
-        sums = {key: 0.0 for key in keys}
-        sums_sq = {key: 0.0 for key in keys}
-        counts = {key: 0 for key in keys}
+        if not keys:
+            return {}
+        moments = {key: ZScoreAccumulator() for key in keys}
         for row_id in row_ids:
             slot = self.columns.slot_for_row(row_id)
-            for key in keys:
+            for key, accumulator in moments.items():
                 value = self._metric_value(slot, key, mutable)
-                if value is None:
-                    continue
-                sums[key] += value
-                sums_sq[key] += value * value
-                counts[key] += 1
+                if value is not None:
+                    accumulator.add(value)
             checkpoint.step()
-        stats: dict[str, DerivedMetricZStat] = {}
-        for key in keys:
-            count = counts[key]
-            if count <= 0:
-                continue
-            mean = sums[key] / count
-            variance = max(0.0, sums_sq[key] / count - mean * mean)
-            stats[key] = DerivedMetricZStat(mean=mean, std=math.sqrt(variance), count=count)
-        return stats
+        return {key: values.finish() for key, values in moments.items() if values.count}
 
     def _derived_score(
         self,
@@ -985,7 +1019,7 @@ class TableQueryEngine:
                 continue
             if term.z_normalize:
                 stats = z_stats.get(term.key)
-                value = 0.0 if stats is None or stats.std <= 0 else (value - stats.mean) / stats.std
+                value = stats.normalize(value) if stats else 0.0
             score += value * term.weight
         for term in spec.categorical_terms:
             if self.columns.categorical_value(slot, term.key) == term.value:
@@ -1021,19 +1055,6 @@ class TableQueryEngine:
 
     def _identity(self, row_id: int) -> str:
         return self.columns.stable_identities[self.columns.slot_for_row(row_id)]
-
-    def _name_sort_key(self, row_id: int) -> tuple[str, str]:
-        slot = self.columns.slot_for_row(row_id)
-        name = self.columns.names[slot]
-        identity = self.columns.stable_identities[slot]
-        return name, identity
-
-    def _descending_name_sort_key(
-        self,
-        row_id: int,
-    ) -> tuple[DescendingTextSortKey, DescendingTextSortKey]:
-        name, identity = self._name_sort_key(row_id)
-        return DescendingTextSortKey(name), DescendingTextSortKey(identity)
 
     def _added_sort_key(self, row_id: int) -> tuple[float, str, str]:
         slot = self.columns.slot_for_row(row_id)
@@ -1117,14 +1138,13 @@ def _sidecar_columns(
     store: TableColumnStore,
     slot: int,
     sidecar: SidecarState,
-) -> tuple[int | None, str, str, tuple[tuple[str, float], ...]]:
-    raw_star = sidecar.get("star")
-    star = raw_star if isinstance(raw_star, int) and 0 <= raw_star <= 5 else None
+) -> tuple[int | None, str, tuple[str, ...], str, tuple[tuple[str, float], ...]]:
+    star = normalize_rating(sidecar.get("star"))
     raw_notes = sidecar.get("notes", "")
     notes = raw_notes if isinstance(raw_notes, str) else ""
     raw_tags = sidecar.get("tags", [])
-    tags = raw_tags if isinstance(raw_tags, list) else []
-    sidecar_source, sidecar_url = sidecar_source_fields(sidecar)
+    tags = tuple(tag for tag in raw_tags if isinstance(tag, str)) if isinstance(raw_tags, list) else ()
+    sidecar_source, sidecar_url = sidecar_source_fields(sidecar) if store.show_source else (None, None)
     row_source = store.sources[slot] if store.include_source_in_search else None
     row_url = store.urls[slot] if store.include_source_in_search else None
     search_source = " ".join(value for value in (row_source, sidecar_source) if value) or None
@@ -1141,7 +1161,7 @@ def _sidecar_columns(
         ),
     )
     metrics = normalize_metric_mapping(sidecar.get("metrics")) or {}
-    return star, notes, search_text, tuple(sorted(metrics.items()))
+    return star, notes, tags, search_text, tuple(sorted(metrics.items()))
 
 
 def _changed_metric_keys(

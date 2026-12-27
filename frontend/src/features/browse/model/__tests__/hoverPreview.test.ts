@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  HOVER_PREVIEW_CAPTION_HEIGHT_PX,
   HoverPreviewRequestController,
   getHoverPreviewPosition,
   getHoverPreviewSurfaceSize,
@@ -25,18 +26,18 @@ describe('hover preview positioning', () => {
       viewport,
     })
 
-    expect(pos.x).toBeCloseTo(52)
-    expect(pos.y).toBeCloseTo(74)
+    expect(pos.x).toBeCloseTo(28)
+    expect(pos.y).toBeCloseTo(74 - HOVER_PREVIEW_CAPTION_HEIGHT_PX / 2)
     expect(pos.x + surfaceSize.width).toBeLessThanOrEqual(viewport.right - 8)
     expect(pos.y + surfaceSize.height).toBeLessThanOrEqual(viewport.bottom - 8)
   })
 
-  it('sizes the preview near 80vw and 80vh while respecting small viewports', () => {
+  it('reserves 80vw and 80vh for the image and uses the available width on narrow screens', () => {
     const large = getHoverPreviewSurfaceSize({ left: 0, top: 0, width: 1200, height: 900, right: 1200, bottom: 900 })
     const small = getHoverPreviewSurfaceSize({ left: 0, top: 0, width: 180, height: 140, right: 180, bottom: 140 })
 
-    expect(large).toEqual({ width: 960, height: 720 })
-    expect(small).toEqual({ width: 144, height: 112 })
+    expect(large).toEqual({ width: 960, height: 720 + HOVER_PREVIEW_CAPTION_HEIGHT_PX })
+    expect(small).toEqual({ width: 164, height: 124 })
   })
 })
 

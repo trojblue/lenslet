@@ -6,16 +6,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
+from zipfile import ZipFile
 
 from scripts.smoke_harness import SmokeFailure
 from scripts.browser.waits import wait_for_grid_selection_count, wait_for_ui_settled
 from scripts.browser.gui_smoke.inspector import (
+    assert_inspector_separator_position,
+    assert_metadata_columns,
     assert_section_precedes,
     ensure_inspector_reorder_handles,
+    exercise_inspector_resize,
     inspector_section_order,
     set_right_panel_open,
     wait_for_section_precedence,
 )
+from scripts.browser.gui_smoke.links import check_gallery_links
+from scripts.browser.gui_smoke.refresh import check_folder_refresh, check_search_return
 
 try:
     from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
@@ -105,42 +111,25 @@ class InspectorReorderScenarioResult:
 
 
 def top_visible_grid_path(page: Page) -> str:
-    value = page.evaluate(
-        """() => {
-          const cells = Array.from(document.querySelectorAll('[role="gridcell"][id^="cell-"]'))
-            .map((el) => {
-              const rect = el.getBoundingClientRect();
-              const id = el.id || '';
-              const encodedPath = id.startsWith('cell-') ? id.slice(5) : '';
-              let path = '';
-              try {
-                path = encodedPath ? decodeURIComponent(encodedPath) : '';
-              } catch {
-                path = '';
-              }
-              return { path, top: rect.top, left: rect.left, bottom: rect.bottom };
-            })
-            .filter((entry) => entry.path && entry.bottom > 0 && entry.top < window.innerHeight);
-          cells.sort((a, b) => (a.top - b.top) || (a.left - b.left));
-          return cells.length ? cells[0].path : null;
-        }"""
-    )
-    if not value or not isinstance(value, str):
+    paths = visible_grid_paths(page)
+    if not paths:
         raise SmokeFailure("No visible gallery grid path found.")
-    return value
+    return paths[0]
 
 
 def visible_grid_cell_ids(page: Page) -> list[str]:
+    # Captions and overscanned rows behind the toolbar are not visible photos.
     raw = page.evaluate(
         """() => {
-          const cells = Array.from(document.querySelectorAll('[role="gridcell"][id^="cell-"]'))
-            .map((el) => {
-              const rect = el.getBoundingClientRect()
-              return { id: el.id, top: rect.top, left: rect.left, bottom: rect.bottom, right: rect.right }
-            })
-            .filter((entry) => entry.id && entry.bottom > 0 && entry.right > 0 && entry.top < window.innerHeight && entry.left < window.innerWidth)
-          cells.sort((a, b) => (a.top - b.top) || (a.left - b.left))
-          return cells.map((entry) => entry.id)
+          const grid = document.querySelector('[role="grid"][aria-label="Gallery"]')
+          if (!grid) return []
+          const clip = grid.getBoundingClientRect()
+          const cells = Array.from(grid.querySelectorAll('[role="gridcell"][id^="cell-"]'))
+            .map(el => ({id: el.id, rect: el.querySelector('.gallery-media')?.getBoundingClientRect()}))
+            .filter(({rect}) => rect && rect.bottom - clip.top >= 1 && clip.bottom - rect.top >= 1 &&
+              rect.right > clip.left && rect.left < clip.right)
+          cells.sort((a, b) => (a.rect.top - b.rect.top) || (a.rect.left - b.rect.left))
+          return cells.map(entry => entry.id)
         }"""
     )
     if not isinstance(raw, list):
@@ -310,14 +299,7 @@ def run_left_panel_scenario(page: Page) -> LeftPanelScenarioResult:
     left_width_before = float(
         page.eval_on_selector(".app-left-panel", "el => el.getBoundingClientRect().width")
     )
-    tree_scroll_rect = page.eval_on_selector(
-        "[aria-label='Folders']",
-        """el => {
-          const target = el.parentElement || el;
-          const rect = target.getBoundingClientRect();
-          return { left: rect.left, right: rect.right, top: rect.top, height: rect.height };
-        }""",
-    )
+    tree_scroll_rect = page.eval_on_selector(".folder-tree-scroll", "el => el.getBoundingClientRect().toJSON()")
     drag_x = float(tree_scroll_rect["right"]) - 2.0
     drag_y = float(tree_scroll_rect["top"]) + min(float(tree_scroll_rect["height"]) * 0.6, 220.0)
     page.mouse.move(drag_x, drag_y)
@@ -336,7 +318,7 @@ def run_left_panel_scenario(page: Page) -> LeftPanelScenarioResult:
             f"{left_width_after:.2f}px."
         )
 
-    page.get_by_role("button", name="Toggle left panel").click()
+    page.locator('button[aria-controls="sidebar-left"]').click()
     collapsed_state = wait_for_left_panel_content_open(page, False, 5_000)
     left_collapsed_width_px = float(collapsed_state["width"])
     if collapsed_state["contentOpen"]:
@@ -347,12 +329,12 @@ def run_left_panel_scenario(page: Page) -> LeftPanelScenarioResult:
             f"{left_collapsed_width_px:.2f}px."
         )
 
-    page.get_by_role("button", name="Folders").click()
+    page.get_by_role("button", name="Folders", exact=True).click()
     active_tab_open_state = wait_for_left_panel_content_open(page, True, 5_000)
     if not active_tab_open_state["contentOpen"]:
         raise SmokeFailure("Clicking active Folder tab did not re-open collapsed left content.")
 
-    page.get_by_role("button", name="Folders").click()
+    page.get_by_role("button", name="Folders", exact=True).click()
     active_tab_collapsed_state = wait_for_left_panel_content_open(page, False, 5_000)
     if active_tab_collapsed_state["contentOpen"]:
         raise SmokeFailure("Clicking active Folder tab did not collapse left content.")
@@ -381,21 +363,7 @@ def run_left_panel_scenario(page: Page) -> LeftPanelScenarioResult:
 
 
 def run_right_panel_resize_scenario(page: Page) -> RightPanelResizeScenarioResult:
-    right_handle = page.locator(".app-right-panel .sidebar-resize-handle-right").first
-    if right_handle.count() == 0:
-        raise SmokeFailure("Right sidebar resize handle not found for desktop width check.")
-    handle_box = right_handle.bounding_box()
-    if handle_box is None:
-        raise SmokeFailure("Right sidebar resize handle has no visible bounding box.")
-
-    drag_start_x = float(handle_box["x"]) + max(2.0, float(handle_box["width"]) * 0.5)
-    drag_y = float(handle_box["y"]) + min(float(handle_box["height"]) * 0.6, 220.0)
-    page.mouse.move(drag_start_x, drag_y)
-    page.mouse.down()
-    page.mouse.move(8.0, drag_y, steps=20)
-    page.mouse.up()
-    wait_for_ui_settled(page, 5_000)
-
+    exercise_inspector_resize(page)
     right_resized_width_px = float(
         page.eval_on_selector(".app-right-panel", "el => el.getBoundingClientRect().width")
     )
@@ -512,9 +480,18 @@ def run_viewer_restore_scenario(page: Page, timeout_ms: float) -> ViewerRestoreS
         arg=navigated_path,
         timeout=timeout_ms,
     )
-    viewer.get_by_role("button", name="Close").click()
+    page.get_by_role("button", name="Back to grid", exact=True).click()
     viewer.wait_for(state="hidden", timeout=timeout_ms)
     focused_path = wait_for_grid_cell_restored_to_path(page, navigated_path, timeout_ms)
+    # A returned viewer selection replaces the range anchor from the double-click.
+    end_path = visible_paths[3]
+    page.locator(f"[id='{grid_cell_id_for_path(end_path)}']").click(modifiers=["Shift"])
+    expected = [navigated_path, end_path]
+    selection = page.locator("[data-selected-paths]").evaluate(
+        "(el) => JSON.parse(el.dataset.selectedPaths)",
+    )
+    if selection != expected:
+        raise SmokeFailure(f"Shift-click after viewer return selected {selection!r}, expected {expected!r}.")
     return ViewerRestoreScenarioResult(
         open_path=open_path,
         navigated_path=navigated_path,
@@ -530,6 +507,8 @@ def prepare_reorder_scenario(page: Page, timeout_ms: float) -> None:
 
 def run_inspector_reorder_scenario(page: Page, timeout_ms: float) -> InspectorReorderScenarioResult:
     prepare_reorder_scenario(page, timeout_ms=timeout_ms)
+
+    assert_inspector_separator_position(page, timeout_ms)
 
     inspector_default_order = inspector_section_order(page)
     assert_section_precedes(inspector_default_order, "metadata", "basics", "default order assertion")
@@ -627,8 +606,8 @@ def wait_for_toolbar_count_label(page: Page, expected_label: str, timeout_ms: fl
 def select_categorical_filter_field(page: Page, field_name: str, timeout_ms: float) -> None:
     trigger = page.locator("[data-categorical-selector] button[aria-haspopup='listbox']").first
     trigger.click()
-    panel = page.locator('[role="listbox"][aria-label="Categorical"]').first
-    panel.wait_for(state="visible", timeout=timeout_ms)
+    panel = page.locator('.dropdown-panel[aria-label="Categorical"]').first
+    panel.get_by_role("listbox").wait_for(state="visible", timeout=timeout_ms)
     search = panel.get_by_role("searchbox").first
     if search.count() > 0:
         search.fill(field_name)
@@ -638,10 +617,10 @@ def select_categorical_filter_field(page: Page, field_name: str, timeout_ms: flo
 
 
 def select_toolbar_sort(page: Page, option_label: str, timeout_ms: float) -> None:
-    trigger = page.get_by_label("Sort and layout")
+    trigger = page.locator('button[aria-label^="Sort by "]')
     trigger.click()
-    panel = page.locator('[role="listbox"][aria-label="Sort and layout"]').first
-    panel.wait_for(state="visible", timeout=timeout_ms)
+    panel = page.locator('.dropdown-panel[aria-label="Sort by"]').first
+    panel.get_by_role("listbox").wait_for(state="visible", timeout=timeout_ms)
     search = panel.get_by_role("searchbox").first
     if search.count() > 0:
         search.fill(option_label)
@@ -769,7 +748,7 @@ def run_backend_browse_filter_workflow(
     if sort_response.status != 200:
         raise SmokeFailure(f"Metric sort browse query returned unexpected status: {sort_response.status}.")
 
-    page.get_by_role("button", name="Metrics and Filters").click()
+    page.get_by_role("button", name="Metrics and Filters", exact=True).click()
     select_categorical_filter_field(page, categorical_key, timeout_ms)
     target_button = page.locator(f"button[title='{categorical_value}']").first
     target_button.wait_for(state="visible", timeout=timeout_ms)
@@ -900,7 +879,7 @@ def run_derived_metric_workflow(page: Page, timeout_ms: float) -> DerivedMetricS
     wait_for_visible_grid_cell_ids(page, minimum_count=8, timeout_ms=timeout_ms)
     assert_switch_to_most_recent_absent(page)
 
-    page.get_by_role("button", name="Derived Score").click()
+    page.get_by_role("button", name="Derived Score", exact=True).click()
     card = page.locator("[data-derived-score-card]").first
     card.wait_for(state="visible", timeout=timeout_ms)
 
@@ -913,12 +892,16 @@ def run_derived_metric_workflow(page: Page, timeout_ms: float) -> DerivedMetricS
         "new_score = 0 + 1*q1 + 1*q2 + 1*q3 + 100 if dataset_from = gt"
     )
     card.locator("[data-derived-formula-apply]").click()
-    formula_diagnostics = " ".join(card.locator("[data-derived-formula-diagnostics]").inner_text().split())
-    if formula_diagnostics != "Formula applied.":
-        raise SmokeFailure(f"Unexpected derived score formula diagnostics: {formula_diagnostics!r}.")
-    formula_preview = " ".join(card.locator("[data-derived-formula-preview]").inner_text().split())
+    card.locator("[data-derived-score-status]").filter(has_text="Terms updated.").wait_for(timeout=timeout_ms)
+    formula = card.locator('[data-derived-formula-code][data-formula-mode="current"]')
+    formula.wait_for(timeout=timeout_ms)
+    formula_preview = " ".join(formula.input_value().split())
     if "new_score" not in formula_preview or "dataset_from = gt" not in formula_preview:
         raise SmokeFailure(f"Unexpected derived score formula preview: {formula_preview!r}.")
+    if card.locator("[data-derived-numeric-term-slot]").count() != 3 or (
+        card.locator('[data-derived-categorical-value="0"] input').input_value() != "gt"
+    ):
+        raise SmokeFailure("The score terms did not update from the formula.")
 
     rank_button = card.locator("[data-derived-score-rank]")
     if rank_button.is_disabled():
@@ -968,6 +951,9 @@ def run_derived_metric_workflow(page: Page, timeout_ms: float) -> DerivedMetricS
         raise SmokeFailure(f"Derived metric backend request did not sort by the derived key: {request_sort!r}.")
 
     restored_sort_key = wait_for_view_state_sort(page, "metric", "@derived/score_v1", timeout_ms)
+    # Sort controls reflect intent immediately, while gallery pixels and
+    # filenames switch together once the new visible window is decoded.
+    page.locator('[data-grid-presentation-phase="steady"]').wait_for(timeout=timeout_ms)
     visible_paths_after_rank = wait_for_visible_grid_paths(page, minimum_count=4, timeout_ms=timeout_ms)
     if visible_paths_after_rank[0] != "/ranked/item_0001.jpg":
         raise SmokeFailure(
@@ -1010,32 +996,58 @@ def run_compare_export_scenario(page: Page, timeout_ms: float) -> None:
     set_right_panel_open(page, open_state=True, timeout_ms=10_000)
 
     page.get_by_text("2 files").first.wait_for(state="visible")
-    side_by_side = page.get_by_role("button", name="Side by side view").first
-    if side_by_side.is_disabled():
-        raise SmokeFailure("Side by side action is disabled for exactly two selections.")
-    side_by_side.click()
+    labels = page.get_by_role("textbox", name="Selection export labels", exact=True)
+    metadata = page.get_by_role("checkbox", name="Embed metadata", exact=True)
+    labels.fill("A\nB")
+    metadata.uncheck()
+
+    # A different photo's commands must leave the ordered comparison intact.
+    other = page.get_by_role("gridcell", selected=False).get_by_role("button", name="Open actions for").first
+    other.click()
+    page.get_by_role("menuitem", name="Download", exact=True, disabled=False).wait_for()
+    page.keyboard.press("Escape")
+    if not other.evaluate("button => button === document.activeElement") or not labels.is_visible():
+        raise SmokeFailure("Dismissing another photo's menu lost focus or cleared the comparison.")
+
+    compare_selection = page.get_by_role("button", name="Compare selection", exact=True)
+    if compare_selection.is_disabled():
+        raise SmokeFailure("Compare selection is disabled for exactly two selections.")
+    compare_selection.click()
     compare_dialog = page.get_by_role("dialog", name="Compare images")
     compare_dialog.wait_for(state="visible")
-    compare_dialog.get_by_role("button", name="Close").click()
+    selected_paths = [unquote(cell_id.removeprefix("cell-")) for cell_id in (first_cell_id, second_cell_id)]
+    for attempt in range(2):
+        if attempt:
+            page.go_back()
+            compare_dialog.wait_for(state="hidden")
+            page.go_forward()
+        page.wait_for_function(
+            """paths => {
+              const images = [...document.querySelectorAll('img[data-compare-image]')];
+              return images.length === 2 && paths.every(path => images.some(image =>
+                image.dataset.currentPath === path && image.complete && image.naturalWidth > 0
+              ));
+            }""",
+            arg=selected_paths,
+            timeout=timeout_ms,
+        )
+    compare_dialog.get_by_role("button", name="Back to grid").click()
     compare_dialog.wait_for(state="hidden")
-
-    export_entries = page.get_by_role("button", name="Export comparison")
-    enabled_export_idx: int | None = None
-    for idx in range(export_entries.count()):
-        if export_entries.nth(idx).is_enabled():
-            enabled_export_idx = idx
-            break
-    if enabled_export_idx is None:
-        raise SmokeFailure("No enabled inspector Export comparison entry action found.")
+    if labels.input_value() != "A\nB" or metadata.is_checked():
+        raise SmokeFailure("Returning from Compare changed export labels or re-enabled embedded metadata.")
 
     with page.expect_response(
         lambda response: response.request.method == "POST" and response.url.endswith("/export-comparison")
     ) as export_response_info:
-        export_entries.nth(enabled_export_idx).click()
+        page.get_by_role("button", name="Export PNG", exact=True, disabled=False).first.click()
     if export_response_info.value.status != 200:
         raise SmokeFailure(
             f"Comparison export request returned unexpected status: {export_response_info.value.status}."
         )
+    payload = export_response_info.value.request.post_data_json
+    if (payload.get("paths") != selected_paths or payload.get("labels") != ["A", "B"]
+            or payload.get("embed_metadata") is not False):
+        raise SmokeFailure("The PNG export did not respect the selected photos, labels and metadata choice.")
 
 
 def run_metadata_compare_cap_scenario(page: Page, timeout_ms: float) -> str:
@@ -1060,21 +1072,42 @@ def run_metadata_compare_cap_scenario(page: Page, timeout_ms: float) -> str:
             f"selected={selected_cell_count!r}, candidate_ids={over_cap_cell_ids[:7]!r}."
         )
 
+    # Browsers can silently drop downloads even after every request succeeds.
+    paths = [unquote(cell_id.removeprefix("cell-")) for cell_id in over_cap_cell_ids[:7]]
+    page.keyboard.press("Shift+F10")
+    with page.expect_download(lambda file: file.suggested_filename.endswith(".zip")) as download:
+        page.get_by_role("menuitem", name="Download ZIP (7)", exact=True).press("Enter")
+    with ZipFile(download.value.path()) as archive:
+        if archive.namelist() != [path.lstrip("/") for path in paths] or archive.testzip() is not None:
+            raise SmokeFailure("The downloaded ZIP did not preserve the seven selected originals in order.")
+
     set_right_panel_open(page, open_state=True, timeout_ms=10_000)
     page.get_by_text("7 files").first.wait_for(state="visible")
-    compare_metadata_button = page.get_by_role("button", name="Compare metadata").first
-    if compare_metadata_button.is_disabled():
-        raise SmokeFailure("Compare metadata action is disabled for seven selections.")
-    compare_metadata_button.click()
+    # The metadata preview caps at six. The PNG must still contain all seven selections.
+    with page.expect_response(
+        lambda response: response.request.method == "POST" and response.url.endswith("/export-comparison")
+    ) as export:
+        page.get_by_role("button", name="Export PNG", exact=True).click()
+    expected = set(paths)
+    exported = export.value.request.post_data_json.get("paths", [])
+    if export.value.status != 200 or len(exported) != 7 or set(exported) != expected:
+        raise SmokeFailure(f"Seven-image comparison lost selected paths: {exported!r}.")
+    differences = page.get_by_role("button", name="Metadata differences", exact=True)
+    body = page.locator('[data-inspector-section-id="compareMetadata"] .inspector-section-body')
+    if differences.is_disabled():
+        raise SmokeFailure("Metadata differences is disabled for seven selections.")
+    if differences.get_attribute("aria-expanded") == "false":
+        differences.click()
+    body.wait_for(state="visible")
+    differences.click()
+    body.wait_for(state="hidden")
+    differences.click()
+    body.wait_for(state="visible")
 
-    compare_over_cap_notice = page.get_by_text(re.compile(r"\+\s*1\s+not shown\.?")).first
+    compare_over_cap_notice = body.get_by_text("First 6 of 7 images", exact=True)
     compare_over_cap_notice.wait_for(state="visible")
     inspector_compare_over_cap_message = " ".join(compare_over_cap_notice.inner_text().split())
-    if not re.fullmatch(r"\+\s*1\s+not shown\.?", inspector_compare_over_cap_message):
-        raise SmokeFailure(
-            "Unexpected metadata compare over-cap message text: "
-            f"{inspector_compare_over_cap_message!r}."
-        )
+    assert_metadata_columns(page, expected)
     return inspector_compare_over_cap_message
 
 
@@ -1096,6 +1129,8 @@ def run_browser_checks(base_url: str, timeout_ms: float, strict_reentry_anchor: 
             inspector_reorder = run_inspector_reorder_scenario(page, timeout_ms)
             run_compare_export_scenario(page, timeout_ms)
             inspector_compare_over_cap_message = run_metadata_compare_cap_scenario(page, timeout_ms)
+            check_gallery_links(browser, base_url, timeout_ms)
+            check_folder_refresh(browser, base_url, timeout_ms)
 
             return SmokeResult(
                 indexing_banner_seen=indexing_banner_seen,
@@ -1127,6 +1162,7 @@ def run_derived_metric_checks(base_url: str, timeout_ms: float) -> DerivedMetric
         browser = playwright.chromium.launch(headless=True)
         context = browser.new_context(viewport={"width": 1440, "height": 980})
         try:
+            check_search_return(browser, base_url, timeout_ms)
             page = context.new_page()
             page.set_default_timeout(timeout_ms)
             page.goto(base_url, wait_until="domcontentloaded")

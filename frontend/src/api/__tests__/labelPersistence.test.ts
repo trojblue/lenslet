@@ -127,6 +127,27 @@ describe('LabelPersistenceTracker', () => {
     expect(tracker.snapshot()).toMatchObject({ state: 'saved', pendingCount: 0 })
   })
 
+  it('skips confirmation after a saved event but refreshes an old-epoch response immediately', () => {
+    const tracker = new LabelPersistenceTracker()
+    const refresh = vi.fn()
+    const unsubscribe = subscribeLabelPersistenceRefresh(refresh)
+    try {
+      tracker.observeMutation('/a.jpg', noopResponse('epoch-a', 1))
+      tracker.observeStatus(status('epoch-a', 2), 'event')
+      tracker.confirmPendingNoops()
+      expect(refresh).not.toHaveBeenCalled()
+
+      tracker.observeStatus(status('epoch-b', 0))
+      tracker.observeMutation('/a.jpg', noopResponse('epoch-a', 2))
+      expect(refresh).toHaveBeenCalledTimes(1)
+      expect(tracker.observeStatus(status('epoch-b', 0))).toEqual([
+        { path: '/a.jpg', token: expect.any(Number) },
+      ])
+    } finally {
+      unsubscribe()
+    }
+  })
+
   it('repairs a no-op Pending path when the server epoch changes', () => {
     const tracker = new LabelPersistenceTracker()
     tracker.observeMutation('/a.jpg', noopResponse('epoch-a', 1))

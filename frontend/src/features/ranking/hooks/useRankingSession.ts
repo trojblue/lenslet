@@ -1,25 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { rankingApi } from '../api'
+import { useUnsavedChangesWarning } from '../../../shared/hooks/useUnsavedChangesWarning'
+import { rankingApi, rankingConflict } from '../api'
 import {
-  finalRanksFromBoard,
+  serializeRanks,
   isBoardComplete,
   moveImageToRank,
   moveImageToRankWithAutoAdvance,
   type RankingBoardState,
 } from '../model/board'
 import {
-  buildInitialSaveSeqByInstance,
+  buildSession,
   buildInitialSessions,
   canNavigateNext,
   canNavigatePrev,
   clampInstanceIndex,
   computeDurationMs,
-  isValidIsoTimestamp,
+  hasPendingRanks,
   type InstanceSession,
 } from '../model/session'
 import type {
   RankingDatasetResponse,
-  RankingInstance,
   RankingSaveRequest,
 } from '../types'
 
@@ -32,31 +32,27 @@ export type MoveRankOptions = {
   targetInsertIndex?: number
 }
 
-export function useRankingSession() {
+export function useRankingSession(canWrite: boolean) {
   const [dataset, setDataset] = useState<RankingDatasetResponse | null>(null)
   const [sessions, setSessions] = useState<Record<string, InstanceSession>>({})
   const [currentIndex, setCurrentIndex] = useState(0)
   const [loading, setLoading] = useState(true)
+  const [attempt, setAttempt] = useState(0)
   const [loadError, setLoadError] = useState<string | null>(null)
 
   const sessionsRef = useRef<Record<string, InstanceSession>>(sessions)
-  const saveRequestRef = useRef<Record<string, number>>({})
-  const saveSeqRef = useRef<Record<string, number>>({})
 
-  useEffect(() => {
-    sessionsRef.current = sessions
-  }, [sessions])
-
+  // A second rank key can arrive before React paints the first move. Advance
+  // the event handlers' snapshot and the rendered session in the same step.
   const updateSession = useCallback(
     (instanceId: string, updater: (session: InstanceSession) => InstanceSession) => {
-      setSessions((prev) => {
-        const session = prev[instanceId]
-        if (!session) return prev
-        return {
-          ...prev,
-          [instanceId]: updater(session),
-        }
-      })
+      const previous = sessionsRef.current
+      const current = previous[instanceId]
+      if (!current) return
+      const next = updater(current)
+      if (next === current) return
+      sessionsRef.current = { ...previous, [instanceId]: next }
+      setSessions(sessionsRef.current)
     },
     [],
   )
@@ -73,8 +69,8 @@ export function useRankingSession() {
       .then(([datasetPayload, progressPayload, exportPayload]) => {
         if (!active) return
         setDataset(datasetPayload)
-        setSessions(buildInitialSessions(datasetPayload, exportPayload.results))
-        saveSeqRef.current = buildInitialSaveSeqByInstance(exportPayload.results)
+        sessionsRef.current = buildInitialSessions(datasetPayload, exportPayload.results)
+        setSessions(sessionsRef.current)
         setCurrentIndex(
           clampInstanceIndex(progressPayload.resume_instance_index, datasetPayload.instances.length),
         )
@@ -88,7 +84,7 @@ export function useRankingSession() {
     return () => {
       active = false
     }
-  }, [])
+  }, [attempt])
 
   const instances = dataset?.instances ?? []
   const currentInstance = instances[currentIndex] ?? null
@@ -97,91 +93,82 @@ export function useRankingSession() {
     () => currentInstance?.images.map((image) => image.image_id) ?? [],
     [currentInstance],
   )
-  const canGoPrev = canNavigatePrev(currentIndex)
-  const canGoNext = canNavigateNext(currentIndex, instances.length, currentSession)
+  const hasCompleted = useMemo(() => Object.values(sessions).some((entry) => (
+    entry.saveStatus === 'saved' && isBoardComplete(entry.board)
+  )), [sessions])
+  const unsaved = currentSession != null && hasPendingRanks(currentSession)
+  const canGoPrev = !unsaved && canNavigatePrev(currentIndex)
+  const canGoNext = !unsaved && (canWrite
+    ? canNavigateNext(currentIndex, instances.length, currentSession)
+    : currentIndex + 1 < instances.length)
 
   useEffect(() => {
     if (typeof Image === 'undefined' || !dataset) return
     const nextInstance = dataset.instances[currentIndex + 1]
     if (!nextInstance) return
-    for (const image of nextInstance.images) {
+    for (const image of nextInstance.images.slice(0, 4)) {
       const preload = new Image()
       preload.src = image.url
     }
   }, [dataset, currentIndex])
 
-  const ensureStartedAt = useCallback(
-    (instanceId: string): string => {
-      const existing = sessionsRef.current[instanceId]?.startedAt
-      if (isValidIsoTimestamp(existing)) {
-        return existing
-      }
-      const startedAt = nowIso()
-      updateSession(instanceId, (session) => {
-        if (isValidIsoTimestamp(session.startedAt)) return session
-        return {
-          ...session,
-          startedAt,
-        }
-      })
-      return startedAt
-    },
-    [updateSession],
-  )
+  useUnsavedChangesWarning(unsaved)
 
-  const persistSnapshot = useCallback(
-    (instance: RankingInstance, board: RankingBoardState, startedAtInput: string | null = null) => {
-      const instanceId = instance.instance_id
-      const startedAt = isValidIsoTimestamp(startedAtInput)
-        ? startedAtInput
-        : ensureStartedAt(instanceId)
-      const saveSeq = (saveSeqRef.current[instanceId] ?? 0) + 1
-      saveSeqRef.current[instanceId] = saveSeq
+  // Save one snapshot at a time per set. Key presses during a request update
+  // the board immediately and are coalesced into the next acknowledged revision.
+  const persist = useCallback(async (id: string) => {
+    const status = sessionsRef.current[id]?.saveStatus
+    if (!canWrite || !status || status === 'saving' || status === 'conflict') return
+    updateSession(id, (session) => ({ ...session, saveStatus: 'saving' }))
+    while (sessionsRef.current[id].saveStatus === 'saving') {
+      const { board, startedAt, saveSeq } = sessionsRef.current[id]
       const payload: RankingSaveRequest = {
-        instance_id: instanceId,
-        final_ranks: finalRanksFromBoard(board),
-        started_at: startedAt,
-        duration_ms: computeDurationMs(startedAt),
-        completed: isBoardComplete(board),
-        save_seq: saveSeq,
+        instance_id: id,
+        ...serializeRanks(board),
+        started_at: startedAt ?? undefined,
+        duration_ms: startedAt ? computeDurationMs(startedAt) : 0,
+        save_seq: saveSeq + 1,
       }
+      try {
+        const saved = await rankingApi.save(payload)
+        if (saved.save_seq !== payload.save_seq) throw new Error('Couldn’t confirm the saved ranks.')
+        updateSession(id, (session) => ({
+          ...session,
+          saveSeq: saved.save_seq,
+          saveStatus: session.board.rankColumns === board.rankColumns ? 'saved' : 'saving',
+        }))
+      } catch (error) {
+        const conflict = rankingConflict(error)
+        updateSession(id, (session) => ({
+          ...session,
+          conflict,
+          beforeAdvance: conflict === undefined ? session.beforeAdvance : undefined,
+          saveStatus: conflict === undefined ? 'error' : 'conflict',
+        }))
+      }
+    }
+  }, [canWrite, updateSession])
 
-      const requestId = (saveRequestRef.current[instanceId] ?? 0) + 1
-      saveRequestRef.current[instanceId] = requestId
-      updateSession(instanceId, (session) => ({
-        ...session,
-        saveStatus: 'saving',
-        saveError: null,
-      }))
-
-      void rankingApi.save(payload)
-        .then(() => {
-          if (saveRequestRef.current[instanceId] !== requestId) return
-          updateSession(instanceId, (session) => ({
-            ...session,
-            saveStatus: 'saved',
-            saveError: null,
-          }))
-        })
-        .catch((error) => {
-          if (saveRequestRef.current[instanceId] !== requestId) return
-          const message = error instanceof Error ? error.message : 'failed to save ranking'
-          updateSession(instanceId, (session) => ({
-            ...session,
-            saveStatus: 'error',
-            saveError: message,
-          }))
-        })
-    },
-    [ensureStartedAt, updateSession],
-  )
+  const commitBoard = useCallback((id: string, board: RankingBoardState, beforeAdvance?: RankingBoardState) => {
+    const current = sessionsRef.current[id]
+    if (board === current.board) return
+    const changedRanks = board.rankColumns !== current.board.rankColumns
+    updateSession(id, (session) => ({
+      ...session,
+      board,
+      beforeAdvance: session.saveStatus === 'conflict' ? undefined : beforeAdvance,
+      startedAt: session.startedAt ?? (changedRanks ? nowIso() : null),
+    }))
+    if (changedRanks) void persist(id)
+  }, [persist, updateSession])
 
   const moveCurrentImageToRank = useCallback(
     (imageId: string, rankIndex: number | null, options?: MoveRankOptions) => {
-      if (!currentInstance) return
+      if (!canWrite || !currentInstance) return
       const current = sessionsRef.current[currentInstance.instance_id]
       if (!current) return
-      const boardSnapshot = options?.autoAdvance
+      const advance = options?.autoAdvance && rankIndex != null && current.board.unranked.includes(imageId)
+      const boardSnapshot = advance
         ? moveImageToRankWithAutoAdvance(
           current.board,
           imageId,
@@ -189,53 +176,65 @@ export function useRankingSession() {
           currentImageOrder,
         )
         : moveImageToRank(current.board, imageId, rankIndex, options?.targetInsertIndex)
-      if (boardSnapshot === current.board) return
-      updateSession(currentInstance.instance_id, (session) => ({
-        ...session,
-        board: boardSnapshot,
-      }))
-      persistSnapshot(currentInstance, boardSnapshot, current.startedAt)
+      commitBoard(currentInstance.instance_id, boardSnapshot, advance ? current.board : undefined)
     },
-    [currentImageOrder, currentInstance, persistSnapshot, updateSession],
+    [canWrite, commitBoard, currentImageOrder, currentInstance],
   )
+
+  const undoLastRank = useCallback(() => {
+    if (!canWrite || !currentInstance) return false
+    const id = currentInstance.instance_id
+    const { beforeAdvance } = sessionsRef.current[id]
+    if (!beforeAdvance) return false
+    commitBoard(id, beforeAdvance)
+    return true
+  }, [canWrite, commitBoard, currentInstance])
 
   const selectCurrentImage = useCallback(
     (imageId: string) => {
       if (!currentInstance) return
-      updateSession(currentInstance.instance_id, (session) => ({
-        ...session,
-        board: {
-          ...session.board,
-          selectedImageId: imageId,
-        },
-      }))
+      updateSession(currentInstance.instance_id, (session) => session.board.selectedImageId === imageId
+        ? session
+        : { ...session, board: { ...session.board, selectedImageId: imageId } })
     },
     [currentInstance, updateSession],
   )
 
-  const navigateTo = useCallback(
-    (nextIndex: number) => {
-      if (!currentInstance || !dataset) return
-      const clamped = clampInstanceIndex(nextIndex, dataset.instances.length)
-      if (clamped === currentIndex) return
-      const current = sessionsRef.current[currentInstance.instance_id]
-      if (current) {
-        persistSnapshot(currentInstance, current.board, current.startedAt)
-      }
-      setCurrentIndex(clamped)
-    },
-    [currentIndex, currentInstance, dataset, persistSnapshot],
-  )
+  const retrySave = useCallback(() => {
+    if (!currentInstance) return
+    const current = sessionsRef.current[currentInstance.instance_id]
+    if (current?.saveStatus !== 'error') return
+    void persist(currentInstance.instance_id)
+  }, [currentInstance, persist])
+
+  const resolveConflict = useCallback((useMine: boolean) => {
+    if (!currentInstance) return
+    const id = currentInstance.instance_id
+    const current = sessionsRef.current[id]
+    if (current.saveStatus !== 'conflict') return
+    const saved = buildSession(currentInstance, current.conflict)
+    updateSession(id, () => useMine
+      ? { ...current, saveSeq: saved.saveSeq, saveStatus: 'idle', conflict: undefined }
+      : { ...saved, board: { ...saved.board, selectedImageId: current.board.selectedImageId } })
+    if (useMine) void persist(id)
+  }, [currentInstance, persist, updateSession])
+
+  const switchSet = useCallback((index: number) => {
+    if (!currentInstance) return
+    const id = currentInstance.instance_id
+    const current = sessionsRef.current[id]
+    if (hasPendingRanks(current)) return
+    if (current.beforeAdvance) updateSession(id, (session) => ({ ...session, beforeAdvance: undefined }))
+    setCurrentIndex(index)
+  }, [currentInstance, updateSession])
 
   const goPrev = useCallback(() => {
-    if (!canGoPrev) return
-    navigateTo(currentIndex - 1)
-  }, [canGoPrev, currentIndex, navigateTo])
+    if (canGoPrev) switchSet(currentIndex - 1)
+  }, [canGoPrev, currentIndex, switchSet])
 
   const goNext = useCallback(() => {
-    if (!canGoNext) return
-    navigateTo(currentIndex + 1)
-  }, [canGoNext, currentIndex, navigateTo])
+    if (canGoNext) switchSet(currentIndex + 1)
+  }, [canGoNext, currentIndex, switchSet])
 
   return {
     dataset,
@@ -245,6 +244,8 @@ export function useRankingSession() {
     currentSession,
     currentImageOrder,
     sessionsRef,
+    hasCompleted,
+    unsaved,
     loading,
     loadError,
     canGoPrev,
@@ -252,7 +253,10 @@ export function useRankingSession() {
     goPrev,
     goNext,
     moveCurrentImageToRank,
-    persistSnapshot,
+    undoLastRank,
+    retrySave,
+    resolveConflict,
+    retryLoad: () => setAttempt((value) => value + 1),
     selectCurrentImage,
   }
 }

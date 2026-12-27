@@ -5,9 +5,7 @@ import type {
   DerivedMetricNumericMissingPolicy,
   DerivedMetricNumericTerm,
   DerivedMetricSpec,
-  MetricDisplayNames,
 } from '../../../lib/types'
-import { getMetricDisplayName } from '../../../lib/metricDisplay'
 import {
   DERIVED_METRIC_PREFIX,
   evaluateDerivedMetric,
@@ -38,7 +36,7 @@ export type DerivedMetricDraft = {
 
 export type DerivedMetricDraftBuild = {
   spec: DerivedMetricSpec | null
-  errors: string[]
+  errors: Record<string, string>
 }
 
 export type DerivedMetricDraftRankState = {
@@ -50,7 +48,6 @@ export type DerivedMetricFormulaDiagnostics = {
   errors: string[]
   missingMetricKeys: string[]
   missingCategoricalKeys: string[]
-  skippedTerms: string[]
 }
 
 export type DerivedMetricFormulaApplyResult = {
@@ -116,17 +113,17 @@ export function createDerivedMetricDraft(
     return {
       id: spec.id,
       name: spec.name,
-      intercept: formatDraftNumber(spec.intercept),
+      intercept: String(spec.intercept),
       numericTerms: spec.numericTerms.map((term) => ({
         key: term.key,
-        weight: formatDraftNumber(term.weight),
+        weight: String(term.weight),
         missing: term.missing,
         zNormalize: term.zNormalize,
       })),
       categoricalTerms: spec.categoricalTerms.map((term) => ({
         key: term.key,
         value: term.value,
-        weight: formatDraftNumber(term.weight),
+        weight: String(term.weight),
       })),
     }
   }
@@ -177,23 +174,24 @@ function uniqueDraftFieldKeys(terms: readonly { key: string }[]): string[] {
 }
 
 export function buildDerivedMetricSpecFromDraft(draft: DerivedMetricDraft): DerivedMetricDraftBuild {
-  const errors: string[] = []
+  const errors: Record<string, string> = {}
   const id = normalizeDerivedId(draft.id)
   const name = draft.name.trim() || DEFAULT_DERIVED_METRIC_NAME
   const intercept = parseFiniteDraftNumber(draft.intercept)
 
-  if (!id) errors.push('Score id is invalid.')
-  if (intercept == null) errors.push('Intercept must be finite.')
+  if (!id) errors.id = 'Score ID is invalid.'
+  if (intercept == null) errors.intercept = 'Enter a number for the intercept.'
 
   const numericTerms: DerivedMetricNumericTerm[] = []
   draft.numericTerms.forEach((term, index) => {
     const key = term.key.trim()
     const weight = parseFiniteDraftNumber(term.weight)
-    if (!key) errors.push(`Numeric term ${index + 1} needs a metric.`)
-    if (isDerivedMetricKey(key)) errors.push(`Numeric term ${index + 1} cannot use a derived score.`)
-    if (weight == null) errors.push(`Numeric term ${index + 1} needs a finite weight.`)
+    if (!key || isDerivedMetricKey(key)) {
+      errors[`numeric-${index}-key`] = `Choose a metric for term ${index + 1}.`
+    }
+    if (weight == null) errors[`numeric-${index}-weight`] = `Enter a number for weight ${index + 1}.`
     if (term.missing !== 'zero' && term.missing !== 'invalid') {
-      errors.push(`Numeric term ${index + 1} has an invalid missing policy.`)
+      errors[`numeric-${index}-missing`] = `Choose how to handle missing values for term ${index + 1}.`
     }
     if (key && !isDerivedMetricKey(key) && weight != null && (term.missing === 'zero' || term.missing === 'invalid')) {
       numericTerms.push({ key, weight, missing: term.missing, zNormalize: term.zNormalize })
@@ -205,20 +203,21 @@ export function buildDerivedMetricSpecFromDraft(draft: DerivedMetricDraft): Deri
     const key = term.key.trim()
     const value = term.value.trim()
     const weight = parseFiniteDraftNumber(term.weight)
-    if (!key) errors.push(`Categorical term ${index + 1} needs a field.`)
-    if (isDerivedMetricKey(key)) errors.push(`Categorical term ${index + 1} cannot use a derived score.`)
-    if (!value) errors.push(`Categorical term ${index + 1} needs a value.`)
-    if (weight == null) errors.push(`Categorical term ${index + 1} needs a finite weight.`)
+    if (!key || isDerivedMetricKey(key)) {
+      errors[`categorical-${index}-key`] = `Choose a field for bonus ${index + 1}.`
+    }
+    if (!value) errors[`categorical-${index}-value`] = `Enter a value for bonus ${index + 1}.`
+    if (weight == null) errors[`categorical-${index}-weight`] = `Enter a number for bonus ${index + 1}.`
     if (key && !isDerivedMetricKey(key) && value && weight != null) {
       categoricalTerms.push({ key, value, weight })
     }
   })
 
-  if (!numericTerms.length && !categoricalTerms.length) {
-    errors.push('Add at least one score term.')
+  if (!draft.numericTerms.length && !draft.categoricalTerms.length) {
+    errors.terms = 'Add a numeric term or a categorical bonus.'
   }
 
-  if (errors.length || !id || intercept == null) return { spec: null, errors }
+  if (Object.keys(errors).length || !id || intercept == null) return { spec: null, errors }
   return {
     spec: {
       version: 1,
@@ -228,51 +227,29 @@ export function buildDerivedMetricSpecFromDraft(draft: DerivedMetricDraft): Deri
       numericTerms,
       categoricalTerms,
     },
-    errors: [],
+    errors,
   }
-}
-
-export function buildDerivedMetricFormulaPreview(
-  draft: DerivedMetricDraft,
-  metricDisplayNames?: MetricDisplayNames | null,
-): string {
-  const name = draft.name.trim() || DEFAULT_DERIVED_METRIC_NAME
-  const parts = [draft.intercept.trim() || '0']
-  for (const term of draft.numericTerms) {
-    const key = term.key.trim() || '?'
-    const weight = term.weight.trim() || '?'
-    const value = term.zNormalize
-      ? `znorm(${getMetricDisplayName(key, metricDisplayNames)})`
-      : getMetricDisplayName(key, metricDisplayNames)
-    parts.push(`${weight}*${value}`)
-  }
-  for (const term of draft.categoricalTerms) {
-    const key = term.key.trim() || '?'
-    const value = term.value.trim() || '?'
-    const weight = term.weight.trim() || '?'
-    parts.push(`${weight} if ${key} = ${value}`)
-  }
-  return `${name} = ${parts.join(' + ')}`
 }
 
 export function buildDerivedMetricFormulaCode(draft: DerivedMetricDraft): string {
-  const name = draft.name.trim() || DEFAULT_DERIVED_METRIC_NAME
+  const name = formatFormulaToken(draft.name.trim() || DEFAULT_DERIVED_METRIC_NAME)
   const parts = [draft.intercept.trim() || '0']
+  const add = (weight: string, suffix: string) => {
+    const value = weight.trim()
+    const sign = value.startsWith('-') ? '-' : '+'
+    const magnitude = value.replace(/^[+-]\s*/, '') || '?'
+    parts.push(`${sign} ${magnitude}${suffix}`)
+  }
   for (const term of draft.numericTerms) {
-    const key = term.key.trim() || '?'
-    const weight = term.weight.trim() || '?'
-    const value = term.zNormalize
-      ? `znorm(${formatFormulaToken(key)})`
-      : formatFormulaToken(key)
-    parts.push(`${weight}*${value}`)
+    const key = formatFormulaToken(term.key)
+    add(term.weight, term.zNormalize ? `*znorm(${key})` : `*${key}`)
   }
   for (const term of draft.categoricalTerms) {
-    const key = term.key.trim() || '?'
-    const value = term.value.trim() || '?'
-    const weight = term.weight.trim() || '?'
-    parts.push(`${weight} if ${formatFormulaToken(key)} = ${formatFormulaToken(value)}`)
+    const key = formatFormulaToken(term.key)
+    const value = formatFormulaToken(term.value)
+    add(term.weight, ` if ${key} = ${value}`)
   }
-  return `${name} = ${parts.join(' + ')}`
+  return `${name} = ${parts.join(' ')}`
 }
 
 export function applyDerivedMetricFormulaCode(
@@ -287,7 +264,6 @@ export function applyDerivedMetricFormulaCode(
     errors: [],
     missingMetricKeys: [],
     missingCategoricalKeys: [],
-    skippedTerms: [],
   }
   const availableMetrics = new Set(options.metricKeys)
   const availableCategoricals = new Set(options.categoricalKeys)
@@ -311,47 +287,51 @@ export function applyDerivedMetricFormulaCode(
   }
 
   let intercept = 0
-  let sawIntercept = false
   const numericTerms: DerivedMetricNumericDraftTerm[] = []
   const categoricalTerms: DerivedMetricCategoricalDraftTerm[] = []
   const missingMetricKeys = new Set<string>()
   const missingCategoricalKeys = new Set<string>()
+  // Formula code omits missing-value handling. Preserve each occurrence, even
+  // when the same metric is used twice with different policies.
+  const policies = new Map<string, DerivedMetricNumericMissingPolicy[]>()
+  for (const term of currentDraft.numericTerms) {
+    const key = term.key.trim()
+    const values = policies.get(key) ?? []
+    values.push(term.missing)
+    policies.set(key, values)
+  }
 
   for (const rawTerm of terms) {
     const parsed = parseFormulaTerm(rawTerm)
     if (parsed.kind === 'invalid') {
       diagnostics.errors.push(parsed.error)
-      diagnostics.skippedTerms.push(rawTerm.trim())
       continue
     }
     if (parsed.kind === 'intercept') {
       intercept += parsed.value
-      sawIntercept = true
       continue
     }
     if (parsed.kind === 'numeric') {
       if (!availableMetrics.has(parsed.key)) {
         missingMetricKeys.add(parsed.key)
-        diagnostics.skippedTerms.push(rawTerm.trim())
         continue
       }
       numericTerms.push({
         key: parsed.key,
-        weight: formatDraftNumber(parsed.weight),
-        missing: existingMissingPolicy(currentDraft, parsed.key),
+        weight: String(parsed.weight),
+        missing: policies.get(parsed.key)?.shift() ?? 'invalid',
         zNormalize: parsed.zNormalize,
       })
       continue
     }
     if (!availableCategoricals.has(parsed.key)) {
       missingCategoricalKeys.add(parsed.key)
-      diagnostics.skippedTerms.push(rawTerm.trim())
       continue
     }
     categoricalTerms.push({
       key: parsed.key,
       value: parsed.value,
-      weight: formatDraftNumber(parsed.weight),
+      weight: String(parsed.weight),
     })
   }
 
@@ -367,7 +347,8 @@ export function applyDerivedMetricFormulaCode(
       applied: false,
     }
   }
-  if (!numericTerms.length && !categoricalTerms.length && !sawIntercept) {
+  if (!Number.isFinite(intercept)) diagnostics.errors.push('The intercept is too large.')
+  if (diagnostics.errors.length || (!numericTerms.length && !categoricalTerms.length)) {
     return {
       draft: currentDraft,
       diagnostics: {
@@ -382,7 +363,7 @@ export function applyDerivedMetricFormulaCode(
     draft: {
       ...currentDraft,
       name: split.name ?? currentDraft.name,
-      intercept: formatDraftNumber(intercept),
+      intercept: String(intercept),
       numericTerms,
       categoricalTerms,
     },
@@ -403,7 +384,7 @@ export function evaluateDerivedMetricDraft(
   const build = buildDerivedMetricSpecFromDraft(draft)
   if (!build.spec) {
     return {
-      disabledReason: build.errors[0] ?? 'Score definition is invalid.',
+      disabledReason: Object.values(build.errors)[0] ?? 'Score definition is invalid.',
       evaluation: null,
     }
   }
@@ -446,40 +427,43 @@ type ParsedFormulaTerm =
   | { kind: 'categorical'; key: string; value: string; weight: number }
   | { kind: 'invalid'; error: string }
 
+// Operators and keywords inside [quoted field names] or znorm(...) are
+// literal. All passes share the same escape rules as formatFormulaToken.
+function* topLevelIndices(source: string): Generator<number> {
+  let quoted = false
+  let depth = 0
+  for (let i = 0; i < source.length; i += 1) {
+    const char = source[i]
+    if (quoted) {
+      if (char === '\\') i += 1
+      else if (char === ']') quoted = false
+    } else if (char === '[') quoted = true
+    else if (char === '(') depth += 1
+    else if (char === ')' && depth > 0) depth -= 1
+    else if (!depth) yield i
+  }
+}
+
 function splitFormulaAssignment(source: string): { name: string | null; rhs: string } {
-  const index = findTopLevelEquals(source)
+  const index = findTopLevelChar(source, '=')
   if (index < 0) return { name: null, rhs: source }
   const head = source.slice(0, index).trim()
-  if (!head || head.includes('+') || head.includes('*') || findTopLevelIf(head) >= 0) {
-    return { name: null, rhs: source }
-  }
-  return { name: head, rhs: source.slice(index + 1).trim() }
+  const name = parseFormulaToken(head)
+  if (!name || findTopLevelIf(head) >= 0) return { name: null, rhs: source }
+  return { name, rhs: source.slice(index + 1).trim() }
 }
 
 function splitFormulaTerms(source: string): string[] {
   const terms: string[] = []
   let start = 0
-  let bracketDepth = 0
-  let parenDepth = 0
-  for (let index = 0; index < source.length; index += 1) {
+  for (const index of topLevelIndices(source)) {
     const char = source[index]
-    const previous = source[index - 1]
-    if (char === '[' && parenDepth >= 0) bracketDepth += 1
-    else if (char === ']' && bracketDepth > 0) bracketDepth -= 1
-    else if (char === '(' && bracketDepth === 0) parenDepth += 1
-    else if (char === ')' && bracketDepth === 0 && parenDepth > 0) parenDepth -= 1
-    else if (
-      bracketDepth === 0
-      && parenDepth === 0
-      && (char === '+' || char === '-')
-      && index > start
-      && previous !== 'e'
-      && previous !== 'E'
-    ) {
-      const term = source.slice(start, index).trim()
-      if (term) terms.push(term)
-      start = index
-    }
+    if (index === start || (char !== '+' && char !== '-')) continue
+    const term = source.slice(start, index).trim()
+    if ((term === '+' && char === '-') || term.endsWith('=')) continue
+    if (/^[+-]?\s*(?:\d+(?:\.\d*)?|\.\d+)[eE]$/.test(term)) continue
+    terms.push(term)
+    start = index
   }
   const tail = source.slice(start).trim()
   if (tail) terms.push(tail)
@@ -487,39 +471,40 @@ function splitFormulaTerms(source: string): string[] {
 }
 
 function parseFormulaTerm(rawTerm: string): ParsedFormulaTerm {
-  const term = rawTerm.trim()
-  const ifIndex = findTopLevelIf(term)
-  if (ifIndex >= 0) return parseCategoricalFormulaTerm(term, ifIndex)
+  const signed = rawTerm.trim().replace(/^\+\s*/, '')
+  const sign = signed.startsWith('-') ? -1 : 1
+  const term = signed.replace(/^-\s*/, '')
+  if (!term || /^[+-]/.test(term)) return { kind: 'invalid', error: 'Enter a term after each sign.' }
 
+  const ifIndex = findTopLevelIf(term)
+  if (ifIndex >= 0) return parseCategoricalFormulaTerm(term, ifIndex, sign)
   const starIndex = findTopLevelChar(term, '*')
   if (starIndex < 0) {
-    const intercept = parseFormulaNumber(term)
-    if (intercept != null) return { kind: 'intercept', value: intercept }
-    const key = parseFormulaToken(term)
-    if (!key) return { kind: 'invalid', error: `Invalid metric term: ${term}.` }
-    return { kind: 'numeric', key, weight: 1, zNormalize: false }
+    const intercept = parseFiniteDraftNumber(term)
+    if (intercept != null) return { kind: 'intercept', value: sign * intercept }
   }
 
-  const weight = parseFormulaNumber(term.slice(0, starIndex))
-  if (weight == null) return { kind: 'invalid', error: `Invalid weight in term: ${term}.` }
+  const weight = starIndex < 0 ? 1 : parseFiniteDraftNumber(term.slice(0, starIndex))
+  if (weight == null) return { kind: 'invalid', error: `Check the weight in “${term}”.` }
   const value = parseNumericFormulaValue(term.slice(starIndex + 1))
-  if (!value) return { kind: 'invalid', error: `Invalid metric in term: ${term}.` }
-  return { kind: 'numeric', key: value.key, weight, zNormalize: value.zNormalize }
+  if (!value) return { kind: 'invalid', error: `Check the metric in “${term}”.` }
+  return { kind: 'numeric', ...value, weight: sign * weight }
 }
 
-function parseCategoricalFormulaTerm(term: string, ifIndex: number): ParsedFormulaTerm {
-  const rawWeight = term.slice(0, ifIndex).trim()
-  const weight = rawWeight ? parseFormulaNumber(rawWeight) : 1
-  if (weight == null) return { kind: 'invalid', error: `Invalid categorical weight in term: ${term}.` }
+function parseCategoricalFormulaTerm(term: string, ifIndex: number, sign: number): ParsedFormulaTerm {
+  const weight = ifIndex ? parseFiniteDraftNumber(term.slice(0, ifIndex)) : 1
+  if (weight == null) return { kind: 'invalid', error: `Check the weight in “${term}”.` }
 
-  const condition = term.slice(ifIndex).trim().replace(/^if\s+/i, '')
-  const equalsIndex = findTopLevelEquals(condition)
-  if (equalsIndex < 0) return { kind: 'invalid', error: `Invalid categorical condition: ${term}.` }
+  const condition = term.slice(ifIndex + 2).trim()
+  const equalsIndex = findTopLevelChar(condition, '=')
+  if (equalsIndex < 0) return { kind: 'invalid', error: 'Use = between the field and its value.' }
   const key = parseFormulaToken(condition.slice(0, equalsIndex))
   const valueStart = condition[equalsIndex + 1] === '=' ? equalsIndex + 2 : equalsIndex + 1
-  const value = parseFormulaToken(condition.slice(valueStart))
-  if (!key || !value) return { kind: 'invalid', error: `Invalid categorical condition: ${term}.` }
-  return { kind: 'categorical', key, value, weight }
+  const rawValue = condition.slice(valueStart).trim()
+  if (rawValue.startsWith('=')) return { kind: 'invalid', error: 'Use = or == between the field and its value.' }
+  const value = parseFormulaToken(rawValue)
+  if (!key || !value) return { kind: 'invalid', error: 'Enter a field and its value after if.' }
+  return { kind: 'categorical', key, value, weight: sign * weight }
 }
 
 function parseNumericFormulaValue(rawValue: string): { key: string; zNormalize: boolean } | null {
@@ -534,41 +519,17 @@ function parseNumericFormulaValue(rawValue: string): { key: string; zNormalize: 
 }
 
 function findTopLevelIf(source: string): number {
-  let bracketDepth = 0
-  let parenDepth = 0
-  const lower = source.toLowerCase()
-  for (let index = 0; index < source.length; index += 1) {
-    const char = source[index]
-    if (char === '[') bracketDepth += 1
-    else if (char === ']' && bracketDepth > 0) bracketDepth -= 1
-    else if (char === '(' && bracketDepth === 0) parenDepth += 1
-    else if (char === ')' && bracketDepth === 0 && parenDepth > 0) parenDepth -= 1
-    if (bracketDepth !== 0 || parenDepth !== 0) continue
-    if (
-      lower.slice(index, index + 2) === 'if'
+  for (const index of topLevelIndices(source)) {
+    if (source.slice(index, index + 2).toLowerCase() === 'if'
       && (index === 0 || /\s/.test(source[index - 1]))
-      && (index + 2 >= source.length || /\s/.test(source[index + 2]))
-    ) {
-      return index
-    }
+      && (index + 2 === source.length || /\s/.test(source[index + 2]))) return index
   }
   return -1
 }
 
-function findTopLevelEquals(source: string): number {
-  return findTopLevelChar(source, '=')
-}
-
 function findTopLevelChar(source: string, target: string): number {
-  let bracketDepth = 0
-  let parenDepth = 0
-  for (let index = 0; index < source.length; index += 1) {
-    const char = source[index]
-    if (char === '[') bracketDepth += 1
-    else if (char === ']' && bracketDepth > 0) bracketDepth -= 1
-    else if (char === '(' && bracketDepth === 0) parenDepth += 1
-    else if (char === ')' && bracketDepth === 0 && parenDepth > 0) parenDepth -= 1
-    else if (char === target && bracketDepth === 0 && parenDepth === 0) return index
+  for (const index of topLevelIndices(source)) {
+    if (source[index] === target) return index
   }
   return -1
 }
@@ -581,7 +542,9 @@ function parseFormulaToken(rawValue: string): string | null {
   let out = ''
   for (let index = 1; index < value.length - 1; index += 1) {
     const char = value[index]
-    if (char === '\\' && index + 1 < value.length - 1) {
+    if (char === ']') return null
+    if (char === '\\') {
+      if (index + 1 >= value.length - 1) return null
       out += value[index + 1]
       index += 1
     } else {
@@ -592,21 +555,10 @@ function parseFormulaToken(rawValue: string): string | null {
   return token || null
 }
 
-function parseFormulaNumber(value: string): number | null {
-  return parseFiniteDraftNumber(value.trim().replace(/^([+-])\s+/, '$1'))
-}
-
 function formatFormulaToken(value: string): string {
   const token = value.trim()
-  if (SIMPLE_FORMULA_TOKEN_RE.test(token)) return token
+  if (SIMPLE_FORMULA_TOKEN_RE.test(token) && token.toLowerCase() !== 'if') return token
   return `[${token.replace(/\\/g, '\\\\').replace(/]/g, '\\]')}]`
-}
-
-function existingMissingPolicy(
-  draft: DerivedMetricDraft,
-  key: string,
-): DerivedMetricNumericMissingPolicy {
-  return draft.numericTerms.find((term) => term.key.trim() === key)?.missing ?? 'invalid'
 }
 
 function normalizeDerivedId(value: string): string | null {
@@ -620,8 +572,4 @@ function parseFiniteDraftNumber(value: string): number | null {
   if (!trimmed) return null
   const parsed = Number(trimmed)
   return Number.isFinite(parsed) ? parsed : null
-}
-
-function formatDraftNumber(value: number): string {
-  return Number.isInteger(value) ? String(value) : String(Number(value.toPrecision(12)))
 }

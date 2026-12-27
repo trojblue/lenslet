@@ -1,6 +1,8 @@
 import hashlib
 import logging
+import os
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from pathlib import Path
 
 import pyarrow as pa
@@ -18,7 +20,7 @@ from lenslet.server import (
     create_app_from_storage,
     create_app_from_table,
 )
-from lenslet.storage.table import TableStorage, TableStorageOptions
+from lenslet.storage.table import TableStorage, TableStorageOptions, load_parquet_table
 from lenslet.storage.table.launch import ParquetRowFieldProvider, TableLaunchRequest, prepare_table_launch
 from lenslet.storage.table.launch_sources import detect_source_column
 from lenslet.storage.source.media import MediaReadService
@@ -49,8 +51,17 @@ def _file_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def test_file_reads_omit_parent_partitions_while_dataset_reads_include_them(tmp_path: Path) -> None:
+    partition = tmp_path / "split=train"
+    partition.mkdir()
+    shard = partition / "items.parquet"
+    _write_parquet(shard, {"source": ["a.jpg"]})
+    assert load_parquet_table(str(shard)).to_pydict() == {"source": ["a.jpg"]}
+    assert load_parquet_table(str(tmp_path)).to_pydict() == {"source": ["a.jpg"], "split": ["train"]}
+
+
 def test_parquet_items_and_metrics_inline(tmp_path: Path):
-    root = tmp_path
+    root = tmp_path / "path=training"
     img_a = root / "a.jpg"
     img_b = root / "b.jpg"
     _make_image(img_a)
@@ -229,6 +240,36 @@ def test_parquet_string_q_columns_remain_visible_table_fields(tmp_path: Path):
 
     item_payload = client.get("/item", params={"path": "/a.jpg"}).json()
     assert item_payload["table_fields"] == {"q1": "0.75"}
+
+
+@pytest.mark.parametrize("projected", [False, True])
+def test_large_identifiers_stay_exact_across_table_projections(tmp_path: Path, projected: bool) -> None:
+    for name in ("a.jpg", "b.jpg"):
+        _make_image(tmp_path / name)
+    limit = 2**53 - 1
+    columns = {
+        "path": ["a.jpg", "b.jpg"],
+        "safe": [-limit, limit],
+        "example_id": [3, limit + 2],
+        "seed": pa.array([None, 2**64 - 1], type=pa.uint64()),
+        "metrics": [{"score": 0.25, "original": "1"}, {"score": 0.75, "original": str(-limit - 2)}],
+    }
+    if projected:
+        columns["label"] = ["blue", "green"]
+    _write_parquet(tmp_path / "items.parquet", columns)
+    client = TestClient(create_app(str(tmp_path)))
+    folder = client.get("/folders", params={"path": "/"}).json()
+    assert folder["metric_keys"] == ["safe", "score"]
+    for path, safe, score in (("/a.jpg", -limit, 0.25), ("/b.jpg", limit, 0.75)):
+        detail = client.get("/item/detail", params={"path": path}).json()
+        assert detail["metrics"] == {"safe": safe, "score": score}
+        fields = client.get("/item", params={"path": path}).json()["table_fields"]
+        assert fields["example_id"] == ("3" if path == "/a.jpg" else str(limit + 2))
+        assert fields["metrics"]["original"] == ("1" if path == "/a.jpg" else str(-limit - 2))
+        if path == "/b.jpg":
+            assert fields["seed"] == str(2**64 - 1)
+            if projected:
+                assert fields["label"] == "green"
 
 
 def test_item_route_skips_optional_table_fields_when_row_provider_fails(tmp_path: Path, caplog):
@@ -812,14 +853,14 @@ def test_prepare_table_launch_uses_workspace_dimension_cache_without_source_writ
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    image_path = tmp_path / "images" / "a.jpg"
+    image_path = tmp_path / " images" / "a.jpg"
     _make_image(image_path)
     parquet_path = tmp_path / "items.parquet"
     _write_parquet(
         parquet_path,
         {
-            "source": ["images/a.jpg"],
-            "path": ["gallery/a.jpg"],
+            "source": [" images/a.jpg"],
+            "path": [" gallery/a.jpg"],
         },
     )
     source_hash = _file_hash(parquet_path)
@@ -868,6 +909,66 @@ def test_prepare_table_launch_uses_workspace_dimension_cache_without_source_writ
 
     assert cached_launch.storage.row_dimensions() == [(8, 6)]
     assert _file_hash(parquet_path) == source_hash
+
+
+def test_workspace_dimensions_follow_replaced_and_new_local_images(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lenslet.storage.image_media import read_dimensions_fast
+
+    # Keep the replaced middle row outside the browse signature's sample.
+    monkeypatch.setattr(TableStorage, "BROWSE_SIGNATURE_SAMPLE_SIZE", 1)
+    image = tmp_path / "change.jpg"
+    _make_image(tmp_path / "base.jpg")
+    table = tmp_path / "items.parquet"
+    _write_parquet(table, {"source": ["base.jpg", "change.jpg", "new.jpg"]})
+    request = TableLaunchRequest(
+        parquet_path=table,
+        base_dir=str(tmp_path),
+        source_column="source",
+        cache_dimensions=False,
+        skip_dimension_probe=True,
+        dimension_cache_dir=tmp_path / "workspace",
+    )
+
+    def replace_image(orientation: int) -> None:
+        temp = tmp_path / "replacement.jpg"
+        tags = Image.Exif()
+        tags[274] = orientation
+        Image.new("RGB", (101, 54), "red").save(temp, exif=tags)
+        os.utime(temp, (1_700_000_000, 1_700_000_000))
+        temp.replace(image)
+
+    replace_image(1)
+    original = image.stat()
+    first = prepare_table_launch(request).storage
+    assert first.row_dimensions() == [(8, 6), (101, 54), None]
+    old_thumb = first.get_or_build_thumbnail("/change.jpg")
+    replace_image(6)
+    assert image.stat().st_size == original.st_size
+    assert image.stat().st_mtime_ns == original.st_mtime_ns
+    assert first.get_or_build_thumbnail("/change.jpg") != old_thumb
+    _make_image(tmp_path / "new.jpg")
+    probes: list[str] = []
+
+    def probe(path: str) -> tuple[int, int] | None:
+        probes.append(Path(path).name)
+        return read_dimensions_fast(path)
+
+    monkeypatch.setattr("lenslet.storage.table.row_scan.read_dimensions_fast", probe)
+    second = prepare_table_launch(request).storage
+    assert second.row_dimensions() == [(8, 6), (54, 101), (8, 6)]
+    assert sorted(probes) == ["change.jpg", "new.jpg"]
+    with Image.open(BytesIO(second.get_or_build_thumbnail("/change.jpg"))) as thumb:
+        assert thumb.size == second.get_dimensions("/change.jpg") == (54, 101)
+    probes.clear()
+    assert prepare_table_launch(request).storage.row_dimensions() == second.row_dimensions()
+    assert not probes
+    replace_image(1)
+    restored = prepare_table_launch(request).storage
+    assert probes == ["change.jpg"]
+    assert restored.browse_cache_signature() != second.browse_cache_signature()
 
 
 def test_workspace_dimension_cache_is_namespaced_by_source_column(tmp_path: Path) -> None:

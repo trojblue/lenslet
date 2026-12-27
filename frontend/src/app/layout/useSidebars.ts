@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useState } from 'react'
 import {
   RESPONSIVE_LAYOUT_CONSTANTS,
   clampSidebarDragWidth,
   resolveSidebarDragConstraint,
+  type SidebarDragConstraintInput,
 } from './responsiveLayoutPolicy'
 
 export const SIDEBAR_STORAGE_KEYS = {
@@ -10,8 +11,8 @@ export const SIDEBAR_STORAGE_KEYS = {
   right: 'rightW',
 } as const
 
-export const DEFAULT_LEFT_SIDEBAR_WIDTH = 340
-const DEFAULT_RIGHT_SIDEBAR_WIDTH = 240
+export const DEFAULT_LEFT_SIDEBAR_WIDTH = RESPONSIVE_LAYOUT_CONSTANTS.leftContentMinWidth
+const DEFAULT_RIGHT_SIDEBAR_WIDTH = RESPONSIVE_LAYOUT_CONSTANTS.rightInspectorMinUsableWidth
 const OBSOLETE_LEFT_SIDEBAR_STORAGE_KEYS = [
   'leftW.folders',
   'leftW.metrics',
@@ -50,205 +51,72 @@ export function persistSidebarWidth(
   storage.setItem(key, String(width))
 }
 
-export function clampLeftSidebarWidth({
-  clientX,
-  appLeft,
-  appWidth,
-  rightWidth,
-  leftWidth = RESPONSIVE_LAYOUT_CONSTANTS.leftContentMinWidth,
-  userLeftOpen = true,
-  userRightOpen = true,
-}: {
-  clientX: number
-  appLeft: number
-  appWidth: number
-  leftWidth?: number
-  rightWidth: number
-  userLeftOpen?: boolean
-  userRightOpen?: boolean
-}): number {
-  const x = clientX - appLeft
-  return clampSidebarDragWidth(x, resolveSidebarDragConstraint({
-    viewportWidth: appWidth,
-    activeSide: 'left',
-    userLeftOpen,
-    userRightOpen,
-    leftPreferredWidth: leftWidth,
-    rightPreferredWidth: rightWidth,
-  }))
+type Side = SidebarDragConstraintInput['activeSide']
+type DockState = Pick<SidebarDragConstraintInput, 'viewportWidth' | 'userLeftOpen' | 'userRightOpen'>
+
+export function getSidebarResizeRange(input: SidebarDragConstraintInput) {
+  const left = input.activeSide === 'left'
+  if (!(left ? input.userLeftOpen : input.userRightOpen)) return null
+  const bounds = resolveSidebarDragConstraint(input)
+  if (bounds.disabled || bounds.maxWidth <= bounds.minWidth) return null
+  const preferred = left ? input.leftPreferredWidth : input.rightPreferredWidth
+  return { ...bounds, width: clampSidebarDragWidth(preferred, bounds) }
 }
 
-export function clampRightSidebarWidth({
-  clientX,
-  appLeft,
-  appWidth,
-  leftWidth,
-  rightWidth = RESPONSIVE_LAYOUT_CONSTANTS.rightInspectorMinUsableWidth,
-  userLeftOpen = true,
-  userRightOpen = true,
-}: {
-  clientX: number
-  appLeft: number
-  appWidth: number
-  leftWidth: number
-  rightWidth?: number
-  userLeftOpen?: boolean
-  userRightOpen?: boolean
-}): number {
-  const x = clientX - appLeft
-  const fromRight = appWidth - x
-  return clampSidebarDragWidth(fromRight, resolveSidebarDragConstraint({
-    viewportWidth: appWidth,
-    activeSide: 'right',
-    userLeftOpen,
-    userRightOpen,
-    leftPreferredWidth: leftWidth,
-    rightPreferredWidth: rightWidth,
-  }))
-}
-
-function isNonPrimaryMousePointer(event: React.PointerEvent<HTMLDivElement>): boolean {
-  return (event.pointerType ?? 'mouse') === 'mouse' && event.button !== 0
-}
-
-function trySetPointerCapture(target: HTMLDivElement, pointerId: number): void {
+function initialWidths() {
   try {
-    target.setPointerCapture(pointerId)
+    const persisted = readPersistedSidebarWidths(window.localStorage)
+    return {
+      left: persisted.leftW ?? DEFAULT_LEFT_SIDEBAR_WIDTH,
+      right: persisted.rightW ?? DEFAULT_RIGHT_SIDEBAR_WIDTH,
+    }
   } catch {
-    // Ignore unsupported capture attempts.
+    return { left: DEFAULT_LEFT_SIDEBAR_WIDTH, right: DEFAULT_RIGHT_SIDEBAR_WIDTH }
   }
 }
 
-function tryReleasePointerCapture(target: HTMLDivElement, pointerId: number): void {
-  try {
-    target.releasePointerCapture(pointerId)
-  } catch {
-    // Ignore unsupported release attempts.
-  }
+export type SidebarResize = {
+  width: number
+  minWidth: number
+  maxWidth: number
+  preview: (width: number) => void
+  commit: (width: number) => void
+  cancel: () => void
 }
 
-export function useSidebars(
-  appRef: React.RefObject<HTMLDivElement | null>,
-  options: {
-    userLeftOpen: boolean
-    userRightOpen: boolean
-  },
-) {
-  const [{ leftW, rightW }, setWidths] = useState(() => {
-    try {
-      const persisted = readPersistedSidebarWidths(window.localStorage)
-      return {
-        leftW: persisted.leftW ?? DEFAULT_LEFT_SIDEBAR_WIDTH,
-        rightW: persisted.rightW ?? DEFAULT_RIGHT_SIDEBAR_WIDTH,
-      }
-    } catch {
-      return {
-        leftW: DEFAULT_LEFT_SIDEBAR_WIDTH,
-        rightW: DEFAULT_RIGHT_SIDEBAR_WIDTH,
-      }
-    }
-  })
-  const leftWRef = useRef(leftW)
-  const rightWRef = useRef(rightW)
-  const userLeftOpenRef = useRef(options.userLeftOpen)
-  const userRightOpenRef = useRef(options.userRightOpen)
-  useEffect(() => { leftWRef.current = leftW }, [leftW])
-  useEffect(() => { rightWRef.current = rightW }, [rightW])
-  useEffect(() => { userLeftOpenRef.current = options.userLeftOpen }, [options.userLeftOpen])
-  useEffect(() => { userRightOpenRef.current = options.userRightOpen }, [options.userRightOpen])
-  const bindPointerDrag = (
-    event: React.PointerEvent<HTMLDivElement>,
-    onMove: (event: PointerEvent) => void,
-    onComplete: () => void,
-  ): void => {
-    if (isNonPrimaryMousePointer(event)) return
-    event.preventDefault()
-    const handle = event.currentTarget
-    const pointerId = event.pointerId
-    trySetPointerCapture(handle, pointerId)
+export function useSidebars(dock: DockState) {
+  const [preferred, setPreferred] = useState(initialWidths)
+  const [drag, setDrag] = useState<{ side: Side; width: number } | null>(null)
+  const leftW = drag?.side === 'left' ? drag.width : preferred.left
+  const rightW = drag?.side === 'right' ? drag.width : preferred.right
 
-    const onPointerMove = (nextEvent: PointerEvent) => {
-      if (nextEvent.pointerId !== pointerId) return
-      onMove(nextEvent)
-    }
+  // A temporary panel or a viewport change can remove a grip during capture.
+  useLayoutEffect(() => setDrag(null), [dock.viewportWidth, dock.userLeftOpen, dock.userRightOpen])
 
-    function cleanup(): void {
-      window.removeEventListener('pointermove', onPointerMove)
-      window.removeEventListener('pointerup', onPointerUp)
-      window.removeEventListener('pointercancel', onPointerUp)
-      tryReleasePointerCapture(handle, pointerId)
-    }
-
-    function onPointerUp(nextEvent: PointerEvent): void {
-      if (nextEvent.pointerId !== pointerId) return
-      cleanup()
-      onComplete()
-    }
-
-    window.addEventListener('pointermove', onPointerMove)
-    window.addEventListener('pointerup', onPointerUp)
-    window.addEventListener('pointercancel', onPointerUp)
-  }
-
-  const onResizeLeft = (e: React.PointerEvent<HTMLDivElement>) => {
-    const app = appRef.current
-    if (!app) return
-    const rect = app.getBoundingClientRect()
-    const constraint = resolveSidebarDragConstraint({
-      viewportWidth: rect.width,
-      activeSide: 'left',
-      userLeftOpen: userLeftOpenRef.current,
-      userRightOpen: userRightOpenRef.current,
-      leftPreferredWidth: leftWRef.current,
-      rightPreferredWidth: rightWRef.current,
+  function resize(side: Side): SidebarResize | null {
+    const range = getSidebarResizeRange({
+      ...dock, activeSide: side, leftPreferredWidth: leftW, rightPreferredWidth: rightW,
     })
-    if (constraint.disabled) return
-    let latestWidth = clampSidebarDragWidth(leftWRef.current, constraint)
-    bindPointerDrag(
-      e,
-      (event) => {
-        const nw = clampSidebarDragWidth(event.clientX - rect.left, constraint)
-        latestWidth = nw
-        leftWRef.current = nw
-        setWidths((current) => ({ ...current, leftW: nw }))
+    if (!range) return null
+    return {
+      ...range,
+      preview(requested) {
+        const width = clampSidebarDragWidth(requested, range)
+        if (width !== range.width) setDrag({ side, width })
       },
-      () => {
+      commit(requested) {
+        setDrag(null)
+        const width = clampSidebarDragWidth(requested, range)
+        // A click at the constrained edge must not overwrite a larger saved width.
+        if (width === clampSidebarDragWidth(preferred[side], range)) return
+        setPreferred(current => ({ ...current, [side]: width }))
         try {
-          persistSidebarWidth(window.localStorage, SIDEBAR_STORAGE_KEYS.left, latestWidth)
+          persistSidebarWidth(window.localStorage, SIDEBAR_STORAGE_KEYS[side], width)
         } catch {}
       },
-    )
+      cancel: () => setDrag(null),
+    }
   }
 
-  const onResizeRight = (e: React.PointerEvent<HTMLDivElement>) => {
-    const app = appRef.current
-    if (!app) return
-    const rect = app.getBoundingClientRect()
-    const constraint = resolveSidebarDragConstraint({
-      viewportWidth: rect.width,
-      activeSide: 'right',
-      userLeftOpen: userLeftOpenRef.current,
-      userRightOpen: userRightOpenRef.current,
-      leftPreferredWidth: leftWRef.current,
-      rightPreferredWidth: rightWRef.current,
-    })
-    if (constraint.disabled) return
-    let latestWidth = clampSidebarDragWidth(rightWRef.current, constraint)
-    bindPointerDrag(
-      e,
-      (event) => {
-        const nw = clampSidebarDragWidth(rect.width - (event.clientX - rect.left), constraint)
-        latestWidth = nw
-        rightWRef.current = nw
-        setWidths((current) => ({ ...current, rightW: nw }))
-      },
-      () => {
-        try {
-          persistSidebarWidth(window.localStorage, SIDEBAR_STORAGE_KEYS.right, latestWidth)
-        } catch {}
-      },
-    )
-  }
-
-  return { leftW, rightW, onResizeLeft, onResizeRight }
+  return { leftW, rightW, leftResize: resize('left'), rightResize: resize('right') }
 }

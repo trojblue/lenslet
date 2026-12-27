@@ -21,10 +21,12 @@ from .index import (
 )
 from .media import MemoryMediaMixin
 from ..sidecar_state import SidecarStateMixin, copy_sidecar_state, default_sidecar_state
+from ..source.paths import canonical_sidecar_key
 from ..progress import LeafBatchTracker, ProgressBar
 from ..progress_state import StorageProgressMixin
 from ..search_text import build_search_haystack, sidecar_source_fields, normalize_search_path, path_in_scope
-from ..image_media import guess_image_mime
+from ..image_media import DEFAULT_THUMB_QUALITY, DEFAULT_THUMB_SIZE, guess_image_mime
+from ..thumbnail_cache import ThumbnailMemoryCache
 
 
 class MemoryStorage(SidecarStateMixin, MemoryCacheInvalidationMixin, MemoryMediaMixin, StorageProgressMixin):
@@ -38,7 +40,12 @@ class MemoryStorage(SidecarStateMixin, MemoryCacheInvalidationMixin, MemoryMedia
     LEAF_BATCH_THRESHOLD = 10
     RECURSIVE_ITEMS_HARD_LIMIT = 10_000
 
-    def __init__(self, root: str, thumb_size: int = 256, thumb_quality: int = 70):
+    def __init__(
+        self,
+        root: str,
+        thumb_size: int = DEFAULT_THUMB_SIZE,
+        thumb_quality: int = DEFAULT_THUMB_QUALITY,
+    ) -> None:
         self.local = LocalStorage(root)
         self.root = root
         self.thumb_size = thumb_size
@@ -56,7 +63,7 @@ class MemoryStorage(SidecarStateMixin, MemoryCacheInvalidationMixin, MemoryMedia
         # In-memory caches
         self._indexes: dict[str, MemoryBrowseIndex] = {}
         self._recursive_indexes: dict[str, MemoryBrowseIndex] = {}
-        self._thumbnails: dict[str, bytes] = {}  # path -> thumbnail bytes
+        self._thumbnails = ThumbnailMemoryCache()
         self._sidecars: dict[str, SidecarState] = {}  # path -> sidecar state
         self._dimensions: dict[str, tuple[int, int]] = {}  # path -> (w, h)
         self._browse_generation = 0
@@ -70,15 +77,7 @@ class MemoryStorage(SidecarStateMixin, MemoryCacheInvalidationMixin, MemoryMedia
     def _normalize_item_path(self, path: str) -> str:
         return self._normalize_path(path)
 
-    def _canonical_sidecar_key(self, path: str) -> str:
-        """Canonical key for sidecar maps (leading slash, no trailing)."""
-        p = (path or "").replace("\\", "/").strip()
-        if not p:
-            return "/"
-        p = "/" + p.lstrip("/")
-        if p != "/":
-            p = p.rstrip("/")
-        return p
+    _canonical_sidecar_key = staticmethod(canonical_sidecar_key)
 
     def _sidecar_replace_key(self, path: str) -> str:
         return self._canonical_sidecar_key(path)
@@ -91,6 +90,10 @@ class MemoryStorage(SidecarStateMixin, MemoryCacheInvalidationMixin, MemoryMedia
 
     def _index_exists(self, norm: str) -> bool:
         return norm in self._indexes or norm in self._recursive_indexes
+
+    def is_known_leaf_folder(self, path: str) -> bool:
+        index = self._cached_index(self._normalize_path(path), recursive=True)
+        return index is not None and not index.dirs
 
     def _cached_index(self, norm: str, *, recursive: bool) -> MemoryBrowseIndex | None:
         index = self._indexes.get(norm)

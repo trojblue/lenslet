@@ -278,7 +278,7 @@ def _visible_image_payload_failures(
         or not isinstance(image.get("rgb"), list)
     ):
         failures.append(f"viewer:{name}: frame {frame_id}: visible image was not decoded and opaque")
-    expected_label = f"Image viewer: {str(path).rsplit('/', 1)[-1]}"
+    expected_label = f"Image viewer: {str(path).lstrip('/')}"
     if image.get("alt") != expected_label:
         failures.append(f"viewer:{name}: frame {frame_id}: label did not match presented pixels")
     if isinstance(navigation, dict):

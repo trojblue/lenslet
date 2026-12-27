@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 from lenslet.browse.query import (
     BrowseFilterAst,
     BrowseQuerySpec,
@@ -100,6 +102,27 @@ def test_table_query_centers_a_large_initial_window_on_an_anchor() -> None:
     assert row_store.materialized_item_count == 1_000
 
 
+def test_table_anchor_refresh_keeps_neighbors_when_a_rating_removes_the_photo() -> None:
+    storage = _table_storage(_rows())
+    path = "/gallery/img5.jpg"
+    window = BrowseQuerySpec(
+        "/gallery", True, 0, 3, anchor_path=path, sort=BuiltinSortSpec("name", "asc"),
+        filters=BrowseFilterAst((StarsInFilter((0,)),)),
+    )
+    initial = storage.query_browse_scope(window)
+    assert initial.offset == 3
+    refresh = replace(window, offset=initial.offset)
+    moved = storage.query_browse_scope(replace(refresh, sort=BuiltinSortSpec("name", "desc")))
+    assert moved.offset == 0 and moved.items[0].path == path.lstrip("/")
+
+    sidecar = storage.ensure_sidecar(path)
+    sidecar.update(star=5, version=2)
+    storage.set_sidecar(path, sidecar)
+    remaining = storage.query_browse_scope(refresh)
+    assert remaining.offset == initial.offset
+    assert [item.path for item in remaining.items] == ["gallery/img3.jpg", "gallery/img4.jpg"]
+
+
 def test_table_query_and_facets_use_columns_and_bound_window_materialization(
     monkeypatch,
 ) -> None:
@@ -150,6 +173,23 @@ def test_table_query_and_facets_use_columns_and_bound_window_materialization(
     assert facets["total_items"] == 500
     assert facets["metrics"]["q0"]["histogram"]["count"] == 500
     assert row_store.materialized_item_count == 0
+
+
+def test_table_projects_original_tags_even_when_search_text_does_not_change() -> None:
+    storage = _table_storage(_rows())
+    path = "/gallery/img4.jpg"
+    spec = BrowseQuerySpec(
+        path="/gallery", recursive=True, offset=0, limit=1, window_paths=(path,),
+    )
+    sidecar = storage.ensure_sidecar(path)
+    sidecar["notes"] = "Review later"
+    for version, tags in enumerate((["Blue sky", "portrait"], ["blue", "sky portrait"], [], []), start=2):
+        sidecar.update(tags=tags, version=version)
+        storage.set_sidecar(path, sidecar)
+        result = storage.query_browse_scope(spec)
+        assert result.items[0].sidecar_snapshot["tags"] == tags
+        assert result.items[0].sidecar_snapshot["notes"] == "Review later"
+        assert result.items[0].sidecar_snapshot["version"] == version
 
 
 def test_dynamic_sidecar_metrics_are_projected_and_faceted() -> None:

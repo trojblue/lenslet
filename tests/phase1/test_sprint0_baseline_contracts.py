@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
+from io import BytesIO
 
+import httpx
 import pytest
+from PIL import Image
 
 from lenslet.cli.browse_args import _build_browse_parser
-from lenslet.media_policy import build_original_media_policy
+from lenslet.server import TableAppOptions, create_app_from_table
+from lenslet.storage.source.media import MediaReadService
 from lenslet.web.models import BROWSE_QUERY_DEFAULT_LIMIT, BROWSE_QUERY_MAX_LIMIT
 
 
@@ -63,22 +68,43 @@ def test_source_parquet_dimension_cache_default_is_workspace_backed() -> None:
     assert args.dimension_cache == "workspace"
 
 
-@pytest.mark.xfail(
-    strict=True, reason="S1-T3 adds direct-browser failure recovery through backend proxy"
-)
-def test_direct_browser_failure_can_fall_back_to_backend_proxy() -> None:
+def test_direct_http_original_remains_available_through_file_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
     fixture = phase1_baseline_fixture()
-    policy = build_original_media_policy(
-        fixture.http_source,
-        proxy_available=True,
-        direct_browser_allowed=True,
-        direct_browser_preferred=True,
-    )
+    image = BytesIO()
+    Image.new("RGB", (8, 6), "green").save(image, format="JPEG")
+    requests: list[str] = []
 
-    current_media_state_after_direct_error = "error"
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(200, content=image.getvalue(), headers={"content-type": "image/jpeg"})
 
-    assert policy.mode == "browser_direct_preferred_with_proxy_fallback"
-    assert current_media_state_after_direct_error == "proxy"
+    async def check() -> None:
+        app = create_app_from_table(
+            [fixture.rows[0]],
+            options=TableAppOptions(source_column="source_b", path_column="path", skip_dimension_probe=True),
+        )
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            headers={"X-Lenslet-Client-Session": "fallback", "X-Lenslet-Query-Revision": "1"},
+        ) as client:
+            listing = await client.post("/folders/query", json={"path": "/", "recursive": True})
+            [item] = listing.raise_for_status().json()["items"]
+            assert item["path"] == fixture.direct_failure_path
+            assert item["url"] == fixture.http_source
+            assert item["original_media"]["mode"] == "browser_direct_preferred_with_proxy_fallback"
+            assert item["original_media"]["proxy_available"]
+            assert not requests
+
+            response = await client.get("/file", params={"path": item["path"]})
+            assert response.status_code == 200
+            assert response.headers["content-type"] == "image/jpeg"
+            assert response.content == image.getvalue()
+            assert requests == [fixture.http_source]
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as remote:
+        monkeypatch.setattr(MediaReadService, "_ensure_http_client", lambda self: remote)
+        asyncio.run(check())
 
 
 def test_large_metric_sort_first_payload_stays_near_normal_page_size() -> None:

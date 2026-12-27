@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import math
-import os
 from datetime import datetime
 from typing import Any, Callable, Iterable
 
-from .source_detection import best_source_column_name
+from .source_detection import best_source_column_name, normalized_source_text
 
 
 def resolve_named_column(columns: list[str], candidates: tuple[str, ...]) -> str | None:
@@ -29,18 +27,9 @@ def resolve_column(columns: list[str], name: str) -> str | None:
 
 def iter_sample(values: list[Any]) -> Iterable[str]:
     for value in values:
-        if value is None:
-            continue
-        if isinstance(value, float) and math.isnan(value):
-            continue
-        if isinstance(value, os.PathLike):
-            value = os.fspath(value)
-        if not isinstance(value, str):
-            continue
-        cleaned = value.strip()
-        if not cleaned:
-            continue
-        yield cleaned
+        source = normalized_source_text(value)
+        if source is not None:
+            yield source
 
 
 def loadable_score(

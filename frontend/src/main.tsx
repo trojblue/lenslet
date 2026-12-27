@@ -1,4 +1,3 @@
-import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { logApiBaseForDev } from './api/base'
 import { initializeBrowseRequestBudgetTelemetry } from './api/requestBudget'

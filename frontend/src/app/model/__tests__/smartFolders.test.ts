@@ -6,6 +6,7 @@ import {
   createSavedViewDraft,
   isSmartFolderNoWriteSaveError,
   shouldClearActiveSavedView,
+  smartFolderSharing,
 } from '../smartFolders'
 
 function makeViewState(overrides: Partial<ViewState> = {}): ViewState {
@@ -39,6 +40,26 @@ function makeDerivedSpec(overrides: Partial<DerivedMetricSpec> = {}): DerivedMet
 }
 
 describe('smart folder persistence helpers', () => {
+  it('distinguishes explicit sharing of note filters from links with credentials', () => {
+    const view = makeViewState()
+    expect(smartFolderSharing('/photos', view, 'token portraits')).toBeNull()
+    expect(smartFolderSharing('/photos', view, 'https://example.invalid/x')).toMatchObject({ blocked: false })
+    const note = makeViewState({ filters: { and: [{ notesContains: { value: 'draft note' } }] } })
+    expect(smartFolderSharing('/', note, '')).toEqual({ blocked: false, message: expect.stringContaining('note text') })
+    expect(createSavedViewDraft('Trip', [], '/', note).payload.view).toEqual(note)
+    for (const text of [
+      'https://example.invalid/x?access_token=private',
+      'https%3A%2F%2Fexample.invalid%2Fx%3FX-Amz-Signature%3Dprivate',
+      '//me:private@example.invalid/x',
+      'password=private',
+    ]) {
+      const filtered = makeViewState({ filters: { and: [{ urlContains: { value: text } }] } })
+      expect(smartFolderSharing('/', filtered, '')?.blocked).toBe(true)
+      expect(smartFolderSharing('/', view, text)?.blocked).toBe(true)
+      expect(smartFolderSharing('/', view, text)?.message).not.toContain('private')
+    }
+  })
+
   it('recognizes no-write save failures and builds the fallback export payload', () => {
     const views = [makeSavedView()]
     const fallback = buildSmartFolderNoWriteExport('recent-cats', views)
@@ -61,6 +82,22 @@ describe('smart folder persistence helpers', () => {
     expect(shouldClearActiveSavedView('missing', [savedView], '/cats', savedView.view)).toBe(true)
     expect(shouldClearActiveSavedView('recent-cats', [savedView], '/dogs', savedView.view)).toBe(true)
     expect(shouldClearActiveSavedView('recent-cats', [savedView], '/cats', changedView)).toBe(true)
+  })
+
+  it('saves the query and preserves the seed only when order depends on it', () => {
+    const random = makeViewState({ sort: { kind: 'builtin', key: 'random', dir: 'asc' } })
+    const draft = createSavedViewDraft('Shuffle', [], '/cats', random, '  tabby ', 123)
+    expect(draft.payload).toMatchObject({ query: 'tabby', randomSeed: 123 })
+    const active = (query: string, seed: number) => !shouldClearActiveSavedView(
+      draft.id, draft.nextViews, '/cats', random, query, seed,
+    )
+    expect(active('tabby', 123)).toBe(true)
+    expect(active('tabby', 456)).toBe(false)
+    expect(active('tuxedo', 123)).toBe(false)
+
+    const recent = createSavedViewDraft('Recent', [], '/', makeViewState(), '', 123)
+    expect(recent.payload).not.toHaveProperty('randomSeed')
+    expect(shouldClearActiveSavedView(recent.id, recent.nextViews, '/', makeViewState(), '', 456)).toBe(false)
   })
 
   it('roundtrips derived metric view state when saving a smart folder', () => {

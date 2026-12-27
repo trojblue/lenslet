@@ -1,7 +1,8 @@
+import { originalImageDimensions } from '../../../lib/fetcher'
+import type { MediaResourceError } from '../../../lib/mediaResourceState'
+
 export type ThumbnailObjectUrlLease = {
   readonly url: string
-  readonly decoded: boolean
-  markDecoded: () => void
   release: () => void
 }
 
@@ -16,10 +17,11 @@ type CacheEntry = {
   url: string
   bytes: number
   refs: number
-  decoded: boolean
   retired: boolean
   revoked: boolean
 }
+
+type FailedEntry = { key: string; error: MediaResourceError }
 
 function normalizedPathPrefix(prefix: string): string {
   const value = prefix ? `/${prefix.replace(/^\/+/, '')}` : '/'
@@ -34,7 +36,7 @@ function pathMatchesPrefix(path: string, prefix: string): boolean {
 }
 
 export class ThumbnailObjectUrlCache {
-  private readonly entries = new Map<string, CacheEntry>()
+  private readonly entries = new Map<string, CacheEntry | FailedEntry>()
   private totalBytes = 0
 
   constructor(
@@ -42,21 +44,40 @@ export class ThumbnailObjectUrlCache {
     private readonly objectUrls: ObjectUrlApi,
   ) {}
 
-  peekExisting(key: string): { url: string; decoded: boolean } | null {
+  peekUrl(key: string): string | null {
     const entry = this.entries.get(key)
-    return entry ? { url: entry.url, decoded: entry.decoded } : null
+    return entry && 'url' in entry ? entry.url : null
+  }
+
+  peekDimensions(key: string, url?: string) {
+    const entry = this.entries.get(key)
+    if (!entry || !('blob' in entry) || (url !== undefined && url !== entry.url)) return undefined
+    return originalImageDimensions(entry.blob)
+  }
+
+  peekFailure(key: string): MediaResourceError | null {
+    const entry = this.entries.get(key)
+    return entry && 'error' in entry ? entry.error : null
+  }
+
+  // A terminal decode failure must survive a row remount. It shares the
+  // thumbnail entry limit and is retired on folder or source refresh.
+  recordFailure(key: string, error: MediaResourceError): void {
+    if (error.status !== 422 || error.retryable || this.entries.has(key)) return
+    this.entries.set(key, { key, error })
+    this.trim()
   }
 
   acquireExisting(key: string): ThumbnailObjectUrlLease | null {
     const entry = this.entries.get(key)
-    if (!entry) return null
+    if (!entry || 'error' in entry) return null
     this.touch(entry)
     return this.lease(entry)
   }
 
   acquire(key: string, blob: Blob): ThumbnailObjectUrlLease {
     const current = this.entries.get(key)
-    if (current?.blob === blob) {
+    if (current && 'blob' in current && current.blob === blob) {
       this.touch(current)
       return this.lease(current)
     }
@@ -68,7 +89,6 @@ export class ThumbnailObjectUrlCache {
       url: this.objectUrls.createObjectURL(blob),
       bytes: blob.size,
       refs: 0,
-      decoded: false,
       retired: false,
       revoked: false,
     }
@@ -99,12 +119,6 @@ export class ThumbnailObjectUrlCache {
     let released = false
     return {
       url: entry.url,
-      get decoded() {
-        return entry.decoded
-      },
-      markDecoded: () => {
-        if (!entry.revoked) entry.decoded = true
-      },
       release: () => {
         if (released) return
         released = true
@@ -121,10 +135,10 @@ export class ThumbnailObjectUrlCache {
     this.entries.set(entry.key, entry)
   }
 
-  private retire(entry: CacheEntry): void {
-    if (entry.retired) return
-    entry.retired = true
+  private retire(entry: CacheEntry | FailedEntry): void {
     if (this.entries.get(entry.key) === entry) this.entries.delete(entry.key)
+    if ('error' in entry || entry.retired) return
+    entry.retired = true
     if (entry.refs === 0) this.finalize(entry)
   }
 
@@ -144,7 +158,7 @@ export class ThumbnailObjectUrlCache {
       this.entries.size > this.limits.maxEntries
       || this.totalBytes > this.limits.maxBytes
     ) {
-      const candidate = Array.from(this.entries.values()).find((entry) => entry.refs === 0)
+      const candidate = Array.from(this.entries.values()).find((entry) => 'error' in entry || entry.refs === 0)
       if (!candidate) return
       this.retire(candidate)
     }

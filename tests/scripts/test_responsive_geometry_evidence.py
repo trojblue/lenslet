@@ -148,12 +148,22 @@ def test_responsive_evidence_overlay_contracts_accept_contained_viewer() -> None
     before = _contained_overlay_snapshot("before")
     after = _contained_overlay_snapshot("after")
 
-    evidence.assert_overlay_contained_to_center(before, after, "viewer")
+    evidence.assert_overlay_layout(before, after, "viewer")
     evidence.assert_viewer_toolbar_chrome(after)
     evidence.assert_overlay_closed(
         {"layout": {"overlayMode": "none"}, "focus": {"activeElement": {"inOverlayDialog": False}}},
         "after-close",
     )
+
+
+def test_compare_fills_workspace_without_changing_panel_widths() -> None:
+    before = _contained_overlay_snapshot("before")
+    after = _contained_overlay_snapshot("after", mode="compare")
+    with pytest.raises(evidence.ResponsiveGeometryFailure, match="Compare overlay left edge"):
+        evidence.assert_overlay_layout(before, after, "compare")
+    after["cssVars"] = {"overlayLeft": "0px", "overlayRight": "0px"}
+    after["rects"]["overlay"] = after["rects"]["compareStage"] = {"left": 0, "right": 1200, "width": 1200}
+    evidence.assert_overlay_layout(before, after, "compare")
 
 
 def test_responsive_evidence_overlay_contracts_reject_suppression_and_bad_chrome() -> None:
@@ -162,7 +172,7 @@ def test_responsive_evidence_overlay_contracts_reject_suppression_and_bad_chrome
     after["layout"] = {**after["layout"], "leftSuppressionReason": "overlay-active"}
 
     with pytest.raises(evidence.ResponsiveGeometryFailure, match="suppressed the left side"):
-        evidence.assert_overlay_contained_to_center(before, after, "viewer")
+        evidence.assert_overlay_layout(before, after, "viewer")
     with pytest.raises(evidence.ResponsiveGeometryFailure, match="back control"):
         evidence.assert_viewer_toolbar_chrome({**before, "toolbarControls": [_toolbar_control("back", hit_target_ok=False)]})
 

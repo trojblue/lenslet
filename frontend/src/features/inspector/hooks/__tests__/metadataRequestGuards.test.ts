@@ -1,171 +1,118 @@
-import { describe, expect, it } from 'vitest'
+import { QueryClient, QueryObserver } from '@tanstack/react-query'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { api } from '../../../../api/client'
+import { FetchError } from '../../../../lib/fetcher'
+import type { ImageMetadataResponse } from '../../../../lib/types'
 import {
   MAX_INSPECTOR_COMPARE_PATHS,
-  buildCompareMetadataContextKey,
-  buildSingleMetadataContextKey,
-  pathConsistentValue,
+  metadataErrorMessage,
+  metadataQuery,
+  readMetadataResponse,
   resolveCompareMetadataTargets,
-  shouldApplyMetadataResponse,
 } from '../metadataRequestGuards'
+import { selectCompareSnapshot } from '../useInspectorCompareMetadata'
+
+const response = (path: string, value: string): ImageMetadataResponse => ({
+  path, format: 'png', meta: { value },
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+})
 
 describe('inspector metadata request guards', () => {
-  it('builds single metadata context keys only when a path is active', () => {
-    expect(buildSingleMetadataContextKey(null)).toBeNull()
-    expect(buildSingleMetadataContextKey('/images/cat.png')).toBe('/images/cat.png')
-  })
-
-  it('builds compare metadata context keys only for ready list-based compare contexts', () => {
-    expect(buildCompareMetadataContextKey(false, ['/a.png', '/b.png'])).toBeNull()
-    expect(buildCompareMetadataContextKey(true, [])).toBeNull()
-    expect(buildCompareMetadataContextKey(true, ['/a.png'])).toBeNull()
-    expect(buildCompareMetadataContextKey(true, ['/a.png', '/b.png'])).toBe('/a.png::/b.png')
-  })
-
-  it('uses deterministic first-six truncation for compare metadata targets', () => {
-    const overCapPaths = [
-      '/1.png',
-      '/2.png',
-      '/3.png',
-      '/4.png',
-      '/5.png',
-      '/6.png',
-      '/7.png',
+  it('limits comparisons to the first six paths while preserving significant whitespace', () => {
+    const paths = [
+      '/a.png', '/images/  leading-space.png', '/b.png', '/c.png', '/images/trailing-space  .png',
+      '/d.png', '/e.png',
     ]
-    const targets = resolveCompareMetadataTargets(true, overCapPaths)
-    expect(targets.paths).toEqual(overCapPaths.slice(0, MAX_INSPECTOR_COMPARE_PATHS))
+    expect(resolveCompareMetadataTargets(false, paths)).toEqual({ paths: [], truncatedCount: 0 })
+    const targets = resolveCompareMetadataTargets(true, ['', ...paths, ''])
+    expect(targets.paths).toEqual(paths.slice(0, MAX_INSPECTOR_COMPARE_PATHS))
     expect(targets.truncatedCount).toBe(1)
-    expect(buildCompareMetadataContextKey(true, overCapPaths)).toBe(
-      '/1.png::/2.png::/3.png::/4.png::/5.png::/6.png',
-    )
   })
 
-  it('keeps compare metadata context keys stable across reloads for 2..6 selected paths', () => {
-    const pathPool = ['/a.png', '/b.png', '/c.png', '/d.png', '/e.png', '/f.png']
-    for (let count = 2; count <= MAX_INSPECTOR_COMPARE_PATHS; count += 1) {
-      const paths = pathPool.slice(0, count)
-      const firstKey = buildCompareMetadataContextKey(true, paths)
-      const secondKey = buildCompareMetadataContextKey(true, [...paths])
-      expect(firstKey).toBe(paths.join('::'))
-      expect(secondKey).toBe(firstKey)
+  it('rejects incorrect identities and malformed successful responses, while allowing empty metadata', () => {
+    const payload = response('/a.png', 'a')
+    expect(readMetadataResponse('/a.png', payload)).toBe(payload.meta)
+    expect(readMetadataResponse('/a.png', { ...payload, meta: {} })).toEqual({})
+    const invalid = [
+      null, '<html>', { ...payload, path: '/b.png' }, { path: '/a.png', format: 'png' },
+      { ...payload, meta: null }, { ...payload, meta: [] }, { ...payload, meta: 'broken' },
+    ]
+    for (const item of invalid) {
+      expect(() => readMetadataResponse('/a.png', item as ImageMetadataResponse)).toThrow('Could not read metadata')
     }
   })
 
-  it('preserves whitespace-significant paths verbatim while skipping only empty string entries', () => {
-    const targets = resolveCompareMetadataTargets(true, [
-      '/a.png',
-      '',
-      '/images/  leading-space.png',
-      '/b.png',
-      '/a.png',
-      '/images/trailing-space  .png',
-      '/b.png',
-    ])
-    expect(targets).toEqual({
-      paths: [
-        '/a.png',
-        '/images/  leading-space.png',
-        '/b.png',
-        '/a.png',
-        '/images/trailing-space  .png',
-        '/b.png',
-      ],
-      truncatedCount: 0,
-    })
-    expect(buildCompareMetadataContextKey(true, targets.paths)).toBe(
-      '/a.png::/images/  leading-space.png::/b.png::/a.png::/images/trailing-space  .png::/b.png',
-    )
+  it('reports unreadable file info without discarding independently extracted PNG text', () => {
+    const payload = { ...response('/a.png', 'a'), meta: { pil_info: { _error: 'file cannot be decoded' } } }
+    expect(() => readMetadataResponse('/a.png', payload)).toThrow('Could not read file info')
+    const partial = { ...payload.meta, found_text_chunks: [{ text: 'available' }] }
+    expect(readMetadataResponse('/a.png', { ...payload, meta: partial })).toEqual(partial)
+    expect(metadataErrorMessage(new FetchError(502, '<html>', '/metadata', '<html>'))).toBe('Could not load metadata.')
   })
 
-  it('applies responses only when request id and context key both match active state', () => {
-    expect(
-      shouldApplyMetadataResponse({
-        activeRequestId: 4,
-        responseRequestId: 4,
-        activeContextKey: '/a.png::v2',
-        responseContextKey: '/a.png::v2',
-      }),
-    ).toBe(true)
-
-    expect(
-      shouldApplyMetadataResponse({
-        activeRequestId: 5,
-        responseRequestId: 4,
-        activeContextKey: '/b.png::v1',
-        responseContextKey: '/b.png::v1',
-      }),
-    ).toBe(false)
-
-    expect(
-      shouldApplyMetadataResponse({
-        activeRequestId: 6,
-        responseRequestId: 6,
-        activeContextKey: '/c.png::v2',
-        responseContextKey: '/c.png::v1',
-      }),
-    ).toBe(false)
+  it('bounds metadata nesting before rendering or comparing an invalid response', () => {
+    let nested: unknown = 0
+    for (let i = 0; i < 4500; i++) nested = [nested]
+    expect(() => readMetadataResponse('/a.png', { ...response('/a.png', 'a'), meta: { nested } }))
+      .toThrow('nested too deeply')
   })
 
-  it('rejects stale single-metadata responses after rapid selection/context switches', () => {
-    const initialContext = buildSingleMetadataContextKey('/images/a.png')
-    const nextContext = buildSingleMetadataContextKey('/images/b.png')
-    expect(initialContext).not.toBeNull()
-    expect(nextContext).not.toBeNull()
-
-    expect(
-      shouldApplyMetadataResponse({
-        activeRequestId: 2,
-        responseRequestId: 1,
-        activeContextKey: nextContext,
-        responseContextKey: initialContext,
-      }),
-    ).toBe(false)
-    expect(
-      shouldApplyMetadataResponse({
-        activeRequestId: 2,
-        responseRequestId: 2,
-        activeContextKey: nextContext,
-        responseContextKey: nextContext,
-      }),
-    ).toBe(true)
+  it('shares one read across active observers and aborts superseded requests in the correct scope', async () => {
+    const completions: ((value: ImageMetadataResponse) => void)[] = []
+    const fetch = vi.spyOn(api, 'getMetadata').mockImplementation(() =>
+      new Promise((resolve) => completions.push(resolve)))
+    const client = new QueryClient()
+    const single = new QueryObserver(client, metadataQuery('first', '/a.png', true))
+    const comparison = new QueryObserver(client, metadataQuery('first', '/a.png', true))
+    const stopSingle = single.subscribe(() => {})
+    const stopComparison = comparison.subscribe(() => {})
+    try {
+      expect(fetch).toHaveBeenCalledTimes(1)
+      single.setOptions(metadataQuery('first', '/b.png', true))
+      expect(fetch.mock.calls[0][1]?.aborted).toBe(false)
+      comparison.setOptions(metadataQuery('first', '/b.png', true))
+      expect(fetch.mock.calls[0][1]?.aborted).toBe(true)
+      expect(fetch).toHaveBeenCalledTimes(2)
+      single.setOptions(metadataQuery('second', '/b.png', true))
+      expect(fetch).toHaveBeenCalledTimes(3)
+      const latest = single.refetch({ cancelRefetch: false })
+      expect(fetch).toHaveBeenCalledTimes(3)
+      completions[2](response('/b.png', 'current'))
+      completions[1](response('/b.png', 'old workspace'))
+      completions[0](response('/a.png', 'stale path'))
+      await latest
+      expect(single.getCurrentResult().data).toEqual({ value: 'current' })
+      expect(comparison.getCurrentResult().data).toEqual({ value: 'old workspace' })
+      single.setOptions(metadataQuery('second', '/b.png', false))
+      single.setOptions(metadataQuery('second', '/b.png', true))
+      expect(fetch).toHaveBeenCalledTimes(3)
+    } finally {
+      stopComparison()
+      stopSingle()
+      client.clear()
+    }
   })
 
-  it('keeps only detail data that belongs to the active selected path', () => {
-    const stale = { path: '/images/a.png', source: 'alpha' }
-    const current = { path: '/images/b.png', source: 'beta' }
-    expect(pathConsistentValue('/images/b.png', stale)).toBeNull()
-    expect(pathConsistentValue('/images/b.png', current)).toBe(current)
-    expect(pathConsistentValue(null, current)).toBeNull()
-  })
-
-  it('rejects stale compare responses after rapid compare-context toggles', () => {
-    const firstCompareContext = buildCompareMetadataContextKey(true, ['/images/a.png', '/images/b.png'])
-    const nextCompareContext = buildCompareMetadataContextKey(true, ['/images/c.png', '/images/d.png'])
-    expect(firstCompareContext).not.toBeNull()
-    expect(nextCompareContext).not.toBeNull()
-
-    expect(
-      shouldApplyMetadataResponse({
-        activeRequestId: 4,
-        responseRequestId: 3,
-        activeContextKey: nextCompareContext,
-        responseContextKey: firstCompareContext,
-      }),
-    ).toBe(false)
-    expect(
-      shouldApplyMetadataResponse({
-        activeRequestId: 4,
-        responseRequestId: 4,
-        activeContextKey: nextCompareContext,
-        responseContextKey: firstCompareContext,
-      }),
-    ).toBe(false)
-    expect(
-      shouldApplyMetadataResponse({
-        activeRequestId: 4,
-        responseRequestId: 4,
-        activeContextKey: nextCompareContext,
-        responseContextKey: nextCompareContext,
-      }),
-    ).toBe(true)
+  it('binds order, limits and values to one complete comparison across pending changes and errors', () => {
+    const a = { data: { value: 1 }, error: null }
+    const b = { data: { value: 2 }, error: null }
+    const c = { data: { value: 3 }, error: null }
+    const first = resolveCompareMetadataTargets(true, ['/a.png', '/b.png'])
+    const next = resolveCompareMetadataTargets(true, ['/c.png', '/a.png'])
+    const stored = selectCompareSnapshot(null, 'one', first, [a, b], false)
+    expect(selectCompareSnapshot(stored, 'one', next, [c, a], true)).toBe(stored)
+    expect(selectCompareSnapshot(stored, 'one', first, [a, b], false)).toBe(stored)
+    expect(selectCompareSnapshot(stored, 'two', next, [c, a], true)).toBeNull()
+    expect(selectCompareSnapshot(stored, 'one', { paths: [], truncatedCount: 0 }, [], false)).toBeNull()
+    const ready = selectCompareSnapshot(stored, 'one', next, [c, a], false)
+    expect(ready?.targets.paths).toEqual(['/c.png', '/a.png'])
+    expect(ready?.records).toEqual({ '/c.png': c.data, '/a.png': a.data })
+    const failed = selectCompareSnapshot(ready, 'one', next, [c, { error: new Error('offline') }], false)
+    expect(failed?.error).toContain('a.png')
+    expect(failed?.error).toContain('offline')
+    expect(failed?.records).toEqual({})
   })
 })

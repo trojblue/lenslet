@@ -1,12 +1,21 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import type { BrowseItemPayload } from '../../../lib/types'
 import { finiteMetricValue } from '../../../lib/metrics'
+import { usePrepaintEffect } from '../../metrics/model/facetPresentation'
 import {
   clamp01,
+  describeHistogramDomain,
+  formatHistogramValue,
+  formatInputValue,
+  histogramBarIndex,
+  histogramValueAt,
+} from '../../metrics/model/histogram'
+import {
   computeMetricRailHistogram,
   type MetricRailHistogram,
   type MetricRailState,
   metricRailProgressFromValue,
+  metricRailStopForKey,
   metricValueAtProgress,
   metricValueFromRailProgress,
 } from '../model/metricRail'
@@ -14,13 +23,10 @@ import {
 const BIN_COUNT = 48
 const QUANTILES = [0.1, 0.24, 0.5, 0.74, 0.9]
 
-interface MetricScrollbarProps {
-  items: BrowseItemPayload[]
+export interface MetricRailSettings {
   metricKey: string
   metricLabel?: string
-  scrollRef: React.RefObject<HTMLDivElement>
   sortDir: 'asc' | 'desc'
-  currentPath?: string | null
   state?: MetricRailState
   histogramOverride?: MetricRailHistogram | null
   populationComplete?: boolean
@@ -28,19 +34,50 @@ interface MetricScrollbarProps {
   onRetry?: () => void
 }
 
-export default function MetricScrollbar({
+interface Viewport {
+  items: BrowseItemPayload[]
+  scrollRef: React.RefObject<HTMLDivElement>
+  currentIndex?: number
+}
+
+type MetricRailSlotProps = Viewport & {
+  settings?: MetricRailSettings
+  disabled: boolean
+}
+
+// Keep the gutter and scrollbar mounted with their grid during query transitions.
+export default function MetricRailSlot({ settings, disabled, ...viewport }: MetricRailSlotProps) {
+  return (
+    <div
+      className={`metric-rail-slot${settings ? '' : ' is-inactive'}${disabled ? ' is-inert' : ''}`}
+      data-metric-rail-slot
+      data-metric-rail-active={!!settings}
+      data-metric-rail-interaction-disabled={disabled}
+      aria-hidden={!settings}
+      aria-busy={disabled || undefined}
+      aria-disabled={disabled || undefined}
+      ref={(element) => element?.toggleAttribute('inert', disabled)}
+    >
+      {settings
+        ? <MetricScrollbar {...settings} {...viewport} />
+        : <div className="metric-rail-placeholder" aria-hidden="true" />}
+    </div>
+  )
+}
+
+function MetricScrollbar({
   items,
   metricKey,
   metricLabel,
   scrollRef,
   sortDir,
-  currentPath = null,
+  currentIndex,
   state = 'ready',
   histogramOverride = null,
   populationComplete = true,
   onJumpToMetricValue,
   onRetry,
-}: MetricScrollbarProps) {
+}: MetricRailSettings & Viewport) {
   const { orderedValues, numericValues } = useMemo(() => {
     const ordered: Array<number | null> = []
     const numeric: number[] = []
@@ -62,8 +99,13 @@ export default function MetricScrollbar({
 
   const [scrollProgress, setScrollProgress] = useState(0)
   const [hoverProgress, setHoverProgress] = useState<number | null>(null)
-  const [scrubbing, setScrubbing] = useState(false)
-  const svgRef = useRef<SVGSVGElement | null>(null)
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null)
+  // A keyboard step visits the next distinct value in gallery order.
+  // This avoids landing in gaps or skipping tightly clustered scores.
+  const stops = useMemo(
+    () => populationComplete ? Array.from(new Set(numericValues)) : [],
+    [numericValues, populationComplete],
+  )
 
   useEffect(() => {
     const el = scrollRef.current
@@ -84,26 +126,18 @@ export default function MetricScrollbar({
     }
   }, [scrollRef, items.length])
 
-  useEffect(() => {
+  usePrepaintEffect(() => {
     setHoverProgress(null)
-  }, [metricKey, items.length])
+    setPreviewIndex(null)
+  }, [metricKey, sortDir, items.length, state])
 
   const domain = histogram ? { min: histogram.min, max: histogram.max } : null
-  const scrollValue = useMemo(
-    () => {
-      if (currentPath) {
-        const current = items.find((item) => item.path === currentPath)
-        const value = finiteMetricValue(current?.metrics?.[metricKey])
-        if (value != null) return value
-      }
-      return metricValueAtProgress(orderedValues, scrollProgress)
-    },
-    [currentPath, items, metricKey, orderedValues, scrollProgress],
+  const leadingValue = currentIndex == null ? null : orderedValues[currentIndex]
+  const scrollValue = leadingValue ?? metricValueAtProgress(orderedValues, scrollProgress)
+  const currentStop = useMemo(
+    () => scrollValue == null ? 0 : Math.max(0, stops.indexOf(scrollValue)),
+    [stops, scrollValue],
   )
-  const hoverValue = useMemo(() => {
-    if (hoverProgress == null || domain == null) return null
-    return metricValueFromRailProgress(hoverProgress, domain, sortDir)
-  }, [domain?.max, domain?.min, hoverProgress, sortDir])
 
   const label = metricLabel ?? metricKey
   if (state !== 'ready' || !histogram || !domain) {
@@ -139,33 +173,51 @@ export default function MetricScrollbar({
   }
   const railDomain = domain
 
-  const hoverY = hoverProgress != null ? progressToY(hoverProgress) : null
+  const preview = previewIndex == null ? null : stops[previewIndex]
+  const hoverValue = preview ?? (hoverProgress == null ? null : metricValueFromRailProgress(hoverProgress, domain, sortDir))
+  const hoverY = preview != null
+    ? progressToY(metricRailProgressFromValue(preview, domain, sortDir))
+    : hoverProgress != null ? progressToY(hoverProgress) : null
   const isDesc = sortDir === 'desc'
-  const jumpEnabled = populationComplete
+  const jumpEnabled = stops.length > 0
   const railClassName = `w-full h-full rounded bg-surface-inset border border-border/60 ${
-    jumpEnabled ? 'cursor-crosshair' : 'cursor-default'
+    jumpEnabled ? 'cursor-crosshair touch-none peer-focus-visible:outline-2 peer-focus-visible:outline-accent-hover' : 'cursor-default'
   }`
   const scrollY = scrollValue == null
     ? progressToY(scrollProgress)
     : progressToY(metricRailProgressFromValue(scrollValue, railDomain, sortDir))
 
-  function updateHover(progress: number) {
-    setHoverProgress(clamp01(progress))
+  function readPointer(event: React.PointerEvent<SVGSVGElement>) {
+    const rect = event.currentTarget.getBoundingClientRect()
+    if (!event.isPrimary || rect.height <= 0) return
+    const progress = clamp01((event.clientY - rect.top) / rect.height)
+    setHoverProgress(progress)
+    if (jumpEnabled && event.currentTarget.hasPointerCapture(event.pointerId)) {
+      onJumpToMetricValue(metricValueFromRailProgress(progress, railDomain, sortDir))
+    }
   }
 
-  function clearHover() {
-    setHoverProgress(null)
+  function releasePointer(event: React.PointerEvent<SVGSVGElement>) {
+    if (!event.isPrimary) return
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
+    if (event.type === 'pointercancel' || event.pointerType !== 'mouse') setHoverProgress(null)
   }
 
-  function jumpToProgress(progress: number) {
-    if (!jumpEnabled) return
-    onJumpToMetricValue(metricValueFromRailProgress(progress, railDomain, sortDir))
-  }
-
-  function getProgressFromEvent(e: React.PointerEvent<SVGSVGElement>): number | null {
-    const rect = svgRef.current?.getBoundingClientRect()
-    if (!rect) return null
-    return clamp01((e.clientY - rect.top) / rect.height)
+  function handleKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
+    if (event.altKey || event.ctrlKey || event.metaKey) return
+    const next = metricRailStopForKey(event.key, previewIndex ?? currentStop, stops.length)
+    if (next != null) {
+      event.preventDefault()
+      setPreviewIndex(next)
+    } else if (event.key === 'Escape' && previewIndex != null) {
+      event.preventDefault()
+      setPreviewIndex(null)
+    } else if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault()
+      if (!event.repeat) onJumpToMetricValue(preview ?? stops[currentStop])
+    }
   }
 
   return (
@@ -179,50 +231,60 @@ export default function MetricScrollbar({
       data-metric-rail-bins={histogram.bins.join(',')}
       data-metric-rail-quantiles={quantiles.join(',')}
     >
+      {jumpEnabled && (
+        <input
+          type="range"
+          className="peer pointer-events-none absolute inset-0 m-0 h-full w-full opacity-0 [writing-mode:vertical-lr]"
+          dir="ltr"
+          min={0}
+          max={stops.length - 1}
+          value={previewIndex ?? currentStop}
+          aria-orientation="vertical"
+          aria-label={`Jump by ${label}`}
+          aria-valuetext={String(preview ?? stops[currentStop])}
+          aria-description="Use the arrow keys to preview a value. Press Enter to jump to the image."
+          onFocus={() => setPreviewIndex(currentStop)}
+          onBlur={() => setPreviewIndex(null)}
+          onChange={event => setPreviewIndex(event.currentTarget.valueAsNumber)}
+          onKeyDown={handleKeyDown}
+        />
+      )}
       <svg
-        ref={svgRef}
         viewBox="0 0 10 100"
         preserveAspectRatio="none"
         className={railClassName}
-        aria-label={`${label} metric distribution rail`}
+        role="img"
+        // Keep Chromium from redirecting touch to the nearby grid. The
+        // native range remains the rail's only keyboard stop.
+        tabIndex={jumpEnabled ? -1 : undefined}
+        aria-label={`${label} metric distribution rail ${describeHistogramDomain(domain)}`}
         onPointerDown={(e) => {
+          if (!jumpEnabled || !e.isPrimary || e.button !== 0) return
           e.preventDefault()
-          const progress = getProgressFromEvent(e)
-          if (progress == null) return
-          setScrubbing(true)
-          updateHover(progress)
-          jumpToProgress(progress)
-          svgRef.current?.setPointerCapture(e.pointerId)
+          e.currentTarget.setPointerCapture(e.pointerId)
+          readPointer(e)
         }}
-        onPointerMove={(e) => {
-          const progress = getProgressFromEvent(e)
-          if (progress == null) {
-            if (!scrubbing) clearHover()
-            return
-          }
-          updateHover(progress)
-          if (scrubbing) jumpToProgress(progress)
-        }}
-        onPointerUp={(e) => {
-          setScrubbing(false)
-          svgRef.current?.releasePointerCapture(e.pointerId)
-        }}
-        onPointerLeave={() => {
-          if (!scrubbing) clearHover()
-        }}
+        onPointerMove={readPointer}
+        onPointerUp={releasePointer}
+        onPointerCancel={releasePointer}
+        onPointerLeave={() => setHoverProgress(null)}
       >
         <title>{jumpEnabled ? label : `${label} backend summary`}</title>
-        {renderScrollbarBars(histogram.bins, 'var(--border-strong)', { flip: isDesc })}
+        {renderScrollbarBars(histogram, 'var(--border-strong)', { flip: isDesc })}
         {renderQuantileTicks(quantiles, railDomain, { sortDir, color: 'var(--muted)' })}
         {renderLine(scrollY, { color: 'var(--highlight)', strokeWidth: 0.8 })}
         {hoverY != null && renderLine(hoverY, { color: 'var(--text-secondary)', strokeWidth: 0.6, dashed: true })}
       </svg>
-      {hoverValue != null && hoverProgress != null && (
+      {hoverValue != null && hoverY != null && (
         <div
-          className="pointer-events-none absolute right-full mr-2 px-1.5 py-0.5 rounded border border-border bg-surface text-[10px] text-text shadow"
-          style={{ top: `calc(${(hoverProgress * 100).toFixed(2)}% - 8px)` }}
+          className="pointer-events-none absolute right-full mr-2 px-1.5 py-0.5 rounded border border-border bg-surface text-[11px] text-text tabular-nums whitespace-nowrap shadow"
+          style={{ top: `${hoverY}%`, transform: 'translateY(-50%)' }}
         >
-          {formatNumber(hoverValue)}
+          <span aria-hidden="true">
+            {preview == null ? formatHistogramValue(hoverValue, domain) : formatInputValue(preview)}
+            {preview != null && <kbd className="ml-2 text-muted">Enter</kbd>}
+          </span>
+          {preview == null && <span className="sr-only">{hoverValue}</span>}
         </div>
       )}
     </div>
@@ -235,32 +297,35 @@ function computeHistogramQuantiles(
 ): number[] {
   const total = histogram.bins.reduce((sum, count) => sum + count, 0)
   if (!total || !histogram.bins.length) return []
-  const binWidth = (histogram.max - histogram.min) / histogram.bins.length
   return quantiles.map((quantile) => {
     const target = clamp01(quantile) * Math.max(0, total - 1)
     let cumulative = 0
     for (let index = 0; index < histogram.bins.length; index += 1) {
       cumulative += histogram.bins[index]
-      if (cumulative > target) return histogram.min + ((index + 0.5) * binWidth)
+      if (cumulative > target) return histogramValueAt((index + 0.5) / histogram.bins.length, histogram)
     }
     return histogram.max
   })
 }
 
-function renderScrollbarBars(bins: number[], color: string, options?: { flip?: boolean }) {
+function renderScrollbarBars(histogram: MetricRailHistogram, color: string, options?: { flip?: boolean }) {
+  const { bins } = histogram
   const max = Math.max(1, ...bins)
   const binH = 100 / bins.length
+  const height = Math.max(0.2, binH - 0.2)
   const flip = options?.flip ?? false
   return bins.map((count, i) => {
+    if (!count) return null
     const width = Math.max(0.8, (count / max) * 10)
-    const y = (flip ? (bins.length - 1 - i) : i) * binH
+    const index = histogramBarIndex(histogram, i)
+    const y = (flip ? bins.length - 1 - index : index) * binH
     return (
       <rect
         key={`sb-${i}`}
         x={10 - width}
-        y={y}
+        y={y + (binH - height) / 2}
         width={width}
-        height={Math.max(0.2, binH - 0.2)}
+        height={height}
         fill={color}
         opacity={0.9}
       />
@@ -312,13 +377,4 @@ function renderLine(y: number, options: { color: string; strokeWidth?: number; d
 
 function progressToY(progress: number): number {
   return clamp01(progress) * 100
-}
-
-function formatNumber(value?: number | null): string {
-  const metricValue = finiteMetricValue(value)
-  if (metricValue == null) return '-'
-  const abs = Math.abs(metricValue)
-  if (abs >= 1000) return metricValue.toFixed(0)
-  if (abs >= 10) return metricValue.toFixed(2)
-  return metricValue.toFixed(3)
 }

@@ -99,6 +99,10 @@ class BrowseIndex(Protocol):
 class BrowseStorage(Storage, Protocol):
     """Common browse-tree contract shared by all gallery backends."""
 
+    def is_known_leaf_folder(self, path: str) -> bool:
+        """Return true only when existing indexes rule out subfolders. Never scan a child."""
+        ...
+
     def get_browse_item(self, path: str) -> BrowseItem:
         """Return the complete cached browse item for one logical image path."""
         ...
@@ -176,13 +180,16 @@ class ThumbnailStorage(Protocol):
     def get_or_build_thumbnail(self, path: str) -> bytes:
         """Return thumbnail bytes, reading source data and updating caches when needed.
 
-        Unlike get_cached_thumbnail(), this may perform I/O, generate WebP bytes,
-        and populate thumbnail and dimension cache state.
+        On a miss, this can read image contents, generate WebP bytes, and
+        populate thumbnail and dimension cache state.
         """
         ...
 
     def get_cached_thumbnail(self, path: str) -> bytes | None:
-        """Return an in-memory thumbnail if present, without generating one."""
+        """Check for a current in-memory thumbnail without reading image contents.
+
+        Local sources may require a metadata check to detect a replaced file.
+        """
         ...
 
     def get_dimensions(self, path: str) -> tuple[int, int]:

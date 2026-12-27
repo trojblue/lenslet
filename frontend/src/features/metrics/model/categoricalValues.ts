@@ -1,4 +1,5 @@
-import type { BrowseFacetsPayload, BrowseItemPayload } from '../../../lib/types'
+import type { BrowseItemPayload } from '../../../lib/types'
+import type { FacetSource } from './metricValues'
 
 export type CategoricalBucket = {
   value: string
@@ -12,49 +13,38 @@ export type CategoricalBucketsByKey = Map<string, CategoricalBucket[]>
 const EMPTY_BUCKETS: CategoricalBucket[] = []
 
 export function collectCategoricalBucketsByKey(
-  populationItems: BrowseItemPayload[],
-  filteredItems: BrowseItemPayload[],
+  population: FacetSource,
+  filtered: FacetSource | null,
   selectedItems: BrowseItemPayload[] | undefined,
   categoricalKeys: readonly string[],
 ): CategoricalBucketsByKey {
   const bucketsByKey: CategoricalBucketsByKey = new Map()
   for (const key of categoricalKeys) {
     const byValue = new Map<string, CategoricalBucket>()
-    addCategoricalCounts(byValue, key, populationItems, 'populationCount')
+    if (Array.isArray(population)) {
+      addCategoricalCounts(byValue, key, population, 'populationCount')
+    } else {
+      for (const entry of population.categoricals[key]?.values ?? []) {
+        const value = entry.value.trim()
+        if (!value) continue
+        byValue.set(value, {
+          value,
+          populationCount: entry.population_count,
+          filteredCount: 0,
+          selectedCount: 0,
+        })
+      }
+    }
     if (!byValue.size) continue
-    addCategoricalCounts(byValue, key, filteredItems, 'filteredCount')
-    if (selectedItems?.length) {
-      addCategoricalCounts(byValue, key, selectedItems, 'selectedCount')
-    }
-    bucketsByKey.set(key, Array.from(byValue.values()).sort(compareBuckets))
-  }
-  return bucketsByKey
-}
-
-export function collectCategoricalBucketsFromFacets(
-  facets: BrowseFacetsPayload,
-  filteredItems: BrowseItemPayload[],
-  selectedItems: BrowseItemPayload[] | undefined,
-  categoricalKeys: readonly string[],
-  includeFilteredCounts: boolean,
-): CategoricalBucketsByKey {
-  const bucketsByKey: CategoricalBucketsByKey = new Map()
-  for (const key of categoricalKeys) {
-    const facet = facets.categoricals[key]
-    if (!facet?.values.length) continue
-    const byValue = new Map<string, CategoricalBucket>()
-    for (const valueFacet of facet.values) {
-      const value = valueFacet.value.trim()
-      if (!value) continue
-      byValue.set(value, {
-        value,
-        populationCount: valueFacet.population_count,
-        filteredCount: 0,
-        selectedCount: 0,
-      })
-    }
-    if (includeFilteredCounts) {
-      addCategoricalCounts(byValue, key, filteredItems, 'filteredCount')
+    if (filtered === population) {
+      for (const bucket of byValue.values()) bucket.filteredCount = bucket.populationCount
+    } else if (Array.isArray(filtered)) {
+      addCategoricalCounts(byValue, key, filtered, 'filteredCount')
+    } else {
+      for (const entry of filtered?.categoricals[key]?.values ?? []) {
+        const bucket = byValue.get(entry.value.trim())
+        if (bucket) bucket.filteredCount = entry.population_count
+      }
     }
     if (selectedItems?.length) {
       addCategoricalCounts(byValue, key, selectedItems, 'selectedCount')

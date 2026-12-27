@@ -4,6 +4,7 @@ import errno
 from collections import deque
 
 from ...storage.base import BrowseStorage
+from ..paths import canonical_path as normalize_path
 
 
 def _reason_text(exc: BaseException) -> str:
@@ -22,19 +23,6 @@ class OgDataUnavailableError(RuntimeError):
     @classmethod
     def from_exception(cls, path: str, exc: BaseException) -> "OgDataUnavailableError":
         return cls(path, _reason_text(exc))
-
-
-def normalize_path(path: str | None) -> str:
-    if not path:
-        return "/"
-    cleaned = path.strip()
-    if not cleaned:
-        return "/"
-    if not cleaned.startswith("/"):
-        cleaned = f"/{cleaned}"
-    if len(cleaned) > 1:
-        cleaned = cleaned.rstrip("/")
-    return cleaned
 
 
 def sample_paths(storage: BrowseStorage, path: str | None, count: int) -> list[str]:

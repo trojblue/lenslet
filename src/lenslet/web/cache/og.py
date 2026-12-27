@@ -4,8 +4,10 @@ import hashlib
 import os
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
+from ...storage.image_media import THUMBNAIL_RENDER_VERSION
 from .signals import BestEffortCacheMixin
 
 
@@ -19,9 +21,23 @@ class OgImageCache(BestEffortCacheMixin):
         self.max_entries = max(1, int(max_entries))
         self._lock = threading.Lock()
         self._last_write_ns = 0
+        self._samples: dict[str, tuple[str, ...]] = {}
+
+    def sample_paths(self, key: str, collect: Callable[[], list[str]]) -> tuple[str, ...]:
+        """Keep only the sampled paths so cache hits need no folder scan."""
+        with self._lock:
+            cached = self._samples.get(key)
+        if cached is not None:
+            return cached
+        paths = tuple(collect())
+        with self._lock:
+            self._samples[key] = paths
+            if len(self._samples) > self.max_entries:
+                del self._samples[next(iter(self._samples))]
+        return paths
 
     def _path_for(self, key: str) -> Path:
-        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(f"{THUMBNAIL_RENDER_VERSION}:{key}".encode("utf-8")).hexdigest()
         subdir = digest[:2]
         return self.root / subdir / f"{digest}.png"
 

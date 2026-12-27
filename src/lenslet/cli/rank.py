@@ -5,20 +5,19 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from socket import socket
 
-import uvicorn
-
-from .common import _find_available_port
+from .common import CliError, _find_available_port, _listen, _run_with_reload
 from ..ranking import app as ranking_app
 from ..ranking.dataset import RankingDatasetError
 from ..ranking.persistence import RankingPersistenceError
-from ..terminal_banner import banner_row
+from ..terminal_banner import banner_row, server_banner
 from ..web.auth import trusted_write_origins_for_host
 
 DEFAULT_RANK_PORT = 7070
 
 
-class RankCliError(RuntimeError):
+class RankCliError(CliError):
     """Raised for ranking CLI setup failures before the server starts."""
 
 
@@ -61,39 +60,57 @@ def _main_rank(argv: list[str] | None = None) -> None:
     try:
         dataset_path = _resolve_dataset_path(args.dataset_json)
         port = _resolve_rank_port(args.host, args.port)
-        app = _create_rank_app(
-            dataset_path,
-            args.results_path,
-            trusted_write_origins=trusted_write_origins_for_host(args.host, port),
-        )
-    except RankCliError as exc:
+        if args.reload:
+            with _listen(args.host, port) as listener:
+                _run_with_reload(
+                    _launch_rank_server, dataset_path, args.results_path, args.host, port, listener,
+                )
+        else:
+            _launch_rank_server(dataset_path, args.results_path, args.host, port)
+    except CliError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc
 
-    results_path = getattr(app.state, "ranking_results_path", None)
+
+def _launch_rank_server(
+    dataset_path: Path,
+    results_path: str | None,
+    host: str,
+    port: int,
+    listener: socket | None = None,
+) -> None:
+    import uvicorn
+
+    app = _create_rank_app(
+        dataset_path,
+        results_path,
+        trusted_write_origins=trusted_write_origins_for_host(host, port),
+    )
+    resolved_results = getattr(app.state, "ranking_results_path", None)
     dataset_label = str(dataset_path)
-    display_results = str(results_path) if results_path is not None else "unknown"
-    server_url = f"http://{args.host}:{port}"
+    display_results = str(resolved_results) if resolved_results is not None else "unknown"
+    server_row, footer = server_banner(host, port)
     banner_lines = [
         "┌─────────────────────────────────────────────────┐",
         "│                   🔍 Lenslet                    │",
         "│               Ranking Mode Server               │",
         "├─────────────────────────────────────────────────┤",
         banner_row("Dataset:", dataset_label),
-        banner_row("Server:", server_url),
+        server_row,
         banner_row("Results:", display_results),
         "└─────────────────────────────────────────────────┘",
-        "",
+        footer,
     ]
-    print("\n".join(banner_lines))
+    print("\n".join(banner_lines), flush=True)
 
-    uvicorn.run(
-        app,
-        host=args.host,
-        port=port,
-        reload=args.reload,
-        log_level="warning",
-    )
+    config = uvicorn.Config(app, host=host, port=port, log_level="warning", workers=1)
+    server = uvicorn.Server(config)
+    try:
+        server.run(sockets=[listener] if listener is not None else None)
+    except KeyboardInterrupt:
+        return
+    if not server.started:
+        raise SystemExit(3)
 
 
 def _resolve_dataset_path(raw_path: str) -> Path:

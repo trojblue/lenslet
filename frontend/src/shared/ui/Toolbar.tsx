@@ -1,84 +1,95 @@
-import React, { useEffect, useRef, useState } from 'react'
-import Dropdown from './Dropdown'
+import FitImageButton from './FitImageButton'
+import type { ViewerZoom } from '../../lib/imageTransform'
+import { usePopoverDismiss } from '../hooks/usePopoverDismiss'
+import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef } from 'react'
+import { ArrowLeft, Calculator, ChartColumn, Check, ChevronLeft, ChevronRight, FolderTree, GalleryHorizontal, LayoutGrid, ListChecks, Menu, PanelLeft, PanelRight, RefreshCw, Search, SearchCheck, X } from 'lucide-react'
+import GalleryScope, { type GalleryNavigation } from './toolbar/GalleryScope'
+import SearchField, { useSearchFocus } from './toolbar/SearchField'
 import SyncIndicator, { type SyncIndicatorData } from './SyncIndicator'
-import type {
-  CompareOrderMode,
-  LaunchSessionPayload,
-  MetricDisplayNames,
-  SortSpec,
-  TableLaunchStatusPayload,
-  TableSourceColumnsPayload,
-  ViewMode,
-} from '../../lib/types'
-import { getMetricDisplayName } from '../../lib/metricDisplay'
+import type { ViewMode } from '../../lib/types'
 import { LAYOUT_MEDIA_QUERIES } from '../../lib/breakpoints'
 import { useMediaQuery } from '../hooks/useMediaQuery'
-import SortDirectionIcon from './toolbar/SortDirectionIcon'
+import SortControls, { type SortControlsProps } from './toolbar/SortControls'
 import ToolbarFilterMenu from './toolbar/ToolbarFilterMenu'
 import ToolbarMobileDrawer from './toolbar/ToolbarMobileDrawer'
-import type { ThemePresetId } from '../../theme/runtime'
+import { useToolbarFocus } from './toolbar/useToolbarFocus'
+import type { GallerySettings } from './ThemeSettingsMenu'
 import { GRID_ITEM_SIZE_CONTRACT } from '../../lib/gridItemSize'
 
-export interface ToolbarProps {
+const panels = {
+  folders: { name: 'folders', icon: FolderTree },
+  metrics: { name: 'Metrics and Filters', icon: ChartColumn },
+  derived: { name: 'Derived Score', icon: Calculator },
+  inspector: { name: 'inspector', icon: PanelRight },
+}
+
+function PanelButton({ tool, open = false, onToggle, compact = false }: {
+  tool: keyof typeof panels
+  open?: boolean
+  onToggle?: () => void
+  compact?: boolean
+}) {
+  const left = tool !== 'inspector'
+  const label = `${open ? 'Hide' : 'Open'} ${panels[tool].name}`
+  const Icon = tool === 'folders' && !compact ? PanelLeft : panels[tool].icon
+  return (
+    <button
+      type="button"
+      className={left && compact ? 'btn btn-icon toolbar-folders' : 'btn btn-icon'}
+      data-toolbar-control={left ? 'folders' : 'inspector'}
+      aria-controls={left ? 'sidebar-left' : 'sidebar-right'}
+      aria-expanded={open}
+      aria-label={label}
+      title={compact ? label : `${label} (${left ? 'Ctrl+B' : 'Ctrl+Alt+B'})`}
+      onClick={onToggle}
+    >
+      <Icon size={18} aria-hidden />
+    </button>
+  )
+}
+
+export interface ToolbarProps extends Omit<SortControlsProps, 'disabled' | 'drawer'> {
   rootRef?: React.RefObject<HTMLDivElement>
+  focusSearchRef?: React.Ref<() => void>
   onSearch: (q: string) => void
   viewerActive?: boolean
+  backLabel?: string
   onBack?: () => void
-  zoomPercent?: number
-  onZoomPercentChange?: (p: number) => void
-  currentLabel?: string
+  zoom?: ViewerZoom | null
+  onZoomPercentChange?: (p: number | 'fit') => void
+  query?: string
   itemCount?: number
   totalCount?: number
-  sortSpec?: SortSpec
-  metricKeys?: string[]
-  metricDisplayNames?: MetricDisplayNames | null
-  onSortChange?: (spec: SortSpec) => void
-  sortDisabled?: boolean
+  similarityPending?: boolean
   filterCount?: number
   onOpenFilters?: () => void
   starsInFilter?: number[] | null
   onToggleStarsIn?: (v: number) => void
-  onClearStarsIn?: () => void
   onClearFilters?: () => void
+  filtersOpen: boolean
+  setFiltersOpen: (open: boolean) => void
   starCounts?: { [k: string]: number }
   viewMode?: ViewMode
   onViewMode?: (v: ViewMode) => void
   gridItemSize?: number
   onGridItemSize?: (s: number) => void
+  leftTool?: Exclude<keyof typeof panels, 'inspector'>
   leftOpen?: boolean
   rightOpen?: boolean
   onToggleLeft?: () => void
   onToggleRight?: () => void
   onRefreshRoot?: () => void
-  refreshEnabled?: boolean
-  refreshDisabledReason?: string | null
   refreshBusy?: boolean
   onPrevImage?: () => void
   onNextImage?: () => void
   canPrevImage?: boolean
   canNextImage?: boolean
-  searchDisabled?: boolean
-  searchPlaceholder?: string
   mobileSearchOpen?: boolean
   onMobileSearchOpenChange?: (open: boolean) => void
   mobileDrawerOpen?: boolean
   onMobileDrawerOpenChange?: (open: boolean) => void
-  onUploadClick?: () => void
-  uploadBusy?: boolean
-  uploadDisabled?: boolean
-  themePreset: ThemePresetId
-  onThemePresetChange: (themeId: ThemePresetId) => void
-  autoloadImageMetadata: boolean
-  onAutoloadImageMetadataChange: (enabled: boolean) => void
-  proxyHttpOriginals: boolean
-  onProxyHttpOriginalsChange: (enabled: boolean) => void
-  compareOrderMode: CompareOrderMode
-  onCompareOrderModeChange: (mode: CompareOrderMode) => void
-  sourceColumns?: TableSourceColumnsPayload | null
-  tableLaunchStatus?: TableLaunchStatusPayload | null
-  launchSession?: LaunchSessionPayload | null
-  sourceColumnSwitching?: boolean
-  onSourceColumnChange?: (sourceColumn: string) => void
+  navigation?: GalleryNavigation
+  settings: GallerySettings
   multiSelectMode?: boolean
   selectedCount?: number
   onToggleMultiSelectMode?: () => void
@@ -87,445 +98,327 @@ export interface ToolbarProps {
 
 export default function Toolbar({
   rootRef,
+  focusSearchRef,
   onSearch,
   viewerActive,
+  backLabel = 'Back to grid',
   onBack,
-  zoomPercent,
+  zoom,
   onZoomPercentChange,
-  currentLabel,
+  query = '',
   itemCount,
   totalCount,
   sortSpec,
+  pendingSort,
+  tableOrder,
   metricKeys,
   metricDisplayNames,
   onSortChange,
-  sortDisabled = false,
+  similarityActive = false,
+  similarityPending = false,
   filterCount,
   onOpenFilters,
   starsInFilter,
   onToggleStarsIn,
-  onClearStarsIn,
   onClearFilters,
+  filtersOpen,
+  setFiltersOpen,
   starCounts,
   viewMode,
   onViewMode,
   gridItemSize,
   onGridItemSize,
+  leftTool = 'folders',
   leftOpen,
   rightOpen,
   onToggleLeft,
   onToggleRight,
   onRefreshRoot,
-  refreshEnabled = true,
-  refreshDisabledReason,
   refreshBusy = false,
   onPrevImage,
   onNextImage,
   canPrevImage,
   canNextImage,
-  searchDisabled = false,
-  searchPlaceholder,
   mobileSearchOpen = false,
   onMobileSearchOpenChange,
-  mobileDrawerOpen = true,
+  mobileDrawerOpen = false,
   onMobileDrawerOpenChange,
-  onUploadClick,
-  uploadBusy = false,
-  uploadDisabled = false,
-  themePreset,
-  onThemePresetChange,
-  autoloadImageMetadata,
-  onAutoloadImageMetadataChange,
-  proxyHttpOriginals,
-  onProxyHttpOriginalsChange,
-  compareOrderMode,
-  onCompareOrderModeChange,
-  sourceColumns,
-  tableLaunchStatus,
-  launchSession,
-  sourceColumnSwitching,
-  onSourceColumnChange,
+  navigation,
+  settings,
   multiSelectMode = false,
   selectedCount = 0,
   onToggleMultiSelectMode,
   syncIndicator,
 }: ToolbarProps): JSX.Element {
-  const [filtersOpen, setFiltersOpen] = useState(false)
   const filtersRef = useRef<HTMLDivElement>(null)
-  const searchInputRef = useRef<HTMLInputElement>(null)
+  const drawerToggle = useRef<HTMLButtonElement>(null)
+  const viewerBack = useRef<HTMLButtonElement>(null)
+  useLayoutEffect(() => {
+    if (viewerActive) viewerBack.current?.focus({ preventScroll: true })
+  }, [viewerActive])
   const isNarrow = useMediaQuery(LAYOUT_MEDIA_QUERIES.narrow)
+  const collapseSort = useMediaQuery(LAYOUT_MEDIA_QUERIES.compactSort)
+  const collapseSize = useMediaQuery(LAYOUT_MEDIA_QUERIES.compactSize)
   const isPhone = useMediaQuery(LAYOUT_MEDIA_QUERIES.phone)
+  const toolbarFocus = useToolbarFocus({ isNarrow, collapseSort, collapseSize, isPhone, showSelect: !!onToggleMultiSelectMode })
   const isToolbarCompact = useMediaQuery(LAYOUT_MEDIA_QUERIES.toolbarCompact)
   const showMobileDrawer = isNarrow && !viewerActive
+  const selectionAction = multiSelectMode ? 'Done' : 'Select'
+  const SelectionIcon = multiSelectMode ? Check : ListChecks
+  // A similarity result has a fixed order and no text search. Keep Filters
+  // on the toolbar so a narrowed result is still apparent in a small window.
+  const drawerSort = showMobileDrawer && collapseSort && !similarityActive
   const isCompactViewer = Boolean(viewerActive) && isToolbarCompact
   const sortSlotsVisible = !isCompactViewer
   const topToolbarActionsVisible = !showMobileDrawer
-  const showToolbarNav = !!viewerActive && !isPhone
+  const showToolbarNav = !!viewerActive
   const showBackButton = Boolean(viewerActive && onBack)
   const showRefreshButton = Boolean(!viewerActive && onRefreshRoot)
   const showTopRefreshButton = showRefreshButton && topToolbarActionsVisible
-  const showUploadButton = Boolean(!viewerActive && onUploadClick)
-  const showTopUploadButton = showUploadButton && topToolbarActionsVisible
-  const showDesktopSearch = Boolean(!viewerActive && !isNarrow)
-  const showNarrowSearchControls = Boolean(!viewerActive && isNarrow)
-  const showNarrowSearchToggle = showNarrowSearchControls
-  const showMobileSearchRow = showNarrowSearchControls
-  const mobileSearchInteractive = showMobileSearchRow && mobileSearchOpen && !searchDisabled
+  const showDesktopSearch = !viewerActive && !isPhone && (!isNarrow || !similarityActive)
+  const showNarrowSearchToggle = !viewerActive && isPhone && !similarityActive
+  const searchValue = similarityActive ? '' : query
+  const searchDisabled = similarityActive || similarityPending
+  const searchActive = Boolean(searchValue.trim())
+  const clearSearch = searchActive && !searchDisabled ? () => onSearch('') : undefined
+  const mobileSearchInteractive = showNarrowSearchToggle && mobileSearchOpen
+  const { inputRef, focusSearch } = useSearchFocus({
+    mobile: showNarrowSearchToggle,
+    open: mobileSearchOpen,
+    disabled: searchDisabled || !!viewerActive,
+    setOpen: onMobileSearchOpenChange,
+  })
+  useImperativeHandle(focusSearchRef, () => focusSearch, [focusSearch])
+  const searchField = {
+    inputRef, focusSearch, value: searchValue, onChange: onSearch,
+    disabled: searchDisabled,
+  }
+
+  usePopoverDismiss(filtersOpen, filtersRef, () => setFiltersOpen(false))
 
   useEffect(() => {
     if (!filtersOpen) return
-    const onClick = (e: MouseEvent) => {
-      if (filtersRef.current && !filtersRef.current.contains(e.target as Node)) {
-        setFiltersOpen(false)
-      }
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setFiltersOpen(false)
-    }
-    window.addEventListener('click', onClick)
-    window.addEventListener('keydown', onKeyDown)
-    return () => {
-      window.removeEventListener('click', onClick)
-      window.removeEventListener('keydown', onKeyDown)
-    }
-  }, [filtersOpen])
-
-  useEffect(() => {
-    if (!filtersOpen) return
-    if (!sortSlotsVisible || viewerActive) {
+    if (!sortSlotsVisible || viewerActive || (drawerSort && !mobileDrawerOpen)) {
       setFiltersOpen(false)
     }
-  }, [filtersOpen, sortSlotsVisible, viewerActive])
+  }, [filtersOpen, sortSlotsVisible, viewerActive, drawerSort, mobileDrawerOpen, setFiltersOpen])
 
   const handleZoomPercentInput = (event: React.FormEvent<HTMLInputElement>) => {
     onZoomPercentChange?.(Number(event.currentTarget.value))
   }
 
-  useEffect(() => {
-    if (searchDisabled || !showMobileSearchRow) {
-      if (mobileSearchOpen) {
-        onMobileSearchOpenChange?.(false)
-      }
-      return
-    }
-    if (!mobileSearchOpen) return
-    const handle = window.requestAnimationFrame(() => searchInputRef.current?.focus())
-    return () => window.cancelAnimationFrame(handle)
-  }, [mobileSearchOpen, onMobileSearchOpenChange, searchDisabled, showMobileSearchRow])
-
-  const effectiveSort: SortSpec = sortSpec ?? { kind: 'builtin', key: 'added', dir: 'desc' }
-  const sortDir = effectiveSort.dir
-  const isRandom = effectiveSort.kind === 'builtin' && effectiveSort.key === 'random'
-  const sortControlsDisabled = viewerActive || sortDisabled
-
-  const metricOptions = metricKeys?.length
-    ? metricKeys.map((key) => ({
-      value: `metric:${key}`,
-      label: getMetricDisplayName(key, metricDisplayNames),
-      keywords: [key],
-      disabled: sortDisabled,
-    }))
-    : []
-  const sortByOptions = [
-    { value: 'builtin:added', label: 'Date added', disabled: sortDisabled },
-    { value: 'builtin:name', label: 'Filename', disabled: sortDisabled },
-    { value: 'builtin:random', label: 'Random', disabled: sortDisabled },
-    ...metricOptions,
-  ]
-
-  const sortOptions = [
-    {
-      label: 'Layout',
-      options: [
-        { value: 'layout:grid', label: 'Grid' },
-        { value: 'layout:adaptive', label: 'Justified rows' },
-      ],
-    },
-    {
-      label: 'Sort by',
-      options: sortByOptions,
-    },
-  ]
-
-  const currentSort = effectiveSort.kind === 'metric'
-    ? `metric:${effectiveSort.key}`
-    : `builtin:${effectiveSort.key}`
-
-  const sortOnlyOptions = [
-    {
-      label: 'Sort by',
-      options: sortByOptions,
-    },
-  ]
-
-  const showSelectModeToggle = showMobileDrawer && !!onToggleMultiSelectMode
-  const refreshButtonDisabled = refreshBusy || !refreshEnabled || !onRefreshRoot
-  const refreshButtonTitle = refreshBusy
-    ? 'Refreshing root folder…'
-    : (refreshEnabled ? 'Refresh root folder' : (refreshDisabledReason || 'Refresh unavailable in current mode'))
-  const selectModeLabel = multiSelectMode
-    ? (selectedCount > 0 ? `Done (${selectedCount})` : 'Done')
-    : 'Select'
-
-  const handleSortLayoutChange = (value: string) => {
-    if (value.startsWith('layout:')) {
-      const mode = value === 'layout:adaptive' ? 'adaptive' : 'grid'
-      onViewMode?.(mode)
-    } else {
-      if (sortDisabled) return
-      onSortChange?.(parseSort(value, effectiveSort))
-    }
+  function dismissDrawer(event: React.KeyboardEvent<HTMLDivElement>) {
+    if (!showMobileDrawer || !mobileDrawerOpen || event.key !== 'Escape' || event.defaultPrevented) return
+    if (!(event.target instanceof HTMLElement)) return
+    const drawer = event.target.closest('#mobile-toolbar-controls')
+    if (!drawer && event.target !== drawerToggle.current) return
+    // Let the innermost settings, sort or filter popup handle Escape first.
+    if (drawer?.querySelector('[aria-haspopup][aria-expanded="true"]')) return
+    event.preventDefault()
+    onMobileDrawerOpenChange?.(false)
+    drawerToggle.current?.focus({ preventScroll: true })
   }
 
-  const handleSortDirToggle = () => {
-    if (!onSortChange || sortDisabled) return
-    if (isRandom) {
-      onSortChange(effectiveSort) // Re-shuffle
-    } else {
-      onSortChange({ ...effectiveSort, dir: sortDir === 'desc' ? 'asc' : 'desc' })
-    }
+  const sortControls = {
+    sortSpec, pendingSort, tableOrder, metricKeys, metricDisplayNames, onSortChange, similarityActive,
+    disabled: similarityPending,
   }
-
   const starsInFilterList = starsInFilter ?? []
-  const activeStarsInCount = starsInFilterList.length
-  const totalFilterCount = getTotalFilterCount(filterCount, activeStarsInCount)
-  const countLabel = formatCountLabel(itemCount, totalCount)
-  const scopeName = currentLabel || 'Root'
+  const totalFilterCount = getTotalFilterCount(filterCount, starsInFilterList.length)
+  const sizeControl = onGridItemSize && (
+    <input
+      type="range"
+      data-toolbar-control="thumbnail-size"
+      min={GRID_ITEM_SIZE_CONTRACT.min}
+      max={GRID_ITEM_SIZE_CONTRACT.max}
+      step={GRID_ITEM_SIZE_CONTRACT.step}
+      value={gridItemSize ?? GRID_ITEM_SIZE_CONTRACT.default}
+      onChange={(event) => onGridItemSize(Number(event.target.value))}
+      className="zoom-slider"
+      aria-label="Thumbnail size"
+      title="Thumbnail size"
+    />
+  )
 
   return (
     <div
       ref={rootRef}
-      className={`toolbar-shell ${viewerActive ? 'toolbar-shell-viewer' : ''} ${isPhone ? 'toolbar-shell-phone' : ''} ${isToolbarCompact ? 'toolbar-shell-compact' : ''} ${showMobileDrawer ? 'toolbar-shell-mobile-browse' : ''} ${showMobileDrawer && mobileDrawerOpen ? 'toolbar-shell-mobile-drawer-open' : ''} fixed top-0 left-0 right-0 h-12 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-center px-3 gap-3 bg-panel border-b border-border z-[var(--z-toolbar)] col-span-full row-start-1 select-none`}
+      {...toolbarFocus}
+      className={`toolbar-shell ${viewerActive ? 'toolbar-shell-viewer' : ''} ${isPhone ? 'toolbar-shell-phone' : ''} ${isToolbarCompact ? 'toolbar-shell-compact' : ''} ${showMobileDrawer ? 'toolbar-shell-mobile-browse' : ''} ${showMobileDrawer && mobileDrawerOpen ? 'toolbar-shell-mobile-drawer-open' : ''} col-span-full row-start-1 select-none`}
+      role="banner"
+      aria-busy={similarityPending || undefined}
+      onKeyDown={dismissDrawer}
     >
-      <div className="toolbar-left flex items-center gap-4 min-w-0">
-        <div className="toolbar-scope flex items-center gap-3 min-w-0">
-          <div className="toolbar-scope-text flex flex-col min-w-0 leading-tight">
-            <span className="toolbar-scope-label text-[10px] uppercase tracking-widest text-muted">Scope</span>
-            <span className="text-sm font-medium text-text truncate" title={scopeName}>
-              {scopeName}
-            </span>
+      <div className="toolbar-left">
+        {showMobileDrawer && onToggleLeft && (
+          <PanelButton tool={leftTool} open={leftOpen} onToggle={onToggleLeft} compact />
+        )}
+        {!viewerActive && (
+          <GalleryScope count={itemCount} total={totalCount} selectedCount={selectedCount} navigation={navigation} />
+        )}
+        {topToolbarActionsVisible && onRefreshRoot && (
+          <div className="toolbar-slot toolbar-slot-refresh" hidden={!showTopRefreshButton} data-toolbar-slot="refresh">
+            <button
+              data-toolbar-control="refresh"
+              className={`btn btn-icon ${showTopRefreshButton ? '' : 'toolbar-control-hidden'} ${refreshBusy ? 'opacity-50 cursor-not-allowed' : ''}`}
+              title={refreshBusy ? 'Refreshing root folder…' : 'Refresh root folder'}
+              onClick={onRefreshRoot}
+              aria-label="Refresh root folder"
+              aria-busy={refreshBusy || undefined}
+              aria-disabled={!showTopRefreshButton || refreshBusy}
+              aria-hidden={!showTopRefreshButton}
+              disabled={!showTopRefreshButton || refreshBusy}
+              tabIndex={showTopRefreshButton ? 0 : -1}
+            >
+              <RefreshCw size={16} aria-hidden />
+            </button>
           </div>
-          <span
-            className="toolbar-count text-xs text-muted whitespace-nowrap tabular-nums"
-            title={countLabel ?? undefined}
-            aria-hidden={countLabel === null}
-          >
-            {countLabel ?? '\u00a0'}
-          </span>
-        </div>
-        {topToolbarActionsVisible && (
-          <div className="toolbar-sort flex items-center gap-2">
-            <div
+        )}
+        {!drawerSort && (
+          <div className="toolbar-sort">
+            {!collapseSort && <div
               className={`toolbar-sort-controls flex items-center gap-2 ${sortSlotsVisible ? '' : 'toolbar-control-hidden'}`}
               aria-hidden={!sortSlotsVisible}
             >
-              <Dropdown
-                value={currentSort}
-                onChange={handleSortLayoutChange}
-                options={sortOptions}
-                title="Sort and layout options"
-                aria-label="Sort and layout"
-                triggerClassName="toolbar-sort-trigger min-w-[110px]"
-                disabled={sortControlsDisabled || !sortSlotsVisible}
-                searchable="auto"
-                searchPlaceholder="Search sort options..."
-                emptyMessage="No matching sort options"
-              />
-              <button
-                className="toolbar-sort-dir btn btn-icon"
-                onClick={handleSortDirToggle}
-                title={sortDisabled ? 'Sorting disabled' : (isRandom ? 'Shuffle' : `Sort ${sortDir === 'desc' ? 'descending' : 'ascending'}`)}
-                aria-label={isRandom ? 'Shuffle' : 'Toggle sort direction'}
-                aria-disabled={sortControlsDisabled || !sortSlotsVisible}
-                aria-hidden={!sortSlotsVisible}
-                disabled={sortControlsDisabled || !sortSlotsVisible}
-                tabIndex={sortSlotsVisible ? 0 : -1}
-              >
-                <SortDirectionIcon isRandom={isRandom} dir={sortDir} />
-              </button>
-            </div>
+              <SortControls {...sortControls} disabled={viewerActive || !sortSlotsVisible || similarityPending} />
+            </div>}
             <ToolbarFilterMenu
               viewerActive={Boolean(viewerActive)}
+              dataToolbarControl="filters"
               suppressed={!sortSlotsVisible}
               filtersOpen={filtersOpen}
               filtersRef={filtersRef}
               totalFilterCount={totalFilterCount}
-              filterCount={filterCount}
               starsInFilterList={starsInFilterList}
               starCounts={starCounts}
               onToggleFilters={() => {
                 if (!sortSlotsVisible || viewerActive) return
-                setFiltersOpen((value) => !value)
+                setFiltersOpen(!filtersOpen)
               }}
               onOpenFilters={onOpenFilters}
               onToggleStarsIn={onToggleStarsIn}
               onClearFilters={onClearFilters}
-              onClearStarsIn={onClearStarsIn}
+              onClearSearch={clearSearch}
             />
-            <div className="toolbar-slot toolbar-slot-refresh" data-toolbar-slot="refresh">
-              <button
-                data-toolbar-control="refresh"
-                className={`btn btn-icon ml-1 ${showTopRefreshButton ? '' : 'toolbar-control-hidden'} ${refreshButtonDisabled ? 'opacity-50 cursor-not-allowed' : ''}`}
-                title={refreshButtonTitle}
-                onClick={() => {
-                  if (!showTopRefreshButton || refreshButtonDisabled) return
-                  onRefreshRoot?.()
-                }}
-                aria-label="Refresh root folder"
-                aria-disabled={!showTopRefreshButton || refreshButtonDisabled}
-                aria-hidden={!showTopRefreshButton}
-                disabled={!showTopRefreshButton || refreshButtonDisabled}
-                tabIndex={showTopRefreshButton ? 0 : -1}
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-                  <path d="M21 3v6h-6" />
-                </svg>
-              </button>
-            </div>
           </div>
         )}
         {(showBackButton || topToolbarActionsVisible) && (
-          <div className="toolbar-slot toolbar-slot-back" data-toolbar-slot="back">
+          <div className="toolbar-slot toolbar-slot-back" hidden={!showBackButton} data-toolbar-slot="back" data-image-navigation>
             <button
+              ref={viewerBack}
               data-toolbar-control="back"
-              className={`toolbar-back-btn btn btn-sm ${showBackButton ? '' : 'toolbar-control-hidden'}`}
+              data-dismiss-overlay
+              className={`toolbar-back-btn btn ${showBackButton ? '' : 'toolbar-control-hidden'}`}
               onClick={() => {
                 if (!showBackButton) return
                 onBack?.()
               }}
-              title="Back to grid"
-              aria-label="Back to grid"
+              title={backLabel}
+              aria-label={backLabel}
               aria-hidden={!showBackButton}
               disabled={!showBackButton}
               tabIndex={showBackButton ? 0 : -1}
             >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M15 18l-6-6 6-6" />
-              </svg>
+              <ArrowLeft size={17} aria-hidden />
               <span className="toolbar-back-label">Back</span>
             </button>
           </div>
         )}
       </div>
 
-      <div className="toolbar-center flex items-center gap-3 justify-center min-w-0">
+      <div className="toolbar-center">
         {viewerActive ? (
           <>
             <input
               type="range"
-              min={5}
-              max={800}
+              min={zoom?.min ?? 5}
+              max={zoom?.max ?? 800}
               step={1}
-              value={Math.round(Math.max(5, Math.min(800, zoomPercent ?? 100)))}
-              onInput={handleZoomPercentInput}
+              value={zoom?.percent ?? 100}
+              aria-valuetext={zoom ? `${zoom.percent}%` : 'Fit image to window'}
               onChange={handleZoomPercentInput}
               className="zoom-slider"
               aria-label="Zoom level"
             />
-            <span className="text-xs text-muted min-w-[42px] text-right">
-              {Math.round(zoomPercent ?? 100)}%
-            </span>
+            <FitImageButton
+              className="viewer-fit"
+              percent={zoom?.percent ?? null}
+              onFit={() => onZoomPercentChange?.('fit')}
+            />
           </>
         ) : (
-          onGridItemSize && (
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-muted">Size</span>
-              <input
-                type="range"
-                min={GRID_ITEM_SIZE_CONTRACT.min}
-                max={GRID_ITEM_SIZE_CONTRACT.max}
-                step={GRID_ITEM_SIZE_CONTRACT.step}
-                value={gridItemSize ?? 220}
-                onChange={(e) => onGridItemSize(Number(e.target.value))}
-                className="w-28 h-1.5 bg-border rounded-full appearance-none cursor-pointer hover:bg-hover transition-colors [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3 [&::-webkit-slider-thumb]:h-3 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-text [&::-moz-range-thumb]:w-3 [&::-moz-range-thumb]:h-3 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-text [&::-moz-range-thumb]:border-0"
-                aria-label="Thumbnail size"
-              />
+          !collapseSize && sizeControl && (
+            <div className="toolbar-size">
+              {!isNarrow && <div className="gallery-layout" role="group" aria-label="Gallery layout">
+                <button type="button" className="btn btn-icon" data-toolbar-control="layout-grid" aria-pressed={viewMode === 'grid'} aria-label="Grid"
+                  title="Grid" onClick={() => onViewMode?.('grid')}>
+                  <LayoutGrid size={16} aria-hidden />
+                </button>
+                <button type="button" className="btn btn-icon" data-toolbar-control="layout-adaptive" aria-pressed={viewMode === 'adaptive'} aria-label="Justified rows"
+                  title="Justified rows" onClick={() => onViewMode?.('adaptive')}>
+                  <GalleryHorizontal size={16} aria-hidden />
+                </button>
+              </div>}
+              {sizeControl}
             </div>
           )
         )}
       </div>
 
-      <div className="toolbar-right flex items-center gap-2 justify-end">
-        <div className="toolbar-slot toolbar-slot-nav" data-toolbar-slot="nav">
+      <div className="toolbar-right">
+        <div className="toolbar-slot toolbar-slot-nav" hidden={!showToolbarNav} data-toolbar-slot="nav" data-image-navigation>
           <div className={`toolbar-nav flex items-center gap-1 ${showToolbarNav ? '' : 'toolbar-control-hidden'}`} aria-hidden={!showToolbarNav}>
             <button
-              className={`btn btn-icon ${canPrevImage ? '' : 'opacity-40 cursor-not-allowed'}`}
-              title="Previous image (A / ←)"
+              className="btn btn-icon"
+              data-toolbar-control="previous-image"
+              title="Previous image (Left arrow or A)"
               onClick={() => showToolbarNav && canPrevImage && onPrevImage?.()}
               aria-label="Previous image"
               aria-disabled={!showToolbarNav || !canPrevImage}
-              disabled={!showToolbarNav || !canPrevImage}
+              disabled={!showToolbarNav}
               tabIndex={showToolbarNav ? 0 : -1}
             >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M15 18l-6-6 6-6" />
-              </svg>
+              <ChevronLeft size={18} aria-hidden />
             </button>
             <button
-              className={`btn btn-icon ${canNextImage ? '' : 'opacity-40 cursor-not-allowed'}`}
-              title="Next image (D / →)"
+              className="btn btn-icon"
+              data-toolbar-control="next-image"
+              title="Next image (Right arrow or D)"
               onClick={() => showToolbarNav && canNextImage && onNextImage?.()}
               aria-label="Next image"
               aria-disabled={!showToolbarNav || !canNextImage}
-              disabled={!showToolbarNav || !canNextImage}
+              disabled={!showToolbarNav}
               tabIndex={showToolbarNav ? 0 : -1}
             >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M9 6l6 6-6 6" />
-              </svg>
+              <ChevronRight size={18} aria-hidden />
             </button>
           </div>
         </div>
 
-        {topToolbarActionsVisible && (
-          <div className="toolbar-panels flex items-center gap-1">
-            <button
-              className={`btn btn-icon ${leftOpen ? '' : 'opacity-50'}`}
-              title={leftOpen ? 'Hide left panel (Ctrl+B)' : 'Show left panel (Ctrl+B)'}
-              onClick={onToggleLeft}
-              aria-pressed={leftOpen}
-              aria-label="Toggle left panel"
-            >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="3" y="5" width="6" height="14" rx="1.5" />
-                <rect x="11" y="5" width="10" height="14" rx="1.5" />
-              </svg>
-            </button>
-            <button
-              className={`btn btn-icon ${rightOpen ? '' : 'opacity-50'}`}
-              title={rightOpen ? 'Hide right panel (Ctrl+Alt+B)' : 'Show right panel (Ctrl+Alt+B)'}
-              onClick={onToggleRight}
-              aria-pressed={rightOpen}
-              aria-label="Toggle right panel"
-            >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="15" y="5" width="6" height="14" rx="1.5" />
-                <rect x="3" y="5" width="10" height="14" rx="1.5" />
-              </svg>
-            </button>
+        {!isPhone ? (
+          <div className="toolbar-slot toolbar-slot-search-desktop" hidden={!showDesktopSearch} data-toolbar-slot="search-desktop">
+            <SearchField {...searchField} visible={showDesktopSearch} />
+          </div>
+        ) : null}
+        {!viewerActive && (showMobileDrawer || onToggleMultiSelectMode) && (
+          <div className="toolbar-quick">
+            {onToggleMultiSelectMode && (
+              <button type="button" className="gallery-tool toolbar-select" data-toolbar-control="select"
+                title={selectionAction} aria-label={selectionAction}
+                aria-pressed={multiSelectMode} onClick={onToggleMultiSelectMode}>
+                <SelectionIcon size={18} aria-hidden />
+                <span>{selectionAction}</span>
+              </button>
+            )}
+            {showMobileDrawer && (
+              <PanelButton tool="inspector" open={rightOpen} onToggle={onToggleRight} compact />
+            )}
           </div>
         )}
         {topToolbarActionsVisible && (
-          <div className="toolbar-slot toolbar-slot-upload" data-toolbar-slot="upload">
-            <button
-              data-toolbar-control="upload"
-              className={`btn toolbar-upload-btn ${showTopUploadButton ? '' : 'toolbar-control-hidden'} ${(uploadDisabled || uploadBusy) ? 'opacity-50 cursor-not-allowed' : ''}`}
-              onClick={() => showTopUploadButton && !uploadDisabled && !uploadBusy && onUploadClick?.()}
-              aria-label="Upload images"
-              title={uploadBusy ? 'Uploading…' : 'Upload images'}
-              aria-disabled={!showTopUploadButton || uploadDisabled || uploadBusy}
-              aria-hidden={!showTopUploadButton}
-              disabled={!showTopUploadButton || uploadDisabled || uploadBusy}
-              tabIndex={showTopUploadButton ? 0 : -1}
-            >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M12 16V5" />
-                <path d="M7 10l5-5 5 5" />
-                <path d="M4 19h16" />
-              </svg>
-              <span className="toolbar-upload-label">{uploadBusy ? 'Uploading…' : 'Upload'}</span>
-            </button>
+          <div className="toolbar-panels" role="group" aria-label="Panels">
+            <PanelButton tool={leftTool} open={leftOpen} onToggle={onToggleLeft} />
+            <PanelButton tool="inspector" open={rightOpen} onToggle={onToggleRight} />
           </div>
         )}
         {syncIndicator && (
@@ -534,166 +427,94 @@ export default function Toolbar({
             isNarrow={isNarrow || isToolbarCompact}
           />
         )}
-        {isNarrow && (
-          <div className="toolbar-slot toolbar-slot-search-toggle" data-toolbar-slot="search-toggle">
+        {isPhone && (
+          <div className="toolbar-slot toolbar-slot-search-toggle" hidden={!showNarrowSearchToggle} data-toolbar-slot="search-toggle">
             <button
               data-toolbar-control="search-toggle"
-              className={`btn btn-icon ${showNarrowSearchToggle ? '' : 'toolbar-control-hidden'} ${mobileSearchOpen ? 'btn-active' : ''} ${searchDisabled ? 'opacity-50 cursor-not-allowed' : ''}`}
+              className={`btn btn-icon ${showNarrowSearchToggle ? '' : 'toolbar-control-hidden'} ${mobileSearchOpen || searchActive ? 'btn-active' : ''}`}
               aria-label={mobileSearchOpen ? 'Close search' : 'Open search'}
+              aria-keyshortcuts={showNarrowSearchToggle && !searchDisabled && !mobileSearchOpen ? '/' : undefined}
+              aria-controls={showNarrowSearchToggle ? 'mobile-toolbar-search' : undefined}
+              aria-description={searchActive ? `Searching for “${query}”` : undefined}
+              aria-expanded={mobileSearchOpen}
               title={searchDisabled ? 'Search disabled' : (mobileSearchOpen ? 'Close search' : 'Search')}
-              onClick={() => showNarrowSearchToggle && !searchDisabled && onMobileSearchOpenChange?.(!mobileSearchOpen)}
+              onClick={() => mobileSearchOpen ? onMobileSearchOpenChange?.(false) : focusSearch()}
               disabled={!showNarrowSearchToggle || searchDisabled}
               aria-hidden={!showNarrowSearchToggle}
               tabIndex={showNarrowSearchToggle ? 0 : -1}
             >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <circle cx="11" cy="11" r="7" />
-                <path d="M21 21l-4.35-4.35" />
-              </svg>
+              {searchActive ? <SearchCheck size={19} aria-hidden /> : <Search size={19} aria-hidden />}
             </button>
           </div>
         )}
         {showMobileDrawer && (
           <div className="toolbar-slot toolbar-slot-drawer-toggle" data-toolbar-slot="drawer-toggle">
             <button
+              ref={drawerToggle}
               data-toolbar-control="drawer-toggle"
+              data-dismiss-overlay={mobileDrawerOpen || undefined}
               className={`btn btn-icon ${mobileDrawerOpen ? 'btn-active' : ''}`}
               aria-label={mobileDrawerOpen ? 'Hide mobile toolbar controls' : 'Show mobile toolbar controls'}
               title={mobileDrawerOpen ? 'Hide controls' : 'Show controls'}
+              aria-controls="mobile-toolbar-controls"
               aria-expanded={mobileDrawerOpen}
               onClick={() => onMobileDrawerOpenChange?.(!mobileDrawerOpen)}
             >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M4 7h16" />
-                <path d="M4 12h16" />
-                <path d="M4 17h16" />
-              </svg>
+              {mobileDrawerOpen ? <X size={20} aria-hidden /> : <Menu size={20} aria-hidden />}
             </button>
           </div>
         )}
-        {!isNarrow ? (
-          <div className="toolbar-slot toolbar-slot-search-desktop" data-toolbar-slot="search-desktop">
-            <div className={`toolbar-search toolbar-search-desktop w-[240px] ${showDesktopSearch ? '' : 'toolbar-control-hidden'}`}>
-              <input
-                data-toolbar-control="search-desktop"
-                ref={searchInputRef}
-                aria-label="Search filename, tags, notes"
-                placeholder={searchDisabled ? (searchPlaceholder ?? 'Search disabled') : 'Search...'}
-                onChange={(e) => onSearch(e.target.value)}
-                className="toolbar-search-input input w-full focus:w-full transition-all duration-200 select-text"
-                disabled={!showDesktopSearch || searchDisabled}
-                tabIndex={showDesktopSearch ? 0 : -1}
-                aria-hidden={!showDesktopSearch}
-              />
-            </div>
-          </div>
-        ) : null}
       </div>
-      {showMobileSearchRow && (
+      {showNarrowSearchToggle && (
         <div
+          id="mobile-toolbar-search"
           className={`toolbar-search-row ${mobileSearchInteractive ? 'toolbar-search-row-active' : 'toolbar-search-row-hidden'}`}
           data-toolbar-slot="search-row"
           aria-hidden={!mobileSearchInteractive}
         >
-          <input
-            data-toolbar-control="search-mobile"
-            ref={searchInputRef}
-            aria-label="Search filename, tags, notes"
-            aria-hidden={!mobileSearchInteractive}
-            placeholder={searchPlaceholder ?? 'Search...'}
-            onChange={(e) => onSearch(e.target.value)}
-            className={`toolbar-search-input-mobile input input-lg w-full select-text ${mobileSearchInteractive ? '' : 'toolbar-control-hidden'}`}
-            disabled={!mobileSearchInteractive}
-            tabIndex={mobileSearchInteractive ? 0 : -1}
+          <SearchField
+            {...searchField}
+            visible={mobileSearchInteractive}
+            mobile
+            onClose={() => {
+              onMobileSearchOpenChange?.(false)
+              rootRef?.current?.querySelector<HTMLButtonElement>('[data-toolbar-control="search-toggle"]')?.focus()
+            }}
           />
         </div>
       )}
-      {showMobileDrawer && mobileDrawerOpen && (
+      {showMobileDrawer && (
         <ToolbarMobileDrawer
+          open={mobileDrawerOpen}
           viewMode={viewMode}
-          currentSort={currentSort}
-          sortOnlyOptions={sortOnlyOptions}
-          sortDisabled={sortDisabled}
-          sortControlsDisabled={sortControlsDisabled}
-          sortDir={sortDir}
-          isRandom={isRandom}
-          showSelectModeToggle={showSelectModeToggle}
-          multiSelectMode={multiSelectMode}
-          selectModeLabel={selectModeLabel}
-          uploadBusy={uploadBusy}
-          uploadDisabled={uploadDisabled}
-          themePreset={themePreset}
-          autoloadImageMetadata={autoloadImageMetadata}
-          proxyHttpOriginals={proxyHttpOriginals}
-          compareOrderMode={compareOrderMode}
-          sourceColumns={sourceColumns}
-          tableLaunchStatus={tableLaunchStatus}
-          launchSession={launchSession}
-          sourceColumnSwitching={sourceColumnSwitching}
+          sizeControl={collapseSize ? sizeControl : undefined}
+          drawerSort={drawerSort}
+          sortControls={sortControls}
+          settings={settings}
           filtersOpen={filtersOpen}
           filtersRef={filtersRef}
           totalFilterCount={totalFilterCount}
-          filterCount={filterCount}
           starsInFilterList={starsInFilterList}
           starCounts={starCounts}
-          refreshEnabled={refreshEnabled}
-          refreshDisabledReason={refreshDisabledReason}
           refreshBusy={refreshBusy}
-          leftOpen={leftOpen}
-          rightOpen={rightOpen}
           onViewMode={onViewMode}
-          onSortChange={(value) => onSortChange?.(parseSort(value, effectiveSort))}
-          onToggleSortDir={handleSortDirToggle}
           onToggleFilters={() => {
             if (viewerActive) return
-            setFiltersOpen((value) => !value)
+            setFiltersOpen(!filtersOpen)
           }}
           onOpenFilters={onOpenFilters}
           onToggleStarsIn={onToggleStarsIn}
           onClearFilters={onClearFilters}
-          onClearStarsIn={onClearStarsIn}
+          onClearSearch={clearSearch}
           onRefreshRoot={onRefreshRoot}
-          onToggleLeft={onToggleLeft}
-          onToggleRight={onToggleRight}
-          onToggleMultiSelectMode={onToggleMultiSelectMode}
-          onUploadClick={onUploadClick}
-          onThemePresetChange={onThemePresetChange}
-          onAutoloadImageMetadataChange={onAutoloadImageMetadataChange}
-          onProxyHttpOriginalsChange={onProxyHttpOriginalsChange}
-          onCompareOrderModeChange={onCompareOrderModeChange}
-          onSourceColumnChange={onSourceColumnChange}
         />
       )}
     </div>
   )
 }
 
-function formatCountLabel(current?: number, total?: number): string | null {
-  if (typeof current !== 'number') return null
-  const currentLabel = current.toLocaleString()
-  if (typeof total !== 'number') return `${currentLabel} items`
-  const totalLabel = total.toLocaleString()
-  if (total === current) return `${currentLabel} items`
-  return `${currentLabel} / ${totalLabel} items`
-}
-
 function getTotalFilterCount(filterCount: number | undefined, activeStarsInCount: number): number {
   if (typeof filterCount === 'number') return filterCount
   if (activeStarsInCount > 0) return 1
   return 0
-}
-
-function parseSort(value: string, fallback: SortSpec): SortSpec {
-  if (value.startsWith('metric:')) {
-    const key = value.slice('metric:'.length)
-    if (!key) return fallback
-    return { kind: 'metric', key, dir: fallback.dir }
-  }
-  if (value.startsWith('builtin:')) {
-    const key = value.slice('builtin:'.length) as 'name' | 'added' | 'random' | string
-    if (key === 'name' || key === 'added' || key === 'random') {
-      return { kind: 'builtin', key, dir: fallback.dir }
-    }
-  }
-  return fallback
 }

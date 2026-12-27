@@ -22,6 +22,7 @@ _SELECTORS = {
         '[data-derived-numeric-histogram-slot="0"] [data-derived-metric-histogram]'
     ),
     "score_preview": '[data-derived-numeric-histogram-slot="score-preview"]',
+    "formula": "[data-derived-formula-code]",
     "name": "[data-derived-score-name]",
     "weight": '[data-derived-numeric-weight="0"]',
 }
@@ -208,6 +209,10 @@ def categorical_term_identity_violations(
             violations.append(
                 f"{field_key} presented before terminal categorical state {terminal_state}"
             )
+        if presented == field_key and terminal_state == "ready" and not (
+            surfaces.get("value_input") or {}
+        ).get("value"):
+            violations.append(f"{field_key} opened a populated bonus with a blank value")
     return sorted(set(violations))
 
 
@@ -215,6 +220,7 @@ def _identity_violations(
     trace: dict[str, Any],
     metric_key: str,
     terminal_state: str,
+    submission: tuple[str, str] | None = None,
 ) -> list[str]:
     violations: list[str] = []
     for frame in trace.get("frames", []):
@@ -234,6 +240,20 @@ def _identity_violations(
             .get("data-facet-state")
         )
         selector_text = str(selector.get("text") or "").strip()
+        editor = surfaces.get("formula") or {}
+        mode = editor.get("attrs", {}).get("data", {}).get("data-formula-mode")
+        formula = str(editor.get("value") or "")
+        name = (surfaces.get("name") or {}).get("value")
+        if requested == metric_key:
+            if submission and presented != metric_key:
+                if mode != "updating" or (formula, name) != submission:
+                    violations.append(f"{metric_key} lost the submitted formula or retained score")
+            elif (
+                mode != "current" or not presented or presented not in formula
+                or (presented != metric_key and metric_key in formula)
+                or not name or not formula.startswith((f"{name} =", f"[{name}] ="))
+            ):
+                violations.append(f"{metric_key} formula did not match the displayed score and metric")
         if requested == metric_key and presented != metric_key:
             if (
                 term_attrs.get("inert") is not True
@@ -303,6 +323,7 @@ def _exercise_numeric_case(
             summary["violations"].append(
                 f"source facet error did not terminate the score preview: {score_state!r}"
             )
+        summary["violations"].extend(_retry_numeric_error(page, metric_key, timeout_ms))
     name = page.locator("[data-derived-score-name]").input_value()
     weight = page.locator('[data-derived-numeric-weight="0"]').input_value()
     if name != "draft-survives" or weight != "7":
@@ -310,6 +331,39 @@ def _exercise_numeric_case(
             f"{metric_key} facet transition reset the active Derived draft"
         )
     return summary
+
+
+def _retry_numeric_error(page: Any, metric_key: str, timeout_ms: float) -> list[str]:
+    retry = page.get_by_role("button", name="Retry loading values", exact=True)
+    if retry.count() != 1:
+        return ["failed score inputs did not offer one retry"]
+    configure_facets(page, delays={metric_key: 450}, errorFields=[])
+    retry.scroll_into_view_if_needed()
+    start_painted_frame_trace(
+        page,
+        page_id="metrics",
+        phase="derived_numeric_retry",
+        selectors={**_SELECTORS, "retry": "[data-derived-score-card] .facet-heading button"},
+    )
+    retry.press("Enter")
+    _wait_for_terminal_metric(page, metric_key, "ready", timeout_ms)
+    trace = stop_painted_frame_trace(page)
+    saw_retry = False
+    for frame in trace["frames"]:
+        surfaces = frame["surfaces"]
+        action = (surfaces.get("retry") or {}).get("attrs", {})
+        term = (surfaces.get("numeric_term") or {}).get("attrs", {})
+        histogram = (surfaces.get("numeric_histogram_content") or {}).get("attrs", {})
+        state = histogram.get("data", {}).get("data-facet-state")
+        if state not in {"error", "ready"} or term.get("inert"):
+            return ["retry dropped the settled histogram or blocked score editing"]
+        if action.get("ariaBusy") == "true":
+            saw_retry = True
+            if action.get("ariaDisabled") != "true" or state != "error":
+                return ["pending retry remained actionable or lost its retained error"]
+    if not saw_retry or retry.count():
+        return ["score retry did not progress from busy to recovered"]
+    return []
 
 
 def _exercise_formula_transition(
@@ -329,9 +383,8 @@ def _exercise_formula_transition(
         explicitEmptyFields=[],
         errorFields=[],
     )
-    page.locator("[data-derived-formula-code]").fill(
-        f"draft_formula = 0 + 7*{target}"
-    )
+    submission = (f"draft_formula=7*{target}", page.locator(_SELECTORS["name"]).input_value())
+    page.locator(_SELECTORS["formula"]).fill(submission[0])
     start_painted_frame_trace(
         page,
         page_id="metrics",
@@ -349,7 +402,7 @@ def _exercise_formula_transition(
         required_names=tuple(_SELECTORS),
         max_delta_px=max_delta_px,
     )
-    summary["violations"].extend(_identity_violations(trace, target, "ready"))
+    summary["violations"].extend(_identity_violations(trace, target, "ready", submission))
     name = page.locator("[data-derived-score-name]").input_value()
     weight = page.locator('[data-derived-numeric-weight="0"]').input_value()
     if name != "draft_formula" or weight != "7":
@@ -362,6 +415,9 @@ def _exercise_formula_transition(
           return window.__lensletFacetController.requests.length;
         }"""
     ))
+    start_painted_frame_trace(
+        page, page_id="metrics", phase="derived_formula_scope", selectors={"formula": _SELECTORS["formula"]}
+    )
     page.evaluate("() => { window.location.hash = '#/metrics'; }")
     _wait_for_scope_presentation(page, "/metrics", timeout_ms)
     page.wait_for_function(
@@ -371,6 +427,12 @@ def _exercise_formula_transition(
         timeout=timeout_ms,
     )
     _wait_for_terminal_metric(page, target, "ready", timeout_ms)
+    for frame in stop_painted_frame_trace(page)["frames"]:
+        editor = frame["surfaces"].get("formula") or {}
+        mode = editor.get("attrs", {}).get("data", {}).get("data-formula-mode")
+        if mode != "current" or editor.get("value") != f"draft_formula = 0 + 7*{target}":
+            summary["violations"].append("folder navigation reopened a previously applied formula")
+            break
     scope_state = _read_scope_draft_state(page)
     if scope_state != {
         "sameNode": True,

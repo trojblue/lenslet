@@ -143,7 +143,7 @@ export function useBlobUrl(fetcher: (() => Promise<Blob>) | null, deps: Dependen
 }
 
 export function useBlobResource(
-  fetcher: (() => Promise<Blob>) | null,
+  fetcher: ((signal: AbortSignal) => Promise<Blob>) | null,
   deps: DependencyList,
   options: {
     source?: MediaResourceSource
@@ -176,14 +176,14 @@ export function useBlobResource(
       return
     }
 
-    let alive = true
+    const request = new AbortController()
     const requestId = requestIdRef.current + 1
     requestIdRef.current = requestId
     setState({ status: 'loading', requestId, source, identity })
 
     let promise: Promise<Blob>
     try {
-      promise = fetcher()
+      promise = fetcher(request.signal)
     } catch (error) {
       if (isAbortMediaError(error)) {
         setState({ status: 'idle', identity })
@@ -201,7 +201,7 @@ export function useBlobResource(
 
     promise
       .then((blob) => {
-        if (!alive || requestIdRef.current !== requestId) return
+        if (request.signal.aborted || requestIdRef.current !== requestId) return
         const next = URL.createObjectURL(blob)
         const previous = urlRef.current
         urlRef.current = next
@@ -211,7 +211,7 @@ export function useBlobResource(
         }
       })
       .catch((error) => {
-        if (!alive || requestIdRef.current !== requestId) return
+        if (request.signal.aborted || requestIdRef.current !== requestId) return
         if (isAbortMediaError(error)) {
           setState({ status: 'idle', identity })
           return
@@ -225,9 +225,7 @@ export function useBlobResource(
         })
       })
 
-    return () => {
-      alive = false
-    }
+    return () => request.abort()
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, retryToken, source, unsupportedReason, identity])
 

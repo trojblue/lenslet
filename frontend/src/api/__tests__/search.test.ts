@@ -33,6 +33,13 @@ describe('search api contract helpers', () => {
     expect(shouldKeepSearchPlaceholderData(previousKey, nextRequest)).toBe(false)
   })
 
+  it('keeps sibling scopes that differ by whitespace separate', () => {
+    const previousKey = searchQueryKey('rain', '/Album')
+    const nextRequest = buildCanonicalSearchRequest('rain', '/Album ')
+    expect(nextRequest?.path).toBe('/Album ')
+    expect(shouldKeepSearchPlaceholderData(previousKey, nextRequest)).toBe(false)
+  })
+
   it('normalizes repeated whitespace in token queries', () => {
     expect(normalizeSearchQuery('  source:foo    url:bar   ')).toBe('source:foo url:bar')
   })

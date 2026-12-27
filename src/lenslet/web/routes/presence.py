@@ -220,7 +220,12 @@ def register_presence_routes(
         gallery_id = canonical_path(body.gallery_id)
         client_id = require_presence_client_id(request)
         try:
-            removed, counts = presence.leave(gallery_id=gallery_id, client_id=client_id, lease_id=body.lease_id)
+            removed, counts = presence.leave(
+                gallery_id=gallery_id,
+                client_id=client_id,
+                lease_id=body.lease_id,
+                pending_gallery_id=canonical_path(body.pending_gallery_id) if body.pending_gallery_id else None,
+            )
         except PresenceLeaseError:
             return _invalid_lease_response(runtime.presence_metrics, gallery_id=gallery_id, client_id=client_id)
         except PresenceScopeError as exc:

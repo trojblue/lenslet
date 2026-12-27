@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useState } from 'react'
 import type { Dispatch, SetStateAction } from 'react'
-import type { ContextMenuState } from '../../lib/types'
+import type { ContextMenuState, OpenFolderActions } from '../../lib/types'
 
 type UseAppActionsParams = {
+  multiSelectMode: boolean
   selectedPaths: string[]
   setSelectedPaths: Dispatch<SetStateAction<string[]>>
 }
@@ -11,48 +12,34 @@ type UseAppActionsResult = {
   ctx: ContextMenuState | null
   setCtx: Dispatch<SetStateAction<ContextMenuState | null>>
   openGridActions: (targetPath: string, anchor: { x: number; y: number }) => void
-  openFolderActions: (path: string, anchor: { x: number; y: number }) => void
+  openFolderActions: OpenFolderActions
 }
 
-function dedupePaths(paths: string[]): string[] {
-  return Array.from(new Set(paths.filter(Boolean)))
+export function resolveGridActionPaths(selection: string[], targetPath: string): string[] {
+  if (!selection.includes(targetPath)) return [targetPath]
+  const unique = new Set(selection)
+  unique.delete('')
+  // Opening a menu on the current selection shouldn't reset selection feedback.
+  return unique.size === selection.length ? selection : Array.from(unique)
 }
 
 export function useAppActions({
+  multiSelectMode,
   selectedPaths,
   setSelectedPaths,
 }: UseAppActionsParams): UseAppActionsResult {
   const [ctx, setCtx] = useState<ContextMenuState | null>(null)
 
-  const resolveGridActionPaths = useCallback((targetPath: string): string[] => {
-    const currentSelection = dedupePaths(selectedPaths)
-    if (currentSelection.includes(targetPath)) return currentSelection
-    return [targetPath]
-  }, [selectedPaths])
-
   const openGridActions = useCallback((targetPath: string, anchor: { x: number; y: number }) => {
-    const paths = resolveGridActionPaths(targetPath)
-    setSelectedPaths(paths)
+    const paths = resolveGridActionPaths(selectedPaths, targetPath)
+    // As with viewer previews, a menu outside the picks must leave their
+    // order, range anchor and Inspector drafts intact.
+    if (!multiSelectMode && selectedPaths.length <= 1 && paths !== selectedPaths) setSelectedPaths(paths)
     setCtx({ x: anchor.x, y: anchor.y, kind: 'grid', payload: { paths } })
-  }, [resolveGridActionPaths, setSelectedPaths])
+  }, [multiSelectMode, selectedPaths, setSelectedPaths])
 
-  const openFolderActions = useCallback((path: string, anchor: { x: number; y: number }) => {
-    setCtx({ x: anchor.x, y: anchor.y, kind: 'tree', payload: { path } })
-  }, [])
-
-  useEffect(() => {
-    const onGlobalClick = () => setCtx(null)
-    const onEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setCtx(null)
-    }
-
-    window.addEventListener('click', onGlobalClick)
-    window.addEventListener('keydown', onEsc)
-
-    return () => {
-      window.removeEventListener('click', onGlobalClick)
-      window.removeEventListener('keydown', onEsc)
-    }
+  const openFolderActions = useCallback<OpenFolderActions>((path, { x, y }, clippedLabel) => {
+    setCtx({ x, y, kind: 'tree', payload: { path, clippedLabel } })
   }, [])
 
   return {

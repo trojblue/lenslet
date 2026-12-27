@@ -12,7 +12,7 @@ function model(overrides: Partial<Parameters<typeof buildResponsiveLayoutModel>[
     viewportHeight: 900,
     userLeftOpen: true,
     userRightOpen: true,
-    leftPreferredWidth: 240,
+    leftPreferredWidth: 304,
     rightPreferredWidth: 300,
     overlay: 'none',
     mobileSearchOpen: false,
@@ -38,9 +38,9 @@ describe('responsiveLayoutPolicy', () => {
     expect(layout.mode).toBe('desktop')
     expect(layout.effectiveLeftOpen).toBe(true)
     expect(layout.effectiveRightOpen).toBe(true)
-    expect(layout.leftWidth).toBe(240)
+    expect(layout.leftWidth).toBe(304)
     expect(layout.rightWidth).toBe(300)
-    expect(layout.gridInsets).toEqual({ left: 240, right: 300 })
+    expect(layout.gridInsets).toEqual({ left: 304, right: 300 })
     expect(layout.overlayInsets).toEqual({ left: 0, right: 0 })
   })
 
@@ -89,6 +89,14 @@ describe('responsiveLayoutPolicy', () => {
     expect(layout.rightWidth).toBeLessThan(900)
   })
 
+  it.each([900, 901, 930, 959, 960])('keeps both panels usable at %dpx', (viewportWidth) => {
+    const layout = model({ viewportWidth })
+    expect(layout.leftWidth).toBeGreaterThanOrEqual(260)
+    expect(layout.rightWidth).toBeGreaterThanOrEqual(280)
+    expect(layout.centerMinWidth).toBeGreaterThanOrEqual(360)
+    expect(layout.leftWidth + layout.rightWidth + layout.centerMinWidth).toBeLessThanOrEqual(viewportWidth)
+  })
+
   it('clamps absurd persisted right widths at 1024px without suppressing a usable inspector', () => {
     const layout = model({
       viewportWidth: 1024,
@@ -98,9 +106,9 @@ describe('responsiveLayoutPolicy', () => {
 
     expect(layout.mode).toBe('tablet')
     expect(layout.effectiveRightOpen).toBe(true)
-    expect(layout.rightWidth).toBe(404)
+    expect(layout.rightWidth).toBe(344)
     expect(layout.effectiveLeftOpen).toBe(true)
-    expect(layout.leftWidth).toBe(200)
+    expect(layout.leftWidth).toBe(260)
     expect(layout.leftWidth + layout.rightWidth + layout.centerMinWidth).toBe(1024)
   })
 
@@ -140,7 +148,7 @@ describe('responsiveLayoutPolicy', () => {
     })
   })
 
-  it('preserves normal visible sidebars and uses them as compare overlay insets at borderline width', () => {
+  it('covers both panels in Compare without resizing the gallery underneath', () => {
     const normal = model({
       overlay: 'none',
       viewportWidth: 900,
@@ -160,10 +168,8 @@ describe('responsiveLayoutPolicy', () => {
     expect(compare.effectiveRightOpen).toBe(true)
     expect(compare.leftWidth).toBe(normal.leftWidth)
     expect(compare.rightWidth).toBe(normal.rightWidth)
-    expect(compare.overlayInsets).toEqual({
-      left: normal.leftWidth,
-      right: normal.rightWidth,
-    })
+    expect(compare.gridInsets).toEqual(normal.gridInsets)
+    expect(compare.overlayInsets).toEqual({ left: 0, right: 0 })
   })
 
   it('does not force overlay sidebars onto layouts where normal policy suppresses them', () => {
@@ -184,20 +190,50 @@ describe('responsiveLayoutPolicy', () => {
   it('declares shell reserves from policy constants', () => {
     expect(model({ viewportWidth: 390, mobileSearchOpen: false }).shellReserves).toEqual({
       toolbarHeightPx: 48,
-      mobileDrawerHeightPx: 217,
+      mobileDrawerHeightPx: 165,
     })
     expect(model({ viewportWidth: 390, mobileSearchOpen: true }).shellReserves).toEqual({
       toolbarHeightPx: 96,
-      mobileDrawerHeightPx: 217,
+      mobileDrawerHeightPx: 165,
     })
     expect(model({ viewportWidth: 390, mobileDrawerOpen: false }).shellReserves).toEqual({
       toolbarHeightPx: 48,
       mobileDrawerHeightPx: 0,
     })
     expect(model({ viewportWidth: 1440, mobileSearchOpen: true }).shellReserves).toEqual({
-      toolbarHeightPx: 48,
+      toolbarHeightPx: 44,
       mobileDrawerHeightPx: 0,
     })
+    expect(model({ viewportWidth: 900 }).shellReserves.toolbarHeightPx).toBe(48)
+    expect(model({ viewportWidth: 901 }).shellReserves.toolbarHeightPx).toBe(44)
+  })
+
+  it('fits search in the toolbar above phone width, including in landscape', () => {
+    const landscape = { viewportWidth: 740, viewportHeight: 350, mobileSearchOpen: true }
+    expect(model(landscape).shellReserves).toEqual({ toolbarHeightPx: 48, mobileDrawerHeightPx: 61 })
+    expect(model({ ...landscape, viewportWidth: 480 }).shellReserves.toolbarHeightPx).toBe(96)
+    expect(model({ ...landscape, viewportWidth: 481 }).shellReserves.toolbarHeightPx).toBe(48)
+    expect(model({ ...landscape, viewportWidth: 479 }).shellReserves.mobileDrawerHeightPx).toBe(158)
+    expect(model({ ...landscape, viewportWidth: 480 }).shellReserves.mobileDrawerHeightPx).toBe(113)
+    expect(model({ ...landscape, viewportWidth: 639, viewportHeight: 560 }).shellReserves.mobileDrawerHeightPx).toBe(165)
+    expect(model({ ...landscape, viewportWidth: 640, viewportHeight: 560 }).shellReserves.mobileDrawerHeightPx).toBe(61)
+    for (const overlay of ['viewer', 'compare'] as const) {
+      expect(model({ ...landscape, overlay }).shellReserves).toEqual({ toolbarHeightPx: 48, mobileDrawerHeightPx: 0 })
+    }
+  })
+
+  it('keeps the gallery usable when the search and all drawer rows cannot fit together', () => {
+    const phone = { viewportWidth: 320, viewportHeight: 320, mobileSearchOpen: true }
+    expect(model(phone).shellReserves).toEqual({ toolbarHeightPx: 96, mobileDrawerHeightPx: 128 })
+    expect(model({ ...phone, mobileSearchOpen: false }).shellReserves.mobileDrawerHeightPx).toBe(165)
+    expect(model({ ...phone, viewportHeight: 240 }).shellReserves.mobileDrawerHeightPx).toBe(61)
+    expect(model({ ...phone, mobileDrawerOpen: false }).shellReserves.mobileDrawerHeightPx).toBe(0)
+  })
+
+  it('reclaims the sort row for similarity results at both compact drawer heights', () => {
+    const fixed = { fixedOrder: true, mobileDrawerOpen: true, mobileSearchOpen: false }
+    expect(model({ ...fixed, viewportWidth: 390, viewportHeight: 844 }).shellReserves.mobileDrawerHeightPx).toBe(113)
+    expect(model({ ...fixed, viewportWidth: 480, viewportHeight: 320 }).shellReserves.mobileDrawerHeightPx).toBe(61)
   })
 
   it('uses the same policy for drag constraints', () => {
@@ -210,7 +246,7 @@ describe('responsiveLayoutPolicy', () => {
       rightPreferredWidth: 900,
     })).toEqual({
       minWidth: 280,
-      maxWidth: 720,
+      maxWidth: 660,
       disabled: false,
       suppressionReason: undefined,
     })
@@ -223,7 +259,7 @@ describe('responsiveLayoutPolicy', () => {
       leftPreferredWidth: 760,
       rightPreferredWidth: 300,
     })).toEqual({
-      minWidth: 200,
+      minWidth: 260,
       maxWidth: 0,
       disabled: true,
       suppressionReason: 'viewport-too-narrow',

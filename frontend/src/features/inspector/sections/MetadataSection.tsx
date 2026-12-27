@@ -2,7 +2,9 @@ import React from 'react'
 import type { JsonRenderNode, MetadataPathSegment } from '../model/metadataCompare'
 import type { InspectorWidgetId } from '../model/inspectorWidgetOrder'
 import { JsonRenderCode } from './JsonRenderCode'
+import { FileInfoToggle } from './FileInfoToggle'
 import { InspectorSection } from './InspectorSection'
+import { SkipMetadataValues } from './SkipMetadataValues'
 
 interface MetadataSectionProps {
   open: boolean
@@ -22,7 +24,6 @@ interface MetadataSectionProps {
   metaContent: string
   metaError: string | null
   onMetaPathCopy: (path: MetadataPathSegment[]) => void
-  transitionStatusVisible?: boolean
   sortableId?: InspectorWidgetId
   sortableEnabled?: boolean
 }
@@ -45,70 +46,100 @@ function MetadataSectionComponent({
   metaContent,
   metaError,
   onMetaPathCopy,
-  transitionStatusVisible = false,
   sortableId,
   sortableEnabled = false,
 }: MetadataSectionProps): JSX.Element {
+  const fileInfoOnly = metaLoaded && hasPilInfo && metaDisplayNode?.kind === 'object'
+    && metaDisplayNode.entries.every(({ key }) => key === 'pil_info')
+  const expanded = fileInfoOnly ? showPilInfo : open
+  const codeRef = React.useRef<HTMLPreElement | null>(null)
+  const scrollBeforeFileInfo = React.useRef(0)
+  const scrollRequested = React.useRef(false)
+  const toggleFileInfo = () => {
+    if (fileInfoOnly) {
+      // Closing file info must not close embedded metadata on the next image.
+      onToggleShowPilInfo()
+      return
+    }
+    if (!open) {
+      onToggle()
+      if (showPilInfo) return
+    }
+    if (!showPilInfo) scrollBeforeFileInfo.current = codeRef.current?.scrollTop ?? 0
+    scrollRequested.current = true
+    onToggleShowPilInfo()
+  }
+  const positionCode = React.useCallback((block: HTMLPreElement | null) => {
+    codeRef.current = block
+    if (!block || !scrollRequested.current) return
+    scrollRequested.current = false
+    const key = block.querySelector('[data-file-info-key]')
+    if (showPilInfo && key) {
+      block.scrollTop += key.getBoundingClientRect().top - block.getBoundingClientRect().top - 8
+    } else {
+      block.scrollTop = scrollBeforeFileInfo.current
+    }
+  }, [showPilInfo])
+
   const metadataActions = (
-    <div className="flex items-center gap-2 text-xs">
-      <button
-        className={`px-2 py-1 bg-transparent text-muted border border-border/60 rounded-md disabled:opacity-60 hover:border-border hover:text-text transition-colors ${metaLoaded && hasPilInfo ? '' : 'invisible'}`}
-        onClick={onToggleShowPilInfo}
-        disabled={!metaLoaded || !hasPilInfo}
-        aria-hidden={!metaLoaded || !hasPilInfo}
-      >
-        {showPilInfo ? 'Hide PIL info' : 'Show PIL info'}
-      </button>
-      <button
-        className="px-2 py-1 bg-transparent text-muted border border-border/60 rounded-md disabled:opacity-60 hover:border-border hover:text-text transition-colors min-w-[78px]"
-        onClick={onMetadataAction}
-        disabled={metadataActionDisabled || metadataLoading}
-        aria-label={metadataActionAriaLabel}
-      >
-        {metadataActionLabel}
-      </button>
+    <div className="metadata-actions">
+      {metaLoaded && hasPilInfo && (
+        <FileInfoToggle shown={expanded && showPilInfo} onToggle={toggleFileInfo} disabled={metadataLoading} />
+      )}
+      {(!metaLoaded || hasPilInfo || metaDisplayNode) && (
+        <button
+          type="button"
+          className="btn btn-sm btn-ghost metadata-action"
+          onClick={metadataLoading ? undefined : () => {
+            if (!metaLoaded && !open) onToggle()
+            onMetadataAction()
+          }}
+          disabled={metadataActionDisabled}
+          aria-disabled={metadataLoading || undefined}
+          aria-busy={metadataLoading || undefined}
+          aria-label={metadataActionAriaLabel}
+        >
+          {metadataActionLabel}
+        </button>
+      )}
+      <span className="sr-only" role="status">{metadataActionLabel === 'Copied' && 'Metadata copied'}</span>
     </div>
   )
 
   return (
     <InspectorSection
       title="Metadata"
-      open={open}
-      onToggle={onToggle}
+      open={expanded}
+      onToggle={fileInfoOnly ? toggleFileInfo : onToggle}
       sortableId={sortableId}
       sortableEnabled={sortableEnabled}
       actions={metadataActions}
     >
       <div className="relative">
-        <div
-          className={`absolute right-2 top-2 z-10 rounded bg-surface px-1.5 py-0.5 text-[11px] text-muted ${transitionStatusVisible ? '' : 'invisible'}`}
-          role="status"
-        >
-          {transitionStatusVisible ? 'Loading metadata…' : ''}
+        {metaLoaded && metaDisplayNode && <SkipMetadataValues />}
+        <div role="status" className="ui-json-key-toast">
+          {metaValueCopiedPath && (
+            <>Copied <span className="sr-only">{metaValueCopiedPath}</span></>
+          )}
         </div>
-        {metaValueCopiedPath && (
-          <div className="ui-json-key-toast">
-            Copied value:
-            {' '}
-            {metaValueCopiedPath}
+        {metaLoaded && metaDisplayNode ? (
+          <pre
+            ref={positionCode}
+            tabIndex={0}
+            role="region"
+            aria-label="Image metadata"
+            className={`ui-code-block ui-code-block-resizable ${metaHeightClass} overflow-auto whitespace-pre-wrap`}
+          >
+            <JsonRenderCode node={metaDisplayNode} onPathClick={onMetaPathCopy} />
+          </pre>
+        ) : (
+          <div
+            role={metaError ? 'alert' : 'status'}
+            className={`metadata-message ${metaHeightClass} ${metaError ? 'text-danger' : 'text-muted'}`}
+          >
+            {metaContent}
           </div>
         )}
-        <pre
-          className={`ui-code-block ui-code-block-resizable ${metaHeightClass} overflow-auto whitespace-pre-wrap`}
-        >
-          {metaLoaded ? (
-            metaDisplayNode ? (
-              <JsonRenderCode node={metaDisplayNode} onPathClick={onMetaPathCopy} />
-            ) : <span className="font-sans text-[12px]">{metaContent}</span>
-          ) : <span className="font-sans text-[12px]">{metaContent}</span>}
-        </pre>
-        <div
-          className={`pointer-events-none absolute bottom-1 left-2 right-2 truncate rounded bg-surface px-1 text-[11px] text-danger ${metaError ? '' : 'invisible'}`}
-          role="status"
-          title={metaError ?? undefined}
-        >
-          {metaError ?? ''}
-        </div>
       </div>
     </InspectorSection>
   )

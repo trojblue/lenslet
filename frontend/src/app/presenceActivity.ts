@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ITEM_HIGHLIGHT_MIN_VISIBLE_MS } from '../lib/constants'
-import type { BrowseItemPayload } from '../lib/types'
+import { galleryPathLabel } from '../lib/imageLabels'
 import { parseTimestampMs } from '../lib/util'
 
 const MAX_HIGHLIGHT_EVENT_IDS = 2048
@@ -13,12 +13,6 @@ export type RecentActivity = {
   path: string
   ts: number
   kind: RecentActivityKind
-}
-
-export type RecentSummary = {
-  count: number
-  names: string[]
-  extra: number
 }
 
 export type RecentTouchDisplay = {
@@ -39,18 +33,6 @@ type UsePresenceActivityResult = {
   clearOffViewActivity: () => void
 }
 
-function buildItemNameLookup(items: BrowseItemPayload[]): Map<string, string> {
-  const namesByPath = new Map<string, string>()
-  for (const item of items) {
-    namesByPath.set(item.path, item.name)
-  }
-  return namesByPath
-}
-
-function getItemLabel(path: string, namesByPath: Map<string, string>): string {
-  return namesByPath.get(path) ?? path.split('/').pop() ?? path
-}
-
 function pruneVisibleEntries(activity: RecentActivity[], visiblePaths: Set<string>): RecentActivity[] {
   const next = activity.filter((entry) => !visiblePaths.has(entry.path))
   return next.length === activity.length ? activity : next
@@ -68,38 +50,20 @@ function trimAndUpsert(
   return next.slice(0, limit)
 }
 
-export function buildRecentSummary(recentActivity: RecentActivity[], items: BrowseItemPayload[]): RecentSummary | null {
-  if (!recentActivity.length) return null
-
-  const namesByPath = buildItemNameLookup(items)
-  const seen = new Set<string>()
-  const paths: string[] = []
-  for (const entry of recentActivity) {
-    if (seen.has(entry.path)) continue
-    seen.add(entry.path)
-    paths.push(entry.path)
-  }
-
-  const names = paths.slice(0, 2).map((path) => getItemLabel(path, namesByPath))
-  return {
-    count: paths.length,
-    names,
-    extra: Math.max(0, paths.length - names.length),
-  }
+export function recentUpdatePaths(activity: RecentActivity[]): string[] {
+  return [...new Set(activity.map(entry => entry.path))]
 }
 
 export function buildRecentTouchesDisplay(
   recentTouches: RecentActivity[],
-  items: BrowseItemPayload[],
   nowMs: number,
   formatTimestamp: TimestampFormatter,
 ): RecentTouchDisplay[] {
   if (!recentTouches.length) return []
 
-  const namesByPath = buildItemNameLookup(items)
   return recentTouches.map((entry) => ({
     path: entry.path,
-    label: getItemLabel(entry.path, namesByPath),
+    label: galleryPathLabel(entry.path),
     timeLabel: formatTimestamp(entry.ts, nowMs),
   }))
 }

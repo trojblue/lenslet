@@ -6,9 +6,11 @@ import os
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
 from typing import Any, Iterator, TextIO
 
-from .models import RankingResultEntry
+from .dataset import RankingDataset
+from .models import MAX_SAVE_SEQUENCE, RankingResultEntry
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -42,65 +44,113 @@ def resolve_results_path(
     return resolved
 
 
+class RankingSaveConflict(RankingPersistenceError):
+    def __init__(self, current: RankingResultEntry | None) -> None:
+        super().__init__("ranking changed")
+        self.current = current
+
+
+def _file_version(handle: TextIO) -> tuple[int, ...]:
+    stat = os.fstat(handle.fileno())
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 class RankingResultsStore:
-    def __init__(self, results_path: Path) -> None:
+    def __init__(self, results_path: Path, dataset: RankingDataset) -> None:
         self.results_path = results_path
+        self._dataset = dataset
+        self._latest: dict[str, RankingResultEntry] = {}
+        self._version: tuple[int, ...] | None = None
+
+    def _refresh(self, handle: TextIO) -> None:
+        # Autosave must not rescan the whole log on each keypress. Another
+        # process may have appended or replaced it since we held the lock.
+        version = _file_version(handle)
+        if self._version == version:
+            return
+        latest: dict[str, RankingResultEntry] = {}
+        handle.seek(0)
+        for entry in _read_entries(handle, self._dataset):
+            key = entry["instance_id"]
+            if key not in latest or entry["save_seq"] >= latest[key]["save_seq"]:
+                latest[key] = entry
+        self._latest = latest
+        self._version = version
 
     def append(self, entry: RankingResultEntry) -> None:
-        serialized = json.dumps(entry, separators=(",", ":"), ensure_ascii=True)
+        key = entry["instance_id"]
+        instance = self._dataset.get_instance(key)
+        if instance is None or instance.instance_index != entry["instance_index"]:
+            raise RankingPersistenceError("ranking does not belong to this dataset")
+        serialized = json.dumps({**entry, "image_signature": instance.image_signature}, separators=(",", ":"))
         self.results_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.results_path.open("a+", encoding="utf-8") as handle:
-            with _exclusive_lock(handle):
+        with self.results_path.open("a+", encoding="utf-8") as handle, _exclusive_lock(handle):
+            self._refresh(handle)
+            current = self._latest.get(key)
+            seq = current["save_seq"] if current else 0
+            append = entry["save_seq"] == seq + 1
+            if append:
                 _ensure_line_boundary(handle)
                 handle.write(serialized + "\n")
                 handle.flush()
-                os.fsync(handle.fileno())
+            elif current is None or not _same_save(current, entry):
+                raise RankingSaveConflict(current)
+            # Sync retransmissions too. The previous response may have been
+            # lost, or fsync itself may have failed after the write.
+            os.fsync(handle.fileno())
+            if append:
+                self._latest[key] = entry
+            self._version = _file_version(handle)
         _fsync_dir(self.results_path.parent)
 
-    def read_entries(self) -> list[RankingResultEntry]:
-        if not self.results_path.exists():
-            return []
-        entries: list[RankingResultEntry] = []
-        with self.results_path.open("r", encoding="utf-8") as handle:
-            for line_number, raw_line in enumerate(handle, start=1):
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    payload = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    _LOGGER.warning(
-                        "Ignoring malformed ranking results entry in %s at line %d: %s",
-                        self.results_path,
-                        line_number,
-                        exc,
-                    )
-                    continue
-                if isinstance(payload, dict):
-                    entry = _coerce_result_entry(payload)
-                    if entry is not None:
-                        entries.append(entry)
-        return entries
-
     def latest_entries_by_instance(self) -> dict[str, RankingResultEntry]:
-        latest: dict[str, RankingResultEntry] = {}
-        for entry in self.read_entries():
-            instance_id = _instance_id_key(entry)
-            if instance_id is None:
-                continue
-            current = latest.get(instance_id)
-            if current is None or _is_newer_entry(entry, current):
-                latest[instance_id] = entry
-        return latest
+        try:
+            handle = self.results_path.open("r", encoding="utf-8")
+        except FileNotFoundError:
+            return {}
+        with handle, _exclusive_lock(handle):
+            self._refresh(handle)
+            return self._latest.copy()
 
-    def collapsed_entries(self, ordered_instance_ids: Iterable[str]) -> list[RankingResultEntry]:
+    def collapsed_entries(self) -> list[RankingResultEntry]:
         latest = self.latest_entries_by_instance()
-        ordered_entries: list[RankingResultEntry] = []
-        for instance_id in ordered_instance_ids:
-            entry = latest.get(instance_id)
-            if entry is not None:
-                ordered_entries.append(entry)
-        return ordered_entries
+        return [
+            latest[instance.instance_id]
+            for instance in self._dataset.instances if instance.instance_id in latest
+        ]
+
+
+def _same_save(current: RankingResultEntry, entry: RankingResultEntry) -> bool:
+    # Timestamps and time spent can differ when retrying after a lost response.
+    fields = ("save_seq", "final_ranks", "rank_positions", "completed")
+    return all(current.get(field) == entry.get(field) for field in fields)
+
+
+def _read_entries(handle: TextIO, dataset: RankingDataset) -> Iterator[RankingResultEntry]:
+    unscoped = 0
+    for line_number, raw_line in enumerate(handle, start=1):
+        if not raw_line.strip():
+            continue
+        try:
+            payload = json.loads(raw_line)
+        except json.JSONDecodeError as exc:
+            _LOGGER.warning(
+                "Ignoring malformed ranking results entry in %s at line %d: %s",
+                handle.name,
+                line_number,
+                exc,
+            )
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if not payload.get("image_signature"):
+            unscoped += 1
+            continue
+        entry = _coerce_result_entry(payload, dataset)
+        if entry is not None:
+            yield entry
+    if unscoped:
+        _LOGGER.warning("Skipped %d ranking entries without an image signature in %s", unscoped, handle.name)
 
 
 def _validate_results_path(results_path: Path, image_paths: Iterable[Path]) -> None:
@@ -117,10 +167,14 @@ def _validate_results_path(results_path: Path, image_paths: Iterable[Path]) -> N
             )
 
 
+_FALLBACK_LOCK = Lock()
+
+
 @contextmanager
 def _exclusive_lock(handle: TextIO) -> Iterator[None]:
     if fcntl is None:
-        yield
+        with _FALLBACK_LOCK:
+            yield
         return
     fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
     try:
@@ -129,21 +183,31 @@ def _exclusive_lock(handle: TextIO) -> Iterator[None]:
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def _coerce_result_entry(payload: Mapping[str, object]) -> RankingResultEntry | None:
+def _coerce_result_entry(payload: Mapping[str, object], dataset: RankingDataset) -> RankingResultEntry | None:
     instance_id = _coerce_nonempty_str(payload.get("instance_id"))
-    instance_index = _coerce_required_int(payload.get("instance_index"))
+    instance = dataset.get_instance(instance_id) if instance_id is not None else None
+    # Filter before comparing revisions. One append-only log can hold several
+    # different image assignments for a set, each with its own save sequence.
+    if instance is None or payload.get("image_signature") != instance.image_signature:
+        return None
     completed = payload.get("completed")
-    if instance_id is None or instance_index is None or not isinstance(completed, bool):
+    save_seq = _coerce_non_negative_int(payload.get("save_seq"))
+    if not isinstance(completed, bool) or not save_seq or save_seq > MAX_SAVE_SEQUENCE:
         return None
 
     entry: RankingResultEntry = {
-        "instance_id": instance_id,
-        "instance_index": instance_index,
+        "instance_id": instance.instance_id,
+        "instance_index": instance.instance_index,
         "completed": completed,
+        "save_seq": save_seq,
     }
     final_ranks = _coerce_rank_groups(payload.get("final_ranks"))
     if final_ranks is not None:
         entry["final_ranks"] = final_ranks
+        positions = payload.get("rank_positions")
+        if isinstance(positions, list) and len(positions) == len(final_ranks):
+            if all(type(position) is int for position in positions):
+                entry["rank_positions"] = positions
     missing_image_ids = _coerce_str_list(payload.get("missing_image_ids"))
     if missing_image_ids is not None:
         entry["missing_image_ids"] = missing_image_ids
@@ -156,9 +220,6 @@ def _coerce_result_entry(payload: Mapping[str, object]) -> RankingResultEntry | 
     duration_ms = _coerce_non_negative_int(payload.get("duration_ms"))
     if duration_ms is not None:
         entry["duration_ms"] = duration_ms
-    save_seq = _coerce_non_negative_int(payload.get("save_seq"))
-    if save_seq is not None:
-        entry["save_seq"] = save_seq
     return entry
 
 
@@ -169,17 +230,10 @@ def _coerce_nonempty_str(value: object) -> str | None:
     return text or None
 
 
-def _coerce_required_int(value: object) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
+def _coerce_non_negative_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
     return value
-
-
-def _coerce_non_negative_int(value: object) -> int | None:
-    coerced = _coerce_required_int(value)
-    if coerced is None or coerced < 0:
-        return None
-    return coerced
 
 
 def _coerce_str_list(value: object) -> list[str] | None:
@@ -200,27 +254,6 @@ def _coerce_rank_groups(value: object) -> list[list[str]] | None:
             return None
         groups.append(coerced_group)
     return groups
-
-
-def _instance_id_key(entry: RankingResultEntry) -> str | None:
-    return entry["instance_id"] or None
-
-
-def _entry_save_seq(entry: RankingResultEntry) -> int | None:
-    value = entry.get("save_seq")
-    return value if isinstance(value, int) and value >= 0 else None
-
-
-def _is_newer_entry(candidate: RankingResultEntry, current: RankingResultEntry) -> bool:
-    candidate_seq = _entry_save_seq(candidate)
-    current_seq = _entry_save_seq(current)
-    if candidate_seq is None and current_seq is None:
-        return True
-    if candidate_seq is None:
-        return False
-    if current_seq is None:
-        return True
-    return candidate_seq >= current_seq
 
 
 def _is_relative_to(path: Path, other: Path) -> bool:

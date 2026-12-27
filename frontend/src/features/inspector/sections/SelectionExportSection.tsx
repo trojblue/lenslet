@@ -1,6 +1,6 @@
-import React from 'react'
+import { useId } from 'react'
+import type { ComparisonExportFailure } from '../hooks/useInspectorCompareExport'
 import {
-  buildExportComparisonV2MaxPathsMessage,
   EXPORT_COMPARISON_MIN_SELECTIONS_MESSAGE,
   MAX_EXPORT_COMPARISON_PATHS_V2,
   MAX_EXPORT_COMPARISON_PATHS_V2_GIF,
@@ -19,30 +19,25 @@ interface SelectionExportSectionProps {
   compareExportBusy: boolean
   compareExportMode: 'png' | 'gif' | null
   onComparisonExport: (outputFormat: 'png' | 'gif') => void
-  compareExportError: string | null
+  compareExportError: ComparisonExportFailure | null
 }
 
 export function buildGifExportTooltip(compareExportHighQualityGif: boolean): string {
-  if (compareExportHighQualityGif) {
-    return 'GIF mode: 2.0s/frame, max 1080px long side; capped to 8MB.'
-  }
-  return 'GIF mode: 1.5s/frame, max 720px long side; capped to 8MB.'
+  const seconds = compareExportHighQualityGif ? 2 : 1.5
+  const pixels = compareExportHighQualityGif ? 1080 : 720
+  return `${seconds} seconds per frame, up to ${pixels}\u00a0px and 8\u00a0MB`
 }
 
-export function getSelectionExportDisabledReason({
-  selectedCount,
-  maxPaths,
-}: {
-  selectedCount: number
-  maxPaths: number
-}): string | null {
-  if (selectedCount < 2) {
-    return `${EXPORT_COMPARISON_MIN_SELECTIONS_MESSAGE} (selected ${selectedCount}).`
-  }
-  if (selectedCount > maxPaths) {
-    return buildExportComparisonV2MaxPathsMessage(maxPaths, selectedCount)
-  }
-  return null
+export function selectionExportLimits(count: number) {
+  const maxPng = MAX_EXPORT_COMPARISON_PATHS_V2
+  const maxGif = MAX_EXPORT_COMPARISON_PATHS_V2_GIF
+  const png = count >= 2 && count <= maxPng
+  const gif = count >= 2 && count <= maxGif
+  let message = ''
+  if (count < 2) message = EXPORT_COMPARISON_MIN_SELECTIONS_MESSAGE
+  else if (!gif) message = `Export up to ${maxPng} images as PNG or ${maxGif} as GIF.`
+  else if (!png) message = `PNG supports up to ${maxPng} images.`
+  return { png, gif, message }
 }
 
 export function SelectionExportSection({
@@ -60,91 +55,101 @@ export function SelectionExportSection({
   onComparisonExport,
   compareExportError,
 }: SelectionExportSectionProps): JSX.Element {
-  const pngDisabledReason = getSelectionExportDisabledReason({
-    selectedCount,
-    maxPaths: MAX_EXPORT_COMPARISON_PATHS_V2,
-  })
-  const gifDisabledReason = getSelectionExportDisabledReason({
-    selectedCount,
-    maxPaths: MAX_EXPORT_COMPARISON_PATHS_V2_GIF,
-  })
-  const controlsDisabled = compareExportBusy || (pngDisabledReason !== null && gifDisabledReason !== null)
-  const pngExportDisabled = compareExportBusy || pngDisabledReason !== null
-  const gifExportDisabled = compareExportBusy || gifDisabledReason !== null
-  const disabledReason = pngDisabledReason === gifDisabledReason
-    ? pngDisabledReason
-    : [pngDisabledReason ? `PNG: ${pngDisabledReason}` : null, gifDisabledReason ? `GIF: ${gifDisabledReason}` : null]
-      .filter((value): value is string => value !== null)
-      .join(' ')
-  const gifExportTooltip = buildGifExportTooltip(compareExportHighQualityGif)
-  const labelsPlaceholder = selectedCount > 2
-    ? 'Label for image 1\nLabel for image 2\n...'
-    : 'Label for A\nLabel for B'
+  const statusId = useId()
+  const gifHintId = useId()
+  const limits = selectionExportLimits(selectedCount)
+  if (!limits.png && !limits.gif) {
+    return <p className="text-xs text-muted" role="status">{limits.message}</p>
+  }
+  const status = compareExportError?.message
+
+  const exportButton = (format: 'png' | 'gif', label: string) => {
+    if (!limits[format]) {
+      return <span className="text-xs text-muted self-center" role="status">{limits.message}</span>
+    }
+    const active = compareExportMode === format
+    const hintId = format === 'gif' ? gifHintId : undefined
+    return (
+      <button
+        type="button"
+        className="btn btn-sm"
+        data-format={format}
+        onClick={() => !compareExportBusy && onComparisonExport(format)}
+        disabled={compareExportBusy && !active}
+        aria-disabled={active || undefined}
+        aria-busy={active || undefined}
+        aria-describedby={compareExportError ? statusId : hintId}
+      >
+        {active ? 'Exporting…' : label}
+      </button>
+    )
+  }
 
   return (
-    <div className="space-y-2 rounded-md border border-border/60 bg-surface-inset/40 p-3">
-      <div className="text-[10px] uppercase tracking-wide text-muted">Selection Export</div>
-      <textarea
-        className="ui-textarea inspector-input w-full h-20 scrollbar-thin"
-        placeholder={labelsPlaceholder}
-        value={compareExportLabelsText}
-        onChange={(e) => onCompareExportLabelsTextChange(e.target.value)}
-        disabled={controlsDisabled}
-        aria-label="Selection export labels"
-      />
-      <label className="inline-flex items-center gap-2 text-[11px] text-muted">
-        <input
-          type="checkbox"
-          checked={compareExportEmbedMetadata}
-          onChange={(e) => onCompareExportEmbedMetadataChange(e.target.checked)}
-          disabled={controlsDisabled}
+    <div className="selection-export" aria-busy={compareExportBusy}>
+      <label className="block">
+        <span className="ui-label">Export labels</span>
+        <textarea
+          className="ui-textarea inspector-input w-full scrollbar-thin"
+          placeholder="One label per image"
+          value={compareExportLabelsText}
+          onChange={(e) => onCompareExportLabelsTextChange(e.target.value)}
+          disabled={compareExportBusy}
+          rows={2}
+          aria-invalid={compareExportError?.field === 'labels' || undefined}
+          aria-describedby={compareExportError?.field === 'labels' ? statusId : undefined}
+          aria-label="Selection export labels"
         />
-        <span>Embed metadata</span>
       </label>
-      <label className="inline-flex items-center gap-2 text-[11px] text-muted">
-        <input
-          type="checkbox"
-          checked={compareExportReverseOrder}
-          onChange={(e) => onCompareExportReverseOrderChange(e.target.checked)}
-          disabled={controlsDisabled}
-        />
-        <span>Reverse order</span>
-      </label>
-      <label className="inline-flex items-center gap-2 text-[11px] text-muted">
-        <input
-          type="checkbox"
-          checked={compareExportHighQualityGif}
-          onChange={(e) => onCompareExportHighQualityGifChange(e.target.checked)}
-          disabled={controlsDisabled}
-        />
-        <span>Higher GIF quality</span>
-      </label>
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={() => onComparisonExport('png')}
-          disabled={pngExportDisabled}
+      <div className="export-options">
+        <label className="export-option">
+          <input
+            type="checkbox"
+            checked={compareExportEmbedMetadata}
+            onChange={(e) => onCompareExportEmbedMetadataChange(e.target.checked)}
+            disabled={compareExportBusy}
+            aria-invalid={compareExportError?.field === 'metadata' || undefined}
+            aria-describedby={compareExportError?.field === 'metadata' ? statusId : undefined}
+          />
+          <span>Embed metadata</span>
+        </label>
+        <label className="export-option">
+          <input
+            type="checkbox"
+            checked={compareExportReverseOrder}
+            onChange={(e) => onCompareExportReverseOrderChange(e.target.checked)}
+            disabled={compareExportBusy}
+          />
+          <span>Reverse order</span>
+        </label>
+        <label className="export-option export-quality">
+          <input
+            type="checkbox"
+            checked={compareExportHighQualityGif}
+            onChange={(e) => onCompareExportHighQualityGifChange(e.target.checked)}
+            disabled={compareExportBusy}
+            aria-describedby={gifHintId}
+          />
+          <span>Higher GIF quality</span>
+        </label>
+        <div
+          className="export-status scrollbar-thin"
+          tabIndex={status ? 0 : undefined}
+          onKeyDown={(event) => {
+            if (event.key !== 'Escape' && event.key !== 'Tab') event.stopPropagation()
+          }}
         >
-          {compareExportMode === 'png' ? 'Exporting…' : 'Export comparison'}
-        </button>
-        <span className="inline-flex" title={gifExportTooltip}>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => onComparisonExport('gif')}
-            disabled={gifExportDisabled}
-            title={gifExportTooltip}
-          >
-            {compareExportMode === 'gif' ? 'Exporting…' : 'Export GIF slideshow'}
-          </button>
-        </span>
+          <span id={statusId} role="status" className={compareExportError ? 'text-danger' : undefined}>
+            {status}
+          </span>
+          <span id={gifHintId} className="export-gif-hint" hidden={!!status}>
+            {buildGifExportTooltip(compareExportHighQualityGif)}
+          </span>
+        </div>
       </div>
-      <div className="h-4 min-w-0 truncate text-[11px] text-muted" role="status" title={disabledReason ?? undefined}>
-        {disabledReason ?? ''}
-      </div>
-      <div className="h-4 min-w-0 truncate text-[11px] text-danger" role="status" title={compareExportError ?? undefined}>
-        {compareExportError ?? ''}
+      <div className="export-buttons">
+        {exportButton('png', 'Export PNG')}
+        {exportButton('gif', 'Export GIF')}
       </div>
     </div>
   )

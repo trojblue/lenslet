@@ -1,33 +1,38 @@
-import React, { useEffect, useCallback, useRef, useState } from 'react'
-import { api } from '../../api/client'
-import { useBlobResource } from '../../shared/hooks/useBlobUrl'
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { viewerZoom, type ViewerZoom } from '../../lib/imageTransform'
+import { galleryPathLabel } from '../../lib/imageLabels'
+import { decodeImage, useOriginalImage } from '../media/useOriginalImage'
+import { useCloseOnDoubleClick } from '../media/useCloseOnDoubleClick'
+import MediaErrorOverlay from '../media/MediaErrorOverlay'
+import MediaFilename from '../../shared/ui/MediaFilename'
+import { focusToolbarControl } from '../../shared/ui/toolbar/useToolbarFocus'
 import {
   getHorizontalNavigationDelta,
+  hasActiveShortcutPopup,
+  hasShortcutModifier,
   isInputElement,
+  isKeyboardRegionTarget,
+  isRatingShortcutTarget,
+  ratingShortcutValue,
   shouldHandleViewerNavigationKey,
 } from '../../lib/keyboard'
-import { useZoomPan } from './hooks/useZoomPan'
+import { useZoomPan } from '../../shared/hooks/useZoomPan'
 import { directOriginalImageUrl, originalMediaUnsupportedReason } from '../media/originalImageResource'
-import { browserDecodeMediaError, mediaErrorSummary, type MediaResourceError } from '../../lib/mediaResourceState'
-import type { BrowseItemPayload } from '../../lib/types'
+import { mediaErrorSummary, type MediaResourceError } from '../../lib/mediaResourceState'
+import type { BrowseItemPayload, StarRating } from '../../lib/types'
 
 const VIEWER_LOADER_DELAY_MS = 150
 
-type ViewerImageResource = {
+type ViewerRequest = {
   key: string
   path: string
-  url: string
-  source: 'direct' | 'proxy'
+  direct: string | null
+  unsupported: string | null
 }
 
-function isViewerControlTarget(target: EventTarget | null): boolean {
-  return target instanceof Element
-    && target.closest('button, a, input, select, textarea, [role="button"]') !== null
-}
-
-function getImageLabel(path: string): string {
-  const label = path.split(/[\\/]/).filter(Boolean).pop()
-  return label || path
+type ViewerPresentation = {
+  request: ViewerRequest
+  error: MediaResourceError | null
 }
 
 export function getViewerImagePresentation(
@@ -41,27 +46,87 @@ export function getViewerImagePresentation(
   }
 }
 
-export function shouldRenderViewerImageResource(
-  resourcePath: string | null | undefined,
-  hasBlockingTargetState: boolean,
-): boolean {
-  return Boolean(resourcePath) && !hasBlockingTargetState
+export function viewerImageLayers(
+  requested: ViewerRequest,
+  presented: ViewerPresentation | null,
+) {
+  const displayed = presented && !presented.error && !presented.request.unsupported ? presented.request : null
+  if (!displayed && presented?.request.key === requested.key) return { displayed, layers: [] }
+  const layers = displayed && displayed.key !== requested.key ? [displayed, requested] : [requested]
+  return { displayed, layers }
+}
+
+// Each mounted layer owns its URL until the actual decoded node is retired.
+// Returning to the displayed path during a fetch simply removes the candidate.
+function ViewerImage({
+  request, label, active, presentedKey, transform, onSettled,
+}: {
+  request: ViewerRequest
+  label: string
+  active: boolean
+  presentedKey?: string
+  transform: string
+  onSettled?: (image: HTMLImageElement | null, error: MediaResourceError | null) => void
+}) {
+  const { path, direct, unsupported } = request
+  const { url, error, onError } = useOriginalImage(path, direct, unsupported)
+  const [decoded, setDecoded] = useState<HTMLImageElement | null>(null)
+  const { isPresented, opacity } = getViewerImagePresentation(request.key, presentedKey)
+
+  useLayoutEffect(() => {
+    if (!onSettled) return
+    if (error || unsupported) onSettled(null, error)
+    else if (decoded?.isConnected && (decoded.currentSrc || decoded.src) === url) {
+      onSettled(decoded, null)
+    }
+  }, [decoded, error, onSettled, unsupported, url])
+
+  if (!url || error) return null
+  return (
+    <img
+      src={url}
+      alt={`Image viewer: ${label}`}
+      data-viewer-image={isPresented ? 'full' : 'candidate'}
+      data-current-path={path}
+      data-viewer-image-current={active}
+      aria-hidden={!isPresented || undefined}
+      className={`${isPresented ? '' : 'absolute left-0 top-0 invisible pointer-events-none'} max-w-none max-h-none object-contain will-change-transform select-none`}
+      draggable={false}
+      onDragStart={(event) => event.preventDefault()}
+      onLoad={(event) => decodeImage(event.currentTarget, url, setDecoded, () => onError(url))}
+      onError={() => onError(url)}
+      style={{
+        transform: isPresented ? transform : undefined,
+        transformOrigin: '0 0',
+        opacity,
+      }}
+    />
+  )
 }
 
 interface ViewerProps {
+  identity: string
   path: string
   item?: BrowseItemPayload | null
   proxyHttpOriginals?: boolean
   onClose: () => void
-  onNavigate?: (delta: number) => void
+  onNavigate: (delta: number) => string | undefined
   canPrev?: boolean
   canNext?: boolean
-  onZoomChange?: (percent: number) => void
-  requestedZoomPercent?: number | null
+  onZoomChange: (zoom: ViewerZoom | null) => void
+  waitForPresentation: boolean
+  requestedZoomPercent?: number | 'fit' | null
+  onPresented: (identity: string) => void
+  onRate?: (value: StarRating) => void
+  blocked: boolean
+  columnRejected?: boolean
+  columnNotice?: ReactNode
+  showName: boolean
   onZoomRequestConsumed?: () => void
 }
 
 export default function Viewer({
+  identity,
   path,
   item = null,
   proxyHttpOriginals = false,
@@ -70,6 +135,13 @@ export default function Viewer({
   canPrev = false,
   canNext = false,
   onZoomChange,
+  waitForPresentation,
+  onPresented,
+  onRate,
+  blocked,
+  columnRejected,
+  columnNotice,
+  showName,
   requestedZoomPercent,
   onZoomRequestConsumed,
 }: ViewerProps) {
@@ -78,201 +150,135 @@ export default function Viewer({
     tx,
     ty,
     base,
-    geometryVersion,
-    ready,
-    setReady,
     dragging,
     containerRef,
     imgRef,
     prepareImagePromotion,
+    resetView,
     zoomToPercent,
-    handleWheel,
+    handleImageKey,
     handlePointerDown,
     handlePointerMove,
     handlePointerUp,
     handlePointerCancel,
     shouldSuppressSurfaceClick,
   } = useZoomPan()
-  const [directFailures, setDirectFailures] = useState<Set<string>>(() => new Set())
-  const directUrl = directOriginalImageUrl(item, proxyHttpOriginals, directFailures)
-  const unsupportedReason = directUrl ? null : originalMediaUnsupportedReason(item)
-  const blobResource = useBlobResource(
-    directUrl || unsupportedReason ? null : () => api.getFile(path),
-    [path, directUrl, unsupportedReason],
-    { source: 'proxy', unsupportedReason, identity: path },
-  )
-  const blobStateIsCurrent = blobResource.identity === path
-  const blobUrl = blobStateIsCurrent && blobResource.status === 'ready' ? blobResource.url : null
-  const url = directUrl ?? blobUrl
-  const resourceIdentity = url ? `${path}\n${url}` : null
-  const [elementError, setElementError] = useState<{ path: string; error: MediaResourceError } | null>(null)
-  const [presentedResource, setPresentedResource] = useState<ViewerImageResource | null>(null)
-  const [candidateResource, setCandidateResource] = useState<ViewerImageResource | null>(null)
-  const [readyPath, setReadyPath] = useState<string | null>(null)
-  const [showDelayedLoader, setShowDelayedLoader] = useState(false)
-  const requestedPathRef = useRef(path)
-  const candidateResourceRef = useRef<ViewerImageResource | null>(null)
-  const readyPathRef = useRef<string | null>(null)
-  requestedPathRef.current = path
-  const targetElementError = elementError?.path === path ? elementError.error : null
-  const loadError = targetElementError
-    ?? (blobStateIsCurrent && blobResource.status === 'error' ? blobResource.error : null)
-  const retryLoad = blobStateIsCurrent && blobResource.status === 'error' ? blobResource.retry : null
-  const unsupported = blobStateIsCurrent && blobResource.status === 'unsupported'
-    ? blobResource.reason
-    : unsupportedReason
-  const imageReady = ready && readyPath === path && presentedResource?.path === path && !loadError && !unsupported
-  const showDisplayedResource = shouldRenderViewerImageResource(
-    presentedResource?.path,
-    Boolean(loadError || unsupported),
-  )
-  const viewerLoadingState = unsupported ? 'unsupported' : loadError ? 'error' : imageReady ? 'ready' : showDelayedLoader ? 'loading' : 'pending'
-  const imageResources = presentedResource
-    ? [
-        presentedResource,
-        ...(candidateResource && candidateResource.key !== presentedResource.key ? [candidateResource] : []),
-      ]
-    : candidateResource ? [candidateResource] : []
-  const closeViewer = useCallback(() => {
-    onClose()
-  }, [onClose])
-  const handleClickCapture = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    if (!shouldSuppressSurfaceClick()) return
-    if (isViewerControlTarget(event.target)) return
-    event.preventDefault()
-    event.stopPropagation()
-  }, [shouldSuppressSurfaceClick])
-  const handleSurfaceDoubleClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    if (shouldSuppressSurfaceClick() || isViewerControlTarget(event.target)) {
-      event.preventDefault()
-      event.stopPropagation()
-      return
-    }
-    event.preventDefault()
-    event.stopPropagation()
-    closeViewer()
-  }, [closeViewer, shouldSuppressSurfaceClick])
-  const markDirectImageFailed = useCallback(() => {
-    if (!directUrl) return
-    setDirectFailures((prev) => {
-      if (prev.has(path)) return prev
-      const next = new Set(prev)
-      next.add(path)
-      return next
-    })
-  }, [directUrl, path])
-  const handleImageError = useCallback((resource: ViewerImageResource) => {
-    if (candidateResourceRef.current?.key !== resource.key || requestedPathRef.current !== resource.path) return
-    candidateResourceRef.current = null
-    setCandidateResource(null)
-    if (resource.source === 'direct') {
-      markDirectImageFailed()
-      return
-    }
-    setElementError({ path: resource.path, error: browserDecodeMediaError() })
-    setShowDelayedLoader(false)
-  }, [markDirectImageFailed])
-  const retryFailedLoad = useCallback(() => {
-    setElementError(null)
-    retryLoad?.()
-  }, [retryLoad])
-  const decodeAndPromote = useCallback((image: HTMLImageElement, resource: ViewerImageResource) => {
-    void image.decode().then(() => {
-      if (
-        candidateResourceRef.current?.key !== resource.key
-        || requestedPathRef.current !== resource.path
-        || !image.isConnected
-        || (image.currentSrc || image.src) !== resource.url
-      ) return
-      if (!prepareImagePromotion(image)) return
-      candidateResourceRef.current = null
-      readyPathRef.current = resource.path
-      imgRef.current = image
-      setCandidateResource(null)
-      setPresentedResource(resource)
-      setReadyPath(resource.path)
-      setReady(true)
-      setElementError(null)
-      setShowDelayedLoader(false)
-    }).catch(() => handleImageError(resource))
-  }, [handleImageError, imgRef, prepareImagePromotion, setReady])
+  const [retry, setRetry] = useState<{ source: string; attempt: number } | null>(null)
+  const [presented, setPresented] = useState<ViewerPresentation | null>(null)
+  const keyboardMove = useRef<{ from: HTMLElement; path: string; delta: -1 | 1 } | null>(null)
+  const [loadingKey, setLoadingKey] = useState<string | null>(null)
+  const direct = directOriginalImageUrl(item, proxyHttpOriginals)
+  const unsupported = originalMediaUnsupportedReason(item)
+  const source = [identity, direct, unsupported].join('\u0000')
+  const attempt = retry?.source === source ? retry.attempt : 0
+  const key = `${source}\u0000${attempt}`
+  // Only a proxy failure offers Retry. Skip the failed direct URL unless
+  // the source changes, for example when a signed URL is renewed.
+  const request = { key, path, direct: attempt ? null : direct, unsupported }
+  const pending = presented?.request.key !== key
+  const { displayed, layers } = viewerImageLayers(request, presented)
+  const loadError = presented?.error
+  const failure = loadError ? mediaErrorSummary(loadError) : presented?.request.unsupported
+  const showLoader = pending && loadingKey === key
+  const viewerLoadingState = pending
+    ? showLoader ? 'loading' : 'pending'
+    : unsupported ? 'unsupported' : loadError ? 'error' : 'ready'
+  const closeHandlers = useCloseOnDoubleClick(onClose, shouldSuppressSurfaceClick)
 
-  useEffect(() => {
+  const settle = (image: HTMLImageElement | null, error: MediaResourceError | null) => {
+    if (image && !prepareImagePromotion(image, displayed?.path === path)) return
+    imgRef.current = image
+    setPresented({ request, error })
+    onPresented(identity)
+  }
+
+  useLayoutEffect(() => {
+    setLoadingKey(null)
+    if (!pending) return
+    const id = window.setTimeout(() => setLoadingKey(key), VIEWER_LOADER_DELAY_MS)
+    return () => window.clearTimeout(id)
+  }, [key, pending])
+
+  // A closed tool keeps its opener focused and protected from rating keys.
+  // Hand focus back to navigation only when the requested photo is ready.
+  useLayoutEffect(() => {
+    const move = keyboardMove.current
+    if (!move) return
+    const cancel = () => { keyboardMove.current = null }
+    if (move.path !== path || move.from !== document.activeElement
+      || blocked || columnRejected || hasActiveShortcutPopup()) {
+      return cancel()
+    }
+    if (!pending) {
+      cancel()
+      if (displayed) focusToolbarControl(move.delta > 0 ? 'next-image' : 'previous-image')
+      return
+    }
+    const events = new AbortController()
+    const options = { capture: true, signal: events.signal }
+    window.addEventListener('blur', cancel, options)
+    window.addEventListener('pointerdown', cancel, options)
+    window.addEventListener('click', cancel, options)
+    window.addEventListener('wheel', cancel, { ...options, passive: true })
+    return () => events.abort()
+  }, [blocked, columnRejected, displayed, path, pending])
+
+  useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !isInputElement(e.target)) {
+      // A shortcut can toggle a docked panel without moving focus.
+      if (hasShortcutModifier(e)) keyboardMove.current = null
+      if (e.defaultPrevented || e.isComposing || blocked) return
+      if (isKeyboardRegionTarget(e.target) || hasActiveShortcutPopup()) return
+      const rating = ratingShortcutValue(e)
+      if (rating !== undefined && onRate && isRatingShortcutTarget(e.target)) {
         e.preventDefault()
-        closeViewer()
+        if (!e.repeat && !pending && displayed?.path === path) onRate(rating)
         return
       }
-      if (!onNavigate || !shouldHandleViewerNavigationKey(e)) return
-      const delta = getHorizontalNavigationDelta(e)
-      if (delta === 1 && canNext) {
+      const onSlider = e.target instanceof HTMLInputElement && e.target.type === 'range'
+      if (e.key === 'Escape' && (onSlider || !isInputElement(e.target))) {
         e.preventDefault()
-        onNavigate(delta)
-      } else if (delta === -1 && canPrev) {
-        e.preventDefault()
-        onNavigate(delta)
+        onClose()
+        return
       }
+      if (handleImageKey(e)) {
+        keyboardMove.current = null
+        return
+      }
+      if (!shouldHandleViewerNavigationKey(e)) return
+      const delta = getHorizontalNavigationDelta(e)
+      if (!delta || !(delta > 0 ? canNext : canPrev)) return
+      e.preventDefault()
+      const next = onNavigate(delta)
+      const from = e.target
+      const fromTool = from instanceof HTMLElement && !isRatingShortcutTarget(from)
+      keyboardMove.current = fromTool && next && next !== displayed?.path
+        ? { from, path: next, delta }
+        : null
     }
 
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [canNext, canPrev, closeViewer, onNavigate])
+  }, [blocked, canNext, canPrev, onClose, displayed, handleImageKey, onNavigate, onRate, path, pending])
 
-  useEffect(() => {
-    setElementError(null)
-    setShowDelayedLoader(false)
-    candidateResourceRef.current = null
-    setCandidateResource(null)
+  useLayoutEffect(() => {
+    onZoomChange(displayed ? viewerZoom(base, scale) : null)
+  }, [base, scale, displayed, onZoomChange])
 
-    let active = true
-    const timeoutId = window.setTimeout(() => {
-      if (active && readyPathRef.current !== path) {
-        setShowDelayedLoader(true)
-      }
-    }, VIEWER_LOADER_DELAY_MS)
+  useLayoutEffect(() => {
+    containerRef.current?.toggleAttribute('inert', blocked)
+  }, [blocked, containerRef])
 
-    return () => {
-      active = false
-      window.clearTimeout(timeoutId)
-    }
-  }, [path])
-
-  // Stage only a URL tagged with the current request identity. The previously
-  // presented node remains independently owned until this candidate decodes.
-  useEffect(() => {
-    if (!url || !resourceIdentity || targetElementError) return
-    const resource: ViewerImageResource = {
-      key: resourceIdentity,
-      path,
-      url,
-      source: directUrl ? 'direct' : 'proxy',
-    }
-    if (presentedResource?.key === resource.key) return
-    candidateResourceRef.current = resource
-    setCandidateResource(resource)
-    setElementError(null)
-  }, [directUrl, path, presentedResource?.key, resourceIdentity, targetElementError, url])
-
-  useEffect(() => {
-    if (!loadError && !unsupported) return
-    candidateResourceRef.current = null
-    readyPathRef.current = null
-    setCandidateResource(null)
-    setPresentedResource(null)
-    setReadyPath(null)
-    setReady(false)
-  }, [loadError, setReady, unsupported])
-
-  useEffect(() => { if (onZoomChange) onZoomChange((base * scale) * 100) }, [base, scale, onZoomChange])
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (requestedZoomPercent == null) return
-    if (!imageReady) return
-    if (zoomToPercent(requestedZoomPercent)) {
-      onZoomRequestConsumed && onZoomRequestConsumed()
+    if (!displayed) return
+    if (requestedZoomPercent === 'fit') {
+      resetView()
+      onZoomRequestConsumed?.()
+    } else if (zoomToPercent(requestedZoomPercent)) {
+      onZoomRequestConsumed?.()
     }
-  }, [geometryVersion, imageReady, requestedZoomPercent, onZoomRequestConsumed, zoomToPercent])
+  }, [displayed, requestedZoomPercent, onZoomRequestConsumed, resetView, zoomToPercent])
 
   return (
     <div
@@ -281,109 +287,52 @@ export default function Viewer({
       aria-modal={false}
       aria-label="Image viewer"
       data-current-path={path}
-      data-presented-path={presentedResource?.path ?? ''}
+      data-presented-path={presented?.request.path ?? ''}
       data-viewer-loading-state={viewerLoadingState}
-      aria-busy={imageReady ? undefined : true}
+      aria-busy={pending || undefined}
+      aria-hidden={blocked || undefined}
       tabIndex={-1}
-      className={`toolbar-offset touch-none absolute inset-0 left-[var(--overlay-left)] right-[var(--overlay-right)] flex items-start justify-start bg-panel z-viewer overflow-hidden cursor-grab ${dragging ? 'cursor-grabbing select-none' : ''}`}
-      onClickCapture={handleClickCapture}
-      onDoubleClick={handleSurfaceDoubleClick}
-      onWheel={handleWheel}
+      className={`toolbar-offset touch-none absolute inset-0 left-[var(--overlay-left)] right-[var(--overlay-right)] flex items-start justify-start bg-bg z-viewer overflow-hidden ${dragging ? 'cursor-grabbing select-none' : scale > 1 ? 'cursor-grab' : 'viewer-at-fit'}`}
+      {...closeHandlers}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
+      onLostPointerCapture={handlePointerCancel}
     >
-      <button
-        aria-label="Close"
-        onClick={(e)=>{ e.stopPropagation(); closeViewer() }}
-        className="btn btn-sm absolute top-3 right-3 z-10"
-        title="Close (Esc)"
-      >
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d="M18 6 6 18" />
-          <path d="M6 6l12 12" />
-        </svg>
-        Close
-      </button>
-      {showDelayedLoader && !imageReady && !loadError && !unsupported && (
-        <div
-          data-viewer-loader="neutral"
-          className="absolute inset-0 flex items-center justify-center pointer-events-none"
-          aria-hidden="true"
-        >
-          <div className="h-8 w-8 rounded-full border border-border border-t-accent animate-spin" />
+      {showName && presented && (
+        <MediaFilename
+          className="viewer-filename"
+          path={presented.request.path}
+          label={galleryPathLabel(presented.request.path)}
+        />
+      )}
+      {showLoader && !failure && (
+        <div data-viewer-loader="neutral" className="media-loading-status" role="status">
+          Loading image…
         </div>
       )}
-      {(loadError || unsupported) && (
-        <div className="media-error-overlay media-error-overlay-viewer">
-          <div className="media-error-title">{unsupported ? 'Original unsupported' : 'Image failed'}</div>
-          <div className="media-error-message">{unsupported ?? (loadError ? mediaErrorSummary(loadError) : '')}</div>
-          {loadError?.retryable && retryLoad && (
-            <button type="button" className="btn btn-sm" onClick={retryFailedLoad}>
-              Retry
-            </button>
-          )}
-        </div>
+      {columnNotice}
+      {failure && !(columnRejected && loadError?.category === 'image_column_changed') && (
+        <MediaErrorOverlay
+          key={presented?.request.path}
+          message={failure}
+          pending={pending}
+          retrying={showLoader && presented?.request.path === path}
+          onRetry={loadError?.retryable ? () => setRetry({ source, attempt: attempt + 1 }) : null}
+        />
       )}
-      {imageResources.map((resource) => {
-        const presentation = getViewerImagePresentation(resource.key, presentedResource?.key)
-        const displayed = presentation.isPresented && showDisplayedResource
-        return (
-          <img
-            key={resource.key}
-            ref={(node) => {
-              if (displayed) imgRef.current = node
-              else if (!node && imgRef.current?.getAttribute('data-resource-key') === resource.key) {
-                imgRef.current = null
-              }
-            }}
-            src={resource.url}
-            alt={`Image viewer: ${getImageLabel(resource.path)}`}
-            data-viewer-image={displayed ? 'full' : 'candidate'}
-            data-current-path={resource.path}
-            data-resource-key={resource.key}
-            data-viewer-image-current={resource.path === path ? 'true' : 'false'}
-            aria-hidden={displayed ? undefined : true}
-            className={`${displayed ? '' : 'absolute left-0 top-0 invisible pointer-events-none'} max-w-none max-h-none object-contain will-change-transform select-none`}
-            draggable={false}
-            onDragStart={(e)=>{ e.preventDefault() }}
-            onLoad={(event) => decodeAndPromote(event.currentTarget, resource)}
-            onError={() => handleImageError(resource)}
-            onClick={(e)=> e.stopPropagation()}
-            style={{
-              transform: displayed ? `translate(${tx}px, ${ty}px) scale(${base * scale})` : undefined,
-              transformOrigin: `0 0`,
-              opacity: displayed ? presentation.opacity : 0,
-              WebkitUserDrag: 'none',
-            } as React.CSSProperties}
-          />
-        )
-      })}
-      {onNavigate && (
-        <div className="viewer-mobile-nav" onClick={(e) => e.stopPropagation()}>
-          <button
-            type="button"
-            className={`viewer-mobile-nav-btn ${canPrev ? '' : 'is-disabled'}`}
-            onClick={() => canPrev && onNavigate(-1)}
-            aria-label="Previous image"
-            aria-disabled={!canPrev}
-            disabled={!canPrev}
-          >
-            Prev
-          </button>
-          <button
-            type="button"
-            className={`viewer-mobile-nav-btn ${canNext ? '' : 'is-disabled'}`}
-            onClick={() => canNext && onNavigate(1)}
-            aria-label="Next image"
-            aria-disabled={!canNext}
-            disabled={!canNext}
-          >
-            Next
-          </button>
-        </div>
-      )}
+      {layers.map((layer) => (
+        <ViewerImage
+          key={layer.key}
+          request={layer}
+          label={galleryPathLabel(layer.path)}
+          active={key === layer.key}
+          presentedKey={displayed?.key}
+          transform={`translate(${tx}px, ${ty}px) scale(${base * scale})`}
+          onSettled={pending && key === layer.key && !waitForPresentation ? settle : undefined}
+        />
+      ))}
     </div>
   )
 }

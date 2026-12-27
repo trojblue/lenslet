@@ -22,6 +22,7 @@ from lenslet.web.app.factory import create_app_from_storage
 from lenslet.web.media import file_response, thumb_response_async
 from lenslet.web.thumbs import ThumbnailScheduler
 from lenslet.storage.memory import MemoryStorage
+from lenslet.storage.source.media import MediaReadService
 from lenslet.storage.table import TableStorage, TableStorageOptions
 
 
@@ -152,10 +153,10 @@ def test_source_backed_load_dimensions_maps_source_read_failure_to_read_error(
 ) -> None:
     storage = _table_storage_without_cached_dimensions(tmp_path)
 
-    def fail_read(_path: str) -> bytes:
+    def fail_read(_owner: MediaReadService, _path: str, _source: str) -> bytes:
         raise PermissionError("blocked")
 
-    monkeypatch.setattr(storage, "read_bytes", fail_read)
+    monkeypatch.setattr(MediaReadService, "read_bytes", fail_read)
 
     with pytest.raises(MediaReadError, match="read failed"):
         storage.load_dimensions("/gallery/sample.jpg")
@@ -163,11 +164,9 @@ def test_source_backed_load_dimensions_maps_source_read_failure_to_read_error(
 
 def test_source_backed_load_dimensions_maps_decode_failure_to_decode_error(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     storage = _table_storage_without_cached_dimensions(tmp_path)
-
-    monkeypatch.setattr(storage, "read_bytes", lambda _path: b"not an image")
+    (tmp_path / "gallery" / "sample.jpg").write_bytes(b"not an image")
 
     with pytest.raises(MediaDecodeError, match="decode failed"):
         storage.load_dimensions("/gallery/sample.jpg")
@@ -268,13 +267,20 @@ async def _collect_streaming_response(response: StreamingResponse) -> bytes:
     return body
 
 
-def test_file_response_streams_remote_original_without_read_bytes() -> None:
+@pytest.mark.parametrize(
+    ("upstream_cache", "expected_cache"),
+    [("public, max-age=3600", "private, no-cache"), ("no-store", "no-store")],
+)
+def test_file_response_streams_remote_original_without_read_bytes(
+    upstream_cache: str, expected_cache: str,
+) -> None:
     class RemoteStream:
         status_code = 206
         headers = {
             "content-type": "image/jpeg",
             "content-range": "bytes 0-10/11",
             "accept-ranges": "bytes",
+            "cache-control": upstream_cache,
             "x-private": "do-not-forward",
         }
 
@@ -319,6 +325,7 @@ def test_file_response_streams_remote_original_without_read_bytes() -> None:
     assert response.status_code == 206
     assert response.headers["content-range"] == "bytes 0-10/11"
     assert response.headers["accept-ranges"] == "bytes"
+    assert response.headers["cache-control"] == expected_cache
     assert "x-private" not in response.headers
     assert storage.range_header == "bytes=0-10"
     assert asyncio.run(_collect_streaming_response(response)) == b"remote-bytes"

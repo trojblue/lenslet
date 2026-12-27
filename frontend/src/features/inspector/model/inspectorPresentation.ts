@@ -9,7 +9,7 @@ export type InspectorDependency<T> =
 export type InspectorPreviewPresentation =
   | { status: 'idle' }
   | { status: 'ready'; url: string }
-  | { status: 'error'; message: string; retry: () => void }
+  | { status: 'error'; message: string; retry: (() => void) | null }
 
 export type InspectorMetadataPresentation = {
   raw: MetadataRecord
@@ -25,6 +25,7 @@ export type InspectorPresentationSnapshot = {
   selectedPaths: string[]
   comparePaths: string[]
   items: BrowseItemPayload[]
+  similarityScore?: number
   item: BrowseItemPayload | null
   itemError: string | null
   sidecar: Sidecar | null
@@ -39,8 +40,17 @@ export type InspectorTargetCandidate =
   | { status: 'ready'; identity: string; resetKey: string; snapshot: InspectorPresentationSnapshot }
 
 export type StoredInspectorPresentation = {
-  resetKey: string
+  scopeKey: string
   snapshot: InspectorPresentationSnapshot
+}
+
+export function inspectorIdentity(
+  resetKey: string,
+  path: string,
+  selectedPaths: string[],
+  comparePaths: string[],
+): string {
+  return JSON.stringify([resetKey, path, selectedPaths, comparePaths])
 }
 
 type BuildInspectorTargetCandidateParams = {
@@ -50,6 +60,7 @@ type BuildInspectorTargetCandidateParams = {
   selectedPaths: string[]
   comparePaths: string[]
   items: BrowseItemPayload[]
+  similarityScore?: number
   item: InspectorDependency<BrowseItemPayload | null>
   sidecar: InspectorDependency<Sidecar | null>
   metadata: InspectorDependency<InspectorMetadataPresentation>
@@ -71,6 +82,7 @@ export function buildInspectorTargetCandidate({
   selectedPaths,
   comparePaths,
   items,
+  similarityScore,
   item,
   sidecar,
   metadata,
@@ -96,6 +108,7 @@ export function buildInspectorTargetCandidate({
       selectedPaths,
       comparePaths,
       items,
+      similarityScore,
       item: dependencyValue(item),
       itemError: dependencyError(item),
       sidecar: dependencyValue(sidecar),
@@ -110,11 +123,12 @@ export function selectInspectorPresentation(
   stored: StoredInspectorPresentation | null,
   candidate: InspectorTargetCandidate,
   resetKey: string,
+  scopeKey: string,
 ): InspectorPresentationSnapshot | null {
   if (candidate.status === 'idle') return null
   if (candidate.resetKey !== resetKey) return null
   if (candidate.status === 'ready') return candidate.snapshot
-  if (stored?.resetKey !== resetKey) return null
+  if (stored?.scopeKey !== scopeKey) return null
   return stored.snapshot
 }
 

@@ -19,15 +19,15 @@ describe('useAppDataScope backend browse-query boundary', () => {
     expect(SOURCE).not.toContain('useSearch(')
     expect(SOURCE).not.toContain('applySort(')
     expect(SOURCE).not.toContain('api.getFolder(')
-    expect(SOURCE).not.toContain('applyFilters(poolItems')
+    expect(SOURCE).not.toContain('applyFilterAst(poolItems')
     expect(SOURCE).toContain('enabled: !similarityActive && browseQueryUnavailableReason === null')
     expect(SOURCE).toContain('getBackendBrowseDerivedMetricUnsupportedReason(')
     expect(SOURCE).toContain('sort: viewState.sort,')
     expect(SOURCE).not.toContain('backendBrowseSort')
     expect(SOURCE).not.toContain('scanStableMode')
     expect(SOURCE).not.toContain('entityVersion')
-    expect(SOURCE).toContain('applyFilters([entity], localFilters)')
-    expect(SOURCE).toContain("!('urlContains' in clause) && !('urlNotContains' in clause)")
+    expect(SOURCE).not.toContain('matchesAll(')
+    expect(SOURCE).toContain('useBrowseEntities(browsePaths)')
   })
 
   it('requests query-shaped facets during backend text search', () => {

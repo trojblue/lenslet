@@ -132,6 +132,7 @@ describe('live update cache patching', () => {
       path: '/shots/b.jpg',
       star: 5,
       notes: 'fresh note',
+      tags: ['light', 'forest'],
     })
 
     const nextFolderShots = queryClient.getQueryData<BrowseFolderPayload>(['folder', '/shots'])
@@ -143,8 +144,10 @@ describe('live update cache patching', () => {
     expect(nextFolderArchive).toBe(folderArchive)
     expect(nextFolderShots?.items[1].star).toBe(5)
     expect(nextFolderShots?.items[1].notes).toBe('fresh note')
+    expect(nextFolderShots?.items[1].tags).toEqual(['light', 'forest'])
     expect(nextSearchB?.items[0].star).toBe(5)
     expect(nextSearchB?.items[0].notes).toBe('fresh note')
+    expect(nextSearchB?.items[0].tags).toEqual(['light', 'forest'])
   })
 
   it('does not rewrite normalized backend browse-query pages', () => {
@@ -183,6 +186,30 @@ describe('live update cache patching', () => {
 
     const nextBrowseQuery = queryClient.getQueryData<typeof browseQuery>(queryKey)
     expect(nextBrowseQuery).toBe(browseQuery)
+  })
+
+  it('keeps overlapping search and folder membership through refetches, edits and removal', () => {
+    const client = new QueryClient()
+    const folder = ['folder', '/shots']
+    const search = ['search', 'shots', '/']
+    const a = makeItem('/shots/a.jpg')
+    const b = makeItem('/shots/b.jpg')
+    client.setQueryData(folder, makeFolder('/shots', [a, b]))
+    const index = new ItemQueryPathIndex()
+    const stop = index.subscribe(client)
+    client.setQueryData(search, makeSearch([a]))
+    void client.invalidateQueries({ queryKey: folder })
+    patchIndexedItemQueries(client, index, { path: a.path, star: 4 })
+    expect(client.getQueryData<BrowseFolderPayload>(folder)?.items[0].star).toBe(4)
+    expect(client.getQueryData<BrowseSearchResultsPayload>(search)?.items[0].star).toBe(4)
+    client.setQueryData(folder, makeFolder('/shots', [b]))
+    expect(index.getQueryKeys(a.path)).toEqual([search])
+    expect(index.getQueryKeys(b.path)).toEqual([folder])
+    client.removeQueries({ queryKey: search })
+    expect(index.getQueryKeys(a.path)).toEqual([])
+    client.setQueryData(folder, makeFolder('/shots', []))
+    expect(index.getQueryKeys(b.path)).toEqual([])
+    stop()
   })
 
   it('drops stale memberships after a query result set changes', () => {
@@ -236,7 +263,6 @@ describe('live update cache patching', () => {
       queryClient,
       index,
       { path: '/shots/unrated.jpg', star: 1 },
-      { removeConclusiveFilterMismatch: true },
     )
 
     const next = queryClient.getQueryData<ReturnType<typeof makeBrowseQueryPages>>(queryKey)

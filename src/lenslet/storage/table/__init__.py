@@ -13,6 +13,7 @@ from .input import (
     table_to_columns,
     validate_table_input,
 )
+from .pyarrow_runtime import load_parquet_schema, load_parquet_table
 
 _STORAGE_EXPORTS = frozenset(
     {
@@ -20,8 +21,6 @@ _STORAGE_EXPORTS = frozenset(
         "TableBrowseIndex",
         "TableStorage",
         "TableStorageOptions",
-        "load_parquet_schema",
-        "load_parquet_table",
     }
 )
 

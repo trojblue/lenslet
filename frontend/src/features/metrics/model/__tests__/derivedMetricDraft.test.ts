@@ -3,7 +3,6 @@ import type { BrowseItemPayload } from '../../../../lib/types'
 import {
   applyDerivedMetricFormulaCode,
   buildDerivedMetricFormulaCode,
-  buildDerivedMetricFormulaPreview,
   buildDerivedMetricSpecFromDraft,
   collectCategoricalValuesByKey,
   createCategoricalDraftTerm,
@@ -33,7 +32,7 @@ function makeItem(path: string, options: {
 }
 
 describe('derived metric drafts', () => {
-  it('builds a valid spec and formula preview from a draft', () => {
+  it('builds a valid spec and editable formula from the same draft', () => {
     const draft = createDerivedMetricDraft(null, ['q1'])
     draft.name = 'new_score'
     draft.intercept = '2'
@@ -46,7 +45,7 @@ describe('derived metric drafts', () => {
 
     const build = buildDerivedMetricSpecFromDraft(draft)
 
-    expect(build.errors).toEqual([])
+    expect(build.errors).toEqual({})
     expect(build.spec).toMatchObject({
       version: 1,
       id: 'score_v1',
@@ -55,9 +54,6 @@ describe('derived metric drafts', () => {
       numericTerms: [{ key: 'q1', weight: 0.5, missing: 'zero', zNormalize: true }],
       categoricalTerms: [{ key: 'dataset_from', value: 'gt', weight: 3 }],
     })
-    expect(buildDerivedMetricFormulaPreview(draft, { q1: 'Question 1' })).toBe(
-      'new_score = 2 + 0.5*znorm(Question 1) + 3 if dataset_from = gt',
-    )
     expect(buildDerivedMetricFormulaCode(draft)).toBe(
       'new_score = 2 + 0.5*znorm(q1) + 3 if dataset_from = gt',
     )
@@ -81,7 +77,6 @@ describe('derived metric drafts', () => {
       errors: [],
       missingMetricKeys: [],
       missingCategoricalKeys: [],
-      skippedTerms: [],
     })
     expect(result.draft).toMatchObject({
       name: 'combo',
@@ -113,8 +108,65 @@ describe('derived metric drafts', () => {
     expect(result.diagnostics.errors).toEqual(['Formula references unavailable inputs.'])
     expect(result.diagnostics.missingMetricKeys).toEqual(['missing_metric'])
     expect(result.diagnostics.missingCategoricalKeys).toEqual(['missing_field'])
-    expect(result.diagnostics.skippedTerms).toEqual(['+ 2*missing_metric', '+ 5 if missing_field = gt'])
   })
+
+  it.each([
+    ['composition + exposure', ['1', '1']],
+    ['1*exposure+1*composition', ['1', '1']],
+    ['-composition - znorm(exposure)', ['-1', '-1']],
+    ['0 + -1*composition - 2e-3*exposure', ['-1', '-0.002']],
+    ['.2e+2*exposure-1E-3*composition', ['20', '-0.001']],
+  ] as const)('parses signs, shorthand and exponents in %s', (formula, weights) => {
+    const metricKeys = ['composition', 'exposure']
+    const result = applyDerivedMetricFormulaCode(formula, createDerivedMetricDraft(null, metricKeys), {
+      metricKeys, categoricalKeys: [],
+    })
+    expect(result.applied).toBe(true)
+    expect(result.draft.numericTerms.map(term => term.weight)).toEqual(weights)
+  })
+
+  it('can reapply generated scores with negative weights and quoted operators', () => {
+    const key = 'A ]+ B [if = C'
+    const draft = createDerivedMetricDraft(null, [key])
+    draft.name = 'Quality + color'
+    draft.numericTerms = [{ key, weight: '-1', missing: 'zero', zNormalize: true }]
+    draft.categoricalTerms = [{ key: 'if', value: 'a*2-b', weight: '-3' }]
+    const formula = buildDerivedMetricFormulaCode(draft)
+    expect(formula).toContain('0 - 1*znorm(')
+    const result = applyDerivedMetricFormulaCode(formula, draft, { metricKeys: [key], categoricalKeys: ['if'] })
+    expect(result.applied).toBe(true)
+    expect(result.draft).toEqual(draft)
+  })
+
+  it('round-trips each missing policy and all significant digits in a repeated metric', () => {
+    const draft = createDerivedMetricDraft(null, ['q1'])
+    draft.intercept = '0.12345678901234566'
+    draft.numericTerms = [
+      { key: 'q1', weight: '-0.12345678901234566', missing: 'zero', zNormalize: false },
+      { key: 'q1', weight: '0.23456789012345677', missing: 'invalid', zNormalize: true },
+    ]
+    const result = applyDerivedMetricFormulaCode(buildDerivedMetricFormulaCode(draft), draft, {
+      metricKeys: ['q1'], categoricalKeys: [],
+    })
+    expect(result.applied).toBe(true)
+    expect(result.draft).toEqual(draft)
+    const spec = buildDerivedMetricSpecFromDraft(result.draft).spec
+    expect(createDerivedMetricDraft(spec, ['q1'])).toEqual(draft)
+  })
+
+  it.each([
+    'a = 1.2 + **', 'a = 1*q1 + **', 'a = 0.2', 'a = q1 +', 'a = [q1', 'a = q1 ++ q1',
+    'a = 1e308 + 1e308 + q1',
+  ])(
+    'keeps the last draft intact if any formula term is malformed or missing in %s',
+    (formula) => {
+      const draft = createDerivedMetricDraft(null, ['q1'])
+      const result = applyDerivedMetricFormulaCode(formula, draft, { metricKeys: ['q1'], categoricalKeys: [] })
+      expect(result.applied).toBe(false)
+      expect(result.draft).toBe(draft)
+      expect(result.diagnostics.errors.length).toBeGreaterThan(0)
+    },
+  )
 
   it('supports bracket-quoted formula tokens', () => {
     const draft = createDerivedMetricDraft(null, [])
@@ -140,6 +192,21 @@ describe('derived metric drafts', () => {
     )
   })
 
+  it('distinguishes an empty bonus from a literal question mark or leading equals sign', () => {
+    const draft = createDerivedMetricDraft(null, [])
+    const schema = { metricKeys: [], categoricalKeys: ['light'] }
+    const parse = (code: string) => applyDerivedMetricFormulaCode(code, draft, schema)
+    draft.categoricalTerms = [{ key: 'light', value: '', weight: '1' }]
+    expect(parse(buildDerivedMetricFormulaCode(draft)).applied).toBe(false)
+    expect(parse('a = 1 if light === Dark').applied).toBe(false)
+    for (const value of ['?', '= Dark']) {
+      draft.categoricalTerms[0].value = value
+      const result = parse(buildDerivedMetricFormulaCode(draft))
+      expect(result.applied).toBe(true)
+      expect(result.draft.categoricalTerms[0].value).toBe(value)
+    }
+  })
+
   it('reports missing fields before apply', () => {
     const draft = createDerivedMetricDraft(null, [])
     draft.intercept = ''
@@ -148,9 +215,11 @@ describe('derived metric drafts', () => {
     const build = buildDerivedMetricSpecFromDraft(draft)
 
     expect(build.spec).toBeNull()
-    expect(build.errors).toContain('Intercept must be finite.')
-    expect(build.errors).toContain('Numeric term 1 needs a metric.')
-    expect(build.errors).toContain('Numeric term 1 needs a finite weight.')
+    expect(build.errors).toEqual({
+      intercept: 'Enter a number for the intercept.',
+      'numeric-0-key': 'Choose a metric for term 1.',
+      'numeric-0-weight': 'Enter a number for weight 1.',
+    })
   })
 
   it('computes valid and invalid draft counts for rank gating', () => {

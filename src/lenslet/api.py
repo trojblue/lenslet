@@ -4,14 +4,18 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 import multiprocessing as mp
 
+from fastapi import FastAPI
+
 from . import server as server_api
+from .storage.image_media import DEFAULT_THUMB_QUALITY, DEFAULT_THUMB_SIZE
 from .storage.table.input import TableInput, is_table_input, table_input_length
-from .terminal_banner import banner_row
+from .terminal_banner import banner_row, server_banner
 from .web.auth import trusted_write_origins_for_host
 
-AppBuilder = Callable[[], object]
+AppBuilder = Callable[[], FastAPI]
 BannerPrinter = Callable[[int | None], None]
 
 
@@ -20,8 +24,8 @@ class LaunchOptions:
     blocking: bool = False
     port: int = 7070
     host: str = "127.0.0.1"
-    thumb_size: int = 256
-    thumb_quality: int = 70
+    thumb_size: int = DEFAULT_THUMB_SIZE
+    thumb_quality: int = DEFAULT_THUMB_QUALITY
     show_source: bool = True
     verbose: bool = False
 
@@ -33,20 +37,11 @@ class TableLaunchOptions(LaunchOptions):
     base_dir: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class ProgrammaticLaunchPlan:
-    build_app: AppBuilder
-    announce: BannerPrinter
-    port: int
-    host: str
-    verbose: bool
-
-
 def launch(
     datasets: dict[str, list[str]],
     options: LaunchOptions | None = None,
-) -> None:
-    """Launch Lenslet in dataset mode.
+) -> mp.Process | None:
+    """Serve named datasets and return the child process for nonblocking launches.
 
     For table-backed launches, use `launch_table(...)`.
     """
@@ -58,25 +53,15 @@ def launch(
         thumb_size=options.thumb_size,
         thumb_quality=options.thumb_quality,
     )
-    _launch_programmatic(
-        blocking=options.blocking,
-        plan=ProgrammaticLaunchPlan(
-            build_app=lambda: server_api.create_app_from_datasets(
-                datasets,
-                options=server_api.DatasetAppOptions(
-                    browse=app_options,
-                    show_source=options.show_source,
-                ),
-            ),
-            announce=lambda process_id=None: _print_dataset_launch_banner(
-                datasets=datasets,
-                host=options.host,
-                port=options.port,
-                process_id=process_id,
-            ),
-            port=options.port,
-            host=options.host,
-            verbose=options.verbose,
+    return _launch_programmatic(
+        options=options,
+        build_app=partial(
+            server_api.create_app_from_datasets,
+            datasets,
+            options=server_api.DatasetAppOptions(browse=app_options, show_source=options.show_source),
+        ),
+        announce=lambda pid: _print_dataset_launch_banner(
+            datasets=datasets, host=options.host, port=options.port, process_id=pid,
         ),
     )
 
@@ -84,8 +69,8 @@ def launch(
 def launch_table(
     table: TableInput,
     options: TableLaunchOptions | None = None,
-) -> None:
-    """Launch Lenslet from a pyarrow-like, pandas-like, or list-of-dicts table."""
+) -> mp.Process | None:
+    """Serve an Arrow table, DataFrame or list of rows. Nonblocking launches return the child process."""
     if not is_table_input(table):
         raise ValueError("table must be a table-like object")
     options = options or TableLaunchOptions()
@@ -94,77 +79,64 @@ def launch_table(
         thumb_size=options.thumb_size,
         thumb_quality=options.thumb_quality,
     )
-    _launch_programmatic(
-        blocking=options.blocking,
-        plan=ProgrammaticLaunchPlan(
-            build_app=lambda: server_api.create_app_from_table(
-                table=table,
-                options=server_api.TableAppOptions(
-                    browse=app_options,
-                    base_dir=options.base_dir,
-                    source_column=options.source_column,
-                    path_column=options.path_column,
-                    show_source=options.show_source,
-                    trusted_write_origins=trusted_write_origins_for_host(options.host, options.port),
-                ),
-            ),
-            announce=lambda process_id=None: _print_table_launch_banner(
-                table=table,
-                host=options.host,
-                port=options.port,
+    return _launch_programmatic(
+        options=options,
+        build_app=partial(
+            server_api.create_app_from_table,
+            table=table,
+            options=server_api.TableAppOptions(
+                browse=app_options,
+                base_dir=options.base_dir,
                 source_column=options.source_column,
-                process_id=process_id,
+                path_column=options.path_column,
+                show_source=options.show_source,
+                trusted_write_origins=trusted_write_origins_for_host(options.host, options.port),
             ),
-            port=options.port,
-            host=options.host,
-            verbose=options.verbose,
+        ),
+        announce=lambda pid: _print_table_launch_banner(
+            table=table, host=options.host, port=options.port,
+            source_column=options.source_column, process_id=pid,
         ),
     )
 
 
 def _launch_programmatic(
     *,
-    blocking: bool,
-    plan: ProgrammaticLaunchPlan,
-) -> None:
-    if blocking:
-        _launch_blocking_app(plan)
-        return
-    _launch_subprocess_app(plan)
-
-
-def _launch_blocking_app(plan: ProgrammaticLaunchPlan) -> None:
-    """Launch in current process (blocking)."""
-    import uvicorn
-    plan.announce()
-    app = plan.build_app()
-
-    uvicorn.run(
-        app,
-        host=plan.host,
-        port=plan.port,
-        log_level="info" if plan.verbose else "warning",
-    )
-
-
-def _launch_subprocess_app(plan: ProgrammaticLaunchPlan) -> None:
-    """Launch in subprocess (non-blocking)."""
-
-    def _worker() -> None:
-        import uvicorn
-        app = plan.build_app()
-
-        uvicorn.run(
-            app,
-            host=plan.host,
-            port=plan.port,
-            log_level="info" if plan.verbose else "warning",
-        )
-
-    process = mp.Process(target=_worker, daemon=False)
+    options: LaunchOptions,
+    build_app: AppBuilder,
+    announce: BannerPrinter,
+) -> mp.Process | None:
+    # spawn and forkserver serialize the worker. Send only importable
+    # factories and their data. The caller owns the banner and its console.
+    serve = partial(_serve, build_app, options)
+    if options.blocking:
+        announce(None)
+        serve()
+        return None
+    process = mp.Process(target=serve, daemon=False)
     process.start()
+    announce(process.pid)
+    return process
 
-    plan.announce(process.pid)
+
+def _serve(build_app: AppBuilder, options: LaunchOptions) -> None:
+    from .web.serve import run_browse_server
+
+    if not options.blocking:
+        from threading import RLock
+
+        from tqdm import tqdm
+
+        # Only threads in this worker share the progress bar. The default
+        # multiprocessing lock can leave a named semaphore on terminate().
+        tqdm.set_lock(RLock())
+
+    run_browse_server(
+        build_app(),
+        host=options.host,
+        port=options.port,
+        log_level="info" if options.verbose else "warning",
+    )
 
 
 def _print_dataset_launch_banner(
@@ -177,9 +149,8 @@ def _print_dataset_launch_banner(
     dataset_list = ", ".join(datasets.keys())
     total_images = sum(len(paths) for paths in datasets.values())
     mode_label = "In-memory (programmatic API)" if process_id is None else "Subprocess (non-blocking)"
-    server_url = f"http://{host}:{port}"
+    server_row, footer = server_banner(host, port, repeat_url=process_id is not None)
     pid_row = f"{banner_row('PID:', process_id)}\n" if process_id is not None else ""
-    footer = f"\nGallery running at: http://{host}:{port}\n" if process_id is not None else ""
     print(
         f"""
 ┌─────────────────────────────────────────────────┐
@@ -188,7 +159,7 @@ def _print_dataset_launch_banner(
 ├─────────────────────────────────────────────────┤
 {banner_row('Datasets:', dataset_list)}
 {banner_row('Images:', total_images)}
-{banner_row('Server:', server_url)}
+{server_row}
 {banner_row('Mode:', mode_label)}
 {pid_row}└─────────────────────────────────────────────────┘
 {footer}"""
@@ -206,9 +177,8 @@ def _print_table_launch_banner(
     total_images = table_input_length(table)
     source_label = source_column or "auto"
     mode_label = "Table (programmatic API)" if process_id is None else "Table (subprocess)"
-    server_url = f"http://{host}:{port}"
+    server_row, footer = server_banner(host, port, repeat_url=process_id is not None)
     pid_row = f"{banner_row('PID:', process_id)}\n" if process_id is not None else ""
-    footer = f"\nGallery running at: http://{host}:{port}\n" if process_id is not None else ""
     print(
         f"""
 ┌─────────────────────────────────────────────────┐
@@ -217,7 +187,7 @@ def _print_table_launch_banner(
 ├─────────────────────────────────────────────────┤
 {banner_row('Rows:', total_images)}
 {banner_row('Source:', source_label)}
-{banner_row('Server:', server_url)}
+{server_row}
 {banner_row('Mode:', mode_label)}
 {pid_row}└─────────────────────────────────────────────────┘
 {footer}"""

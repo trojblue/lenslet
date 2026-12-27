@@ -41,7 +41,8 @@ def _fixed_size_list_array(column: "pa.Array | pa.ChunkedArray", pyarrow: Any) -
 def load_embedding_matrix(parquet_path: str, column: str) -> tuple["np.ndarray", str]:
     np = _require_numpy()
     pyarrow, parquet = _require_pyarrow()
-    table = parquet.read_table(parquet_path, columns=[column])
+    with parquet.ParquetFile(parquet_path) as source:
+        table = source.read(columns=[column])
     if column not in table.column_names:
         raise EmbeddingIOError(f"embedding column '{column}' not found")
     array = _fixed_size_list_array(table[column], pyarrow)
@@ -81,15 +82,6 @@ def decode_base64_vector(encoded: str, dimension: int) -> "np.ndarray":
     vec = vec.astype(np.float32, copy=False)
     if not np.isfinite(vec).all():
         raise EmbeddingIOError("query vector contains NaN or infinity")
-    norm = float(np.linalg.norm(vec))
-    if norm == 0.0 or not np.isfinite(norm):
+    if not np.any(vec):
         raise EmbeddingIOError("query vector has zero magnitude")
     return vec
-
-
-def normalize_vector(vec: "np.ndarray") -> "np.ndarray":
-    np = _require_numpy()
-    norm = float(np.linalg.norm(vec))
-    if norm == 0.0 or not np.isfinite(norm):
-        raise EmbeddingIOError("vector has zero magnitude")
-    return vec / norm

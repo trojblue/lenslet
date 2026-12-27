@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Callable
 
@@ -26,6 +28,12 @@ class RankingInstance:
     @property
     def image_ids(self) -> tuple[str, ...]:
         return tuple(image.image_id for image in self.images)
+
+    @cached_property
+    def image_signature(self) -> str:
+        """Identify what each saved numeric ID means, independent of the set's position."""
+        assignments = [(image.image_id, str(image.abs_path)) for image in self.images]
+        return hashlib.sha256(json.dumps(assignments).encode("utf-8")).hexdigest()
 
 
 class RankingDataset:

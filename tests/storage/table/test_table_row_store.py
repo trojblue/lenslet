@@ -127,6 +127,23 @@ def test_row_store_preserves_http_aliases_duplicates_scope_and_original_rows() -
     assert store.materialized_item_count == 1
 
 
+def test_scope_includes_supplementary_characters_and_excludes_adjacent_folders() -> None:
+    paths = [
+        "album/👩🏾‍🎨.jpg",
+        "album/𠮷/第1張.jpg",
+        "album/z.jpg",
+        "album0/neighbor.jpg",
+        "album-extra/neighbor.jpg",
+    ]
+    context = _context({"source": paths, "path": paths})
+    store = build_table_row_store(context, build_index_columns(context)).store
+
+    assert store.count_in_scope("/album") == 3
+    assert store.rows_in_scope("/album") == (2, 0, 1)
+    assert store.rows_in_scope_window("/album", 1, 3) == (0, 1)
+    assert store.rows_in_scope("/album/𠮷") == (1,)
+
+
 def test_row_source_adapter_reads_media_and_uses_overlays_without_item_map(tmp_path: Path) -> None:
     image_path = tmp_path / "images" / "cat.jpg"
     _make_image(image_path)

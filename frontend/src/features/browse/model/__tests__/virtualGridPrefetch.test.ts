@@ -1,55 +1,18 @@
 import { describe, expect, it } from 'vitest'
-import { getAdjacentThumbPrefetchPaths, getDemandThumbPaths } from '../virtualGridPrefetch'
+import { getDemandThumbPaths, rowThumbnailPriority } from '../virtualGridPrefetch'
 
 describe('virtual grid thumb prefetch paths', () => {
-  it('collects adjacent grid row item paths', () => {
-    const items = [
-      { path: '/a.jpg' },
-      { path: '/b.jpg' },
-      { path: '/c.jpg' },
-      { path: '/d.jpg' },
-      { path: '/e.jpg' },
-    ]
-    const virtualRows = [{ index: 1 }, { index: 2 }]
-    const layout = { mode: 'grid' as const, columns: 2 }
-
-    const paths = getAdjacentThumbPrefetchPaths(virtualRows, layout, items)
-    expect(paths).toEqual(['/a.jpg', '/b.jpg'])
+  it('limits prefetch to neighbors of the visible range, independent of mounted overscan', () => {
+    const range = { startIndex: 10, endIndex: 11 }
+    expect([1, 7, 8, 9, 10, 11, 12, 13, 14, 20].map(i => rowThumbnailPriority(i, range, true))).toEqual([
+      undefined, undefined, 'prefetch', 'prefetch', 'visible', 'visible', 'prefetch', 'prefetch', undefined, undefined,
+    ])
   })
 
-  it('collects adjacent adaptive row item paths', () => {
-    const items = [
-      { path: '/a.jpg' },
-      { path: '/b.jpg' },
-      { path: '/c.jpg' },
-      { path: '/d.jpg' },
-    ]
-    const virtualRows = [{ index: 0 }, { index: 1 }]
-    const layout = {
-      mode: 'adaptive' as const,
-      rows: [
-        {
-          items: [{ item: { path: '/a.jpg' } }, { item: { path: '/b.jpg' } }],
-        },
-        {
-          items: [{ item: { path: '/b.jpg' } }, { item: { path: '/c.jpg' } }],
-        },
-        {
-          items: [{ item: { path: '/d.jpg' } }],
-        },
-      ],
-    }
-
-    const paths = getAdjacentThumbPrefetchPaths(virtualRows, layout, items)
-    expect(paths).toEqual(['/d.jpg'])
-  })
-
-  it('returns empty list when there are no adjacent rows', () => {
-    const items = [{ path: '/a.jpg' }, { path: '/b.jpg' }]
-    const virtualRows = [{ index: 0 }]
-    const layout = { mode: 'grid' as const, columns: 2 }
-
-    expect(getAdjacentThumbPrefetchPaths(virtualRows, layout, items)).toEqual([])
+  it('skips speculative requests while covered or waiting for a viewport', () => {
+    expect(rowThumbnailPriority(0, null, true)).toBeUndefined()
+    expect(rowThumbnailPriority(0, { startIndex: 1, endIndex: 4 }, false)).toBeUndefined()
+    expect(rowThumbnailPriority(1, { startIndex: 1, endIndex: 4 }, false)).toBe('visible')
   })
 
   it('collects viewport-intersecting rows as visible thumbnail demand', () => {

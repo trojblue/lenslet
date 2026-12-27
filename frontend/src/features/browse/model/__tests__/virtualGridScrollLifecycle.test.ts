@@ -1,28 +1,24 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   cancelPendingScrollAnimationFrame,
-  clearScrollIdleTimeout,
+  getRowScrollTop,
 } from '../virtualGridScrollLifecycle'
 
+describe('keyboard row reveal', () => {
+  it('reveals only the obscured edge and leaves fully visible rows in place', () => {
+    expect(getRowScrollTop(0, 675, 624, 215)).toBe(164)
+    expect(getRowScrollTop(164, 675, 420, 204)).toBe(164)
+    expect(getRowScrollTop(164, 675, 0, 215)).toBe(0)
+  })
+
+  it('uses the nearer edge of oversized rows and keeps the current crop when moving across them', () => {
+    expect(getRowScrollTop(0, 240, 500, 500)).toBe(500)
+    expect(getRowScrollTop(610, 240, 500, 500)).toBe(610)
+    expect(getRowScrollTop(1050, 240, 500, 500)).toBe(760)
+  })
+})
+
 describe('virtual grid scroll lifecycle', () => {
-  it('clears the scroll idle timeout and returns an idle sentinel', () => {
-    const clearTimeoutFn = vi.fn()
-
-    const nextTimeoutId = clearScrollIdleTimeout(23, clearTimeoutFn)
-
-    expect(nextTimeoutId).toBeNull()
-    expect(clearTimeoutFn).toHaveBeenCalledWith(23)
-  })
-
-  it('does not clear an idle scroll timeout sentinel', () => {
-    const clearTimeoutFn = vi.fn()
-
-    const nextTimeoutId = clearScrollIdleTimeout(null, clearTimeoutFn)
-
-    expect(nextTimeoutId).toBeNull()
-    expect(clearTimeoutFn).not.toHaveBeenCalled()
-  })
-
   it('cancels and clears a pending scroll animation frame', () => {
     const cancelFrame = vi.fn()
     const frameRef = { current: 17 }

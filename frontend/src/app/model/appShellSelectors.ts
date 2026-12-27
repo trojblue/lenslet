@@ -1,12 +1,15 @@
 import type {
   BrowseItemPayload,
+  BrowseWindowProjection,
   DerivedMetricSpec,
   FilterAST,
+  MetricDisplayNames,
   SortSpec,
-  StarRating,
   ViewState,
 } from '../../lib/types'
+import { BUILTIN_SORTS } from '../../lib/builtinSort'
 import { finiteMetricValue } from '../../lib/metrics'
+import { getMetricRangeFilter } from '../../features/browse/model/filters'
 import {
   derivedMetricKey,
   isDerivedMetricKey,
@@ -14,62 +17,22 @@ import {
   type DerivedMetricStatus,
 } from '../../features/metrics/model/derivedMetric'
 
-type SimilarityStateLike = {
-  queryPath: string | null
-  queryVector: string | null
-} | null
-
 export function hasMetricSortValues(items: readonly BrowseItemPayload[], metricSortKey: string | null): boolean {
   if (!metricSortKey) return false
   return items.some((item) => finiteMetricValue(item.metrics?.[metricSortKey]) != null)
 }
 
-function hasAllRequiredKeys(keys: Set<string>, requiredKeys: Set<string>): boolean {
-  for (const key of requiredKeys) {
-    if (!keys.has(key)) return false
-  }
-  return true
-}
-
-function collectSimilarityMetricKeys(
+function collectSimilarityKeys(
   items: readonly BrowseItemPayload[],
-  scanLimit = 250,
-  requiredMetricKeys: readonly string[] = [],
+  field: 'metrics' | 'categoricals',
 ): string[] {
+  // Similarity returns a bounded population. Its last result may be the
+  // only one with a particular metric or category.
   const keys = new Set<string>()
-  const requiredKeys = new Set(requiredMetricKeys.filter((key) => !isDerivedMetricKey(key)))
-  let scanned = 0
   for (const item of items) {
-    const metrics = item.metrics
-    if (metrics) {
-      for (const key of Object.keys(metrics)) {
-        if (isDerivedMetricKey(key)) continue
-        keys.add(key)
-      }
-    }
-    scanned += 1
-    if (scanned >= scanLimit && keys.size > 0 && hasAllRequiredKeys(keys, requiredKeys)) break
-  }
-  return Array.from(keys).sort()
-}
-
-function collectSimilarityCategoricalKeys(
-  items: readonly BrowseItemPayload[],
-  scanLimit = 250,
-  requiredCategoricalKeys: readonly string[] = [],
-): string[] {
-  const keys = new Set<string>()
-  const requiredKeys = new Set(requiredCategoricalKeys)
-  let scanned = 0
-  for (const item of items) {
-    const categoricals = item.categoricals
-    if (categoricals) {
-      for (const key of Object.keys(categoricals)) {
-        keys.add(key)
-      }
-    }
-    scanned += 1
-    if (scanned >= scanLimit && keys.size > 0 && hasAllRequiredKeys(keys, requiredKeys)) break
+    const values = item[field]
+    if (!values) continue
+    for (const key of Object.keys(values)) keys.add(key)
   }
   return Array.from(keys).sort()
 }
@@ -78,10 +41,48 @@ export function resolveMetricKeys(
   folderMetricKeys: readonly string[] | undefined,
   similarityActive: boolean,
   similarityItems: readonly BrowseItemPayload[],
-  requiredMetricKeys: readonly string[] = [],
 ): string[] {
-  if (!similarityActive) return folderMetricKeys ? folderMetricKeys.filter((key) => !isDerivedMetricKey(key)) : []
-  return collectSimilarityMetricKeys(similarityItems, 250, requiredMetricKeys)
+  const keys = similarityActive ? collectSimilarityKeys(similarityItems, 'metrics') : folderMetricKeys
+  return keys?.filter((key) => !isDerivedMetricKey(key)) ?? []
+}
+
+export function resolveMetricDisplayNames(
+  score: DerivedMetricEvaluation,
+  projection: BrowseWindowProjection,
+): MetricDisplayNames {
+  const { key, name, spec, metricDisplayNames } = score
+  if (!key || !name) return metricDisplayNames
+
+  // A shared link can display its sort and chips before the schema arrives.
+  // Include the fields already named by the link and formula on that frame.
+  const comparable = (label: string) => label.trim().replace(/\s+/g, ' ').toLowerCase()
+  const taken = new Set([
+    ...Object.values(BUILTIN_SORTS),
+    ...score.metricKeys, ...score.categoricalKeys,
+    ...projection.metric_keys, ...projection.categorical_keys,
+    ...(spec?.numericTerms.map(term => term.key) ?? []),
+    ...(spec?.categoricalTerms.map(term => term.key) ?? []),
+  ].filter(field => field !== key).map(comparable))
+  if (!taken.has(comparable(name))) return metricDisplayNames
+
+  // Lead with the distinction so it survives a narrow Sort trigger.
+  let label = `Derived ${name}`
+  for (let n = 2; taken.has(comparable(label)); n++) label = `Derived ${name} (${n})`
+  return { ...metricDisplayNames, [key]: label }
+}
+
+function pendingScoreKey(score: DerivedMetricEvaluation): string | null {
+  return score.status === 'none' && score.spec ? score.key : null
+}
+
+export function resolvePanelMetricKeys(score: DerivedMetricEvaluation, view: ViewState): string[] {
+  // A linked score can be the requested field before the server has scored
+  // any photos. Hold its place so the panel never requests a different field.
+  const key = pendingScoreKey(score)
+  if (key && (view.selectedMetric === key || getMetricRangeFilter(view.filters, key))) {
+    return [...score.metricKeys, key]
+  }
+  return score.metricKeys
 }
 
 export function resolveSelectedMetricKey(
@@ -129,6 +130,7 @@ export function getUnavailableDerivedMetricFilterKeys(
     if (!('metricRange' in clause)) continue
     const key = clause.metricRange.key
     if (!isDerivedMetricKey(key)) continue
+    if (key === pendingScoreKey(derivedMetric)) continue
     if (!derivedMetricKeyIsUsable(key, derivedMetric)) {
       keys.add(key)
     }
@@ -197,10 +199,9 @@ export function resolveCategoricalKeys(
   folderCategoricalKeys: readonly string[] | undefined,
   similarityActive: boolean,
   similarityItems: readonly BrowseItemPayload[],
-  requiredCategoricalKeys: readonly string[] = [],
 ): string[] {
   if (!similarityActive) return folderCategoricalKeys ? [...folderCategoricalKeys] : []
-  return collectSimilarityCategoricalKeys(similarityItems, 250, requiredCategoricalKeys)
+  return collectSimilarityKeys(similarityItems, 'categoricals')
 }
 
 export function resolveDerivedMetricTotalItems(
@@ -253,59 +254,12 @@ export function rankByDerivedMetricInViewState(
   }
 }
 
-export function buildStarCounts(
-  items: readonly BrowseItemPayload[],
-  localStarOverrides: Record<string, StarRating>
-): Record<string, number> {
+export function buildStarCounts(items: readonly BrowseItemPayload[]): Record<string, number> {
   const counts: Record<string, number> = { '0': 0, '1': 0, '2': 0, '3': 0, '4': 0, '5': 0 }
   for (const item of items) {
-    const star = localStarOverrides[item.path] ?? item.star ?? 0
+    const star = item.star ?? 0
     const key = String(star)
     counts[key] = (counts[key] || 0) + 1
   }
   return counts
-}
-
-export function getDisplayItemCount(
-  similarityActive: boolean,
-  showFilteredCounts: boolean,
-  filteredCount: number,
-  scopeTotal: number
-): number {
-  if (similarityActive) return filteredCount
-  return showFilteredCounts ? filteredCount : scopeTotal
-}
-
-export function getDisplayTotalCount(
-  similarityActive: boolean,
-  showFilteredCounts: boolean,
-  totalCount: number,
-  scopeTotal: number,
-  rootTotal: number,
-  current: string
-): number {
-  if (similarityActive) return totalCount
-  if (showFilteredCounts) return scopeTotal
-  return current === '/' ? scopeTotal : rootTotal
-}
-
-export function getSimilarityQueryLabel(similarityState: SimilarityStateLike): string | null {
-  if (!similarityState) return null
-  if (similarityState.queryPath) {
-    const parts = similarityState.queryPath.split('/').filter(Boolean)
-    return parts.length ? parts[parts.length - 1] : similarityState.queryPath
-  }
-  if (similarityState.queryVector) return 'Vector query'
-  return null
-}
-
-export function getSimilarityCountLabel(
-  similarityActive: boolean,
-  activeFilterCount: number,
-  filteredCount: number,
-  totalCount: number
-): string | null {
-  if (!similarityActive) return null
-  if (activeFilterCount > 0) return `${filteredCount} of ${totalCount}`
-  return `${totalCount}`
 }

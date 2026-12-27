@@ -16,7 +16,7 @@ npm ci
 npm run dev
 ```
 
-Set `VITE_API_BASE` only when the frontend is talking to a backend on a different origin. The default local dev flow is the Vite app proxied to the Lenslet server running on `127.0.0.1:7070`.
+Leave `VITE_API_BASE` unset to use Vite’s local proxy. See [Frontend Development](../DEVELOPMENT.md#frontend-development) for backend ports and write access.
 
 ## Build
 

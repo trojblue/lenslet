@@ -5,7 +5,7 @@ export type ViewportSize = {
   viewportHeight: number
 }
 
-export function useViewportSize(): ViewportSize {
+export function useViewportSize(onResize: (width: number, height: number) => void): ViewportSize {
   const [viewportWidth, setViewportWidth] = useState(() => (
     typeof window === 'undefined' ? 1440 : window.innerWidth
   ))
@@ -16,8 +16,11 @@ export function useViewportSize(): ViewportSize {
   useEffect(() => {
     if (typeof window === 'undefined') return
     const update = () => {
-      setViewportWidth(window.innerWidth)
-      setViewportHeight(window.innerHeight)
+      const { innerWidth: width, innerHeight: height } = window
+      // Keep dependent layout changes in the same React update as the size.
+      onResize(width, height)
+      setViewportWidth(width)
+      setViewportHeight(height)
     }
     update()
     window.addEventListener('resize', update)
@@ -26,7 +29,7 @@ export function useViewportSize(): ViewportSize {
       window.removeEventListener('resize', update)
       window.removeEventListener('orientationchange', update)
     }
-  }, [])
+  }, [onResize])
 
   return { viewportWidth, viewportHeight }
 }

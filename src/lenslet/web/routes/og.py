@@ -8,58 +8,38 @@ from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
-from .. import og
 from ...media_errors import MediaError
+from ...storage.base import MediaStorage, TotalItemsStorage
+from ...workspace import Workspace
+from .. import og
+from ..browse import read_storage_from_request
 from ..cache.og import OgImageCache
 from ..context import get_request_context
+from ..generation import build_browse_generation_token
 from ..media import media_failure_to_http_error
-from ...storage.base import BrowseStorage, TotalItemsStorage
-from ...workspace import Workspace
 
 logger = logging.getLogger(__name__)
 OG_PREVIEW_FAILURE_DETAIL = "failed to build og preview"
 
 
-def _og_cache_key(workspace: Workspace, style: str, signature: str, path: str) -> str:
+def _og_cache_key(style: str, signature: str, path: str) -> str:
     safe_path = og.normalize_path(path)
     return f"og:{style}:{signature}:{safe_path}"
 
 
-def _dataset_mtime(workspace: Workspace) -> float | None:
-    if workspace.views_override is not None:
-        name = workspace.views_override.name
-        if name.endswith(".lenslet.json"):
-            parquet = workspace.views_override.with_name(name[: -len(".lenslet.json")])
-            if parquet.exists():
-                return parquet.stat().st_mtime
-    if workspace.root is not None:
-        dataset_root = workspace.root.parent
-        items = dataset_root / "items.parquet"
-        if items.is_file():
-            return items.stat().st_mtime
-        try:
-            return dataset_root.stat().st_mtime
-        except Exception:
-            return None
-    return None
+def _preview_sample(
+    storage: MediaStorage, path: str, sample_key: str, cache: OgImageCache | None,
+) -> tuple[tuple[str, ...], str | None]:
+    def collect() -> list[str]:
+        return og.sample_paths(storage, path, og.OG_IMAGES_X * og.OG_IMAGES_Y)
 
-
-def _dataset_signature(current_storage: BrowseStorage, current_workspace: Workspace) -> str:
-    mtime = _dataset_mtime(current_workspace)
-    if mtime is not None:
-        return f"parquet:{int(mtime)}"
-    index = og.load_index_or_none(current_storage, "/")
-    if index is None:
-        return "empty"
-    items = index.items
-    if not items:
-        return "empty"
-    max_mtime = 0.0
-    for item in items:
-        value = getattr(item, "mtime", 0.0) or 0.0
-        if value > max_mtime:
-            max_mtime = value
-    return f"mem:{int(max_mtime)}:{len(items)}"
+    if cache is None:
+        return tuple(collect()), None
+    # A photo can be replaced without changing its path, size or timestamp.
+    # Revalidate only the sampled sources, using the same identities as /thumb.
+    paths = cache.sample_paths(sample_key, collect)
+    identities = tuple(storage.thumbnail_cache_key(entry) for entry in paths)
+    return paths, repr((sample_key, identities)) if all(identities) else None
 
 
 def _og_path_from_request(path: str | None, request: Request | None) -> str:
@@ -112,10 +92,8 @@ def register_og_routes(app: FastAPI, enabled: bool) -> None:
     @app.get("/og-image", include_in_schema=False, name="og_image")
     def og_image(request: Request, style: str = og.OG_STYLE, path: str | None = None) -> Response:
         context = get_request_context(request)
-        current_storage = context.storage
-        current_workspace = context.workspace
         og_cache = context.og_cache
-        label = dataset_label(current_workspace)
+        label = dataset_label(context.workspace)
         if not enabled:
             return Response(content=og.fallback_og_image(label), media_type="image/png")
         try:
@@ -123,25 +101,20 @@ def register_og_routes(app: FastAPI, enabled: bool) -> None:
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         sample_path = _og_path_from_request(path, request)
+        current_storage = read_storage_from_request(request)
+        signature = build_browse_generation_token(current_storage)
+        sample_key = _og_cache_key(style_key, signature, sample_path)
         try:
-            signature = _dataset_signature(current_storage, current_workspace)
+            sample_paths, cache_key = _preview_sample(current_storage, sample_path, sample_key, og_cache)
         except og.OgDataUnavailableError as exc:
-            logger.warning("og signature unavailable for %s: %s", exc.path, exc.reason)
+            logger.warning("og browse data unavailable for %s: %s", exc.path, exc.reason)
             raise HTTPException(500, OG_PREVIEW_FAILURE_DETAIL) from exc
-        cache_key = _og_cache_key(current_workspace, style_key, signature, sample_path)
-        if og_cache is not None:
+        if og_cache is not None and cache_key is not None:
             cached = og_cache.get(cache_key)
             if cached is not None:
                 return Response(content=cached, media_type="image/png")
 
-        sample_count = og.OG_IMAGES_X * og.OG_IMAGES_Y
         tiles: list[list[list[tuple[int, int, int]]]] = []
-        try:
-            sample_paths = og.sample_paths(current_storage, sample_path, sample_count)
-        except og.OgDataUnavailableError as exc:
-            logger.warning("og browse data unavailable for %s: %s", exc.path, exc.reason)
-            raise HTTPException(500, OG_PREVIEW_FAILURE_DETAIL) from exc
-
         first_failure: Exception | None = None
         for sample_path_entry in sample_paths:
             try:
@@ -159,8 +132,6 @@ def register_og_routes(app: FastAPI, enabled: bool) -> None:
             grid = og.pixel_tile_grid(thumb, og.OG_PIXELS_PER_IMAGE)
             if grid is not None:
                 tiles.append(grid)
-            if len(tiles) >= sample_count:
-                break
 
         if not tiles:
             if sample_paths:
@@ -179,6 +150,11 @@ def register_og_routes(app: FastAPI, enabled: bool) -> None:
                 gap=og.OG_TILE_GAP,
             )
 
-        if og_cache is not None:
+        if (
+            og_cache is not None
+            and cache_key is not None
+            and len(tiles) == len(sample_paths)
+            and signature == build_browse_generation_token(context.storage)
+        ):
             og_cache.set(cache_key, data)
         return Response(content=data, media_type="image/png")

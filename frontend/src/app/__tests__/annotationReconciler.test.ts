@@ -1,8 +1,11 @@
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
 import { describe, expect, it, vi } from 'vitest'
+import { shareFieldData } from '../../api/fieldCache'
 import type { QueryDependencyManifest } from '../../lib/types'
+import { browseEntityStore } from '../model/browseEntityStore'
 import {
   AnnotationReconciler,
+  guardBrowseRead,
   mutationAffectsDependencyManifest,
 } from '../model/appShellStateSync'
 
@@ -42,6 +45,164 @@ function projection(mutationId: string) {
 }
 
 describe('AnnotationReconciler', () => {
+  it.each(['known', 'unprojected', 'unloaded', 'anchored'])(
+    'keeps the ordered window and sparse chart on one result for a %s rating contribution',
+    async (kind) => {
+      const client = new QueryClient()
+      const edit = projection('rated')
+      const { path } = edit.item
+      const base = { analysis_query_key: 'run', dependency_manifest: manifest(['star']) }
+      const page = { ...base, filtered_total: 5, scope_total: 7 }
+      const first = [kind === 'unloaded' ? '/other.jpg' : path, '/b.jpg']
+      const offset = kind === 'anchored' ? 1 : 0
+      const before = { pageParams: [0, offset + 2], pages: [
+        { ...page, offset, item_paths: first },
+        { ...page, offset: offset + 2, item_paths: ['/c.jpg', '/d.jpg'] },
+      ] }
+      const domain = { min: 0, max: 1 }
+      const fields = {
+        metric_keys: ['q', '__proto__'], categorical_keys: [],
+        histogram_domains: { q: domain, ['__proto__']: domain },
+      }
+      const key = [...FACET_KEY, JSON.stringify(fields)]
+      const counts = {
+        ...base, total_items: 5, categoricals: {},
+        count_provenance: { source: 'backend_query', scope_total: 7, query_filtered_total: 5 },
+        metrics: {
+          q: { categories: [], histogram: { ...domain, count: 1, bins: [0, 1] } },
+          ['__proto__']: { categories: [], histogram: { ...domain, count: 2, bins: [1, 1] } },
+        },
+      }
+      const after = {
+        ...counts, total_items: 4,
+        metrics: { ['__proto__']: { categories: [], histogram: { ...domain, count: 1, bins: [0, 1] } } },
+        count_provenance: { ...counts.count_provenance, query_filtered_total: 4 },
+      }
+      client.setQueryData(QUERY_KEY, before)
+      client.setQueryData(key, counts)
+      const reloadChart = vi.fn(async () => after)
+      const stopCounts = new QueryObserver(client, {
+        queryKey: key, queryFn: reloadChart, staleTime: Infinity, meta: { facetFields: fields },
+        structuralSharing: shareFieldData,
+      }).subscribe(() => {})
+      const repaired = { pageParams: [0, 2], pages: [
+        { ...page, filtered_total: 4, offset: 0, item_paths: kind === 'unloaded' ? first : ['/b.jpg', '/c.jpg'] },
+        { ...page, filtered_total: 4, offset: 2, item_paths: kind === 'unloaded' ? ['/c.jpg', '/d.jpg'] : ['/d.jpg', '/e.jpg'] },
+      ] }
+      const stopGallery = new QueryObserver(client, {
+        queryKey: QUERY_KEY, queryFn: async () => repaired, staleTime: Infinity,
+        meta: { ratingRemoval: {
+          anchorPath: kind === 'anchored' ? '/b.jpg' : undefined,
+          ratings: [{ starsNotIn: { values: [1] } }],
+          projection: { metric_keys: kind === 'unprojected' ? [] : fields.metric_keys, categorical_keys: [] },
+        } },
+      }).subscribe(() => {})
+      browseEntityStore.ingest([{
+        path, name: 'a.jpg', mime: 'image/jpeg', width: 8, height: 8, size: 1,
+        has_thumbnail: true, has_metadata: false, star: null, metrics: { q: 1, ['__proto__']: 0 },
+      }])
+      try {
+        const sync = new AnnotationReconciler(client, patch => browseEntityStore.patch(patch))
+        sync.accept(edit)
+        if (kind === 'known') {
+          expect(client.getQueryData(QUERY_KEY)).toMatchObject({ pages: [
+            { filtered_total: 4, offset: 0, item_paths: ['/b.jpg'] },
+            { filtered_total: 4, offset: 1, item_paths: ['/c.jpg', '/d.jpg'] },
+          ] })
+          expect(client.getQueryData(key)).toEqual(after)
+          expect(Object.keys(client.getQueryData<typeof counts>(key)!.metrics)).toEqual(['__proto__'])
+        } else {
+          expect(client.getQueryData(QUERY_KEY)).toBe(before)
+          expect(client.getQueryData(key)).toBe(counts)
+        }
+        await sync.whenIdle()
+        expect(reloadChart).toHaveBeenCalledTimes(kind === 'known' ? 0 : 1)
+        expect(client.getQueryData(QUERY_KEY)).toEqual(repaired)
+        expect(client.getQueryData(key)).toEqual(after)
+      } finally {
+        stopCounts()
+        stopGallery()
+        browseEntityStore.evict(path)
+        client.clear()
+      }
+    },
+  )
+
+  it('expires inactive results and disabled rating alternatives without fetching them', async () => {
+    const client = new QueryClient()
+    const read = vi.fn(async () => ({ dependency_manifest: manifest(['star']) }))
+    const rating = { dependency_manifest: manifest(['star']) }
+    const oldChart = ['folder-facets', 'last-field']
+    const unrelated = ['folder-facets', 'population']
+    client.setQueryData(QUERY_KEY, { pages: [rating] })
+    client.setQueryData(oldChart, rating)
+    client.setQueryData(unrelated, { dependency_manifest: manifest([]) })
+    const dialog = new QueryObserver(client, {
+      queryKey: FACET_KEY, queryFn: read, initialData: rating, enabled: false, staleTime: 10_000,
+    })
+    const stop = dialog.subscribe(() => undefined)
+    const reconciler = new AnnotationReconciler(client, vi.fn())
+    reconciler.accept(projection('remote-star'))
+    await reconciler.whenIdle()
+
+    for (const key of [QUERY_KEY, oldChart, FACET_KEY]) expect(client.getQueryState(key)?.isInvalidated).toBe(true)
+    expect(client.getQueryState(unrelated)?.isInvalidated).toBe(false)
+    expect(reconciler.diagnostics().reconciliationPasses).toBe(0)
+    expect(read).not.toHaveBeenCalled()
+    dialog.setOptions({ queryKey: FACET_KEY, queryFn: read, enabled: true, staleTime: 10_000 })
+    expect(read).toHaveBeenCalledTimes(1)
+    stop()
+    client.clear()
+  })
+
+  it.each([1, 2])('leaves page %i running when its order and filters ignore ratings', async (page) => {
+    const client = new QueryClient()
+    const read = vi.fn(async () => ({ dependency_manifest: manifest([]) }))
+    const observer = new QueryObserver(client, {
+      queryKey: QUERY_KEY,
+      queryFn: read,
+      initialData: page === 2 ? { dependency_manifest: manifest([]) } : undefined,
+      meta: { dependsOnRatings: false },
+    })
+    const stop = observer.subscribe(() => undefined)
+    const reconciler = new AnnotationReconciler(client, vi.fn())
+    reconciler.accept(projection('peer-rating'))
+    await reconciler.whenIdle()
+    stop()
+
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(reconciler.diagnostics().reconciliationPasses).toBe(0)
+  })
+
+  it.each(['folder-query', 'folder-facets'])('supersedes a first %s read that predates a peer rating', async (key) => {
+    const client = new QueryClient()
+    let release!: () => void
+    const first = new Promise<void>((resolve) => { release = resolve })
+    let matches = 1
+    const observer = new QueryObserver(client, {
+      queryKey: [key, 'five-stars'],
+      queryFn: (context) => {
+        const count = matches
+        const data = { count, dependency_manifest: manifest(['star']) }
+        return guardBrowseRead(context, count === 1 ? first.then(() => data) : Promise.resolve(data))
+      },
+      staleTime: Infinity,
+    })
+    const presented: number[] = []
+    const stop = observer.subscribe(({ data }) => {
+      if (data) presented.push(data.count)
+    })
+
+    const reconciler = new AnnotationReconciler(client, vi.fn())
+    matches = 2
+    reconciler.accept(projection('peer-rating'))
+    release()
+    await reconciler.whenIdle()
+    stop()
+
+    expect(presented).toEqual([2])
+  })
+
   it('projects an irrelevant star change without query or facet requests', async () => {
     const queryClient = new QueryClient()
     const stopQuery = activateQuery(queryClient, QUERY_KEY, manifest(['added_at']))
@@ -57,6 +218,43 @@ describe('AnnotationReconciler', () => {
     expect(invalidate).not.toHaveBeenCalled()
     stopQuery()
     stopFacets()
+  })
+
+  it.each(['success', 'failure'])('ignores superseded %s during a rapid rating burst', async (outcome) => {
+    const client = new QueryClient()
+    const data = (lead: string) => ({ lead, dependency_manifest: manifest(['star']) })
+    let release!: () => void
+    const first = new Promise<void>((resolve) => { release = resolve })
+    let reads = 0
+    const read = async () => {
+      if (++reads > 1) return data('c')
+      await first
+      if (outcome === 'failure') throw new Error('obsolete failure')
+      return data('b')
+    }
+    const observer = new QueryObserver(client, {
+      queryKey: QUERY_KEY,
+      initialData: data('a'),
+      queryFn: (context) => guardBrowseRead(context, read()),
+      retry: false,
+      staleTime: Infinity,
+    })
+    const presented = new Set<string>()
+    const stop = observer.subscribe(({ data, isError }) => {
+      if (isError) presented.add('error')
+      if (data) presented.add(data.lead)
+    })
+    const reconciler = new AnnotationReconciler(client, vi.fn())
+
+    reconciler.accept(projection('five-stars'))
+    reconciler.accept(projection('one-star'))
+    reconciler.accept(projection('four-stars'))
+    release()
+    await reconciler.whenIdle()
+    stop()
+
+    expect(reads).toBe(2)
+    expect([...presented]).toEqual(['a', 'c'])
   })
 
   it.each([

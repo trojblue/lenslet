@@ -1,15 +1,11 @@
 from __future__ import annotations
 
-import hashlib
-from pathlib import Path
 from typing import Literal
 
 from fastapi import Request
 
 from ...indexing_status import IndexingLifecycle, coerce_progress_count
 from ...storage.base import BrowseGenerationStorage, BrowseStorage, IndexingProgressStorage
-from ...storage.dataset.storage import DatasetStorage
-from ...storage.table.storage import TableStorage
 from ...workspace import Workspace
 from ..auth import TRUSTED_LOCAL_MUTATION_DENIAL_MESSAGE, request_can_mutate
 from ..cache.browse import RecursiveBrowseCache
@@ -73,7 +69,7 @@ def _base_health_payload(
     *,
     request: Request,
     mode: StorageMode,
-    workspace_id: str | None,
+    workspace_id: str,
     storage_origin: str | None,
     storage: BrowseStorage,
     workspace: Workspace,
@@ -123,42 +119,6 @@ def _base_health_payload(
     )
 
 
-def _opaque_workspace_id(seed: str) -> str:
-    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
-
-
-def _workspace_id_for_root_path(root_path: str) -> str:
-    return _opaque_workspace_id(f"browse-root:{Path(root_path).resolve()}")
-
-
-def _workspace_id_for_dataset_storage(storage: DatasetStorage) -> str:
-    return _opaque_workspace_id(f"dataset-signature:{storage.browse_cache_signature()}")
-
-
-def _workspace_id_for_table_storage(storage: TableStorage, workspace: Workspace) -> str:
-    if workspace.views_path is not None:
-        return _opaque_workspace_id(f"table-views-path:{workspace.views_path.resolve()}")
-    if storage.root:
-        return _opaque_workspace_id(
-            f"table-root:{Path(storage.root).resolve()}|signature:{storage.browse_cache_signature()}",
-        )
-    return _opaque_workspace_id(f"table-signature:{storage.browse_cache_signature()}")
-
-
-def _workspace_id_for_browse_storage(storage: BrowseStorage, workspace: Workspace) -> str:
-    if isinstance(storage, TableStorage):
-        return _workspace_id_for_table_storage(storage, workspace)
-    if isinstance(storage, DatasetStorage):
-        return _workspace_id_for_dataset_storage(storage)
-    signature = storage.browse_cache_signature()
-    root = getattr(storage, "root", None)
-    if root:
-        return _opaque_workspace_id(f"storage-root:{Path(root).resolve()}|signature:{signature}")
-    if workspace.views_path is not None:
-        return _opaque_workspace_id(f"storage-views-path:{workspace.views_path.resolve()}")
-    return _opaque_workspace_id(f"storage-signature:{signature}")
-
-
 def _workspace_mode(workspace: Workspace) -> str:
     if not workspace.can_write:
         return "read-only"
@@ -189,6 +149,7 @@ def _table_launch_status_payload(
     coverage = status.dimension_coverage
     return TableLaunchStatusPayload(
         source_column=status.source_column,
+        source_column_id=status.source_column_id,
         path_column=status.path_column,
         path_mode=status.path_mode,
         root_policy=status.root_policy,

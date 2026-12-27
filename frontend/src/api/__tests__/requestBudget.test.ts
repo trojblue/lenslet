@@ -147,6 +147,28 @@ describe('browse request budget', () => {
     expect(snapshot.peakInflight.folders).toBe(2)
   })
 
+  it('starts visible photos first, then the newest nearby rows, and skips a canceled row', async () => {
+    const started: string[] = []
+    const firstBatch = createDeferred<void>()
+    const load = (name: string, priority: 'demand' | 'prefetch') =>
+      runWithRequestBudget('thumb', () => {
+        started.push(name)
+        return { promise: firstBatch.promise }
+      }, priority)
+
+    const previous = load('previous', 'prefetch')
+    const canceled = load('left the window', 'prefetch')
+    const visible = Array.from({ length: 8 }, (_, i) => load(String(i), 'demand'))
+    const next = load('next', 'prefetch')
+    canceled.abort?.()
+    await expect(canceled.promise).rejects.toMatchObject({ name: 'AbortError' })
+    expect(started).toEqual(['0', '1', '2', '3', '4', '5'])
+    firstBatch.resolve()
+    await Promise.all([...visible, previous, next].map(task => task.promise))
+    expect(started).toEqual(['0', '1', '2', '3', '4', '5', '6', '7', 'next', 'previous'])
+    expect(getBrowseRequestBudgetSnapshot().peakInflight.thumb).toBe(6)
+  })
+
   it('cancels queued and in-flight endpoint requests', async () => {
     const d1 = createDeferred<number>()
     const d2 = createDeferred<number>()

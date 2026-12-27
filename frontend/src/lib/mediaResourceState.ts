@@ -7,6 +7,7 @@ export type MediaErrorCategory =
   | 'local_not_found'
   | 'remote_not_found'
   | 'permission'
+  | 'image_column_changed'
   | 'timeout'
   | 'decode'
   | 'upstream'
@@ -30,23 +31,24 @@ export type BlobMediaResourceState = { identity?: string } & (
   | { status: 'unsupported'; reason: string }
 )
 
+const DECODE_MESSAGE = 'This file may be damaged or unsupported.'
+
 export function browserDecodeMediaError(): MediaResourceError {
   return {
     category: 'decode',
-    message: 'Browser could not decode this image.',
+    message: DECODE_MESSAGE,
     retryable: false,
   }
 }
 
 export function isAbortMediaError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false
-  const candidate = error as { name?: unknown; message?: unknown }
-  if (candidate.name === 'AbortError') return true
-  const message = typeof candidate.message === 'string' ? candidate.message.toLowerCase() : ''
-  return message.includes('abort') || message.includes('cancel')
+  // A server can report a cancelled upstream transfer. That response
+  // still needs an error and Retry for the active image.
+  return !!error && typeof error === 'object' && 'name' in error && error.name === 'AbortError'
 }
 
 function categoryForFetchError(error: FetchError): MediaErrorCategory {
+  if (error.imageColumnChanged) return 'image_column_changed'
   if (error.status === 403) return 'permission'
   if (error.status === 422) return 'decode'
   if (error.status === 504) return 'timeout'
@@ -102,7 +104,8 @@ export function mediaErrorFromUnknown(
 export function mediaErrorSummary(error: MediaResourceError): string {
   if (error.category === 'permission') return error.message || 'Permission denied.'
   if (error.category === 'timeout') return 'Remote source timed out.'
-  if (error.category === 'decode') return 'Could not decode this image.'
+  if (error.category === 'decode') return DECODE_MESSAGE
+  if (error.status === 503 && error.message === 'thumbnail_busy') return 'Try again in a moment.'
   if (error.category === 'local_not_found') return 'File not found.'
   if (error.category === 'remote_not_found') return 'Remote source not found.'
   if (error.category === 'upstream') return 'Remote source failed.'

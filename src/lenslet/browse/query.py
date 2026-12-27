@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timezone
 import hashlib
 import json
@@ -9,14 +9,17 @@ import re
 from typing import Generic, Iterable, Literal, Mapping, TypeVar
 
 from ..diagnostics import request_phase
+from ..metrics import DerivedMetricZStat, HistogramDomain, ZScoreAccumulator
+from .names import filename_contains, sort_by_filename
+from .ratings import normalize_rating, rating_bucket, sort_by_rating
 
 
 CompareOp = Literal["<", "<=", ">", ">="]
 SortDirection = Literal["asc", "desc"]
-BuiltinSortKey = Literal["added", "name", "random"]
+BuiltinSortKey = Literal["added", "name", "rating", "row", "random"]
+BrowseFolderKind = Literal["branch", "leaf"]
 
 DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_VALID_STAR_VALUES = frozenset({0, 1, 2, 3, 4, 5})
 DERIVED_METRIC_PREFIX = "@derived/"
 DERIVED_METRIC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
 DerivedMetricNumericMissingPolicy = Literal["zero", "invalid"]
@@ -99,8 +102,15 @@ class HeightCompareFilter:
 @dataclass(frozen=True, slots=True)
 class MetricRangeFilter:
     key: str
-    min_value: float
-    max_value: float
+    min_value: float | None = None
+    max_value: float | None = None
+
+    def matches(self, value: float | None) -> bool:
+        return (
+            value is not None
+            and (self.min_value is None or self.min_value <= value)
+            and (self.max_value is None or value <= self.max_value)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,13 +141,6 @@ class DerivedMetricSpec:
     intercept: float
     numeric_terms: tuple[DerivedMetricNumericTerm, ...] = ()
     categorical_terms: tuple[DerivedMetricCategoricalTerm, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class DerivedMetricZStat:
-    mean: float
-    std: float
-    count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +204,8 @@ class BrowseWindowProjection:
 class BrowseFacetFields:
     metric_keys: tuple[str, ...] = ()
     categorical_keys: tuple[str, ...] = ()
+    include_ratings: bool = False
+    histogram_domains: tuple[tuple[str, HistogramDomain], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,6 +223,7 @@ class BrowseQuerySpec:
     projection: BrowseWindowProjection = field(default_factory=BrowseWindowProjection)
     facet_fields: BrowseFacetFields | None = None
     anchor_path: str | None = None
+    window_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,7 +237,7 @@ class QueryDependencyManifest:
 @dataclass(frozen=True, slots=True)
 class BrowseQueryFolderEntry:
     name: str
-    kind: Literal["branch", "leaf-real", "leaf-pointer"] = "branch"
+    kind: BrowseFolderKind = "branch"
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,6 +270,7 @@ class BrowseQueryEvaluation(Generic[T]):
     window: tuple[BrowseQueryRecord[T], ...]
     offset: int = 0
     derived_metric_status: DerivedMetricStatus = field(default_factory=DerivedMetricStatus)
+    window_positions: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,6 +288,7 @@ class BrowseQueryResult(Generic[T]):
     metric_keys: tuple[str, ...] = ()
     categorical_keys: tuple[str, ...] = ()
     derived_metric_status: DerivedMetricStatus = field(default_factory=DerivedMetricStatus)
+    window_positions: tuple[int, ...] = ()
 
 
 def normalize_filter_ast(ast: BrowseFilterAst) -> BrowseFilterAst:
@@ -300,18 +308,12 @@ def evaluate_browse_records(
     categorical_keys: Iterable[str] | None = None,
 ) -> BrowseQueryEvaluation[T]:
     with request_phase("analysis"):
-        normalized = BrowseQuerySpec(
-            path=spec.path,
-            recursive=spec.recursive,
-            offset=spec.offset,
-            limit=spec.limit,
+        normalized = replace(
+            spec,
             filters=normalize_filter_ast(spec.filters),
-            sort=spec.sort,
             text_query=_normalize_text(spec.text_query),
-            random_seed=spec.random_seed,
             derived_metric=normalize_derived_metric_spec(spec.derived_metric),
             unsupported_metric_intent=_normalize_text(spec.unsupported_metric_intent),
-            anchor_path=_normalize_text(spec.anchor_path),
         )
         date_bounds = _prepare_date_bounds(normalized.filters)
         searched = [
@@ -341,8 +343,18 @@ def evaluate_browse_records(
     with request_phase("ordering"):
         ordered = sort_browse_records(filtered, normalized.sort, random_seed=normalized.random_seed)
     with request_phase("projection"):
+        if normalized.window_paths:
+            positions = selected_window_positions(
+                (record.path for record in ordered), set(normalized.window_paths), normalized.limit,
+            )
+            return BrowseQueryEvaluation(
+                filtered_total=len(ordered),
+                window=tuple(ordered[index] for index in positions),
+                window_positions=positions,
+                derived_metric_status=derived_metric_status,
+            )
         anchor_index = None
-        if normalized.offset == 0 and normalized.anchor_path is not None:
+        if normalized.anchor_path is not None:
             anchor_index = next(
                 (
                     index
@@ -351,12 +363,7 @@ def evaluate_browse_records(
                 ),
                 None,
             )
-        start = resolve_browse_window_offset(
-            len(ordered),
-            normalized.offset,
-            normalized.limit,
-            anchor_index,
-        )
+        start = resolve_browse_window_offset(normalized, len(ordered), anchor_index)
         end = start + max(0, normalized.limit)
         window = tuple(ordered[start:end])
     return BrowseQueryEvaluation(
@@ -367,17 +374,33 @@ def evaluate_browse_records(
     )
 
 
+def selected_window_positions(ordered: Iterable[T], wanted: set[T], limit: int) -> tuple[int, ...]:
+    """Locate a selection after filtering and sorting, without changing the query population."""
+    if not wanted or limit <= 0:
+        return ()
+    positions: list[int] = []
+    for index, value in enumerate(ordered):
+        if value in wanted:
+            positions.append(index)
+            if len(positions) >= min(limit, len(wanted)):
+                break
+    return tuple(positions)
+
+
 def resolve_browse_window_offset(
+    spec: BrowseQuerySpec,
     filtered_total: int,
-    requested_offset: int,
-    limit: int,
     anchor_index: int | None,
 ) -> int:
-    ordinary_offset = max(0, requested_offset)
-    if ordinary_offset != 0 or limit <= 0 or anchor_index is None:
-        return ordinary_offset
-    centered = max(0, anchor_index - limit // 2)
-    return min(centered, max(0, filtered_total - limit))
+    """An anchor follows a photo. Its offset keeps the same rows if the photo leaves."""
+    offset = max(0, spec.offset)
+    if spec.anchor_path is None or spec.limit <= 0:
+        return offset
+    last = max(0, filtered_total - spec.limit)
+    if anchor_index is None:
+        # Preserve even a partial final page unless it has vanished entirely.
+        return offset if offset < filtered_total else last
+    return min(max(0, anchor_index - spec.limit // 2), last)
 
 
 def evaluate_derived_metric_for_records(
@@ -543,6 +566,8 @@ def query_dependency_manifest(
 ) -> QueryDependencyManifest:
     """Return mutation dependencies for one normalized browse analysis."""
     fields: set[str] = set()
+    if spec.facet_fields and spec.facet_fields.include_ratings:
+        fields.add("star")
     metric_keys = {key for key in facet_metric_keys if key}
     categorical_keys = {key for key in facet_categorical_keys if key}
     unknown = bool(_normalize_text(spec.unsupported_metric_intent))
@@ -551,7 +576,7 @@ def query_dependency_manifest(
         if isinstance(clause, (StarsInFilter, StarsNotInFilter)):
             fields.add("star")
         elif isinstance(clause, (NameContainsFilter, NameNotContainsFilter)):
-            fields.add("name")
+            fields.add("path")
         elif isinstance(clause, (NotesContainsFilter, NotesNotContainsFilter)):
             fields.add("notes")
         elif isinstance(clause, (UrlContainsFilter, UrlNotContainsFilter)):
@@ -576,8 +601,10 @@ def query_dependency_manifest(
         if spec.sort.key == "added":
             fields.add("added_at")
         elif spec.sort.key == "name":
-            fields.add("name")
-        elif spec.sort.key != "random":
+            fields.add("path")
+        elif spec.sort.key == "rating":
+            fields.update(("star", "path"))
+        elif spec.sort.key not in ("row", "random"):
             unknown = True
     elif isinstance(spec.sort, MetricSortSpec):
         metric_keys.add(spec.sort.key)
@@ -693,28 +720,14 @@ def _derived_metric_z_stats(
     z_keys = {term.key for term in spec.numeric_terms if term.z_normalize}
     if not z_keys:
         return {}
-    sums = {key: 0.0 for key in z_keys}
-    sums_sq = {key: 0.0 for key in z_keys}
-    counts = {key: 0 for key in z_keys}
+    moments = {key: ZScoreAccumulator() for key in z_keys}
     for record in records:
         metrics = record.metrics or {}
-        for key in z_keys:
+        for key, accumulator in moments.items():
             value = _finite_number(metrics.get(key))
-            if value is None:
-                continue
-            sums[key] += value
-            sums_sq[key] += value * value
-            counts[key] += 1
-
-    stats: dict[str, DerivedMetricZStat] = {}
-    for key in z_keys:
-        count = counts[key]
-        if count <= 0:
-            continue
-        mean = sums[key] / count
-        variance = max(0.0, (sums_sq[key] / count) - (mean * mean))
-        stats[key] = DerivedMetricZStat(mean=mean, std=math.sqrt(variance), count=count)
-    return stats
+            if value is not None:
+                accumulator.add(value)
+    return {key: values.finish() for key, values in moments.items() if values.count}
 
 
 def _derived_metric_score(
@@ -732,7 +745,7 @@ def _derived_metric_score(
             continue
         if term.z_normalize:
             stats = z_stats.get(term.key)
-            value = 0.0 if stats is None or stats.std <= 0 else (value - stats.mean) / stats.std
+            value = stats.normalize(value) if stats else 0.0
         score += value * term.weight
     categoricals = record.categoricals or {}
     for term in spec.categorical_terms:
@@ -778,8 +791,13 @@ def sort_browse_records(
             key=lambda record: (_random_key(seed, record.stable_identity), record.stable_identity),
         )
     if sort.key == "name":
-        key = _descending_name_sort_key if sort.direction == "desc" else _name_sort_key
-        return sorted(records, key=key)
+        return sort_by_filename(records, lambda record: record.path, descending=sort.direction == "desc")
+    if sort.key == "row":
+        return list(reversed(records)) if sort.direction == "desc" else list(records)
+    if sort.key == "rating":
+        return sort_by_rating(
+            records, lambda record: record.path, lambda record: record.star, descending=sort.direction == "desc",
+        )
     key = _descending_added_sort_key if sort.direction == "desc" else _added_sort_key
     return sorted(records, key=key)
 
@@ -831,8 +849,10 @@ def browse_window_request_token(
             "metric_keys": sorted(dict.fromkeys(spec.projection.metric_keys)),
             "categorical_keys": sorted(dict.fromkeys(spec.projection.categorical_keys)),
         },
-        "anchor_path": _normalize_text(spec.anchor_path),
+        "anchor_path": spec.anchor_path,
     }
+    if spec.window_paths:
+        payload["window_paths"] = sorted(set(spec.window_paths))
     if generation_token is not None:
         payload["generation_token"] = generation_token
     return _query_payload_token("bq", payload)
@@ -851,6 +871,8 @@ def browse_facet_request_token(spec: BrowseQuerySpec) -> str:
             "facet_fields": None if fields is None else {
                 "metric_keys": sorted(dict.fromkeys(fields.metric_keys)),
                 "categorical_keys": sorted(dict.fromkeys(fields.categorical_keys)),
+                "include_ratings": fields.include_ratings,
+                "histogram_domains": dict(fields.histogram_domains),
             },
         },
     )
@@ -955,15 +977,16 @@ def _normalize_clause(clause: BrowseFilterClause) -> BrowseFilterClause | None:
         return clause
     if isinstance(clause, MetricRangeFilter):
         key = _normalize_text(clause.key)
+        low, high = clause.min_value, clause.max_value
         if (
             key is None
-            or not math.isfinite(clause.min_value)
-            or not math.isfinite(clause.max_value)
+            or (low is None and high is None)
+            or (low is not None and not math.isfinite(low))
+            or (high is not None and not math.isfinite(high))
+            or (low is not None and high is not None and low > high)
         ):
             return None
-        if clause.min_value > clause.max_value:
-            return None
-        return MetricRangeFilter(key=key, min_value=clause.min_value, max_value=clause.max_value)
+        return MetricRangeFilter(key=key, min_value=low, max_value=high)
     if isinstance(clause, CategoricalInFilter):
         key = _normalize_text(clause.key)
         values = _normalize_categorical_values(clause.values)
@@ -996,15 +1019,13 @@ def _matches_clause(
     ],
 ) -> bool:
     if isinstance(clause, StarsInFilter):
-        value = record.star if record.star is not None else 0
-        return value in clause.values
+        return rating_bucket(record.star) in clause.values
     if isinstance(clause, StarsNotInFilter):
-        value = record.star if record.star is not None else 0
-        return value not in clause.values
+        return rating_bucket(record.star) not in clause.values
     if isinstance(clause, NameContainsFilter):
-        return _matches_text_value(record.name, clause.value)
+        return filename_contains(record.path, clause.value)
     if isinstance(clause, NameNotContainsFilter):
-        return not _matches_text_value(record.name, clause.value)
+        return not filename_contains(record.path, clause.value)
     if isinstance(clause, NotesContainsFilter):
         return _matches_notes_contains(record, clause.value)
     if isinstance(clause, NotesNotContainsFilter):
@@ -1021,7 +1042,7 @@ def _matches_clause(
         return _matches_dimension_compare(record.height, clause)
     if isinstance(clause, MetricRangeFilter):
         value = _finite_number((record.metrics or {}).get(clause.key))
-        return value is not None and clause.min_value <= value <= clause.max_value
+        return clause.matches(value)
     if isinstance(clause, CategoricalInFilter):
         raw = (record.categoricals or {}).get(clause.key)
         if not raw:
@@ -1141,19 +1162,6 @@ def _descending_added_sort_key(
     )
 
 
-def _name_sort_key(record: BrowseQueryRecord[object]) -> tuple[str, str]:
-    return (record.name, record.stable_identity)
-
-
-def _descending_name_sort_key(
-    record: BrowseQueryRecord[object],
-) -> tuple[DescendingTextSortKey, DescendingTextSortKey]:
-    return (
-        DescendingTextSortKey(record.name),
-        DescendingTextSortKey(record.stable_identity),
-    )
-
-
 def _metric_sort_key(
     record: BrowseQueryRecord[object], sort: MetricSortSpec
 ) -> tuple[int, float, str, str]:
@@ -1198,8 +1206,9 @@ def _normalize_text(value: str | None) -> str | None:
 def _normalize_star_values(values: tuple[int, ...]) -> tuple[int, ...]:
     out: list[int] = []
     seen: set[int] = set()
-    for value in values:
-        if value in _VALID_STAR_VALUES and value not in seen:
+    for raw in values:
+        value = normalize_rating(raw)
+        if value is not None and value not in seen:
             seen.add(value)
             out.append(value)
     return tuple(out)
@@ -1241,9 +1250,12 @@ def _clause_token(clause: BrowseFilterClause) -> dict[str, object]:
     if isinstance(clause, HeightCompareFilter):
         return {"heightCompare": {"op": clause.op, "value": clause.value}}
     if isinstance(clause, MetricRangeFilter):
-        return {
-            "metricRange": {"key": clause.key, "min": clause.min_value, "max": clause.max_value}
-        }
+        bounds: dict[str, object] = {"key": clause.key}
+        if clause.min_value is not None:
+            bounds["min"] = clause.min_value
+        if clause.max_value is not None:
+            bounds["max"] = clause.max_value
+        return {"metricRange": bounds}
     if isinstance(clause, CategoricalInFilter):
         return {"categoricalIn": {"key": clause.key, "values": list(clause.values)}}
     raise TypeError(f"unsupported filter clause: {clause!r}")

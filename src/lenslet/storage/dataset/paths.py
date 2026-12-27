@@ -7,7 +7,14 @@ from dataclasses import dataclass
 from os import PathLike
 from urllib.parse import urlparse
 
-from ..source.paths import extract_name, is_http_url, is_s3_uri, normalize_item_path, normalize_path
+from ..source.paths import (
+    extract_name,
+    http_host_label,
+    is_http_url,
+    is_s3_uri,
+    normalize_item_path,
+    normalize_path,
+)
 
 
 @dataclass(frozen=True)
@@ -68,7 +75,8 @@ def _http_relative_path(source: str, prefixes: DatasetSourcePrefixes) -> str:
     path = parsed.path.lstrip(posixpath.sep)
     trimmed = _trim_prefix(path, prefixes.http_prefixes.get(host, ""))
     if prefixes.http_use_host and host:
-        return posixpath.join(host, trimmed) if trimmed else host
+        label = http_host_label(host)
+        return posixpath.join(label, trimmed) if trimmed else label
     return trimmed or extract_name(source)
 
 

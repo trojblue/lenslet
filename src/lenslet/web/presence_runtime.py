@@ -25,6 +25,7 @@ class PresenceRuntimePayload(TypedDict):
     stale_pruned_total: int
     invalid_lease_total: int
     replay_miss_total: int
+    replay_epoch: str
     replay_buffer_size: int
     replay_buffer_capacity: int
     replay_oldest_event_id: int | None
@@ -51,6 +52,7 @@ def presence_runtime_payload(
         "stale_pruned_total": presence_diag["stale_pruned_total"],
         "invalid_lease_total": metric_diag["invalid_lease_total"],
         "replay_miss_total": broker_diag["replay_miss_total"],
+        "replay_epoch": broker.epoch,
         "replay_buffer_size": broker_diag["buffer_size"],
         "replay_buffer_capacity": broker_diag["buffer_capacity"],
         "replay_oldest_event_id": broker_diag["oldest_event_id"],

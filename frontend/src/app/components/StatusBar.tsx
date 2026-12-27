@@ -1,16 +1,21 @@
-import type { RecentSummary } from '../presenceActivity'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { ChevronDown, CircleAlert, History, X } from 'lucide-react'
 import type { HealthResponse } from '../../lib/types'
+import { useDelayedVisibility } from '../../shared/hooks/useDelayedVisibility'
+import { usePopoverDismiss } from '../../shared/hooks/usePopoverDismiss'
+import { GRID_PRESENTATION_GRACE_MS } from '../hooks/useGridPresentation'
+import type { ActionFeedback } from '../model/actionFeedback'
 
 type HealthIndexing = HealthResponse['indexing'] | null
 
 export type StatusBarProps = {
-  persistenceEnabled: boolean
-  showPersistenceWarning?: boolean
-  onDismissPersistenceWarning?: () => void
+  onRetrySelection?: () => void
+  resultsFailure?: { retrying: boolean; onRetry: () => void }
+  partialSelection?: { message: string; onDismiss: () => void } | null
   indexing?: HealthIndexing
-  offViewSummary: RecentSummary | null
-  onRevealOffView?: () => void
-  canRevealOffView?: boolean
+  updateCount: number
+  onRevealOffView: () => void
   onClearOffView: () => void
   browserZoomPercent?: number | null
   onDismissBrowserZoomWarning?: () => void
@@ -19,237 +24,236 @@ export type StatusBarProps = {
   onDismissTableSourceWarning?: () => void
 }
 
-type StatusBarStateInput = Omit<
-  StatusBarProps,
-  'onClearOffView' | 'onDismissBrowserZoomWarning' | 'onDismissTableSourceWarning'
-  | 'onDismissPersistenceWarning'
->
-
-type StatusBarState = {
-  offViewLabel: string
-  canReveal: boolean
-  zoomPercent: number | null
-  showZoomWarning: boolean
-  showTableSourceWarning: boolean
-  showIndexingRunning: boolean
-  showIndexingError: boolean
-  indexingScopeLabel: string
-  indexingProgressLabel: string | null
-  showReadOnlyWarning: boolean
-  showAnyBanner: boolean
+type Notice = {
+  message: string
+  announcedByGrid?: boolean
+  error?: boolean
+  onRetry?: () => void
+  retrying?: boolean
+  onReview?: () => void
+  dismissLabel?: string
+  onDismiss?: () => void
+  onReveal?: () => void
+  count?: number
 }
 
-function deriveStatusBarState({
-  persistenceEnabled,
-  showPersistenceWarning,
-  indexing = null,
-  offViewSummary,
-  onRevealOffView,
-  canRevealOffView = false,
-  browserZoomPercent,
-  tableSourceWarning,
-  derivedMetricWarning,
-}: StatusBarStateInput): StatusBarState {
-  const offViewLabel = offViewSummary?.names.length
-    ? ` (${offViewSummary.names.join(', ')}${offViewSummary.extra ? ` +${offViewSummary.extra}` : ''})`
-    : ''
-  const canReveal = canRevealOffView && onRevealOffView != null
-  const zoomPercent = typeof browserZoomPercent === 'number' ? browserZoomPercent : null
-  const showZoomWarning = zoomPercent !== null && Math.abs(zoomPercent - 100) >= 2
-  const showTableSourceWarning = !!tableSourceWarning
-  const showDerivedMetricWarning = !!derivedMetricWarning
-  const showIndexingRunning = indexing?.state === 'running'
-  const showIndexingError = indexing?.state === 'error'
-  const indexingScopeLabel = indexing?.scope && indexing.scope !== '/' ? ` (${indexing.scope})` : ''
-  const indexingProgressLabel = (() => {
-    if (!showIndexingRunning) return null
-    const done = typeof indexing?.done === 'number' ? indexing.done : null
-    const total = typeof indexing?.total === 'number' ? indexing.total : null
-    if (done === null && total === null) return null
-    if (total === null) return `${done ?? 0} indexed`
-    return `${Math.min(done ?? 0, total)} / ${total}`
-  })()
-  const showReadOnlyWarning = !persistenceEnabled && showPersistenceWarning !== false
-  const showAnyBanner = (
-    showReadOnlyWarning
-    || showIndexingRunning
-    || showIndexingError
-    || showZoomWarning
-    || !!offViewSummary
-    || showTableSourceWarning
-    || showDerivedMetricWarning
+const usePrepaint = typeof window === 'undefined' ? useEffect : useLayoutEffect
+
+function NoticeText({ message }: { message: string }) {
+  const root = useRef<HTMLSpanElement>(null)
+  const label = useRef<HTMLSpanElement>(null)
+  const panel = useRef<HTMLDivElement>(null)
+  const id = useId()
+  const [clipped, setClipped] = useState(false)
+  const [open, setOpen] = useState(false)
+  const host = open ? root.current?.closest('[data-grid-top-stack]') : null
+  usePopoverDismiss(open, root, () => setOpen(false), panel)
+
+  usePrepaint(() => {
+    const slot = root.current
+    const text = label.current
+    if (!slot || !text) return
+    const measure = () => {
+      const overflow = text.scrollWidth > slot.clientWidth + 1
+      setClipped(overflow)
+      if (!overflow) setOpen(false)
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(slot)
+    return () => observer.disconnect()
+  }, [message])
+
+  usePrepaint(() => { if (host) panel.current?.focus({ preventScroll: true }) }, [host])
+
+  return (
+    <span ref={root} className="notice-text">
+      <span ref={label} className="truncate">{message}</span>
+      {clipped && (
+        <button type="button" aria-label="Show full message" aria-haspopup="dialog"
+          aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(!open)}>
+          <ChevronDown size={15} aria-hidden />
+        </button>
+      )}
+      {host && createPortal(
+        <div ref={panel} id={id} className="notice-detail" tabIndex={-1}
+          role="dialog" aria-label="Message details">
+          {message}
+        </div>,
+        host,
+      )}
+    </span>
   )
-  return {
-    offViewLabel,
-    canReveal,
-    zoomPercent,
-    showZoomWarning,
-    showTableSourceWarning,
-    showIndexingRunning,
-    showIndexingError,
-    indexingScopeLabel,
-    indexingProgressLabel,
-    showAnyBanner,
-    showReadOnlyWarning,
+}
+
+export function ActionNotice({ feedback, onDismiss, onRetry, floating }: {
+  feedback: ActionFeedback
+  onDismiss?: () => void
+  onRetry?: () => void
+  floating?: boolean
+}) {
+  return (
+    <StatusNotice action floating={floating} message={feedback.message}
+      error={feedback.kind === 'error'} dismissLabel="Dismiss action status" onDismiss={onDismiss}
+      onReview={feedback.onReview} onRetry={onRetry} />
+  )
+}
+
+// A notice can expire with its button focused, for example on a zoom reset.
+export function useRailItemFocus() {
+  const notice = useRef<HTMLDivElement>(null)
+  usePrepaint(() => {
+    const element = notice.current
+    return () => {
+      if (element?.contains(document.activeElement)) {
+        element.closest<HTMLElement>('[data-grid-top-rail]')?.focus({ preventScroll: true })
+      }
+    }
+  }, [])
+  return notice
+}
+
+function StatusNotice({
+  message, announcedByGrid, error, dismissLabel, onDismiss, onReveal, onRetry, retrying, onReview, action, count, floating,
+}: Notice & { action?: boolean; floating?: boolean }) {
+  const notice = useRailItemFocus()
+  const delayed = useDelayedVisibility(Boolean(retrying), GRID_PRESENTATION_GRACE_MS)
+  const returnTo = useRef<HTMLElement | null>(null)
+  usePrepaint(() => {
+    if (floating && document.activeElement instanceof HTMLElement) returnTo.current = document.activeElement
+  }, [floating, message])
+
+  return (
+    <div
+      ref={notice}
+      className="grid-top-context-item gallery-notice"
+      data-error={error || undefined}
+      data-grid-top-action={action}
+      data-floating={floating || undefined}
+      data-updates={Boolean(onReveal) || undefined}
+      role="status"
+      aria-live={announcedByGrid ? 'off' : undefined}
+    >
+      {error && <CircleAlert size={15} aria-hidden />}
+      {onReveal ? (
+        <button type="button" className="gallery-tool view-updates" aria-label={`View ${message}`} onClick={onReveal}>
+          <span className="update-caption"><span>View </span>{message}</span>
+          <span className="update-count"><History size={16} aria-hidden />{count}</span>
+        </button>
+      ) : floating ? <span className="notice-full">{message}</span> : <NoticeText message={message} />}
+      {onReview && (
+        <button type="button" className="gallery-tool notice-retry" onClick={onReview}>Review</button>
+      )}
+      {onRetry && (
+        <button
+          type="button"
+          className="gallery-tool notice-retry"
+          disabled={retrying}
+          aria-busy={retrying}
+          onClick={(event) => {
+            event.currentTarget.closest<HTMLElement>('[data-grid-top-rail]')?.focus({ preventScroll: true })
+            onRetry()
+          }}
+        >{retrying && delayed ? 'Retrying…' : 'Retry'}</button>
+      )}
+      {onDismiss && (
+        <button
+          type="button"
+          className="gallery-tool notice-dismiss"
+          data-dismiss-overlay
+          onClick={(event) => {
+            const target = floating ? returnTo.current : event.currentTarget.closest<HTMLElement>('[data-grid-top-rail]')
+            target?.focus({ preventScroll: true })
+            onDismiss()
+          }}
+          aria-label={dismissLabel}
+        >
+          <X size={15} aria-hidden />
+        </button>
+      )}
+    </div>
+  )
+}
+
+function indexingLabel(indexing: NonNullable<HealthIndexing>): string {
+  const { scope, done, total } = indexing
+  const label = scope && scope !== '/' ? `Indexing in progress (${scope})` : 'Indexing in progress'
+  if (typeof done !== 'number') return label
+  const count = typeof total === 'number' ? `${Math.min(done, total)} of ${total}` : String(done)
+  return `${label}. ${count} indexed`
+}
+
+function notices(props: StatusBarProps) {
+  const entries = new Map<string, Notice>()
+  if (props.onRetrySelection) {
+    entries.set('selection', {
+      message: 'Couldn’t check the selection',
+      error: true,
+      onRetry: props.onRetrySelection,
+    })
+  } else if (props.resultsFailure) {
+    entries.set('results', {
+      message: 'Couldn’t update results',
+      error: true,
+      ...props.resultsFailure,
+    })
+  } else if (props.partialSelection) {
+    entries.set('partial-selection', {
+      ...props.partialSelection,
+      dismissLabel: 'Dismiss selection status',
+      announcedByGrid: true,
+    })
   }
+  const { indexing, browserZoomPercent, tableSourceWarning, derivedMetricWarning, updateCount } = props
+  if (indexing?.state === 'running') {
+    entries.set('indexing-running', { message: indexingLabel(indexing) })
+  }
+  if (indexing?.state === 'error') {
+    entries.set('indexing-error', {
+      message: `Indexing failed. ${indexing.error || 'Check the Lenslet server logs.'}`,
+      error: true,
+    })
+  }
+  if (tableSourceWarning) {
+    entries.set('table-source', {
+      message: tableSourceWarning,
+      error: true,
+      dismissLabel: 'Dismiss image source warning',
+      onDismiss: props.onDismissTableSourceWarning,
+    })
+  }
+  if (derivedMetricWarning) {
+    entries.set('derived-metric', { message: derivedMetricWarning, error: true })
+  }
+  if (typeof browserZoomPercent === 'number' && Math.abs(browserZoomPercent - 100) >= 2) {
+    entries.set('browser-zoom', {
+      message: `Browser zoom ${Math.round(browserZoomPercent)}%`,
+      dismissLabel: 'Dismiss browser zoom warning',
+      onDismiss: props.onDismissBrowserZoomWarning,
+    })
+  }
+  if (updateCount) {
+    entries.set('off-view', {
+      count: updateCount,
+      message: `${updateCount} ${updateCount === 1 ? 'update' : 'updates'}`,
+      onReveal: props.onRevealOffView,
+      dismissLabel: 'Dismiss updates',
+      onDismiss: props.onClearOffView,
+    })
+  }
+  return entries
 }
 
 export function statusBarContentKey(props: StatusBarProps): string {
-  const state = deriveStatusBarState(props)
-  return [
-    state.showReadOnlyWarning && 'read-only',
-    state.showIndexingRunning && 'indexing-running',
-    state.showIndexingError && 'indexing-error',
-    state.showTableSourceWarning && 'table-source',
-    Boolean(props.derivedMetricWarning) && 'derived-metric',
-    state.showZoomWarning && 'browser-zoom',
-    Boolean(props.offViewSummary) && 'off-view',
-  ].filter(Boolean).join('\u0000')
+  return Array.from(notices(props).keys()).join('\u0000')
 }
 
-export default function StatusBar({
-  persistenceEnabled,
-  showPersistenceWarning,
-  onDismissPersistenceWarning,
-  indexing = null,
-  offViewSummary,
-  onRevealOffView,
-  canRevealOffView = false,
-  onClearOffView,
-  browserZoomPercent,
-  onDismissBrowserZoomWarning,
-  tableSourceWarning,
-  derivedMetricWarning,
-  onDismissTableSourceWarning,
-}: StatusBarProps): JSX.Element | null {
-  const {
-    offViewLabel,
-    canReveal,
-    zoomPercent,
-    showZoomWarning,
-    showTableSourceWarning,
-    showIndexingRunning,
-    showIndexingError,
-    indexingScopeLabel,
-    indexingProgressLabel,
-    showAnyBanner,
-    showReadOnlyWarning,
-  } = deriveStatusBarState({
-    persistenceEnabled,
-    showPersistenceWarning,
-    indexing,
-    offViewSummary,
-    onRevealOffView,
-    canRevealOffView,
-    browserZoomPercent,
-    tableSourceWarning,
-    derivedMetricWarning,
-  })
-  if (!showAnyBanner) return null
+export default function StatusBar(props: StatusBarProps): JSX.Element | null {
+  const entries = notices(props)
+  if (!entries.size) return null
   return (
     <div className="grid-top-status-list">
-      {showReadOnlyWarning && (
-        <div className="grid-top-context-item ui-banner ui-banner-danger text-xs flex items-center justify-between gap-3">
-          <span>
-            <span className="font-semibold">Not persisted.</span> Workspace is read-only; edits stay in memory until restart.
-          </span>
-          {onDismissPersistenceWarning && (
-            <button
-              type="button"
-              className="text-muted hover:text-text transition-colors text-base leading-none shrink-0"
-              onClick={onDismissPersistenceWarning}
-              aria-label="Dismiss persistence warning"
-            >
-              ×
-            </button>
-          )}
-        </div>
-      )}
-      {showIndexingRunning && (
-        <div className="grid-top-context-item ui-banner ui-banner-accent text-xs">
-          <span className="font-semibold">Indexing in progress{indexingScopeLabel}.</span>
-          {' '}
-          {indexingProgressLabel
-            ? `${indexingProgressLabel} complete.`
-            : 'Preparing searchable index.'}
-        </div>
-      )}
-      {showIndexingError && (
-        <div className="grid-top-context-item ui-banner ui-banner-danger text-xs">
-          <span className="font-semibold">Indexing failed.</span>
-          {' '}
-          {indexing?.error || 'Open server logs for details.'}
-        </div>
-      )}
-      {showTableSourceWarning && (
-        <div className="grid-top-context-item ui-banner ui-banner-accent text-xs flex items-center justify-between gap-3">
-          <span>
-            <span className="font-semibold">Image source warning.</span>
-            {' '}
-            {tableSourceWarning}
-          </span>
-          {onDismissTableSourceWarning && (
-            <button
-              type="button"
-              className="text-muted hover:text-text transition-colors text-base leading-none shrink-0"
-              onClick={onDismissTableSourceWarning}
-              aria-label="Dismiss image source warning"
-            >
-              ×
-            </button>
-          )}
-        </div>
-      )}
-      {derivedMetricWarning && (
-        <div className="grid-top-context-item ui-banner ui-banner-danger text-xs">
-          <span className="font-semibold">Derived score.</span>
-          {' '}
-          {derivedMetricWarning}
-        </div>
-      )}
-      {showZoomWarning && (
-        <div className="grid-top-context-item ui-banner ui-banner-accent text-xs flex items-center justify-between gap-3">
-          <span>
-            <span className="font-semibold">Browser zoom {Math.round(zoomPercent ?? 100)}%.</span> For best results, set it to 100% so UI elements stay in correct proportions.
-          </span>
-          {onDismissBrowserZoomWarning && (
-            <button
-              type="button"
-              className="text-muted hover:text-text transition-colors text-base leading-none shrink-0"
-              onClick={onDismissBrowserZoomWarning}
-              aria-label="Dismiss browser zoom warning"
-            >
-              ×
-            </button>
-          )}
-        </div>
-      )}
-      {offViewSummary && (
-        <div className="grid-top-context-item ui-banner ui-banner-accent text-xs flex items-center justify-between gap-3">
-          <span>
-            Updates outside current view: {offViewSummary.count} item{offViewSummary.count === 1 ? '' : 's'}
-            {offViewLabel}
-          </span>
-          <div className="flex items-center gap-2">
-            {canReveal && (
-              <button
-                className="text-muted hover:text-text transition-colors"
-                onClick={onRevealOffView}
-                aria-label="Reveal off-view updates"
-              >
-                Reveal
-              </button>
-            )}
-            <button
-              className="text-muted hover:text-text transition-colors text-base leading-none"
-              onClick={onClearOffView}
-              aria-label="Clear off-view updates"
-            >
-              ×
-            </button>
-          </div>
-        </div>
-      )}
+      {Array.from(entries, ([key, notice]) => <StatusNotice key={key} {...notice} />)}
     </div>
   )
 }

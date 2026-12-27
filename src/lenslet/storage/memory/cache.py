@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from ..thumbnail_cache import ThumbnailMemoryCache
+
 
 class MemoryCacheInvalidationMixin:
     _bump_browse_generation: Callable[[], None]
@@ -17,7 +19,7 @@ class MemoryCacheInvalidationMixin:
     _sidecars: dict[str, dict[str, Any]]
     _normalize_path: Callable[[str], str]
     _recursive_indexes: dict[str, Any]
-    _thumbnails: dict[str, bytes]
+    _thumbnails: ThumbnailMemoryCache
 
     def _bump_browse_generation(self) -> None:
         raise NotImplementedError
@@ -47,7 +49,7 @@ class MemoryCacheInvalidationMixin:
         self._indexes.pop(norm, None)
         self._recursive_indexes.pop(norm, None)
         cache_key = self._cache_item_key(path)
-        self._thumbnails.pop(cache_key, None)
+        self._thumbnails.discard(cache_key)
         self._sidecars.pop(self._canonical_sidecar_key(path), None)
         self._dimensions.pop(cache_key, None)
 
@@ -70,10 +72,12 @@ class MemoryCacheInvalidationMixin:
         return candidate == canonical or candidate.startswith(canonical + "/")
 
     def _drop_item_caches_for_subtree(self, canonical: str, *, clear_sidecars: bool) -> None:
-        for cache in (self._thumbnails, self._dimensions):
-            for key in list(cache.keys()):
-                if self._item_key_in_subtree(key, canonical):
-                    cache.pop(key, None)
+        for key in self._thumbnails.paths():
+            if self._item_key_in_subtree(key, canonical):
+                self._thumbnails.discard(key)
+        for key in list(self._dimensions):
+            if self._item_key_in_subtree(key, canonical):
+                self._dimensions.pop(key, None)
         if clear_sidecars:
             for key in list(self._sidecars.keys()):
                 if self._item_key_in_subtree(key, canonical):

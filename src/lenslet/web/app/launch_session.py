@@ -45,26 +45,6 @@ def build_launch_session_payload(
     )
 
 
-def table_detail_label(
-    *,
-    table_kind: str = "Table",
-    workspace_mode: str | None,
-) -> str:
-    parts = [table_kind]
-    workspace = _workspace_label(workspace_mode)
-    if workspace:
-        parts.append(workspace)
-    return " · ".join(parts)
-
-
-def filesystem_detail_label(*, workspace_mode: str | None) -> str:
-    parts = ["Filesystem dataset"]
-    workspace = _workspace_label(workspace_mode)
-    if workspace:
-        parts.append(workspace)
-    return " · ".join(parts)
-
-
 def redacted_launch_target(raw_target: str, *, kind: str) -> str:
     if kind in LOCAL_LAUNCH_KINDS:
         return _short_local_path(raw_target)
@@ -105,16 +85,13 @@ def copyable_launch_command(
     return " ".join(shlex.quote(part) for part in parts)
 
 
-def _workspace_label(workspace_mode: str | None) -> str | None:
-    if workspace_mode is None:
-        return None
-    if workspace_mode == "parquet-sidecar":
-        return "writable sidecar"
-    if workspace_mode == "temp":
-        return "temp workspace"
-    if workspace_mode == "workspace":
-        return "workspace"
-    return workspace_mode
+def workspace_detail_label(workspace_mode: str | None) -> str | None:
+    return {
+        "parquet-sidecar": "Changes saved alongside the table",
+        "temp": "Temporary workspace",
+        "workspace": "Changes saved in the workspace",
+        "read-only": "Read-only session",
+    }.get(workspace_mode or "")
 
 
 def _short_local_path(raw_target: str) -> str:

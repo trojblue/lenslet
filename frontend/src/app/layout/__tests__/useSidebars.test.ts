@@ -2,8 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_LEFT_SIDEBAR_WIDTH,
   SIDEBAR_STORAGE_KEYS,
-  clampLeftSidebarWidth,
-  clampRightSidebarWidth,
+  getSidebarResizeRange,
   persistSidebarWidth,
   readPersistedSidebarWidths,
 } from '../useSidebars'
@@ -33,7 +32,7 @@ class MemoryStorage implements Pick<Storage, 'getItem' | 'setItem' | 'removeItem
 
 describe('useSidebars resize and persistence helpers', () => {
   it('uses a compact fresh-install left sidebar width', () => {
-    expect(DEFAULT_LEFT_SIDEBAR_WIDTH).toBe(340)
+    expect(DEFAULT_LEFT_SIDEBAR_WIDTH).toBe(260)
   })
 
   it('loads the shared and right widths while pruning obsolete left keys', () => {
@@ -81,71 +80,40 @@ describe('useSidebars resize and persistence helpers', () => {
     expect(storage.getItem(SIDEBAR_STORAGE_KEYS.right)).toBe('304')
   })
 
-  it('clamps left resize within min and center-preserving max bounds', () => {
-    expect(
-      clampLeftSidebarWidth({
-        clientX: 120,
-        appLeft: 100,
-        appWidth: 1000,
-        rightWidth: 300,
-      }),
-    ).toBe(200)
+  const dock = {
+    viewportWidth: 1000,
+    userLeftOpen: true,
+    userRightOpen: true,
+    leftPreferredWidth: 260,
+    rightPreferredWidth: 300,
+  }
 
-    expect(
-      clampLeftSidebarWidth({
-        clientX: 980,
-        appLeft: 100,
-        appWidth: 1000,
-        leftWidth: 240,
-        rightWidth: 300,
-      }),
-    ).toBe(280)
+  it('constrains the left handle to the available space beside the inspector', () => {
+    const input = { ...dock, activeSide: 'left' as const }
+    expect(getSidebarResizeRange({ ...input, leftPreferredWidth: 20 })).toMatchObject({
+      minWidth: 260, maxWidth: 280, width: 260,
+    })
+    expect(getSidebarResizeRange({ ...input, leftPreferredWidth: 880 })?.width).toBe(280)
   })
 
-  it('clamps right resize within min and center-preserving max bounds', () => {
-    expect(
-      clampRightSidebarWidth({
-        clientX: 950,
-        appLeft: 100,
-        appWidth: 1000,
-        leftWidth: 260,
-        rightWidth: 300,
-      }),
-    ).toBe(280)
-
-    expect(
-      clampRightSidebarWidth({
-        clientX: 150,
-        appLeft: 100,
-        appWidth: 1000,
-        leftWidth: 260,
-        rightWidth: 300,
-      }),
-    ).toBe(380)
+  it('constrains the right handle without shrinking the center or closing the left panel', () => {
+    const input = { ...dock, activeSide: 'right' as const }
+    expect(getSidebarResizeRange({ ...input, rightPreferredWidth: 50 })).toMatchObject({
+      minWidth: 280, maxWidth: 320, width: 280,
+    })
+    expect(getSidebarResizeRange({ ...input, rightPreferredWidth: 950 })?.width).toBe(320)
   })
 
-  it('allows wide right inspector drag targets on desktop while preserving center width', () => {
-    expect(
-      clampRightSidebarWidth({
-        clientX: -20,
-        appLeft: 0,
-        appWidth: 1440,
-        leftWidth: 240,
-        rightWidth: 900,
-      }),
-    ).toBe(720)
+  it('uses the displayed width as the drag origin when a wider preference is constrained', () => {
+    const input = { ...dock, activeSide: 'right' as const, rightPreferredWidth: 900 }
+    expect(getSidebarResizeRange({ ...input, viewportWidth: 1440 })?.width).toBe(660)
+    expect(getSidebarResizeRange({ ...input, viewportWidth: 760, userLeftOpen: false })?.width).toBe(320)
   })
 
-  it('does not return a preview width when the policy disables an impossible drag', () => {
-    expect(
-      clampLeftSidebarWidth({
-        clientX: 300,
-        appLeft: 0,
-        appWidth: 320,
-        leftWidth: 760,
-        rightWidth: 300,
-        userRightOpen: false,
-      }),
-    ).toBe(0)
+  it('omits handles for closed panels and ones with no room to resize', () => {
+    const input = { ...dock, activeSide: 'left' as const }
+    expect(getSidebarResizeRange({ ...input, userLeftOpen: false })).toBeNull()
+    expect(getSidebarResizeRange({ ...input, viewportWidth: 320, userRightOpen: false })).toBeNull()
+    expect(getSidebarResizeRange({ ...input, viewportWidth: 930 })).toBeNull()
   })
 })

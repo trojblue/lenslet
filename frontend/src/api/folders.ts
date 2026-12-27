@@ -1,10 +1,24 @@
-import { useInfiniteQuery, useQueries, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { useEffect, useMemo } from 'react'
+import {
+  queryOptions,
+  useInfiniteQuery,
+  useQueries,
+  useQuery,
+  useQueryClient,
+  type InfiniteData,
+  type QueryClient,
+  type UseQueryOptions,
+} from '@tanstack/react-query'
 import { api } from './client'
+import { shareFieldData } from './fieldCache'
+import { isImageColumnError, retryImageRead } from '../lib/fetcher'
 import { usePollingEnabled } from './polling'
 import { normalizeSearchQuery, normalizeSearchScopePath } from './search'
-import { normalizeFilterAst } from '../features/browse/model/filters'
+import { isRatingClause, normalizeFilterAst } from '../features/browse/model/filters'
 import { normalizeDerivedMetricSpec } from '../features/metrics/model/derivedMetric'
+import { createFieldRecord } from '../lib/metrics'
 import { browseEntityStore, type BrowseEntityRequest } from '../app/model/browseEntityStore'
+import { guardBrowseRead } from '../app/model/appShellStateSync'
 import type {
   BrowseFacetsPayload,
   BrowseFacetFields,
@@ -83,7 +97,9 @@ export const folderQueryKey = (
       options.limit ?? null,
       options.countOnly ? 'count' : 'items',
     ] as const
-    : ['folder', path] as const
+    : options?.countOnly
+      ? ['folder', path, 'count'] as const
+      : ['folder', path] as const
 )
 
 export function normalizeBrowseQueryFilters(filters: FilterAST | null | undefined): FilterAST {
@@ -103,10 +119,22 @@ function normalizeProjection(projection: BrowseWindowProjection | undefined): Br
 }
 
 function normalizeFacetFields(fields: BrowseFacetFields): BrowseFacetFields {
-  return {
+  const normalized: BrowseFacetFields = {
+    ...(fields.include_ratings && { include_ratings: true }),
     metric_keys: normalizeFieldKeys(fields.metric_keys),
     categorical_keys: normalizeFieldKeys(fields.categorical_keys),
   }
+  if (fields.histogram_domains) {
+    const domains = createFieldRecord<{ min: number; max: number }>()
+    for (const key of normalized.metric_keys) {
+      const domain = fields.histogram_domains[key]
+      if (domain && Number.isFinite(domain.min) && Number.isFinite(domain.max)) {
+        domains[key] = { min: domain.min, max: domain.max }
+      }
+    }
+    if (Object.keys(domains).length) normalized.histogram_domains = domains
+  }
+  return normalized
 }
 
 function normalizeFieldKeys(values: readonly string[] | undefined): string[] {
@@ -115,15 +143,22 @@ function normalizeFieldKeys(values: readonly string[] | undefined): string[] {
   )).sort()
 }
 
+// The first anchored page can start between page boundaries. Prepend just
+// the missing range, even when it starts at zero, without anchoring again.
+type BrowsePageParam = number | { before: number }
+type BrowsePages = InfiniteData<BrowseQueryPage, BrowsePageParam>
+
 export function buildBrowseQueryRequest(
   options: BrowseQueryOptions,
-  offset = 0,
+  page: BrowsePageParam = 0,
 ): BrowseQueryRequest {
-  const limit = options.limit ?? BACKEND_BROWSE_PAGE_SIZE
+  const pageSize = options.limit ?? BACKEND_BROWSE_PAGE_SIZE
+  const limit = typeof page === 'number' ? pageSize : Math.min(page.before, pageSize)
+  const offset = typeof page === 'number' ? page : page.before - limit
   const textQuery = normalizeSearchQuery(options.textQuery ?? '')
   const derivedMetric = normalizeDerivedMetricSpec(options.derivedMetric ?? null)
   const facetFields = options.facetFields ? normalizeFacetFields(options.facetFields) : null
-  const anchorPath = offset === 0 ? normalizeSearchScopePath(options.anchorPath ?? '') : null
+  const anchorPath = page === 0 ? normalizeSearchScopePath(options.anchorPath ?? '') : null
   return {
     path: normalizeSearchScopePath(options.path),
     recursive: options.recursive ?? true,
@@ -173,9 +208,10 @@ export const analysisQueryKey = (options: BrowseQueryOptions): AnalysisQueryKey 
 export const folderFacetsQueryKey = (options: BrowseQueryOptions) => {
   const analysisKey = analysisQueryKey(options)
   const generationToken = options.generationToken ?? null
-  return options.facetFields
-    ? ['folder-facets', analysisKey, normalizeFacetFields(options.facetFields), generationToken] as const
-    : ['folder-facets', analysisKey, null, generationToken] as const
+  // The default hash copies object keys into {}. Serialize the canonical
+  // fields first so every column's histogram domain contributes to identity.
+  const fields = options.facetFields ? JSON.stringify(normalizeFacetFields(options.facetFields)) : null
+  return ['folder-facets', analysisKey, fields, generationToken] as const
 }
 
 export const windowRequestToken = (
@@ -262,13 +298,26 @@ function fetchFolder(path: string, options?: GetFolderOptions): Promise<BrowseFo
   return api.getFolder(path, options)
 }
 
-export function normalizeBrowseQueryPage(
-  response: BrowseQueryResponse,
-  entityRequest?: BrowseEntityRequest,
-): BrowseQueryPage {
-  browseEntityStore.ingest(response.items, entityRequest)
-  const { items, ...page } = response
-  return { ...page, item_paths: items.map((item) => item.path) }
+// A refresh fetches pages in order but publishes their paths together. Keep
+// incoming rows referenced until the rendered window takes over. Retrying
+// the same offset replaces its reservation, even if membership has changed.
+class IncomingPages {
+  private readonly releases = new Map<number, () => void>()
+
+  ingest(response: BrowseQueryResponse, request: BrowseEntityRequest): BrowseQueryPage {
+    const { items, ...page } = response
+    const paths = items.map(item => item.path)
+    const release = browseEntityStore.subscribe(paths)
+    this.releases.get(page.offset)?.()
+    this.releases.set(page.offset, release)
+    browseEntityStore.ingest(items, request)
+    return { ...page, item_paths: paths }
+  }
+
+  release = () => {
+    for (const release of this.releases.values()) release()
+    this.releases.clear()
+  }
 }
 
 export function pruneBrowseQueryVariants(
@@ -299,47 +348,114 @@ export function pruneBrowseQueryVariants(
   }
 }
 
+// Adding a column does not change membership. Seed the infinite query with
+// the loaded page boundaries so TanStack refreshes the whole visible window
+// in place. The seed is stale and isFetched remains false until the refresh.
+export function projectedWindowSeed(
+  client: QueryClient,
+  target: WindowRequestToken,
+): BrowsePages | undefined {
+  const [, analysis, offset, limit, , anchor, generation] = target
+  const scope = JSON.stringify(analysis)
+  const matches = client.getQueryCache().findAll({
+    queryKey: ['folder-query'],
+    predicate: ({ queryKey, state }) => (
+      state.dataUpdateCount > 0 && !state.isInvalidated
+      && queryKey[2] === offset && queryKey[3] === limit
+      && queryKey[5] === anchor && queryKey[6] === generation
+      && JSON.stringify(queryKey[1]) === scope
+    ),
+  })
+  const latest = matches.sort((a, b) => b.state.dataUpdatedAt - a.state.dataUpdatedAt)[0]
+  return latest?.state.data as BrowsePages | undefined
+}
+
+// The first request has no server dependency manifest yet. A star edit only
+// needs to restart an order, filter or aggregate that actually reads ratings.
+function browseQueryMeta({
+  sort, filters, facetFields, unsupportedToken, derivedMetric, projection, anchorPath,
+}: BrowseQueryOptions) {
+  const ratings = filters.and.filter(isRatingClause)
+  return {
+    facetFields,
+    dependsOnRatings: !!unsupportedToken || !!facetFields?.include_ratings
+      || (sort.kind === 'builtin' && sort.key === 'rating') || ratings.length > 0,
+    // A formula may need to recompute every score on a new population.
+    ratingRemoval: ratings.length && !unsupportedToken && !derivedMetric && !facetFields
+      ? { ratings, projection, anchorPath } : undefined,
+  }
+}
+
+export type BrowseQueryMeta = ReturnType<typeof browseQueryMeta>
+
 export function useBrowseQuery(options: BrowseQueryOptions & { enabled?: boolean }) {
   const pollingEnabled = usePollingEnabled()
   const queryClient = useQueryClient()
   const queryKey = browseQueryKey(options)
   const queryRevision = semanticQueryRevision(analysisQueryKey(options))
-  return useInfiniteQuery<BrowseQueryPage>({
+  const incoming = useMemo(() => new IncomingPages(), [JSON.stringify(queryKey)])
+  const query = useInfiniteQuery<BrowseQueryPage, Error, BrowsePages, WindowRequestToken, BrowsePageParam>({
     queryKey,
-    queryFn: async ({ pageParam, signal }) => {
-      const offset = typeof pageParam === 'number' ? pageParam : 0
-      const request = buildBrowseQueryRequest(options, offset)
+    meta: browseQueryMeta(options),
+    structuralSharing: shareFieldData,
+    queryFn: async (context) => {
+      const { pageParam, signal } = context
+      const request = buildBrowseQueryRequest(options, pageParam)
+      // Page zero names the initial window, which can start far into the
+      // result. Refresh from its settled offset if the anchor no longer matches.
+      if (request.anchor_path) {
+        request.offset = queryClient.getQueryData<BrowsePages>(queryKey)?.pages[0]?.offset ?? 0
+      }
       const entityRequest = browseEntityStore.beginRequest(request.projection)
-      const response = await api.queryFolder(
-        request,
-        { signal, queryRevision },
-      )
-      const page = normalizeBrowseQueryPage(response, entityRequest)
+      const pending = browseEntityStore.withLiveEdits(api.queryFolder(request, { signal, queryRevision }))
+      const response = await guardBrowseRead(context, pending)
+      const page = incoming.ingest(response, entityRequest)
       pruneBrowseQueryVariants(queryClient, response.path, queryKey)
       return page
     },
     initialPageParam: 0,
+    initialData: () => projectedWindowSeed(queryClient, queryKey),
+    initialDataUpdatedAt: 0,
+    getPreviousPageParam: (first) => first.offset > 0 ? { before: first.offset } : undefined,
     getNextPageParam: (lastPage) => {
       const loadedThrough = lastPage.offset + lastPage.item_paths.length
-      return loadedThrough < lastPage.filtered_total ? loadedThrough : undefined
+      return lastPage.item_paths.length && loadedThrough < lastPage.filtered_total ? loadedThrough : undefined
     },
     enabled: options.enabled ?? true,
     staleTime: 0,
     gcTime: RECURSIVE_FOLDER_GC_TIME_MS,
-    retry: 1,
+    retry: retryImageRead(1),
     retryDelay: (attempt) => Math.min(1000 * Math.pow(2, attempt), 5000),
     refetchOnWindowFocus: false,
     refetchInterval: pollingEnabled ? FALLBACK_REFETCH_INTERVAL : false,
     refetchIntervalInBackground: pollingEnabled,
   })
+
+  useEffect(() => incoming.release, [incoming])
+  useEffect(() => {
+    if (!query.isFetching) incoming.release()
+  }, [incoming, query.isFetching, query.dataUpdatedAt, query.errorUpdatedAt])
+  // An inactive query can outlive its rows. Reuse the order only when
+  // every path is available. Check at publication, never as individual
+  // pages arrive, so the previous order cannot surface during a refetch.
+  const data = useMemo(() => {
+    const result = query.data
+    return result?.pages.every(page => page.item_paths.every(path => browseEntityStore.get(path)))
+      ? result
+      : undefined
+  }, [query.data, query.dataUpdatedAt])
+  // An edit invalidates membership before the replacement window is ready.
+  // Keep the page boundaries and field requests, but suppress promotion.
+  const refreshing = !!data && !!queryClient.getQueryState(queryKey)?.isInvalidated
+    && (!query.isError || query.isRefetching) && !query.isFetchingNextPage && !query.isFetchingPreviousPage
+  return { query, data, refreshing }
 }
 
-export type UseFolderOptions = FolderQueryOptions & {
+type FolderObserverOptions = FolderQueryOptions & {
   enabled?: boolean
 }
 
-export function useFolder(path: string, options?: UseFolderOptions) {
-  const pollingEnabled = usePollingEnabled()
+export function folderQueryOptions(path: string, pollingEnabled: boolean, options?: FolderObserverOptions) {
   const folderOptions: GetFolderOptions = {
     recursive: options?.recursive ?? false,
     countOnly: options?.countOnly,
@@ -347,13 +463,13 @@ export function useFolder(path: string, options?: UseFolderOptions) {
     limit: options?.limit,
   }
   const recursiveQuery = !!folderOptions.recursive
-  return useQuery({
+  return queryOptions({
     queryKey: folderQueryKey(path, folderOptions),
     queryFn: () => fetchFolder(path, folderOptions),
     enabled: options?.enabled ?? true,
     staleTime: 10_000,
     gcTime: recursiveQuery ? RECURSIVE_FOLDER_GC_TIME_MS : DEFAULT_FOLDER_GC_TIME_MS,
-    retry: 2,
+    retry: retryImageRead(2),
     retryDelay: (attempt) => Math.min(1000 * Math.pow(2, attempt), 5000),
     refetchOnWindowFocus: false,
     refetchInterval: pollingEnabled ? FALLBACK_REFETCH_INTERVAL : false,
@@ -371,61 +487,80 @@ export function useFolderFacets(options: UseFolderFacetsOptions) {
   const { enabled = true, analysisChannel = 'browse', ...queryOptions } = options
   const queryRevision = semanticQueryRevision(analysisQueryKey(queryOptions), analysisChannel)
   const batches = facetFieldBatches(queryOptions.facetFields)
-  const results = useQueries({
-    queries: batches.map((facetFields) => {
-      const batchOptions = facetFields ? { ...queryOptions, facetFields } : queryOptions
-      return {
-        queryKey: folderFacetsQueryKey(batchOptions),
-        queryFn: ({ signal }: { signal: AbortSignal }) => api.queryFolderFacets(
-          buildBrowseQueryRequest(batchOptions, 0),
-          { signal, queryRevision, analysisChannel },
-        ),
-        enabled,
-        staleTime: 10_000,
-        gcTime: RECURSIVE_FOLDER_GC_TIME_MS,
-        retry: 2,
-        retryDelay: (attempt: number) => Math.min(1000 * Math.pow(2, attempt), 5000),
-        refetchOnWindowFocus: false,
-        refetchInterval: pollingEnabled ? FALLBACK_REFETCH_INTERVAL : false,
-        refetchIntervalInBackground: pollingEnabled,
-      }
-    }),
+  const client = useQueryClient()
+  const queries = batches.map((facetFields): UseQueryOptions<BrowseFacetsPayload> => {
+    const batchOptions = facetFields ? { ...queryOptions, facetFields } : queryOptions
+    return {
+      queryKey: folderFacetsQueryKey(batchOptions),
+      meta: browseQueryMeta(batchOptions),
+      structuralSharing: shareFieldData,
+      queryFn: (context) => guardBrowseRead(context, api.queryFolderFacets(
+        buildBrowseQueryRequest(batchOptions, 0),
+        { signal: context.signal, queryRevision, analysisChannel },
+      )),
+      enabled,
+      staleTime: analysisChannel === 'rating-options' ? 0 : 10_000,
+      gcTime: RECURSIVE_FOLDER_GC_TIME_MS,
+      retry: retryImageRead(2),
+      retryDelay: (attempt: number) => Math.min(1000 * Math.pow(2, attempt), 5000),
+      refetchOnWindowFocus: false,
+      refetchInterval: pollingEnabled ? FALLBACK_REFETCH_INTERVAL : false,
+      refetchIntervalInBackground: pollingEnabled,
+    }
+  })
+  const observers = useQueries({ queries })
+  const results = observers.map((result, index) => {
+    if (!result.data || !client.getQueryState(queries[index].queryKey)?.isInvalidated) return result
+    // Retention belongs to the presented view. A cached response that
+    // predates an edit cannot satisfy a new request or mask a failed retry.
+    return {
+      data: undefined,
+      isLoading: !result.isError || result.isFetching,
+      isFetching: result.isFetching,
+      isError: result.isError && !result.isFetching,
+      error: result.error,
+      refetch: result.refetch,
+    }
   })
   const fieldStates = buildFacetFieldQueryStates(batches, results)
+  const failure = results.find((result) => result.isError && !isImageColumnError(result.error))
   return {
     data: mergeBrowseFacetPayloads(
-      results.flatMap((result) => result.data ? [result.data as BrowseFacetsPayload] : []),
+      results.flatMap((result) => result.data ? [result.data] : []),
     ),
     isLoading: results.some((result) => result.isLoading),
     isFetching: results.some((result) => result.isFetching),
-    isError: results.some((result) => result.isError),
-    error: results.find((result) => result.error)?.error ?? null,
+    isError: !!failure,
+    error: failure?.error ?? null,
     fieldStates,
     refetch: () => Promise.all(results.map((result) => result.refetch())),
+    retryFailed: () => Promise.all(
+      results.filter(isFailedFacetBatch).map((result) => result.refetch({ cancelRefetch: false })),
+    ),
   }
+}
+
+type FacetBatchResult = { data?: unknown; error?: unknown; isError?: boolean; isFetching?: boolean }
+
+function isFailedFacetBatch(result?: FacetBatchResult): boolean {
+  return !!result?.isError && !result.isFetching && !result.data && !isImageColumnError(result.error)
 }
 
 export function buildFacetFieldQueryStates(
   batches: readonly (BrowseFacetFields | undefined)[],
-  results: readonly { data?: unknown; isError?: boolean; isFetching?: boolean }[],
+  results: readonly FacetBatchResult[],
 ): {
   metrics: Record<string, 'pending' | 'error' | 'settled'>
   categoricals: Record<string, 'pending' | 'error' | 'settled'>
 } {
   const states = {
-    metrics: {} as Record<string, 'pending' | 'error' | 'settled'>,
-    categoricals: {} as Record<string, 'pending' | 'error' | 'settled'>,
+    metrics: createFieldRecord<'pending' | 'error' | 'settled'>(),
+    categoricals: createFieldRecord<'pending' | 'error' | 'settled'>(),
   }
   batches.forEach((fields, index) => {
     if (!fields) return
     const result = results[index]
-    const state = result?.data
-      ? 'settled'
-      : result?.isFetching
-        ? 'pending'
-        : result?.isError
-          ? 'error'
-          : 'pending'
+    const state = result?.data ? 'settled' : isFailedFacetBatch(result) ? 'error' : 'pending'
     fields.metric_keys.forEach((key) => { states.metrics[key] = state })
     fields.categorical_keys.forEach((key) => { states.categoricals[key] = state })
   })
@@ -442,12 +577,17 @@ export function facetFieldBatches(fields: BrowseFacetFields | undefined): Array<
   const batches: BrowseFacetFields[] = []
   for (let offset = 0; offset < entries.length; offset += 24) {
     const batch = entries.slice(offset, offset + 24)
-    batches.push({
+    batches.push(normalizeFacetFields({
       metric_keys: batch.filter((entry) => entry.kind === 'metric').map((entry) => entry.key),
       categorical_keys: batch
         .filter((entry) => entry.kind === 'categorical')
         .map((entry) => entry.key),
-    })
+      histogram_domains: normalized.histogram_domains,
+    }))
+  }
+  if (normalized.include_ratings) {
+    if (!batches.length) return [normalized]
+    batches[0].include_ratings = true
   }
   return batches
 }
@@ -473,8 +613,8 @@ export function mergeBrowseFacetPayloads(
     ...first,
     metric_keys: Array.from(metricKeys).sort(),
     categorical_keys: Array.from(categoricalKeys).sort(),
-    metrics: Object.assign({}, ...payloads.map((payload) => payload.metrics)),
-    categoricals: Object.assign({}, ...payloads.map((payload) => payload.categoricals)),
+    metrics: createFieldRecord(...payloads.map((payload) => payload.metrics)),
+    categoricals: createFieldRecord(...payloads.map((payload) => payload.categoricals)),
     field_capabilities: mergeFacetFieldCapabilities(payloads),
     dependency_manifest: {
       fields: Array.from(fields).sort(),
@@ -501,8 +641,8 @@ function mergeFacetFieldCapabilities(
   )).sort()
   return {
     ...first,
-    metrics: Object.assign({}, ...capabilities.map((entry) => entry.metrics)),
-    categoricals: Object.assign({}, ...capabilities.map((entry) => entry.categoricals)),
+    metrics: createFieldRecord(...capabilities.map((entry) => entry.metrics)),
+    categoricals: createFieldRecord(...capabilities.map((entry) => entry.categoricals)),
     display_metrics: mergeKeys('display_metrics'),
     sortable_metrics: mergeKeys('sortable_metrics'),
     filterable_metrics: mergeKeys('filterable_metrics'),
@@ -515,15 +655,16 @@ type UseFolderCountOptions = {
   enabled?: boolean
 }
 
-export function useFolderCount(path: string, options?: UseFolderCountOptions) {
-  const pollingEnabled = usePollingEnabled()
-  return useQuery({
-    queryKey: ['folder-count', path] as const,
+export const folderCountQueryKey = (path: string) => ['folder-count', path] as const
+
+export function folderCountQueryOptions(path: string, pollingEnabled: boolean, options?: UseFolderCountOptions) {
+  return queryOptions({
+    queryKey: folderCountQueryKey(path),
     queryFn: () => api.getFolderCount(path),
     enabled: options?.enabled ?? true,
     staleTime: 10_000,
     gcTime: DEFAULT_FOLDER_GC_TIME_MS,
-    retry: 2,
+    retry: retryImageRead(2),
     retryDelay: (attempt) => Math.min(1000 * Math.pow(2, attempt), 5000),
     refetchOnWindowFocus: false,
     refetchInterval: pollingEnabled ? FALLBACK_REFETCH_INTERVAL : false,
@@ -534,11 +675,12 @@ export function useFolderCount(path: string, options?: UseFolderCountOptions) {
 export function useFolderFields(path: string, options?: UseFolderCountOptions) {
   return useQuery<BrowseFieldCapabilitiesPayload>({
     queryKey: ['folder-fields', normalizeSearchScopePath(path)] as const,
+    structuralSharing: shareFieldData,
     queryFn: () => api.getFolderFields(path),
     enabled: options?.enabled ?? true,
     staleTime: 30_000,
     gcTime: DEFAULT_FOLDER_GC_TIME_MS,
-    retry: 2,
+    retry: retryImageRead(2),
     retryDelay: (attempt) => Math.min(1000 * Math.pow(2, attempt), 5000),
     refetchOnWindowFocus: false,
   })

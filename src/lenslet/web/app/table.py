@@ -34,6 +34,7 @@ def create_table_app(
             thumb_quality=browse_options.thumb_quality,
             source_column=options.source_column,
             path_column=options.path_column,
+            show_source=options.show_source,
             skip_dimension_probe=options.skip_dimension_probe,
             allow_local=options.allow_local,
             source_refresh_tracker=source_refresh_tracker,

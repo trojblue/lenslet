@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,7 @@ import pytest
 import lenslet.cli.browse as cli_browse
 import lenslet.cli.browse_args as cli_browse_args
 import lenslet.cli.main as cli_main
+import lenslet.cli.rank as cli_rank
 import lenslet.ranking.app as ranking_app
 import lenslet.server as server
 
@@ -71,7 +73,17 @@ def _browse_args(**overrides: Any) -> cli_browse.BrowseCliArgs:
     return cli_browse.BrowseCliArgs(**base)
 
 
-def test_cli_rank_subcommand_dispatch(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("host", "url_host"),
+    [("127.0.0.1", "127.0.0.1"), ("0.0.0.0", "127.0.0.1"), ("::1", "[::1]")],
+)
+def test_cli_rank_subcommand_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    host: str,
+    url_host: str,
+) -> None:
     dataset_path = _write_dataset(tmp_path)
     captured: dict[str, Any] = {}
 
@@ -90,22 +102,31 @@ def test_cli_rank_subcommand_dispatch(monkeypatch, tmp_path: Path) -> None:
             state = _State()
         return _App()
 
-    def _fake_uvicorn_run(app, host: str, port: int, reload: bool, log_level: str) -> None:
-        captured["uvicorn_app"] = app
-        captured["host"] = host
-        captured["port"] = port
-        captured["reload"] = reload
-        captured["log_level"] = log_level
+    listener = object()
+
+    def _fake_reload(target, *args) -> None:
+        assert not captured  # Application setup belongs to the worker.
+        target(*args)
+
+    def _fake_server_run(server, *, sockets) -> None:
+        assert sockets == [listener]
+        assert not server.config.reload
+        captured["host"] = server.config.host
+        captured["port"] = server.config.port
+        captured["log_level"] = server.config.log_level
+        server.started = True
 
     monkeypatch.setattr(ranking_app, "create_ranking_app", _fake_create_ranking_app)
-    monkeypatch.setattr("uvicorn.run", _fake_uvicorn_run)
+    monkeypatch.setattr(cli_rank, "_listen", lambda host, port: nullcontext(listener))
+    monkeypatch.setattr(cli_rank, "_run_with_reload", _fake_reload)
+    monkeypatch.setattr("uvicorn.Server.run", _fake_server_run)
 
     cli_main.main(
         [
             "rank",
             str(dataset_path),
             "--host",
-            "127.0.0.1",
+            host,
             "--port",
             "7099",
             "--reload",
@@ -121,9 +142,11 @@ def test_cli_rank_subcommand_dispatch(monkeypatch, tmp_path: Path) -> None:
         "http://localhost:7099",
         "http://[::1]:7099",
     )
-    assert captured["host"] == "127.0.0.1"
+    assert captured["host"] == host
+    output = capsys.readouterr().out
+    assert f"http://{url_host}:7099" in output
+    assert ("Remote browsers have read-only access." in output) == (host == "0.0.0.0")
     assert captured["port"] == 7099
-    assert captured["reload"] is True
     assert captured["log_level"] == "warning"
 
 
@@ -138,15 +161,15 @@ def test_cli_browse_invocation_still_routes_to_existing_factory(monkeypatch, tmp
         captured["kwargs"] = kwargs
         return sentinel_app
 
-    def _fake_uvicorn_run(app, host: str, port: int, reload: bool, log_level: str) -> None:
+    def _fake_run_browse_server(app, *, host: str, port: int, log_level: str, sockets) -> None:
         captured["uvicorn_app"] = app
         captured["host"] = host
         captured["port"] = port
-        captured["reload"] = reload
+        captured["sockets"] = sockets
         captured["log_level"] = log_level
 
     monkeypatch.setattr(server, "create_app", _fake_create_app)
-    monkeypatch.setattr("uvicorn.run", _fake_uvicorn_run)
+    monkeypatch.setattr("lenslet.web.serve.run_browse_server", _fake_run_browse_server)
     monkeypatch.setattr(cli_browse, "_find_available_port", lambda host, start_port=7070: 7070)
 
     cli_main.main([str(target_dir)])
@@ -155,7 +178,7 @@ def test_cli_browse_invocation_still_routes_to_existing_factory(monkeypatch, tmp
     assert captured["uvicorn_app"] is sentinel_app
     assert captured["host"] == "127.0.0.1"
     assert captured["port"] == 7070
-    assert captured["reload"] is False
+    assert captured["sockets"] is None
     assert captured["log_level"] == "warning"
 
 

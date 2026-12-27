@@ -44,19 +44,19 @@ describe('filterChips', () => {
     const chips = buildFilterChips(filters, actions)
 
     expect(chips.map((chip) => ({ id: chip.id, label: chip.label }))).toEqual([
-      { id: 'stars-in', label: 'Rating in: 3, 1' },
-      { id: 'stars-not-in', label: 'Rating not in: 4, None' },
-      { id: 'name-contains', label: 'Filename contains: cat' },
-      { id: 'name-not-contains', label: 'Filename not: dog' },
-      { id: 'notes-contains', label: 'Notes contain: bright' },
-      { id: 'notes-not-contains', label: 'Notes not: blur' },
-      { id: 'url-contains', label: 'URL contains: cdn' },
-      { id: 'url-not-contains', label: 'URL not: tmp' },
-      { id: 'date-range', label: 'Date: 2025-01-01 to 2025-01-31' },
+      { id: 'stars-in', label: '1 or 3 stars' },
+      { id: 'stars-not-in', label: 'Exclude 4 stars or unrated' },
+      { id: 'name-contains', label: 'Filename contains “cat”' },
+      { id: 'name-not-contains', label: 'Filename excludes “dog”' },
+      { id: 'notes-contains', label: 'Notes contain “bright”' },
+      { id: 'notes-not-contains', label: 'Notes exclude “blur”' },
+      { id: 'url-contains', label: 'URL contains “cdn”' },
+      { id: 'url-not-contains', label: 'URL excludes “tmp”' },
+      { id: 'date-range', label: 'Date 2025-01-01 to 2025-01-31' },
       { id: 'width-compare', label: 'Width >= 640' },
       { id: 'height-compare', label: 'Height < 800' },
-      { id: 'metric:aesthetic', label: 'aesthetic: 0.100–0.900' },
-      { id: 'categorical:l0r_viewpoint_family', label: 'l0r_viewpoint_family: frontal, profile, back_view, +1' },
+      { id: 'metric:aesthetic', label: 'aesthetic 0.1–0.9' },
+      { id: 'categorical:l0r_viewpoint_family', label: 'l0r_viewpoint_family is frontal, profile, back_view, mixed' },
     ])
 
     for (const chip of chips) chip.onRemove()
@@ -96,6 +96,83 @@ describe('filterChips', () => {
     expect(buildFilterChips(filters, createActions())).toEqual([])
   })
 
+  it('retains close thresholds and small nonzero values in the active filters', () => {
+    const filters = { and: [
+      { metricRange: { key: 'loss', min: 1e-8, max: 2e-8 } },
+      { metricRange: { key: 'score', min: 0.24909, max: 0.24911 } },
+      { metricRange: { key: 'run', min: 8, max: 8 } },
+    ] }
+    const chips = buildFilterChips(filters, createActions())
+    expect(chips.map(chip => chip.label)).toEqual([
+      'loss 1e-8–2e-8', 'score 0.24909–0.24911', 'run 8',
+    ])
+    expect(chips.map(chip => chip.summary)).toMatchObject([
+      { bounds: ['1e-8', '2e-8'], approximate: false },
+      { bounds: ['0.24909', '0.24911'], approximate: false },
+      { bounds: ['8'], approximate: false },
+    ])
+  })
+
+  it('marks approximated drag bounds while exposing both exact values for removal', () => {
+    const metricRange = { key: 'composition', min: 0.16101816972392985, max: 0.6116995217445491 }
+    const [chip] = buildFilterChips({ and: [{ metricRange }] }, createActions())
+    expect(chip.label).toBe('composition 0.16101816972392985–0.6116995217445491')
+    expect(chip.summary).toMatchObject({ field: 'composition', bounds: ['0.161', '0.612'], approximate: true })
+  })
+
+  it('names the inclusive comparator on one-sided thresholds, including zero', () => {
+    const filters = { and: [
+      { metricRange: { key: 'confidence', max: 0.3 } },
+      { metricRange: { key: 'offset', min: 0 } },
+    ] }
+    const chips = buildFilterChips(filters, createActions())
+    expect(chips.map(chip => chip.label)).toEqual(['confidence <= 0.3', 'offset >= 0'])
+    expect(chips.map(chip => chip.summary)).toMatchObject([
+      { bounds: ['0.3'], operator: '<=', approximate: false },
+      { bounds: ['0'], operator: '>=', approximate: false },
+    ])
+  })
+
+  it.each([
+    [0.1019915391993, 0.1019919011993],
+    [1, 1 + Number.EPSILON],
+    [Number.MIN_VALUE, 2 * Number.MIN_VALUE],
+    [-Number.MAX_VALUE, Number.MAX_VALUE],
+  ])('keeps distinct finite endpoints for %s to %s', (min, max) => {
+    const [chip] = buildFilterChips({ and: [{ metricRange: { key: 'loss', min, max } }] }, createActions())
+    const bounds = chip.summary && 'bounds' in chip.summary ? chip.summary.bounds : []
+    const [lower, upper] = bounds.map(Number)
+    expect(Number.isFinite(lower) && Number.isFinite(upper)).toBe(true)
+    expect(lower).toBeLessThan(upper)
+  })
+
+  it('uses distinctive file suffixes for visible categories while keeping exact values accessible', () => {
+    const values = ['/data/train/one.jpg', '/data/test/one.jpg', 'C:\\sets\\two.jpg', 'more']
+    const categoricalIn = { key: 'alternate', values }
+    const [chip] = buildFilterChips({ and: [{ categoricalIn }] }, createActions())
+    expect(chip.summary).toMatchObject({ field: 'alternate', options: ['train/one.jpg', 'test/one.jpg'], more: 2 })
+    expect(chip.label).toBe(`alternate is ${values.join(', ')}`)
+  })
+
+  it('distinguishes Windows paths without repeating their directory names', () => {
+    const values = ['C:\\sets\\one.jpg', 'C:\\sets\\two.jpg']
+    const [chip] = buildFilterChips({ and: [{ categoricalIn: { key: 'source', values } }] }, createActions())
+    expect(chip.summary).toMatchObject({ options: ['one.jpg', 'two.jpg'], more: 0 })
+  })
+
+  it('keeps non-file categories, including MIME types, literal', () => {
+    const values = ['image/jpeg', 'front/back']
+    const [chip] = buildFilterChips({ and: [{ categoricalIn: { key: 'class', values } }] }, createActions())
+    expect(chip.summary).toMatchObject({ field: 'class', options: values, more: 0 })
+  })
+
+  it('preserves short entered thresholds, including the sign of a negative upper bound', () => {
+    const metricRange = { key: 'offset', min: -0.9345, max: -0.0234 }
+    const [chip] = buildFilterChips({ and: [{ metricRange }] }, createActions())
+    expect(chip.label).toBe('offset -0.9345 to -0.0234')
+    expect(chip.summary).toMatchObject({ bounds: ['-0.9345', '-0.0234'], approximate: false })
+  })
+
   it('marks unavailable derived metric-range chips while preserving removal', () => {
     const filters: FilterAST = {
       and: [{ metricRange: { key: '@derived/rubric_1', min: 0, max: 1 } }],
@@ -108,7 +185,7 @@ describe('filterChips', () => {
     })
 
     expect(chips.map((chip) => ({ id: chip.id, label: chip.label }))).toEqual([
-      { id: 'metric:@derived/rubric_1', label: 'Rubric score: 0.000–1.000 (unavailable)' },
+      { id: 'metric:@derived/rubric_1', label: 'Rubric score 0–1 (unavailable)' },
     ])
     chips[0].onRemove()
     expect(actions.clearMetricRange).toHaveBeenCalledWith('@derived/rubric_1')

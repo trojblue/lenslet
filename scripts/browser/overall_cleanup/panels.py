@@ -11,7 +11,7 @@ def set_right_panel_open(page: Any, open_state: bool, timeout_ms: float) -> None
         is_open = page.locator(".app-right-panel").count() > 0
         if is_open == open_state:
             return
-        toggle_button = page.locator("button[aria-label='Toggle right panel']").first
+        toggle_button = page.locator("button[aria-controls='sidebar-right']").first
         if toggle_button.count() == 0:
             page.wait_for_timeout(120)
             continue

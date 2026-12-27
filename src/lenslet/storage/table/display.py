@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import math
 import os
+from decimal import Decimal
+from numbers import Integral
 from typing import Any, Final
 
 from .pyarrow_runtime import pyarrow_exception_types
 from .schema import coerce_float
 
 _DISPLAY_DEPTH_LIMIT: Final = 8
+_MAX_SAFE_INTEGER: Final = 2**53 - 1
 _UNHANDLED: Final = object()
 _BASE_SCALAR_CONVERSION_ERRORS = (
     TypeError,
@@ -47,20 +50,37 @@ def normalize_display_value(value: object, *, depth: int = 0) -> Any | None:
     return _normalize_fallback_text(value)
 
 
-def normalize_metrics_display_value(value: object) -> Any | None:
+def needs_exact_text(value: object) -> bool:
+    """Detect source values that would silently change in a JavaScript number."""
+    if isinstance(value, Integral):
+        return abs(int(value)) > _MAX_SAFE_INTEGER
+    if isinstance(value, Decimal) and value.is_finite():
+        return Decimal(str(float(value))) != value or (
+            value == value.to_integral_value() and abs(value) > _MAX_SAFE_INTEGER
+        )
+    # Nested metrics can be strings, including identifiers with leading zeros.
+    if isinstance(value, str) and len(value) >= 16:
+        digits = value.strip().lstrip("+-")
+        return digits.isdecimal() and Decimal(digits) > _MAX_SAFE_INTEGER
+    return False
+
+
+def normalize_metrics_display_value(value: object, *, exact_keys: frozenset[str] = frozenset()) -> Any | None:
+    value = _convert_known_scalar(value)
     if isinstance(value, dict):
         normalized: dict[str, Any] = {}
         for raw_key, raw_value in value.items():
             if is_internal_metric_key(raw_key):
                 continue
-            if coerce_float(raw_value) is not None:
+            if str(raw_key) not in exact_keys and not needs_exact_text(raw_value) and coerce_float(raw_value) is not None:
                 continue
             display_value = normalize_display_value(raw_value, depth=1)
             if display_value is None:
                 continue
-            normalized[str(raw_key)] = display_value
+            key = str(raw_key)
+            normalized[key] = str(display_value) if key in exact_keys else display_value
         return normalized or None
-    if coerce_float(value) is not None:
+    if not needs_exact_text(value) and coerce_float(value) is not None:
         return None
     return normalize_display_value(value)
 
@@ -87,7 +107,7 @@ def _normalize_scalar_value(value: object) -> object:
     if isinstance(value, bool):
         return value
     if isinstance(value, int):
-        return value
+        return str(value) if needs_exact_text(value) else value
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, str):

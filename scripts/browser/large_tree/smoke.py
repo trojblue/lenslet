@@ -900,11 +900,11 @@ def _open_metric_sort_option(
     forbidden_metric_key: str | None,
     browser_timeout_ms: float,
 ) -> Any:
-    sort_trigger = page.locator('button[aria-label="Sort and layout"]').first
+    sort_trigger = page.locator('button[aria-label^="Sort by "]').first
     _ensure_sort_controls_enabled(page, sort_trigger, browser_timeout_ms)
     sort_trigger.click()
-    sort_menu = page.locator('[role="listbox"][aria-label="Sort and layout"]').first
-    sort_menu.wait_for(state="visible")
+    sort_menu = page.locator('.dropdown-panel[aria-label="Sort by"]').first
+    sort_menu.get_by_role("listbox").wait_for(state="visible")
     if forbidden_metric_key and sort_menu.get_by_role("option", name=forbidden_metric_key, exact=True).count() > 0:
         raise SmokeFailure(f"forbidden metric key {forbidden_metric_key!r} leaked into sort controls")
     search = sort_menu.get_by_role("searchbox").first
@@ -939,11 +939,11 @@ def _probe_metric_sort(
 
 
 def _open_metric_filter_select(page: Any, metric_key: str, forbidden_metric_key: str | None) -> Any:
-    page.get_by_role("button", name="Metrics and Filters").first.click()
+    page.get_by_role("button", name="Metrics and Filters", exact=True).first.click()
     metric_trigger = page.locator(".app-left-panel [data-metric-selector] button[aria-haspopup='listbox']").first
     metric_trigger.click()
-    metric_menu = page.locator('[role="listbox"][aria-label="Metric"]').first
-    metric_menu.wait_for(state="visible")
+    metric_menu = page.locator('.dropdown-panel[aria-label="Metric"]').first
+    metric_menu.get_by_role("listbox").wait_for(state="visible")
     if metric_menu.get_by_role("option", name=metric_key, exact=True).count() == 0:
         raise SmokeFailure(f"metric key {metric_key!r} is missing from the metrics panel selector")
     if forbidden_metric_key and metric_menu.get_by_role("option", name=forbidden_metric_key, exact=True).count() > 0:

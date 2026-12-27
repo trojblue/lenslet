@@ -5,7 +5,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from ..browse import storage_from_request
+from ..browse import read_storage_from_request
 from ..export.response import export_comparison_response
 from ..models import ErrorResponse, ExportComparisonRequest
 from ..responses import error_response
@@ -27,6 +27,15 @@ async def _export_request_validation_error_handler(
     exc: RequestValidationError,
 ) -> Response:
     if request.url.path != "/export-comparison":
+        # A JSON number such as 1e309 parses as infinity. FastAPI's default
+        # validation response echoes the input, which JSON cannot encode.
+        nonfinite = [
+            {"type": error["type"], "loc": error["loc"], "msg": error["msg"]}
+            for error in exc.errors()
+            if error["type"] == "finite_number" and isinstance(error.get("input"), float)
+        ]
+        if nonfinite:
+            return JSONResponse(status_code=422, content={"detail": nonfinite})
         return await request_validation_exception_handler(request, exc)
     first = exc.errors()[0] if exc.errors() else {}
     if first.get("type") == "json_invalid":
@@ -59,5 +68,4 @@ def register_export_routes(app: FastAPI) -> None:
         response_class=Response,
     )
     def export_comparison(body: ExportComparisonRequest, request: Request) -> Response:
-        storage = storage_from_request(request)
-        return export_comparison_response(storage, body)
+        return export_comparison_response(read_storage_from_request(request), body)

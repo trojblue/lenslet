@@ -1,124 +1,124 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { ImageOff, RotateCw } from 'lucide-react'
+import { thumbCache } from '../../../lib/blobCache'
 import { markFirstThumbnailRendered } from '../../../lib/browseHotpath'
-import { mediaErrorSummary } from '../../../lib/mediaResourceState'
+import type { ImageDimensions } from '../../../lib/fetcher'
+import { browserDecodeMediaError, mediaErrorSummary, type MediaResourceError } from '../../../lib/mediaResourceState'
 import { useThumbnailResource } from '../hooks/useThumbnailResource'
+import { thumbnailObjectUrlCache } from '../model/thumbnailObjectUrlCache'
 import { decodeThumbnailBeforeReveal } from '../model/thumbnailReveal'
+import type { ThumbnailPriority } from '../model/virtualGridPrefetch'
+import MediaErrorMessage from '../../../shared/ui/MediaErrorMessage'
+import ThumbnailImage from '../../../shared/ui/ThumbnailImage'
 
 interface ThumbCardProps {
+  cellId: string
   path: string
   name: string
-  onClick: (e: React.MouseEvent) => void
   selected?: boolean
   highlighted?: boolean
   highlightKey?: string | null
   selectionOrder?: number | null
+  tabIndex: number
+  onReveal: (size?: ImageDimensions) => void
   displayW?: number
   displayH?: number
   fit?: 'contain'
-  ioRoot?: Element | null
-  isScrolling?: boolean
-  priority?: boolean
+  paused: boolean
+  priority?: ThumbnailPriority
 }
 
 export default function ThumbCard({
+  cellId,
   path,
   name,
-  onClick,
   selected,
   highlighted,
   highlightKey,
   selectionOrder = null,
+  tabIndex,
+  onReveal,
   displayW,
   displayH,
   fit,
-  ioRoot,
-  isScrolling,
+  paused,
   priority,
 }: ThumbCardProps) {
   const hostRef = useRef<HTMLDivElement>(null)
-  const [inView, setInView] = useState(false)
-  const [loaded, setLoaded] = useState(false)
-  const [requestedPath, setRequestedPath] = useState<string | null>(() => (priority ? path : null))
+  const [failedUrl, setFailedUrl] = useState<string | null>(null)
+  const [retryError, setRetryError] = useState<MediaResourceError | null>(null)
+  const retryFocused = useRef(false)
+  const retryClick = useRef(false)
 
-  const resource = useThumbnailResource(path, requestedPath === path)
+  // Retain settled pixels while the incoming result owns the network slots.
+  const resource = useThumbnailResource(path, paused ? undefined : priority)
   const url = resource.status === 'ready' ? resource.url : null
-  const decoded = resource.status === 'ready' ? resource.decoded : false
-  const imageVisible = loaded || decoded
-  const markDecoded = resource.status === 'ready' ? resource.markDecoded : null
-  const error = resource.status === 'error' ? resource.error : null
-  const retry = resource.status === 'error' ? resource.retry : null
+  // A cached blob URL can outlive its decoded <img>. A newly mounted node
+  // must finish its own decode before the filename and actions appear.
+  // A refresh can retire the URL while its pixels are still on screen.
+  // Keep the measurement with the decoded photo until its replacement is ready.
+  const [photo, setPhoto] = useState<{ url: string; size?: ImageDimensions }>()
+  const decoded = !!url && url === photo?.url
+  const reveal = useCallback(() => {
+    if (url) setPhoto({ url, size: thumbnailObjectUrlCache.peekDimensions(path, url) })
+  }, [path, url])
+  const error = resource.status === 'error' ? resource.error
+    : url && failedUrl === url ? browserDecodeMediaError() : null
+  const retrying = !!retryError && !error && !decoded
+  const visibleError = retrying ? retryError : error
+  const errorMessage = visibleError ? mediaErrorSummary(visibleError) : ''
+  const mediaState = url && !decoded ? 'decoding' : resource.status
+  const recoverable = resource.status === 'error' && resource.error.retryable ? resource : null
+
+  useLayoutEffect(() => {
+    if (decoded || visibleError) onReveal(decoded ? photo.size : undefined)
+  }, [decoded, visibleError, photo, onReveal])
+
+  const retry = useCallback(() => {
+    if (!recoverable) return
+    setRetryError(recoverable.error)
+    recoverable.retry()
+  }, [recoverable])
+
+  useEffect(() => {
+    if (!paused && recoverable) return thumbCache.onAvailable(path, retry)
+  }, [path, paused, recoverable, retry])
+
+  useLayoutEffect(() => {
+    if (!retryError || retrying) return
+    // Keep focus on Retry while pending. Return to the tile only when its
+    // button disappears and the user hasn't moved to another control.
+    if (retryFocused.current && document.activeElement === document.body) {
+      hostRef.current?.closest<HTMLElement>('[role="gridcell"]')?.focus({ preventScroll: true })
+    }
+    setRetryError(null)
+  }, [retryError, retrying])
+
+  function isolateRetryClick(event: React.MouseEvent) {
+    // The image can replace Retry between the two clicks of a double click.
+    if (event.detail < 2) retryClick.current = false
+    else if (retryClick.current) event.stopPropagation()
+  }
+
+  const markFailed = useCallback((image: HTMLImageElement) => {
+    if (!hostRef.current?.contains(image) || (image.currentSrc || image.src) !== url) return
+    setFailedUrl(url)
+  }, [url])
   const revealDecodedImage = useCallback((image: HTMLImageElement) => {
-    void decodeThumbnailBeforeReveal(image)
-      .catch(() => undefined)
-      .then(() => {
-        if (!hostRef.current?.contains(image)) return
-        if ((image.currentSrc || image.src) !== url) return
-        setLoaded(true)
-        markDecoded?.()
-        markFirstThumbnailRendered(path)
-      })
-  }, [markDecoded, path, url])
+    if (decoded) return
+    void decodeThumbnailBeforeReveal(image).then(() => {
+      if (!hostRef.current?.contains(image) || (image.currentSrc || image.src) !== url) return
+      reveal()
+    }, () => markFailed(image))
+  }, [decoded, reveal, markFailed, url])
 
   useEffect(() => {
-    const host = hostRef.current
-    if (!host) return
-    
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.target === host) {
-            setInView(entry.isIntersecting || entry.intersectionRatio > 0)
-          }
-        }
-      },
-      { root: ioRoot ?? null, rootMargin: '200px 0px', threshold: 0.01 }
-    )
-    
-    observer.observe(host)
-    return () => {
-      observer.unobserve(host)
-      observer.disconnect()
-    }
-  }, [ioRoot])
-
-  useEffect(() => {
-    setRequestedPath(priority ? path : null)
-  }, [path, priority])
-
-  useEffect(() => {
-    if (requestedPath === path) return
-    if ((inView && !isScrolling) || priority) {
-      setRequestedPath(path)
-    }
-  }, [inView, isScrolling, path, priority, requestedPath])
-
-  useEffect(() => {
-    if (!url) {
-      setLoaded(false)
-      return
-    }
-
-    if (decoded) {
-      setLoaded(true)
-      markFirstThumbnailRendered(path)
-      return
-    }
-
-    // Cached network bytes still wait for browser decode before the card reveals them.
-    const imgEl = hostRef.current?.querySelector('img') as HTMLImageElement | null
-    if (imgEl && imgEl.complete && imgEl.naturalWidth > 0) {
-      revealDecodedImage(imgEl)
-    } else {
-      setLoaded(false)
-    }
-  }, [decoded, path, revealDecodedImage, url])
+    if (decoded) markFirstThumbnailRendered(path)
+  }, [decoded, path])
 
   const cardClassName = [
-    'absolute inset-0 bg-surface rounded-[10px] overflow-hidden select-none',
-    'border border-border-subtle shadow-sm',
-    selected
-      ? 'ring-2 ring-accent border-transparent'
-      : 'transition-[border-color,box-shadow] duration-150 hover:border-border-strong hover:shadow-md',
+    'thumb-card absolute inset-0 bg-surface overflow-hidden select-none',
+    selected ? 'is-selected' : '',
     highlighted ? 'thumb-updated-ring' : '',
   ].filter(Boolean).join(' ')
 
@@ -127,46 +127,70 @@ export default function ThumbCard({
       ref={hostRef} 
       data-highlight-key={highlightKey ?? undefined}
       className={cardClassName}
-      onClick={onClick}
-      data-media-state={resource.status}
+      data-media-state={retrying ? 'retrying' : error ? 'error' : mediaState}
+      aria-busy={!decoded && !visibleError || undefined}
+      onClick={isolateRetryClick}
+      onDoubleClick={isolateRetryClick}
     >
-      {selectionOrder !== null && (
-        <div className="grid-selection-order-badge" aria-label={`Selection order ${selectionOrder}`}>
-          {selectionOrder}
-        </div>
-      )}
-      {url ? (
-        <img
-          className={`w-full h-full ${fit === 'contain' ? 'object-contain' : 'object-cover'} block pointer-events-none select-none opacity-0 transition-opacity duration-[160ms] ${imageVisible ? 'opacity-100' : ''}`}
+      {url && !error ? (
+        <ThumbnailImage
+          className={`w-full h-full ${fit === 'contain' ? 'object-contain' : 'object-cover'} block pointer-events-none select-none ${decoded ? 'opacity-100' : 'opacity-0'}`}
           src={url}
+          prepared={resource.status === 'ready' ? resource.image : undefined}
           alt={name}
-          loading="lazy"
-          decoding="async"
-          data-thumbnail-reveal={imageVisible ? 'decoded' : 'pending'}
-          onLoad={(event) => revealDecodedImage(event.currentTarget)}
+          loading={priority === 'viewer' ? 'eager' : 'lazy'}
+          decoded={decoded}
+          onRestore={reveal}
+          onLoad={revealDecodedImage}
+          onError={markFailed}
           width={displayW ? Math.round(displayW) : undefined}
           height={displayH ? Math.round(displayH) : undefined}
         />
       ) : null}
-      {error && (
-        <div className="media-error-overlay media-error-overlay-thumb" onClick={(event) => event.stopPropagation()}>
-          <div className="media-error-title">Thumbnail failed</div>
-          <div className="media-error-message">{mediaErrorSummary(error)}</div>
-          {error.retryable && retry && (
-            <button
-              type="button"
-              className="btn btn-xs"
-              onClick={(event) => {
-                event.preventDefault()
-                event.stopPropagation()
-                retry()
-              }}
-            >
-              Retry
-            </button>
-          )}
-        </div>
-      )}
+      <div id={`status-${cellId}`} className="contents">
+        {selectionOrder !== null && (
+          <div className="grid-selection-order-badge">
+            <span className="sr-only">Selection </span>{selectionOrder + ' '}
+          </div>
+        )}
+        {visibleError && (
+          <div
+            className="media-error-overlay media-error-overlay-thumb"
+            role="status"
+            title={errorMessage}
+          >
+            <div className="media-error-title">{retrying ? 'Retrying…' : 'Thumbnail failed'}</div>{' '}
+            <MediaErrorMessage id={`error-${cellId}`} className="media-error-message" tabIndex={tabIndex}>
+              {errorMessage}
+            </MediaErrorMessage>{' '}
+            {visibleError.retryable ? (
+              <button
+                type="button"
+                className="btn btn-xs"
+                aria-label="Retry"
+                aria-describedby={`name-${cellId} error-${cellId}`}
+                aria-disabled={retrying || undefined}
+                aria-busy={retrying || undefined}
+                tabIndex={tabIndex}
+                onFocus={() => { retryFocused.current = true }}
+                onBlur={() => { retryFocused.current = false }}
+                onKeyDown={(event) => {
+                  if (event.repeat && event.key === 'Enter') event.preventDefault()
+                }}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  if (event.detail > 1 || !recoverable) return
+                  retryClick.current = event.detail > 0
+                  retry()
+                }}
+              >
+                <RotateCw className="thumbnail-error-icon" size={15} aria-hidden />
+                <span>Retry</span>
+              </button>
+            ) : <ImageOff className="thumbnail-error-icon" size={16} aria-label={errorMessage} />}{' '}
+          </div>
+        )}
+      </div>
     </div>
   )
 }

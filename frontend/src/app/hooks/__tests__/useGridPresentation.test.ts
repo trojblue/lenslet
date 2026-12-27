@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   GRID_PRESENTATION_GRACE_MS,
+  galleryWindowChange,
   overlayLiveBrowseEntity,
   resolvePresentedBrowseSnapshot,
   type BrowseSnapshotTarget,
@@ -32,12 +33,12 @@ function target(
 ): BrowseSnapshotTarget {
   return {
     targetKey,
-    resetKey: 'workspace:/scope-a:session-1',
+    resetKey: 'workspace-a:source',
     membershipPaths: [`/${targetKey}.jpg`],
     ratingPaths: [`/${targetKey}.jpg`],
     filteredCount: 1,
-    displayItemCount: 1,
-    displayTotalCount: 10,
+    scopeTotal: 10,
+    windowOffset: 0,
     metricsPopulationItemsComplete: true,
     metricsFilteredItemsComplete: true,
     metricRailState: 'ready',
@@ -71,14 +72,52 @@ function commit(
 describe('presented browse snapshot continuity', () => {
   const settledA = commit(target('a'))
 
+  it('reuses an unchanged window but prepares even one new neighbor before a page extension', () => {
+    const before = { windowOffset: 1000, membershipPaths: ['a', 'b', 'c'] }
+    expect(galleryWindowChange(before, ['a', 'b', 'c'], 1000)).toBe('same')
+    expect(galleryWindowChange(before, ['a', 'b', 'c', 'd'], 1000)).toBe('after')
+    expect(galleryWindowChange(before, ['z', 'a', 'b', 'c'], 999)).toBe('before')
+    expect(galleryWindowChange(before, ['a', 'b', 'c'], 999)).toBe('replace')
+    expect(galleryWindowChange(before, ['a', 'c', 'b'], 1000)).toBe('replace')
+    expect(galleryWindowChange(before, ['b', 'c'], 1001)).toBe('replace')
+  })
+
+  it('keeps a distant image range with its rows until the start of the gallery settles', () => {
+    const linked = commit(target('link', { filteredCount: 40000, scopeTotal: 40000, windowOffset: 28500 }))
+    const pending = resolvePresentedBrowseSnapshot({
+      target: target('start', { settled: false, statusKind: 'loading' }),
+      previous: linked,
+      expiredTargetKey: null,
+    })
+    expect(pending).toMatchObject({ windowOffset: 28500, membershipPaths: ['/link.jpg'], retained: true })
+    expect(commit(target('start'), linked)).toMatchObject({ windowOffset: 0, membershipPaths: ['/start.jpg'] })
+  })
+
+  it('keeps the folder total when a search matches more than the loaded page', () => {
+    const folder = commit(target('folder', {
+      filteredCount: 1701,
+      scopeTotal: 1701,
+      metricsPopulationItemsComplete: false,
+      metricsFilteredItemsComplete: false,
+    }))
+    const search = commit(target('search', {
+      filteredCount: 1100,
+      scopeTotal: 1701,
+      metricsPopulationItemsComplete: false,
+      metricsFilteredItemsComplete: false,
+    }), folder)
+
+    expect(folder).toMatchObject({ filteredCount: 1701, scopeTotal: 1701 })
+    expect(search).toMatchObject({ filteredCount: 1100, scopeTotal: 1701 })
+  })
+
   it('retains one atomic prior snapshot inside the grace window', () => {
     const result = resolvePresentedBrowseSnapshot({
       target: target('b', {
         membershipPaths: [],
         ratingPaths: [],
         filteredCount: 0,
-        displayItemCount: 0,
-        displayTotalCount: 0,
+        scopeTotal: 0,
         metricsFilteredItemsComplete: false,
         metricRailState: 'pending',
         settled: false,
@@ -93,8 +132,7 @@ describe('presented browse snapshot continuity', () => {
       requestedTargetKey: 'b',
       membershipPaths: ['/a.jpg'],
       filteredCount: 1,
-      displayItemCount: 1,
-      displayTotalCount: 10,
+      scopeTotal: 10,
       metricsPopulationItemsComplete: true,
       metricsFilteredItemsComplete: true,
       metricRailState: 'ready',
@@ -117,8 +155,7 @@ describe('presented browse snapshot continuity', () => {
       membershipPaths: ['/a.jpg'],
       ratingPaths: ['/a.jpg'],
       filteredCount: 1,
-      displayItemCount: 1,
-      displayTotalCount: 10,
+      scopeTotal: 10,
       metricsPopulationItemsComplete: true,
       metricsFilteredItemsComplete: true,
       metricRailState: 'ready',
@@ -159,7 +196,7 @@ describe('presented browse snapshot continuity', () => {
   it('increments epochs only when a target or reset boundary commits', () => {
     const refreshedA = commit(target('a', { filteredCount: 2 }), settledA)
     const settledB = commit(target('b'), refreshedA)
-    const resetB = commit(target('b', { resetKey: 'workspace:/scope-b:session-2' }), settledB)
+    const resetB = commit(target('b', { resetKey: 'workspace-b:source' }), settledB)
 
     expect(settledA.epoch).toBe(1)
     expect(refreshedA.epoch).toBe(1)
@@ -172,8 +209,7 @@ describe('presented browse snapshot continuity', () => {
       membershipPaths: [],
       ratingPaths: [],
       filteredCount: 0,
-      displayItemCount: 0,
-      displayTotalCount: 10,
+      scopeTotal: 10,
       metricRailState: 'empty',
       statusKind: 'empty',
     }), settledA)
@@ -181,8 +217,7 @@ describe('presented browse snapshot continuity', () => {
       membershipPaths: [],
       ratingPaths: [],
       filteredCount: 0,
-      displayItemCount: 0,
-      displayTotalCount: 0,
+      scopeTotal: 0,
       metricsFilteredItemsComplete: false,
       metricsPopulationItemsComplete: false,
       metricRailState: 'pending',
@@ -194,15 +229,13 @@ describe('presented browse snapshot continuity', () => {
       targetKey: 'empty',
       membershipPaths: [],
       filteredCount: 0,
-      displayItemCount: 0,
       metricsFilteredItemsComplete: true,
     })
     expect(failed).toMatchObject({
       targetKey: 'failed',
       membershipPaths: [],
       filteredCount: null,
-      displayItemCount: null,
-      displayTotalCount: null,
+      scopeTotal: null,
       metricsFilteredItemsComplete: false,
       metricRailState: 'error',
       metricRailHistogram: null,
@@ -213,7 +246,7 @@ describe('presented browse snapshot continuity', () => {
   it('invalidates retention immediately across an incompatible reset', () => {
     const result = resolvePresentedBrowseSnapshot({
       target: target('b', {
-        resetKey: 'workspace:/scope-b:session-2',
+        resetKey: 'workspace-b:source',
         settled: false,
         statusKind: 'loading',
       }),
@@ -229,10 +262,29 @@ describe('presented browse snapshot continuity', () => {
     })
   })
 
+  it.each(['empty', 'failed', 'unsupported'] as const)(
+    'retains a settled %s result through grace and slow recovery',
+    statusKind => {
+      const previous = commit(target('a', {
+        membershipPaths: [], ratingPaths: [], filteredCount: 0,
+        settled: statusKind === 'empty', statusKind,
+      }))
+      const next = target('b', { settled: false, statusKind: 'loading' })
+      for (const expiredTargetKey of [null, 'b']) {
+        expect(resolvePresentedBrowseSnapshot({ target: next, previous, expiredTargetKey })).toMatchObject({
+          ...previous, requestedTargetKey: 'b', phase: expiredTargetKey ? 'loading' : 'grace', retained: true,
+        })
+      }
+      expect(resolvePresentedBrowseSnapshot({
+        target: { ...next, resetKey: 'other' }, previous, expiredTargetKey: null,
+      })).toMatchObject({ targetKey: null, filteredCount: null, retained: false })
+    },
+  )
+
   it('treats unresolved updating data as pending instead of committing cached reset data', () => {
     const result = resolvePresentedBrowseSnapshot({
       target: target('a', {
-        resetKey: 'workspace:/scope-a:session-2',
+        resetKey: 'workspace-a:source-alt',
         settled: false,
         statusKind: 'updating',
       }),

@@ -6,6 +6,7 @@ import {
   buildCompareMetadataMatrix,
   buildDisplayMetadataFromNormalized,
   buildDisplayMetadata,
+  compareImageLabel,
   formatCopyValue,
   formatPathLabel,
   getValueAtPath,
@@ -15,6 +16,13 @@ import {
 } from '../metadataCompare'
 
 describe('inspector metadata model utilities', () => {
+  it('distinguishes equal filenames while leaving unique labels compact', () => {
+    const paths = ['/albums/travel/raw/glow.png', '/albums/nature/raw/glow.png', '/albums/nature/hill.png']
+    expect(paths.map((path) => compareImageLabel(path, paths))).toEqual([
+      'travel/raw/glow.png', 'nature/raw/glow.png', 'hill.png',
+    ])
+  })
+
   it('normalizes JSON-like metadata strings recursively', () => {
     const value = normalizeMetadata({
       prompt: '{"steps": 30, "cfg": 6.5}',
@@ -27,7 +35,7 @@ describe('inspector metadata model utilities', () => {
     expect(value.list).toEqual([{ x: 1 }, 'not json'])
   })
 
-  it('builds display metadata and masks pil_info when hidden', () => {
+  it('builds display metadata and omits pil_info when hidden', () => {
     const meta = {
       author: 'lenslet',
       pil_info: { mode: 'RGB' },
@@ -35,7 +43,6 @@ describe('inspector metadata model utilities', () => {
     expect(buildDisplayMetadata(meta, true)).toEqual(meta)
     expect(buildDisplayMetadata(meta, false)).toEqual({
       author: 'lenslet',
-      pil_info: 'Hidden (toggle Show PIL info to expand)',
     })
   })
 
@@ -52,7 +59,6 @@ describe('inspector metadata model utilities', () => {
     }
     const opts = {
       includePilInfo: false,
-      limit: 50,
       maxDepth: 8,
       maxArray: 80,
     }
@@ -164,9 +170,67 @@ describe('inspector metadata model utilities', () => {
   })
 
   it('detects PIL info presence for top-level metadata objects', () => {
-    expect(hasPilInfoMetadata({ pil_info: {} })).toBe(true)
+    expect(hasPilInfoMetadata({ pil_info: {} })).toBe(false)
+    expect(hasPilInfoMetadata({ pil_info: { mode: 'RGB' } })).toBe(true)
+    expect(buildDisplayMetadata({ pil_info: {}, exif: {}, xmp: null, quick_fields: {} }, false)).toBeNull()
+    expect(buildDisplayMetadata({ count: 0, alpha: false }, false)).toEqual({ count: 0, alpha: false })
     expect(hasPilInfoMetadata({ other: 1 })).toBe(false)
     expect(hasPilInfoMetadata(null)).toBe(false)
+  })
+
+  it('omits automatically generated empty containers in single and mixed-format comparisons', () => {
+    const plainPng = {
+      found_text_chunks: [], pil_info: {}, quick_fields: {},
+      quick_view_defaults: { prompt: '', model: '', lora: '' },
+    }
+    const plainJpeg = { exif: {}, xmp: null, pil_info: { mode: 'RGB' }, quick_fields: {} }
+    expect(buildDisplayMetadata(plainPng, true)).toBeNull()
+    const matrix = buildCompareMetadataMatrix([
+      { path: '/a.png', label: 'A', meta: plainPng },
+      { path: '/b.jpg', label: 'B', meta: plainJpeg },
+    ], { includePilInfo: false, maxDepth: 8, maxArray: 80 })
+    expect(matrix?.summary).toEqual({ totalRows: 0, differingRows: 0, missingValues: 0 })
+    expect(matrix?.rows).toEqual([])
+  })
+
+  it('distinguishes missing keys, empty strings, nulls, literal dashes and mixed types', () => {
+    const matrix = buildCompareMetadataMatrix([
+      {
+        path: '/a.png', label: 'A',
+        meta: { absent: null, dash: '—', empty: '', flag: false, steps: 0, same: 'example', value: null },
+      },
+      {
+        path: '/b.png', label: 'B',
+        meta: { empty: 'x', flag: 'false', steps: '0', same: 'example', value: 'null' },
+      },
+    ], { includePilInfo: false, maxDepth: 8, maxArray: 80 })
+    expect(matrix?.summary).toEqual({ totalRows: 7, differingRows: 6, missingValues: 2 })
+    const values = Object.fromEntries(matrix!.rows.map(({ key, values }) => [key, values]))
+    expect(values.absent).toEqual([{ text: 'null', copyText: 'null' }, null])
+    expect(values.dash).toEqual([{ text: '"—"', copyText: '—' }, null])
+    expect(values.empty[0]).toEqual({ text: '""', copyText: '""' })
+    expect(values.flag.map((cell) => cell?.text)).toEqual(['false', '"false"'])
+    expect(values.steps.map((cell) => cell?.text)).toEqual(['0', '"0"'])
+    expect(values.value.map((cell) => cell?.text)).toEqual(['null', '"null"'])
+  })
+
+  it('compares unexpanded objects by content and preserves the boundaries of array elements', () => {
+    const matrix = buildCompareMetadataMatrix([
+      { path: '/a.png', label: 'A', meta: { object: { b: 1, a: 'two' }, list: ['a,b', 'c'] } },
+      { path: '/b.png', label: 'B', meta: { object: { a: 'two', b: 1 }, list: ['a', 'b,c'] } },
+    ], { includePilInfo: false, maxDepth: 1, maxArray: 1 })
+    expect(matrix?.rows.map((row) => row.key)).toEqual(['list'])
+  })
+
+  it('keeps numbered fields and array indices in reading order', () => {
+    const layers = Array.from({ length: 12 }, (_, i) => i)
+    const matrix = buildCompareMetadataMatrix([
+      { path: '/a.png', label: 'A', meta: { layers, step10: 1, step2: 2 } },
+      { path: '/b.png', label: 'B', meta: null },
+    ], { includePilInfo: false, maxDepth: 8, maxArray: 80 })
+    expect(matrix?.rows.map((row) => row.key)).toEqual([
+      ...layers.map((index) => `layers[${index}]`), 'step2', 'step10',
+    ])
   })
 
   it('builds compare matrix rows and excludes pil_info when disabled', () => {
@@ -195,7 +259,6 @@ describe('inspector metadata model utilities', () => {
       ],
       {
         includePilInfo: false,
-        limit: 20,
         maxDepth: 8,
         maxArray: 80,
       },
@@ -231,7 +294,6 @@ describe('inspector metadata model utilities', () => {
       ],
       {
         includePilInfo: true,
-        limit: 20,
         maxDepth: 8,
         maxArray: 80,
       },
@@ -243,7 +305,7 @@ describe('inspector metadata model utilities', () => {
     expect(matrix?.rows.some((row) => row.key.startsWith('pil_info'))).toBe(true)
   })
 
-  it('truncates matrix rows beyond the configured limit', () => {
+  it('keeps every differing field available to the table', () => {
     const matrix = buildCompareMetadataMatrix(
       [
         {
@@ -267,7 +329,6 @@ describe('inspector metadata model utilities', () => {
       ],
       {
         includePilInfo: false,
-        limit: 2,
         maxDepth: 8,
         maxArray: 80,
       },
@@ -275,8 +336,7 @@ describe('inspector metadata model utilities', () => {
 
     expect(matrix).not.toBeNull()
     expect(matrix?.summary.differingRows).toBe(3)
-    expect(matrix?.rows).toHaveLength(2)
-    expect(matrix?.truncatedRowCount).toBe(1)
+    expect(matrix?.rows.map((row) => row.key)).toEqual(['a', 'b', 'c'])
   })
 
   it('supports N-way matrix comparison with stable key ordering', () => {
@@ -300,7 +360,6 @@ describe('inspector metadata model utilities', () => {
       ],
       {
         includePilInfo: false,
-        limit: 50,
         maxDepth: 8,
         maxArray: 80,
       },

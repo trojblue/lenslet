@@ -22,8 +22,6 @@ export type InspectorSectionKey = 'quickView' | 'overview' | 'compare' | 'basics
 type UseInspectorUiStateParams = {
   path: string | null
   feedbackContextKey?: string | null
-  comparePaths: string[]
-  selectedCount: number
   metadataCompareAvailable: boolean
   autoloadMetadataCompare: boolean
 }
@@ -31,9 +29,7 @@ type UseInspectorUiStateParams = {
 type UseInspectorUiStateResult = {
   sectionOrder: InspectorWidgetId[]
   reorderSectionOrder: (activeId: InspectorWidgetId, overId: InspectorWidgetId) => void
-  metadataCompareActive: boolean
   metadataCompareReady: boolean
-  toggleMetadataCompareActive: () => void
   openSections: Record<InspectorSectionKey, boolean>
   toggleQuickViewSection: () => void
   toggleOverviewSection: () => void
@@ -134,19 +130,17 @@ export function toggleInspectorSectionState(
   return { ...sections, [key]: !sections[key] }
 }
 
-export function shouldDisableMetadataCompare(
-  selectedCount: number,
-  metadataCompareAvailable: boolean,
-): boolean {
-  return selectedCount < 2 || !metadataCompareAvailable
-}
-
-export function shouldAutoActivateMetadataCompare(
-  autoloadMetadataCompare: boolean,
-  selectedCount: number,
-  metadataCompareAvailable: boolean,
-): boolean {
-  return autoloadMetadataCompare && !shouldDisableMetadataCompare(selectedCount, metadataCompareAvailable)
+export function resolveMetadataComparison({
+  available, autoload, requested, expanded,
+}: {
+  available: boolean
+  autoload: boolean
+  requested: boolean
+  expanded: boolean
+}) {
+  // Collapsing the disclosure keeps the current selection's metadata and file info.
+  const ready = available && (autoload || requested)
+  return { ready, open: ready && expanded }
 }
 
 function clearTimer(timerRef: MutableRefObject<number | null>): void {
@@ -158,22 +152,21 @@ function clearTimer(timerRef: MutableRefObject<number | null>): void {
 export function useInspectorUiState({
   path,
   feedbackContextKey = path,
-  comparePaths,
-  selectedCount,
   metadataCompareAvailable,
   autoloadMetadataCompare,
 }: UseInspectorUiStateParams): UseInspectorUiStateResult {
   const [sectionOrder, setSectionOrder] = useState<InspectorWidgetId[]>(readStoredSectionOrder)
-  const [metadataCompareActive, setMetadataCompareActive] = useState(() => (
-    shouldAutoActivateMetadataCompare(
-      autoloadMetadataCompare,
-      selectedCount,
-      metadataCompareAvailable,
-    )
-  ))
+  const [metadataRequested, setMetadataRequested] = useState(false)
+  if (!metadataCompareAvailable && metadataRequested) setMetadataRequested(false)
   const [openSections, setOpenSections] = useState<Record<InspectorSectionKey, boolean>>(
     readStoredOpenSections,
   )
+  const comparison = resolveMetadataComparison({
+    available: metadataCompareAvailable,
+    autoload: autoloadMetadataCompare,
+    requested: metadataRequested,
+    expanded: openSections.compare,
+  })
   const [quickViewCustomPaths, setQuickViewCustomPaths] = useState<string[]>(readStoredQuickViewPaths)
   const [quickViewCustomPathsDraft, setQuickViewCustomPathsDraft] = useState(
     () => quickViewCustomPaths.join('\n'),
@@ -186,8 +179,6 @@ export function useInspectorUiState({
   const [metricsExpanded, setMetricsExpanded] = useState(
     () => readInspectorStoredBool(INSPECTOR_METRICS_EXPANDED_KEY, false),
   )
-  const metadataCompareReady = metadataCompareActive && comparePaths.length >= 2
-  const previousMetadataCompareActiveRef = useRef(metadataCompareActive)
 
   const [infoCopyFeedback, setInfoCopyFeedback] = useState<{
     contextKey: string | null
@@ -219,14 +210,13 @@ export function useInspectorUiState({
   const toggleSection = useCallback((key: InspectorSectionKey) => {
     setOpenSections((prev) => toggleInspectorSectionState(prev, key))
   }, [])
-  const toggleMetadataCompareActive = useCallback(() => {
-    if (shouldDisableMetadataCompare(selectedCount, metadataCompareAvailable)) return
-    setMetadataCompareActive((prev) => !prev)
-  }, [metadataCompareAvailable, selectedCount])
-
   const toggleQuickViewSection = useCallback(() => toggleSection('quickView'), [toggleSection])
   const toggleOverviewSection = useCallback(() => toggleSection('overview'), [toggleSection])
-  const toggleCompareSection = useCallback(() => toggleSection('compare'), [toggleSection])
+  const toggleCompareSection = useCallback(() => {
+    if (comparison.ready) return toggleSection('compare')
+    setMetadataRequested(true)
+    setOpenSections((prev) => ({ ...prev, compare: true }))
+  }, [comparison.ready, toggleSection])
   const toggleBasicsSection = useCallback(() => toggleSection('basics'), [toggleSection])
   const toggleMetadataSection = useCallback(() => toggleSection('metadata'), [toggleSection])
   const toggleNotesSection = useCallback(() => toggleSection('notes'), [toggleSection])
@@ -315,28 +305,6 @@ export function useInspectorUiState({
     writeInspectorStoredBool(INSPECTOR_METRICS_EXPANDED_KEY, metricsExpanded)
   }, [metricsExpanded])
 
-  useEffect(() => {
-    if (!shouldAutoActivateMetadataCompare(
-      autoloadMetadataCompare,
-      selectedCount,
-      metadataCompareAvailable,
-    )) return
-    setMetadataCompareActive(true)
-  }, [autoloadMetadataCompare, metadataCompareAvailable, selectedCount])
-
-  useEffect(() => {
-    if (!shouldDisableMetadataCompare(selectedCount, metadataCompareAvailable)) return
-    setMetadataCompareActive(false)
-  }, [metadataCompareAvailable, selectedCount])
-
-  useEffect(() => {
-    const wasActive = previousMetadataCompareActiveRef.current
-    if (metadataCompareActive && !wasActive) {
-      setOpenSections((prev) => (prev.compare ? prev : { ...prev, compare: true }))
-    }
-    previousMetadataCompareActiveRef.current = metadataCompareActive
-  }, [metadataCompareActive])
-
   useEffect(
     () => () => {
       clearTimer(infoCopyTimeoutRef)
@@ -350,10 +318,8 @@ export function useInspectorUiState({
   return {
     sectionOrder,
     reorderSectionOrder,
-    metadataCompareActive,
-    metadataCompareReady,
-    toggleMetadataCompareActive,
-    openSections,
+    metadataCompareReady: comparison.ready,
+    openSections: { ...openSections, compare: comparison.open },
     toggleQuickViewSection,
     toggleOverviewSection,
     toggleCompareSection,

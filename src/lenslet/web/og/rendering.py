@@ -19,25 +19,23 @@ from .style import (
 _IMAGE_TILE_ERRORS = (Image.DecompressionBombError, OSError, SyntaxError, TypeError, ValueError)
 _FONT_LOAD_ERRORS = (OSError, TypeError, ValueError)
 _TEXT_MEASURE_ERRORS = (AttributeError, OSError, TypeError, ValueError)
+_MOSAIC_BASE = (18, 22, 26)
 
 
 def pixel_tile_grid(thumb_bytes: bytes, grid_size: int) -> list[list[tuple[int, int, int]]] | None:
     try:
-        with Image.open(io.BytesIO(thumb_bytes)) as im:
-            im = im.convert("RGB").resize((grid_size, grid_size), Image.BOX)
-            pixel_data = (
-                im.get_flattened_data()
-                if hasattr(im, "get_flattened_data")
-                else im.getdata()
-            )
-            pixels = list(pixel_data)
+        with Image.open(io.BytesIO(thumb_bytes)) as source:
+            mode = "RGBA" if source.has_transparency_data else "RGB"
+            image = source if source.mode == mode else source.convert(mode)
+            grid = image.resize((grid_size, grid_size), Image.Resampling.BOX)
+            if mode == "RGBA":
+                background = Image.new("RGB", grid.size, _MOSAIC_BASE)
+                background.paste(grid, mask=grid)
+                grid = background
+            pixels = grid.load()
+            return [[pixels[x, y] for x in range(grid_size)] for y in range(grid_size)]
     except _IMAGE_TILE_ERRORS:
         return None
-    rows: list[list[tuple[int, int, int]]] = []
-    for y in range(grid_size):
-        start = y * grid_size
-        rows.append(pixels[start:start + grid_size])
-    return rows
 
 
 def render_pixel_mosaic(
@@ -70,7 +68,7 @@ def render_pixel_mosaic(
         for row in tile:
             flat_pixels.extend(row)
     tint = _avg_color(flat_pixels)
-    bg = _harmonize(tint, (18, 22, 26), 0.6)
+    bg = _harmonize(tint, _MOSAIC_BASE, 0.6)
 
     canvas = Image.new("RGB", (width, height), bg)
     draw = ImageDraw.Draw(canvas)

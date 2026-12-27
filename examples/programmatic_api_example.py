@@ -1,188 +1,91 @@
-"""
-Example usage of lenslet's programmatic API.
+"""Run this script from a directory with PNG images in ./runs.
 
-This shows how to launch lenslet from Python/notebooks with in-memory datasets.
+In Jupyter, adapt the paths in one of the nonblocking examples and keep
+its process handle. Stop that gallery before reusing its port.
+
+    server = example_local_images()
+    # Review the images in your browser.
+    server.terminate()
+    server.join()
 """
+
+from multiprocessing import Process
+from pathlib import Path
 
 import lenslet
 
-# Example 1: Simple local images
-# ================================
-def example_local_images() -> None:
-    """Launch with local image paths."""
+
+def example_blocking() -> None:
+    """Keep a script running until Ctrl+C."""
+    paths = [str(path) for path in Path("runs").glob("*.png") if path.is_file()]
+    if not paths:
+        print("Place PNG files in ./runs and run this script again.")
+        return
+    lenslet.launch({"Run 2": paths}, lenslet.LaunchOptions(blocking=True))
+
+
+def example_local_images() -> Process | None:
+    """Show each named list as a folder."""
     datasets = {
-        "my_photos": [
-            "/path/to/photo1.jpg",
-            "/path/to/photo2.png",
-            "/path/to/photo3.jpg",
-        ],
-        "screenshots": [
-            "/path/to/screenshot1.png",
-            "/path/to/screenshot2.png",
-        ],
+        "Reference": ["runs/step_160.png"],
+        "Candidates": ["runs/step_8.png", "runs/step_32.png"],
     }
-
-    # Launch in non-blocking mode (returns immediately, runs in subprocess)
-    lenslet.launch(datasets, lenslet.LaunchOptions(blocking=False, port=7070))
-
-    print("Gallery running at http://127.0.0.1:7070")
-    # Your notebook/script can continue running while gallery is in background
+    return lenslet.launch(datasets)
 
 
-# Example 2: S3 images (requires boto3, install with lenslet[s3])
-# ================================================
-def example_s3_images() -> None:
-    """Launch with S3 URIs (automatically converted to presigned URLs)."""
+def example_predictions() -> Process | None:
+    """With pandas installed, choose Table order or sort by confidence."""
+    import pandas as pd
+
+    predictions = pd.DataFrame({
+        "image_path": ["cat.jpg", "dog.jpg"],
+        "path": ["Predictions/Cat.jpg", "Predictions/Dog.jpg"],
+        "confidence": [0.95, 0.88],
+    })
+    options = lenslet.TableLaunchOptions(
+        source_column="image_path", path_column="path", base_dir="runs"
+    )
+    return lenslet.launch_table(predictions, options)
+
+
+def example_s3_images() -> Process | None:
+    """Install lenslet[s3] and configure AWS credentials first."""
     datasets = {
-        "s3_dataset": [
+        "Production": [
             "s3://my-bucket/images/photo1.jpg",
             "s3://my-bucket/images/photo2.jpg",
         ],
     }
-
-    # S3 URIs are automatically detected and converted to presigned URLs
-    lenslet.launch(datasets, lenslet.LaunchOptions(blocking=False, port=7071))
+    return lenslet.launch(datasets, lenslet.LaunchOptions(port=7071))
 
 
-# Example 3: Mixed local and S3
-# ==============================
-def example_mixed() -> None:
-    """Launch with both local and S3 images in the same dataset."""
+def example_mixed() -> Process | None:
+    """Mix local and S3 files in one folder and keep a separate baseline."""
     datasets = {
         "mixed_dataset": [
-            "/local/path/image1.jpg",  # Local file
-            "s3://bucket/image2.jpg",  # S3 URI
-            "/local/path/image3.png",  # Local file
-            "s3://bucket/subfolder/image4.jpg",  # S3 URI
+            "runs/image1.jpg",
+            "s3://bucket/image2.jpg",
+            "runs/image3.png",
+            "s3://bucket/subfolder/image4.jpg",
         ],
+        "Baseline": ["runs/baseline.jpg"],
     }
-
-    lenslet.launch(datasets, lenslet.LaunchOptions(blocking=False, port=7070))
-
-
-# Example 4: Blocking mode (for scripts)
-# ========================================
-def example_blocking() -> None:
-    """Launch in blocking mode (doesn't return, runs in current process)."""
-    datasets = {
-        "my_images": ["/path/to/img1.jpg", "/path/to/img2.jpg"],
-    }
-
-    # This will block until Ctrl+C
-    # Useful for standalone scripts where you want to keep the gallery running
-    lenslet.launch(datasets, lenslet.LaunchOptions(blocking=True, port=7070))
-
-    # Code here won't execute until gallery is stopped
+    return lenslet.launch(datasets, lenslet.LaunchOptions(port=7070))
 
 
-# Example 5: Custom settings
-# ===========================
-def example_custom_settings() -> None:
-    """Launch with custom thumbnail settings."""
-    datasets = {
-        "high_quality": ["/path/to/img1.jpg"],
-    }
-
-    lenslet.launch(
-        datasets,
+def example_custom_settings() -> Process | None:
+    """Use larger thumbnails and show server logs."""
+    return lenslet.launch(
+        {"Reference": ["runs/step_160.png"]},
         lenslet.LaunchOptions(
-            blocking=False,
             port=8080,
-            host="127.0.0.1",  # Listen on localhost
-            thumb_size=512,  # Larger thumbnails
-            thumb_quality=85,  # Higher quality
-            verbose=True,  # Show detailed server logs
+            host="127.0.0.1",
+            thumb_size=512,
+            thumb_quality=85,
+            verbose=True,
         ),
     )
 
 
-# Example 6: Jupyter notebook usage
-# ==================================
-"""
-In a Jupyter notebook:
-
-```python
-import lenslet
-from pathlib import Path
-
-# Gather images from a directory
-image_dir = Path("/path/to/images")
-image_paths = [str(p) for p in image_dir.glob("*.jpg")]
-
-datasets = {
-    "notebook_images": image_paths
-}
-
-# Launch in non-blocking mode
-lenslet.launch(datasets, lenslet.LaunchOptions(blocking=False, port=7070))
-
-# Continue working in your notebook while gallery runs in background
-# Access at: http://localhost:7070
-```
-"""
-
-
-# Example 7: With pandas DataFrame
-# ==================================
-"""
-Common use case: you have a pandas DataFrame with image paths.
-
-```python
-import pandas as pd
-import lenslet
-
-# Your DataFrame has an 'image_path' column
-df = pd.DataFrame({
-    'image_path': ['/path/img1.jpg', '/path/img2.jpg'],
-    'label': ['cat', 'dog'],
-    'confidence': [0.95, 0.88]
-})
-
-# Extract image paths and launch
-datasets = {
-    "predictions": df['image_path'].tolist()
-}
-
-lenslet.launch(datasets, lenslet.LaunchOptions(blocking=False, port=7070))
-```
-"""
-
-
-# Example 8: Multiple datasets from different sources
-# ====================================================
-"""
-Organize images from different sources/experiments:
-
-```python
-import lenslet
-
-datasets = {
-    "experiment_1": [
-        "/data/exp1/img1.jpg",
-        "/data/exp1/img2.jpg",
-    ],
-    "experiment_2": [
-        "s3://results/exp2/img1.jpg",
-        "s3://results/exp2/img2.jpg",
-    ],
-    "baseline": [
-        "/data/baseline/img1.jpg",
-    ],
-}
-
-lenslet.launch(datasets, lenslet.LaunchOptions(blocking=False, port=7070))
-
-# Navigate between datasets in the gallery UI
-# Each dataset appears as a separate folder
-```
-"""
-
-
 if __name__ == "__main__":
-    print("Lenslet Programmatic API Examples")
-    print("=" * 50)
-    print("\nSee the function docstrings and code for examples.")
-    print("\nBasic usage:")
-    print("  import lenslet")
-    print("  datasets = {'my_images': ['/path/img1.jpg', '/path/img2.jpg']}")
-    print("  lenslet.launch(datasets, lenslet.LaunchOptions(blocking=False, port=7070))")
+    example_blocking()

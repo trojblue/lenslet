@@ -1,35 +1,112 @@
 # Lenslet
 
-A lightweight image gallery server for fast visual triage. Point it at a directory or a Parquet table and browse instantly in your browser. Lenslet keeps the source images read-only and stores workspace state separately.
+Lenslet serves an image directory or a Parquet table as a browser gallery. Inspect model outputs side by side, sort by dataset metrics and share a review with teammates. Ratings, notes and tags live in the workspace. The original images stay unchanged.
 
-![](scorecard.png)
+With Python 3.10–3.13 installed, run these commands from a directory that contains a folder named `runs` with your images.
 
-## Introduction
+```bash
+pip install lenslet
+lenslet ./runs
+```
 
-Lenslet is a self-contained image gallery server designed for simplicity and speed. It indexes directories on-the-fly, generates thumbnails on demand, and serves everything through a clean web interface. Perfect for quickly browsing local image collections or large Parquet-backed datasets without modifying the source images.
+Open the address printed in the terminal. See [Review a dataset](#review-a-dataset) for ordering and keyboard controls, [Share a review](#share-a-review) for links and permissions, or [Installation](#installation) to run the current source.
 
+![Lenslet showing Run 2 sorted by confidence, with a score histogram, scene categories and a reviewer’s rating and notes for the selected image.](docs/images/lenslet-review.jpg)
 
-![](https://github.com/user-attachments/assets/920463b1-3a91-44eb-bf90-85e426cf7357)
-![](https://github.com/user-attachments/assets/c2a743ea-72d1-4b32-bc4a-ef7146f88ddf)
+The example uses [Unsplash photos](https://unsplash.com/license) with synthetic scores and annotations.
 
 ## Features
 
-- **Workspace-aware**: Persists UI state (Smart Folders/views) and optional thumbnail cache under `.lenslet/` (or `<parquet>.lenslet.json`)
-- **Workspace themes**: Browse mode supports `Original`, `Teal`, and `Charcoal` presets persisted per workspace, with matching dynamic tab favicon accents
-- **Read-only sources**: Never writes into your image directories or S3 buckets
-- **Local + S3 + HTTP**: Mix local files, `s3://` URIs, and URLs with smart source parsing
-- **Metrics & filtering**: Sort/filter by numeric metrics from Parquet (histograms + range brushing)
-- **Embedding similarity**: Find similar images from fixed-size list embeddings (cosine; optional FAISS acceleration)
-- **Labels & export**: Tag, rate, and annotate items, then export metadata as JSON or CSV
-- **Ranking mode (MVP)**: Launch `lenslet rank <dataset.json>` for per-instance ranking with autosave/resume
-- **Single command**: Just point to a directory or Parquet file and go
+- Review local images, S3 objects and HTTP URLs together. Group them by folder or by a display path in a table.
+- Filter by ratings, tags, categories and numeric ranges. Sort by a measurement or a score you define.
+- Find similar images across folders using embeddings, with optional FAISS acceleration.
+- Save a shared view, annotate a selection, download originals or export the review as CSV, JSON, PNG or GIF.
+- [Rank sets of images](#ranking-mode-mvp) with ties, automatic saves and resume.
 
-## Touch + Mobile Controls
+## Review a dataset
 
-- Tap-first browse flow: on touch devices, tap once to select and tap the selected item again to open the viewer.
-- Explicit actions on touch: grid and folder action buttons are visible on coarse pointers; right-click still works on desktop.
-- Mobile select mode: use the `Select`/`Done` toggle in the narrow-screen toolbar drawer to multi-select without Shift/Ctrl keys.
-- Viewer navigation at phone widths: next/previous controls remain available on narrow screens (including in-viewer controls at very small widths).
+1. **Order the review.** Put each run in its own folder. The tree lists `Run 2` before `Run 10`. Choose **Filename** in ascending order to see `step_2.png` before `step_10.png`. For a curated table, choose **Table order** to follow the input rows.
+2. **Inspect a photo.** Double-click it or select it and press Enter. Use the arrow keys to move and Esc to return. On a touch screen, tap once to select and again to open.
+3. **Compare images.** Ctrl-click a second photo (Cmd-click on Mac) or use **Select**, then choose **Compare**. Drag the divider, zoom with `+` or `−` and pan with Shift and the arrow keys. Click the zoom readout to fit both images and center the divider.
+4. **Record decisions.** In a writable workspace, use keys `1`–`5` to rate the selection and `0` to clear ratings. Use the Inspector for notes and tags. Click a value in **Basics** to copy it.
+5. **Review the results.** Sort by **Star rating** to see five-star images first. Reverse the order to start with one star. Ties follow filename order. Unrated images stay at the end.
+
+In a small window, open the folder panel or Inspector as needed. The toolbar menu holds controls that no longer fit. Filenames and dimensions are centered below each image by default. In **Settings**, turn on **Single-line captions** for a shorter, left-aligned row. **Show magnifier** controls the preview icon in the lower right of each photo and starts on.
+
+### Prepare a review table
+
+Use `--source-column` for the file or URL and `--path-column` for a unique display path like `Run 2/step_10.png`. Keep those paths stable across revisions. Lenslet uses them to match annotations to images. **Table order** preserves the relative order of the rows available in the current image column.
+
+Lenslet adds suffixes such as `-2` to repeated paths. A row with a missing image can reserve a name, so switching columns can leave gaps in the numbering. If an older review used duplicate paths, check its annotations against the images before continuing. A path alone cannot identify which duplicate a reviewer meant.
+
+For exact identifiers, open **Other table fields** in the Inspector. If a numeric field contains an integer outside ±9,007,199,254,740,991 or a decimal that would change when converted to a browser number, Lenslet keeps it as text and excludes that field from numeric sorts and charts.
+
+### Inspect scores
+
+Sort by a metric to see its value beside each filename or below it, where space allows. A dash means the image has no score. The ≈ symbol marks a rounded value.
+
+Open **Metrics** to choose a field. Drag across its histogram or enter a minimum, a maximum or both. Each chart counts images with a value for that field across the full result, so its count can differ from the gallery total. Select a single image to see the exact score. You can copy that number back into a filter.
+
+Use **Derived** to combine fields. Check the preview and choose **Sort by score**. If the name matches a source column, Lenslet adds “Derived” to the score label so you can tell the two apart.
+
+### Export a review
+
+| What you need | Where to find it |
+| --- | --- |
+| All annotations in a folder | Choose **Export folder metadata** in the folder menu. The file follows the chosen order and includes subfolders and images hidden by filters. |
+| Annotations for a subset | Select the images and choose **Export selection metadata** in the image menu. Check the selected count first. |
+| Original files | Choose **Download** for one image or **Download ZIP** for multiple images. The ZIP keeps the gallery folder structure and the original file contents, including embedded metadata. |
+| A labeled comparison | In the Inspector, enter one line per image under **Export labels**. Use **Export PNG** for up to 12 images or **Export GIF** for up to 24. |
+
+Selection exports follow the order you picked the images. Turn off **Compare in selection order** in **Settings** to use gallery order. **Metadata differences** compares the first six images. Ratings, notes and tags apply to the whole selection.
+
+CSV and JSON include `path`, `folder`, `name`, `star`, `type`, `size`, `width`, `height`, `tags` and `notes`. Source URLs and extra table columns stay out of the export. Join on the gallery path to recover your measurements from the original table. A dimension that Lenslet has yet to measure is blank in CSV and `null` in JSON. For a table with missing sizes, start Lenslet with `--probe-dimensions` to measure them up front.
+
+One ZIP can hold up to 65,535 distinct images and must be under 2 GiB. Each remote image must fit the 512 MiB download limit. The server prepares the whole archive before sending it. If a file is unavailable, retry or remove that image from the selection. Use smaller batches when browser memory is limited.
+
+### Work from the keyboard
+
+Focus a photo to use these shortcuts. On a Mac, use Cmd in place of Ctrl and Option in place of Alt.
+
+In **Select** mode, tap images in order or move with the arrow keys and press Space to pick them. Use the corner magnifier or press Enter to inspect a photo. Esc returns to your picks. Ratings in the viewer apply only to the open image.
+
+| In the gallery | Keys |
+| --- | --- |
+| Move one image or one screen | Arrow keys or Page Up and Page Down |
+| Move to the first or last image in the row | Home or End |
+| Jump to the start or the last loaded image | Ctrl+Home or Ctrl+End |
+| Toggle an image in the selection | Space |
+| Extend the selection | Shift with the arrow keys, or Shift-click |
+| Add a range to earlier picks | Ctrl+Shift with the arrow keys, or Ctrl+Shift-click |
+| Select all **loaded** images | Ctrl+A. If the count is partial, load more and select again. |
+| Open the focused image or return to the grid | Enter or Esc |
+| Search the gallery | `/` |
+| Toggle the folder panel or Inspector | Ctrl+B or Ctrl+Alt+B |
+
+### Share a review
+
+**Choose the scope first.** A folder or image link points into the dataset the server is currently serving. Reviewers can still open its other folders. To share only one run, start Lenslet with that run as the root. Give each active review a separate address or port.
+
+- **Local network.** `lenslet ./runs --host 0.0.0.0 --port 7070` listens on all IPv4 interfaces. Open the server’s network address in your browser before copying a link. A link to `127.0.0.1` points to the recipient’s own machine.
+- **Public URL.** `lenslet ./runs --share` prints a public, read-only link. Keep the server running.
+- **Remote annotation.** With either command, adding `--allow-remote-writes` lets **anyone who can reach the server** change a writable workspace. Use this only where you trust everyone with access.
+
+| What to send | How to get the link |
+| --- | --- |
+| A run in the chosen order | Open the run's menu and choose **Copy folder link**, or **Copy view link** after sorting. With active filters, **Copy full folder link** opens the entire run in that order. |
+| A specific result | Choose **Copy image link in results** to keep the shareable search and filters, or **Copy image link in full folder** to browse the entire run from that photo. With no filters, choose **Copy image link**. |
+| A filtered view | Choose **Copy view link** from the active folder's menu. To include the active tool, copy the browser address. Check the address before sharing it. |
+| Similar images | Use **Copy view link** on **All images** when searching from a photo. The link repeats the search against the current dataset. |
+
+Lenslet omits note filters, source URL filters and pasted vectors from links. **Copy view link** is unavailable when a link would omit part of the result. Back and Forward can reopen recent vector results in the same tab. After a reload or a change of dataset, enter the vector again.
+
+**Save shared folder** stores the search, filters and sort in the workspace. Everyone with access can read them, including any text in a note filter. In a read-only session, **Export JSON** downloads the view to your computer. Both save the rules for showing all results in gallery order. To keep just your picks in their chosen sequence, [export the selection](#export-a-review) or [start a separate review from a ZIP](QUICKSTART_API.md#review-only-your-picks).
+
+The viewer shows the folder with the filename so you can tell identical names in different runs apart. Open **Sync status** and click an image under **Recent edits** to copy its path in the gallery.
+
+Edits from other reviewers appear while you work. If two people change the same value, review the conflict and choose **Keep mine** or **Keep theirs**. If the save fails, use **Retry save** before closing the tab.
+
+On tables with a choice of image columns, changing the column affects everyone. If a link refers to a different column, Lenslet warns the recipient and opens the folder without applying the old view.
 
 ## Installation
 
@@ -86,7 +163,7 @@ lenslet <directory|table.parquet|org/dataset|s3://.../table.parquet> [options]
 Options:
   -p, --port PORT              Port to listen on (default: 7070; auto-increment if in use)
   -H, --host HOST              Host to bind to (default: 127.0.0.1)
-  --thumb-size SIZE            Thumbnail short edge in pixels (default: 256)
+  --thumb-size SIZE            Thumbnail short edge in pixels (default: 384)
   --thumb-quality QUALITY      Thumbnail WebP quality 1-100 (default: 70)
   --source-column NAME         Column to load image paths from in table mode
   --path-column NAME           Column to use as Lenslet logical paths in table mode
@@ -199,21 +276,34 @@ Ranking mode constraints and semantics:
 - Image paths are local filesystem paths only (absolute or relative to dataset JSON location).
 - Each instance must have a unique non-empty `instance_id` and a non-empty `images` array.
 - Saves are append-only JSONL entries. Default results path is `<dataset_dir>/.lenslet/ranking/<dataset_stem>.results.jsonl`.
-- Results path must not point inside a served image directory; override with `--results-path` if needed.
-- Resume index is deterministic: `last_completed_instance_index + 1`, wrapping to `0` when all are complete.
-- `GET /rank/export` collapses to latest-per-instance entries; `completed_only=true` filters to completed items only.
+- Keep the results file outside any served image directory. Use `--results-path` to choose its location.
+- Lenslet resumes rankings when the set ID and the ordered image IDs and absolute paths match. Older entries without an image signature stay in the log but do not resume. Replacing image contents at the same paths preserves the rankings. Use a new results file for a different review.
+- The session opens the first unfinished set, including a set you reopened. Once every set is complete, the session returns to the first set.
+- Each set has its own save sequence. `POST /rank/save` expects `save_seq` to start at 1 and increase by one after each acknowledged save. Retrying the same ranks at the current sequence is safe. A conflicting edit returns HTTP 409 with the current ranks. Choose **Review** to compare both versions before keeping one.
+- `GET /rank/export` returns the latest result for each set. Add `?completed_only=true` to include only completed sets. The **Export** button downloads this JSON.
+- Each group in `final_ranks` contains the image IDs tied at one rank, in order from best to worst. When there are gaps, `rank_positions` gives the one-based rank of each group. For example, `"final_ranks": [["0", "2"], ["1"]], "rank_positions": [1, 3]` leaves the second rank empty.
 
-Ranking mode interaction (current):
+#### Ranking images
 
-- Layout is split into a larger top `Unranked` workspace and bottom rank buckets (`1`, `2`, `3`, ...).
-- Desktop mouse pointers can drag a splitter between top and bottom sections; narrow/coarse-pointer layouts use a fixed stacked layout.
-- Board hotkeys: `1-9` assign focused image to rank and auto-advance to next unranked image in initial dataset order, `ArrowLeft/ArrowRight` move selection, `q/e` navigate previous/next instance, and `Enter` opens fullscreen.
-- Fullscreen hotkeys: `a/d` navigate previous/next image in initial order, `1-9` assign rank for current fullscreen image, and `Escape` closes fullscreen while restoring board focus to that image.
-- `Backspace` no longer performs instance navigation.
+Select an image and choose a rank, or drag the image onto a rank. Multiple images can share a rank. After the board advances to the next photo, use **Undo** to reverse your last assignment. To return a ranked photo to the unassigned area, select it and choose **Unassign**.
+
+Changes save automatically. If saving fails, use **Retry** before leaving the set. A read-only session lets you browse all sets and export completed rankings.
+
+| Action | Keyboard |
+| --- | --- |
+| Select the previous or next photo | Left or Right arrow, or `A` or `D` |
+| Assign the selected photo and advance to the next unassigned photo | `1` through `9` |
+| Undo the last assignment after the board advances | `Ctrl+Z` or `Cmd+Z` |
+| Inspect a photo fullscreen | `Enter` |
+| Assign a rank while staying on the fullscreen photo | `1` through `9` |
+| Return to the selected photo on the board | `Esc` |
+| Go to the previous or next set | `Q` or `E` |
+
+On desktop, drag the divider to resize the unassigned area or focus it and press the Up or Down arrow. Narrow screens use a fixed split. The size slider adjusts the thumbnails.
 
 ### Embedding Similarity Search
 
-Lenslet auto-detects fixed-size list embedding columns in `items.parquet` (or you can force them with `--embedding-column`). The UI exposes a "Find similar" action, and the API supports path-based or base64 vector queries.
+Lenslet detects fixed-size list embedding columns in `items.parquet`. You can also specify them with `--embedding-column`. Select an image and choose **Find similar** in the Inspector or the image menu. Matches come from all folders. Click the seed filename below the gallery to adjust a photo search. In **Basics**, click the similarity score to copy its full precision. **Minimum score** includes the boundary. A minimum of `1` keeps exact matches in vector direction, even when the vector lengths differ.
 
 ```bash
 # Search by selected image path
@@ -242,52 +332,33 @@ python scripts/embed_parquet_embeddings.py /data/items.parquet --image-column im
 
 ### Programmatic API (Python/Jupyter)
 
-Launch Lenslet directly from Python code or notebooks.
+For a runnable example, open the [review notebook](examples/notebook_example.ipynb) or follow the [Python quick start](QUICKSTART_API.md). Both launchers open read-only galleries. To collect annotations, [save the rows to Parquet](QUICKSTART_API.md#save-ratings-notes-and-tags) and serve the table from the command line.
 
-Use `lenslet.launch(...)` for named dataset maps:
-
-```python
-import lenslet
-
-datasets = {
-    "my_images": ["/path/to/img1.jpg", "/path/to/img2.jpg"],
-    "more_images": [
-        "s3://bucket/img3.jpg",           # S3 URIs
-        "https://example.com/img4.jpg",   # HTTP/HTTPS URLs
-    ],
-}
-
-# Launch in non-blocking mode (returns immediately)
-lenslet.launch(datasets, lenslet.LaunchOptions(blocking=False, port=7070))
-```
-
-Use `lenslet.launch_table(...)` for a single table-like payload:
+Use `launch_table` for a list of rows, a pandas DataFrame or a PyArrow table. In a notebook, put the rows in the order you want someone to review them.
 
 ```python
 import lenslet
 
 rows = [
-    {"path": "gallery/a.jpg", "source": "/data/gallery/a.jpg"},
-    {"path": "gallery/b.jpg", "source": "/data/gallery/b.jpg"},
+    {"path": "Run 2/Reference.png", "source": "step_160.png", "steps": 160},
+    {"path": "Run 2/Fast.png", "source": "step_8.png", "steps": 8},
 ]
-
-lenslet.launch_table(
+server = lenslet.launch_table(
     rows,
-    lenslet.TableLaunchOptions(blocking=False, port=7070, base_dir="/data"),
+    lenslet.TableLaunchOptions(source_column="source", path_column="path", base_dir="runs"),
 )
 ```
 
-Table inputs use the same `TableInput` contract as server table mode: a
-`pyarrow.Table`-like object with `to_pydict()`, a pandas `DataFrame`-like
-object with `columns`/`to_dict()`, or a list of dict rows.
+Open [Run 2 in table order](http://127.0.0.1:7070/?sort=builtin%3Arow%3Aasc#/Run%202) when the server is ready. For named folders without extra columns, use `server = lenslet.launch({"Run 2": ["runs/step_8.png"]})` instead.
 
-**Key Features:**
-- 🚀 **Jupyter-friendly**: Non-blocking mode for notebooks
-- ☁️ **S3 support**: Automatically handles S3 URIs via presigned URLs
-- 📁 **Multiple datasets**: Organize images into named collections
-- 🔗 **Mixed sources**: Combine local files, S3 URIs, and HTTP URLs
+Keep the returned process so you can stop just that gallery before reusing the port.
 
-The dataset and table launch paths are explicit. Shared settings live in `LaunchOptions`; table-only settings such as `source_column` and `base_dir` live in `TableLaunchOptions`.
+```python
+server.terminate()
+server.join()
+```
+
+In a script, put the launch call under `if __name__ == "__main__":`. Set `blocking=True` in the launch options to serve in the current process until Ctrl+C.
 
 ## Module Map (Post-Refactor Baseline)
 
@@ -424,33 +495,29 @@ cd frontend && npm run build && cd ..
 rsync -a --delete frontend/dist/ src/lenslet/frontend/
 ```
 
-## Hotpath API Notes (2026-02)
+## Gallery API
 
-- `GET /folders?recursive=1` returns the full recursive list in a single response.
-- `path`, `recursive`, and `count_only` are the active folder query contract.
-- `GET /file` now streams local file-backed sources and falls back to byte responses for non-local/remote sources.
-- Full-file prefetch is restricted to viewer/compare contexts and sends `x-lenslet-prefetch: viewer|compare`.
-- `GET /health` exposes hotpath runtime counters/timers under `hotpath.counters` and `hotpath.timers_ms`.
-
-### Deferred Performance Backlog
-
-The following items are intentionally deferred from the hotpath sprint:
-- Indexed search path to replace O(N) in-memory scans.
-- Folder tree virtualization/flattening for very large trees.
-- Configurable or batched label persistence writes.
+- `POST /folders/query` pages through ordered results. `POST /folders/facets` provides counts and distributions for the full matching population.
+- `GET /folders?recursive=1` returns the full recursive list in one response. Use `count_only` when you only need the total.
+- `GET /file` serves one original. `POST /file/archive` takes a JSON object with a `paths` array in download order.
+- `GET /health` reports the workspace, permissions, indexing progress and the current event position. See [Development](DEVELOPMENT.md) for the gallery's live update and build contracts.
 
 ## Notes
 
-- **Workspace files**: `.lenslet/views.json` stores Smart Folders; optional thumbnail cache lives under `.lenslet/thumbs/`
-  - For Parquet, views live at `<table>.lenslet.json` and thumbs at `<table>.cache/thumbs/`
-  - With `--no-write`, workspace files go under `/tmp/lenslet/<dataset-hash>/` instead
-- **Embedding cache**: `.lenslet/embeddings_cache/` (or `<table>.cache/embeddings_cache/`) stores cached embedding indexes
-- **Read-only sources**: The server never writes into your image directories or S3 buckets
-- **Labels**: Tags/notes/ratings are editable in the UI (session-only) and exportable as JSON/CSV
-- **No-write mode**: Pass `--no-write` to keep the dataset read-only; caches and views are stored under `/tmp/lenslet/<dataset-hash>/` (thumbnail cache capped at 200 MB)
-- **Remote writes**: `--share` is read-only by default. Adding `--allow-remote-writes` lets anyone who can reach the server modify labels, Smart Folders, and other workspace state; use it only with trusted viewers.
-- **Formats**: Supports JPEG, PNG, and WebP
-- **Hidden files**: Files/folders starting with `.` are ignored
+- Directory workspaces keep saved views, annotations and caches under `.lenslet/`. Parquet workspaces use `<table>.lenslet.json` for views, `<table>.lenslet.labels.*` for annotations and `<table>.cache/` for caches.
+- `--no-write` moves workspace files to `/tmp/lenslet/<dataset-hash>/`. Users with edit access can still save annotations there.
+- Dimension and embedding caches now use version 3. The first visit with an older cache rebuilds the affected entries.
+- Lenslet supports JPEG, PNG and WebP. It skips files and folders whose names start with a dot.
+
+<details>
+<summary>Earlier screenshots and project scorecard</summary>
+
+![Earlier Lenslet screenshot](https://github.com/user-attachments/assets/920463b1-3a91-44eb-bf90-85e426cf7357)
+![Earlier Lenslet screenshot](https://github.com/user-attachments/assets/c2a743ea-72d1-4b32-bc4a-ef7146f88ddf)
+
+![Earlier project scorecard showing 91.1 overall and 88.9 strict](scorecard.png)
+
+</details>
 
 ## License
 

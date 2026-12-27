@@ -1,128 +1,61 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
-import type { BrowseFolderPayload } from '../../lib/types'
-import { folderQueryKey, useFolder } from '../../api/folders'
-import { api } from '../../api/client'
-import { middleTruncate } from '../../lib/util'
-import { joinPath, sanitizePath } from '../../lib/paths'
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { BrowseFolderPayload, OpenFolderActions } from '../../lib/types'
+import { ChevronDown, ChevronRight, Ellipsis } from 'lucide-react'
+import FolderName from './FolderName'
 import { useFolderTreeKeyboardNav } from './hooks/useFolderTreeKeyboardNav'
-
-interface Root {
-  label: string
-  path: string
-}
+import { folderAncestors, useFolderTreeRows, type TreeRoot, type TreeRow, type TreeFolder, type TreeStatus } from './hooks/useFolderTreeRows'
+import { useFolderTreeWindow } from './hooks/useFolderTreeWindow'
 
 interface FolderTreeProps {
   active?: boolean
   current: string
-  roots: Root[]
+  roots: TreeRoot[]
   data?: BrowseFolderPayload
+  initialRootCount?: number
   onOpen: (path: string) => void
   onPullRefresh?: () => Promise<void> | void
-  onResize?: (e: React.PointerEvent<HTMLDivElement>) => void
-  onContextMenu?: (e: React.MouseEvent, path: string) => void
-  onOpenActions?: (path: string, anchor: { x: number; y: number }) => void
-  countVersion?: number
+  onOpenActions?: OpenFolderActions
   className?: string
-  showResizeHandle?: boolean
 }
 
 const PULL_REFRESH_THRESHOLD = 64
 const MAX_PULL_DISTANCE = 120
-
-function getExpandedAncestorPaths(path: string): string[] {
-  const parts = path.split('/').filter(Boolean)
-  const ancestors = ['/']
-  let current = ''
-  for (const part of parts) {
-    current = current ? `${current}/${part}` : `/${part}`
-    ancestors.push(current)
-  }
-  return ancestors
-}
+const compactTotal = new Intl.NumberFormat('en', { notation: 'compact', maximumSignificantDigits: 3 })
+const usePrepaint = typeof window === 'undefined' ? useEffect : useLayoutEffect
 
 export default function FolderTree({
   active = true,
   current,
   roots,
   data,
+  initialRootCount,
   onOpen,
   onPullRefresh,
-  onResize,
-  onContextMenu,
   onOpenActions,
-  countVersion,
   className,
-  showResizeHandle = true,
 }: FolderTreeProps) {
-  const [expanded, setExpanded] = useState<Set<string>>(new Set(['/']))
-  const countCacheRef = useRef<Map<string, number>>(new Map())
-  const inflightRef = useRef<Map<string, Promise<number>>>(new Map())
+  const [expanded, setExpanded] = useState(() => new Map(folderAncestors(current).map(path => [path, true])))
+  const rows = useFolderTreeRows(active, roots, current, expanded, data)
+  // The boot total is available before first paint, including on deep links.
+  // Keep room for three digits without resizing when child counts arrive.
+  const smallCollection = initialRootCount != null && initialRootCount < 1000
+  const toggle = (path: string) => setExpanded(previous => new Map(previous).set(path, !previous.get(path)))
   const [isPullRefreshing, setIsPullRefreshing] = useState(false)
   const [pullDistance, setPullDistance] = useState(0)
   const pullStartYRef = useRef<number | null>(null)
   const isPullingRef = useRef(false)
-  const queryClient = useQueryClient()
   const resetPullState = useCallback(() => {
     setPullDistance(0)
     pullStartYRef.current = null
     isPullingRef.current = false
   }, [])
 
-  const getSubtreeCount = useCallback(async (path: string): Promise<number> => {
-    const target = sanitizePath(path || '/')
-    const cache = countCacheRef.current
-    const inflight = inflightRef.current
-    const cached = cache.get(target)
-    if (cached !== undefined) return cached
-
-    const recursiveKey = folderQueryKey(target, { recursive: true })
-    const cachedRecursive = queryClient.getQueryData<BrowseFolderPayload>(recursiveKey)
-    if (cachedRecursive) {
-      const count = cachedRecursive.total_items ?? cachedRecursive.items.length
-      cache.set(target, count)
-      return count
-    }
-
-    const pending = inflight.get(target)
-    if (pending) return pending
-
-    const promise = (async () => {
-      try {
-        const state = queryClient.getQueryState(recursiveKey)
-        if (state?.fetchStatus === 'fetching') {
-          const folder = await queryClient.fetchQuery({
-            queryKey: recursiveKey,
-            queryFn: () => api.getFolder(target, { recursive: true }),
-          })
-          const count = folder.total_items ?? folder.items.length
-          cache.set(target, count)
-          return count
-        }
-        const count = await api.getFolderCount(target)
-        cache.set(target, count)
-        return count
-      } finally {
-        inflight.delete(target)
-      }
-    })()
-
-    inflight.set(target, promise)
-    return promise
-  }, [queryClient])
-
-  useEffect(() => {
-    countCacheRef.current.clear()
-    inflightRef.current.clear()
-  }, [countVersion])
-
-  useEffect(() => {
-    const ancestorPaths = getExpandedAncestorPaths(current)
+  usePrepaint(() => {
+    const ancestorPaths = folderAncestors(current)
     setExpanded((prev) => {
-      const next = new Set(prev)
-      for (const ancestorPath of ancestorPaths) {
-        next.add(ancestorPath)
-      }
+      if (ancestorPaths.every(path => prev.get(path))) return prev
+      const next = new Map(prev)
+      for (const path of ancestorPaths) next.set(path, true)
       return next
     })
   }, [current])
@@ -142,15 +75,15 @@ export default function FolderTree({
 
   const handleTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
     if (!onPullRefresh || isPullRefreshing) return
-    if (e.touches.length !== 1) return
+    if (e.touches.length !== 1) return resetPullState()
     if (e.currentTarget.scrollTop > 0) return
     pullStartYRef.current = e.touches[0].clientY
     isPullingRef.current = false
-  }, [onPullRefresh, isPullRefreshing])
+  }, [onPullRefresh, isPullRefreshing, resetPullState])
 
   const handleTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
     if (!onPullRefresh || isPullRefreshing) return
-    if (e.touches.length !== 1) return
+    if (e.touches.length !== 1) return resetPullState()
     const startY = pullStartYRef.current
     if (startY == null) return
     if (e.currentTarget.scrollTop > 0) {
@@ -164,7 +97,6 @@ export default function FolderTree({
     }
     if (!isPullingRef.current && delta < 8) return
     isPullingRef.current = true
-    e.preventDefault()
     setPullDistance(Math.min(MAX_PULL_DISTANCE, delta * 0.55))
   }, [isPullRefreshing, onPullRefresh, resetPullState])
 
@@ -193,10 +125,11 @@ export default function FolderTree({
   return (
     <div
       className={treeContainerClass}
+      data-small-collection={smallCollection || undefined}
       onTouchStart={onPullRefresh ? handleTouchStart : undefined}
       onTouchMove={onPullRefresh ? handleTouchMove : undefined}
       onTouchEnd={onPullRefresh ? handleTouchEnd : undefined}
-      onTouchCancel={onPullRefresh ? handleTouchEnd : undefined}
+      onTouchCancel={onPullRefresh ? resetPullState : undefined}
     >
       {showPullIndicator && (
         <div
@@ -207,222 +140,187 @@ export default function FolderTree({
           {isPullRefreshing ? 'Refreshing…' : (pullReady ? 'Release to refresh' : 'Pull to refresh')}
         </div>
       )}
-      <div className="p-1" role="tree" aria-label="Folders">
-        {roots.map(r => (
-          <TreeNode
-            active={active}
-            key={r.path}
-            path={r.path}
-            label={r.label}
-            depth={0}
-            current={current}
-            expanded={expanded}
-            setExpanded={setExpanded}
-            onOpen={onOpen}
-            onContextMenu={onContextMenu}
-            onOpenActions={onOpenActions}
-            initial={data}
-            getSubtreeCount={getSubtreeCount}
-            countVersion={countVersion}
-          />
-        ))}
-      </div>
-      {showResizeHandle && (
-        <div
-          className="toolbar-offset sidebar-resize-handle absolute bottom-0 left-[calc(var(--grid-left)-6px)]"
-          onPointerDown={onResize}
-        />
-      )}
+      <TreeList
+        active={active}
+        current={current}
+        rows={rows}
+        onOpen={onOpen}
+        onToggle={toggle}
+        onOpenActions={onOpenActions}
+      />
     </div>
   )
 }
 
-interface TreeNodeProps {
-  active: boolean
-  path: string
-  label: string
-  depth: number
-  current: string
-  expanded: Set<string>
-  setExpanded: (updater: (s: Set<string>) => Set<string>) => void
-  onOpen: (path: string) => void
-  onContextMenu?: (e: React.MouseEvent, path: string) => void
-  onOpenActions?: (path: string, anchor: { x: number; y: number }) => void
-  initial?: BrowseFolderPayload
-  getSubtreeCount: (path: string) => Promise<number>
-  countVersion?: number
+type TreeActions = Pick<FolderTreeProps, 'onOpen' | 'onOpenActions'> & {
+  onToggle: (path: string) => void
 }
 
-function TreeNode({
-  active,
-  path,
-  label,
-  depth,
-  current,
-  expanded,
-  setExpanded,
-  onOpen,
-  onContextMenu,
-  onOpenActions,
-  initial,
-  getSubtreeCount,
-  countVersion,
-}: TreeNodeProps) {
-  const isExpanded = expanded.has(path)
-  const isActive = current === path
-  const shouldFetchFolder = shouldObserveFolderNode(active, path, isExpanded, isActive)
-  const { data, isError } = useFolder(path, { enabled: shouldFetchFolder })
-  const folderPayload = initial && path === initial.path ? initial : data
-  const hasFolderData = !!folderPayload
-  const isLeaf = hasFolderData ? folderPayload.folders.length === 0 : false
-  const [subtreeCount, setSubtreeCount] = useState<number | null>(
-    folderPayload ? folderPayload.items.length : null,
-  )
+type TreeListProps = TreeActions & {
+  rows: TreeRow[]
+  active: boolean
+  current: string
+}
 
-  const onKeyDown = useFolderTreeKeyboardNav({
-    path,
-    isLeaf,
-    isExpanded,
-    setExpanded,
-    onOpen,
-  })
+function TreeList({ rows, current, active, ...actions }: TreeListProps) {
+  const { focusedPath, ...keyboard } = useFolderTreeKeyboardNav(rows)
+  const { tree, entry, selected, virtualizer } = useFolderTreeWindow(rows, current, focusedPath, active)
 
-  const toggle = (e: React.MouseEvent<HTMLButtonElement>) => {
-    e.stopPropagation()
-    if (isLeaf) return
-    setExpanded((prev) => {
-      const next = new Set(prev)
-      if (next.has(path)) {
-        next.delete(path)
-      } else {
-        next.add(path)
-      }
-      return next
-    })
+  function renderItem(index: number, style?: React.CSSProperties) {
+    const row = rows[index]
+    if (row.kind === 'status') return <BranchStatus key={'status:' + row.path} row={row} index={index} style={style} />
+    return (
+      <FolderItem
+        {...actions}
+        key={row.path}
+        item={row}
+        index={index}
+        selected={selected === index}
+        entry={entry === index}
+        style={style}
+      />
+    )
   }
-
-  const openActions = (e: React.MouseEvent<HTMLButtonElement>) => {
-    e.stopPropagation()
-    if (!onOpenActions) return
-    const rect = e.currentTarget.getBoundingClientRect()
-    onOpenActions(path, { x: rect.right - 4, y: rect.bottom - 4 })
-  }
-
-  useEffect(() => {
-    let cancelled = false
-    if (!active) return
-    if (!folderPayload) {
-      setSubtreeCount(null)
-      return
-    }
-    setSubtreeCount(folderPayload.items.length)
-    const shouldResolveRecursiveCount = isExpanded && (depth > 0 || isActive)
-    if (!shouldResolveRecursiveCount) {
-      return
-    }
-    getSubtreeCount(path)
-      .then((count) => {
-        if (!cancelled) setSubtreeCount(count)
-      })
-      .catch((err) => {
-        if (!cancelled) console.warn(`Failed to compute subtree count for ${path}:`, err)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [active, folderPayload, path, getSubtreeCount, countVersion, isExpanded, depth, isActive])
 
   return (
-    <div>
-      <div
-        className={`tree-row flex items-center gap-1.5 py-1 px-2 rounded-md cursor-pointer min-h-[40px] outline-none transition-colors duration-75 ${isActive ? 'bg-accent/20 text-accent font-medium' : 'hover:bg-white/5 text-text'}`}
-        role="treeitem"
-        aria-level={depth+1}
-        aria-expanded={isLeaf ? undefined : isExpanded}
-        aria-selected={isActive}
-        tabIndex={isActive ? 0 : -1}
-        style={{ paddingLeft: 8 + depth * 14 }}
-        onClick={() => onOpen(path)}
-        onContextMenu={(e) => {
-          e.preventDefault()
-          e.stopPropagation()
-          onContextMenu?.(e, path)
-        }}
-        onKeyDown={onKeyDown}
-      >
-        <button
-          type="button"
-          className="tree-expand-btn touch-manipulation"
-          onClick={toggle}
-          aria-label={isLeaf ? `No subfolders in ${label}` : `${isExpanded ? 'Collapse' : 'Expand'} ${label}`}
-          aria-expanded={isLeaf ? undefined : isExpanded}
-          disabled={isLeaf}
-        >
-          {isLeaf ? '•' : (isExpanded ? '▼' : '▶')}
-        </button>
-        <span className="flex-1 overflow-hidden truncate text-sm" title={label}>{middleTruncate(label, 28)}</span>
-        <span
-          className="tree-row-count text-[10px] opacity-50 bg-white/5 border border-white/5 rounded px-1.5 text-center"
-          data-pending={subtreeCount === null}
-          title={subtreeCount === null ? 'Folder item count loading' : `${subtreeCount.toLocaleString()} items`}
-          aria-label={subtreeCount === null ? 'Folder item count loading' : `${subtreeCount.toLocaleString()} items`}
-        >
-          {subtreeCount === null ? '…' : subtreeCount.toLocaleString()}
-        </span>
-        {onOpenActions ? (
-          <button
-            type="button"
-            className="tree-row-action-btn touch-manipulation"
-            aria-label={`Open actions for ${label}`}
-            aria-haspopup="menu"
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={openActions}
-          >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <circle cx="12" cy="5" r="1.5" />
-              <circle cx="12" cy="12" r="1.5" />
-              <circle cx="12" cy="19" r="1.5" />
-            </svg>
-          </button>
-        ) : (
-          <span className="tree-row-action-btn tree-row-action-placeholder" aria-hidden="true" />
-        )}
-      </div>
-      {isExpanded && !folderPayload && (
-        <div
-          className={`tree-child-state ${isError ? 'text-danger' : 'text-muted'}`}
-          style={{ paddingLeft: 8 + (depth + 1) * 14 }}
-          role={isError ? 'alert' : 'status'}
-        >
-          {isError ? 'Failed to load folders' : 'Loading folders…'}
-        </div>
-      )}
-      {isExpanded && folderPayload?.folders?.map(d => (
-        <TreeNode
-          active={active}
-          key={d.name}
-          path={joinPath(path, d.name)}
-          label={d.name}
-          depth={depth+1}
-          current={current}
-          expanded={expanded}
-          setExpanded={setExpanded}
-          onOpen={onOpen}
-          onContextMenu={onContextMenu}
-          onOpenActions={onOpenActions}
-          getSubtreeCount={getSubtreeCount}
-          countVersion={countVersion}
-        />
-      ))}
+    <div
+      ref={tree}
+      className="folder-tree"
+      role="tree"
+      aria-label="Folders"
+      {...keyboard}
+      style={virtualizer ? { height: virtualizer.getTotalSize() } : undefined}
+    >
+      {virtualizer ? virtualizer.getVirtualItems().map(item => renderItem(item.index, {
+        position: 'absolute', top: item.start, insetInline: 'var(--tree-gutter)',
+      })) : rows.map((_, index) => renderItem(index))}
     </div>
   )
 }
 
-export function shouldObserveFolderNode(
-  active: boolean,
-  path: string,
-  expanded: boolean,
-  current: boolean,
-): boolean {
-  return active && (path === '/' || expanded || current)
+interface BranchStatusProps {
+  row: TreeStatus
+  index: number
+  style?: React.CSSProperties
+}
+
+function BranchStatus({ row, index, style }: BranchStatusProps) {
+  const retry = (event: React.MouseEvent<HTMLButtonElement>) => {
+    const parent = event.currentTarget.parentElement?.previousElementSibling
+    if (parent instanceof HTMLElement) parent.focus({ preventScroll: true })
+    row.retry()
+  }
+
+  return (
+    <div
+      className={`tree-child-state ${row.failed ? 'text-danger' : 'text-muted'}`}
+      style={{ ...style, paddingLeft: `min(${20 + row.depth * 10}px, 16%)` }}
+      data-index={index}
+      role="treeitem"
+      aria-level={row.depth + 2}
+      aria-posinset={1}
+      aria-setsize={-1}
+      aria-disabled={!row.failed}
+    >
+      <span role={row.failed ? 'alert' : 'status'}>
+        {row.failed ? 'Couldn’t load folders' : 'Loading folders…'}
+      </span>
+      {row.failed && <button type="button" className="btn btn-sm" onClick={retry}>Retry</button>}
+    </div>
+  )
+}
+
+type FolderItemProps = TreeActions & {
+  item: TreeFolder
+  index: number
+  selected: boolean
+  entry: boolean
+  style?: React.CSSProperties
+}
+
+function FolderItem({
+  item, index, selected, entry, style, onOpen, onToggle, onOpenActions,
+}: FolderItemProps) {
+  const { path, label, count, expanded } = item
+  const total = count?.toLocaleString()
+  const countLabel = count == null ? undefined : `${total} ${count === 1 ? 'item' : 'items'}`
+  const ExpandIcon = expanded ? ChevronDown : ChevronRight
+
+  const toggle = (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation()
+    event.currentTarget.parentElement?.focus({ preventScroll: true })
+    onToggle(path)
+  }
+
+  const openActions = (source: HTMLElement, x: number, y: number) => {
+    const prefix = source.closest('.tree-row')?.querySelector<HTMLElement>('.folder-name > span')
+    const clipped = prefix && prefix.scrollWidth > prefix.clientWidth
+    onOpenActions?.(path, { x, y }, clipped ? label : undefined)
+  }
+
+  return (
+    <div
+      className="tree-row"
+      data-path={path}
+      data-index={index}
+      role="treeitem"
+      aria-label={countLabel ? `${label} ${countLabel}` : label}
+      aria-level={item.depth + 1}
+      aria-posinset={item.position}
+      aria-setsize={item.siblings}
+      aria-expanded={expanded}
+      aria-selected={selected}
+      aria-current={selected ? 'location' : undefined}
+      aria-keyshortcuts={onOpenActions ? 'Shift+F10' : undefined}
+      tabIndex={entry ? 0 : -1}
+      style={{ ...style, '--tree-depth': item.depth } as React.CSSProperties}
+      onClick={() => onOpen(path)}
+      onContextMenu={(event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        event.currentTarget.focus({ preventScroll: true })
+        openActions(event.currentTarget, event.clientX, event.clientY)
+      }}
+    >
+      <button
+        type="button"
+        className="tree-expand-btn touch-manipulation"
+        onClick={toggle}
+        tabIndex={-1}
+        aria-label={expanded === undefined ? `No subfolders in ${label}` : `${expanded ? 'Collapse' : 'Expand'} ${label}`}
+        aria-expanded={expanded}
+        disabled={expanded === undefined}
+      >
+        {expanded !== undefined && <ExpandIcon size={15} aria-hidden />}
+      </button>
+      <FolderName name={label} />{' '}
+      <span
+        className="tree-row-count"
+        data-pending={count == null}
+        title={countLabel}
+        aria-hidden
+      >
+        {count != null && count >= 100_000 ? compactTotal.format(count) : total}
+      </span>
+      {onOpenActions ? (
+        <button
+          type="button"
+          className="tree-row-action-btn touch-manipulation"
+          aria-label={`Open actions for ${label}`}
+          aria-haspopup="menu"
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation()
+            const rect = event.currentTarget.getBoundingClientRect()
+            openActions(event.currentTarget, rect.right - 4, rect.bottom - 4)
+          }}
+          tabIndex={entry ? 0 : -1}
+        >
+          <Ellipsis size={15} aria-hidden />
+        </button>
+      ) : (
+        <span className="tree-row-action-btn tree-row-action-placeholder" aria-hidden="true" />
+      )}
+    </div>
+  )
 }

@@ -66,7 +66,7 @@ def test_share_banner_and_launch_are_read_only() -> None:
 def test_share_banner_reports_explicit_public_write_override(tmp_path: Path, capsys) -> None:
     root = tmp_path / "gallery"
     root.mkdir()
-    args = _browse_args(directory=str(root), share=True, allow_remote_writes=True)
+    args = _browse_args(directory=str(root), host="0.0.0.0", share=True, allow_remote_writes=True)
     target = cli_browse.BrowseTarget(
         raw_target=str(root),
         target=root,
@@ -79,6 +79,9 @@ def test_share_banner_reports_explicit_public_write_override(tmp_path: Path, cap
     cli_browse._print_browse_banner(args, target, 7070)
 
     output = capsys.readouterr().out
+    assert "http://127.0.0.1:7070" in output
+    assert "network address and port 7070" in output
+    assert "read-only" not in output
     assert "Workspace: publicly writable" in output
     assert "WARNING: Remote writes enabled." in output
     assert "Anyone with the server URL can modify workspace data." in output
@@ -319,7 +322,7 @@ def test_remote_table_launch_uses_detected_source_column(monkeypatch) -> None:
     assert launch_session.kind == "hf_dataset"
     assert launch_session.loaded_from_label == "Hugging Face dataset"
     assert launch_session.target_label == "owner/repo"
-    assert launch_session.detail_label == "Remote table · read-only"
+    assert launch_session.detail_label == "Read-only session"
     assert launch_session.copy_command == "lenslet owner/repo --source-column image_url"
 
 

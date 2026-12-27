@@ -70,8 +70,12 @@ def test_ensure_cloudflared_binary_requires_trusted_binary(monkeypatch) -> None:
         cli._ensure_cloudflared_binary()
 
 
+@pytest.mark.parametrize(
+    ("bind_host", "url_host"),
+    [("0.0.0.0", "127.0.0.1"), ("127.0.0.2", "127.0.0.2"), ("::", "[::1]"), ("::1", "[::1]")],
+)
 def test_share_tunnel_runner_launch_records_owned_process(
-    monkeypatch, tmp_path: Path
+    monkeypatch, tmp_path: Path, bind_host: str, url_host: str,
 ) -> None:
     cloudflared = tmp_path / "cloudflared"
     cloudflared.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -87,11 +91,11 @@ def test_share_tunnel_runner_launch_records_owned_process(
     monkeypatch.setattr(cli, "_ensure_cloudflared_binary", lambda: cloudflared)
     monkeypatch.setattr(cli.subprocess, "Popen", _fake_popen)
 
-    runner = cli._ShareTunnel(port=8888, bind_host="0.0.0.0", verbose=False)
+    runner = cli._ShareTunnel(port=8888, bind_host=bind_host, verbose=False)
 
     assert runner.launch() is process
     assert runner._process is process
-    assert captured["cmd"] == [str(cloudflared), "tunnel", "--url", "localhost:8888"]
+    assert captured["cmd"] == [str(cloudflared), "tunnel", "--url", f"http://{url_host}:8888"]
     kwargs = captured["kwargs"]
     assert isinstance(kwargs, dict)
     assert kwargs["stdout"] == cli.subprocess.PIPE
@@ -117,3 +121,18 @@ def test_share_tunnel_runner_stop_terminates_owned_process() -> None:
     assert runner._stop_event.is_set()
     assert process.terminated is True
     assert process.killed is False
+
+
+def test_share_stop_during_binary_lookup_prevents_late_launch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    runner = cli._ShareTunnel(port=8888, bind_host="127.0.0.1", verbose=False)
+
+    def cancel_during_lookup() -> Path:
+        runner.stop()
+        return tmp_path / "cloudflared"
+
+    monkeypatch.setattr(cli, "_ensure_cloudflared_binary", cancel_during_lookup)
+    monkeypatch.setattr(cli, "start_process", lambda *a, **kw: pytest.fail("late tunnel"))
+    runner.run()
+    assert runner._process is None

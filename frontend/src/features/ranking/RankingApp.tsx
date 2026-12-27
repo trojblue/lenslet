@@ -1,677 +1,383 @@
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-  type ReactNode,
-} from 'react'
-import {
-  DndContext,
-  DragOverlay,
-  closestCenter,
-  pointerWithin,
-  useDroppable,
-} from '@dnd-kit/core'
-import {
-  SortableContext,
-  rectSortingStrategy,
-  useSortable,
-  verticalListSortingStrategy,
-} from '@dnd-kit/sortable'
-import { CSS } from '@dnd-kit/utilities'
-import { ChevronLeft, ChevronRight, Download } from 'lucide-react'
-import { apiUrl } from '../../api/base'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { DndContext, DragOverlay, pointerWithin, useDroppable } from '@dnd-kit/core'
+import { SortableContext, rectSortingStrategy, verticalListSortingStrategy } from '@dnd-kit/sortable'
+import { ArrowUpToLine, ChevronLeft, ChevronRight, Download, Expand, Undo2 } from 'lucide-react'
+import { workspaceResourceUrl } from '../../api/base'
 import { cssVars } from '../../lib/cssVars'
-import './ranking.css'
-import {
-  clampUnrankedThumbSizePx,
-  UNRANKED_THUMB_SIZE_MAX_PX,
-  UNRANKED_THUMB_SIZE_MIN_PX,
-  UNRANKED_THUMB_SIZE_STEP_PX,
-  useUnrankedPanelSizing,
-} from './hooks/useUnrankedPanelSizing'
-import { useRankingDrag } from './hooks/useRankingDrag'
-import { useRankingFullscreen } from './hooks/useRankingFullscreen'
-import { useRankingKeyboard } from './hooks/useRankingKeyboard'
-import { useRankingSession } from './hooks/useRankingSession'
-import {
-  rankContainerId,
-  UNRANKED_CONTAINER_ID,
-  type RankingContainerId,
-} from './model/containers'
-import { RANKING_DOT_COLORS, buildDotColorByImageId } from './model/palette'
-import BootShell from '../../shared/ui/BootShell'
+import Brand from '../../shared/ui/Brand'
+import BootShell, { BootError } from '../../shared/ui/BootShell'
 import { useDelayedVisibility } from '../../shared/hooks/useDelayedVisibility'
-import { BOOT_LOADING_COPY_DELAY_MS } from '../../app/model/lazySurface'
+import { BOOT_LOADING_COPY_DELAY_MS } from '../../shared/ui/lazySurface'
+import { RankingCard, RankingDragPreview } from './RankingCard'
+import RankingFullscreen from './RankingFullscreen'
+import { RankingConflictDialog } from './RankingConflictDialog'
+import { RankingSaveStatus } from './RankingSaveStatus'
+import { useUnrankedPanelSizing } from './hooks/useUnrankedPanelSizing'
+import { useRankingCards } from './hooks/useRankingCards'
+import { rankingDragAccessibility, useRankingDrag } from './hooks/useRankingDrag'
+import { revealRankOnFocus, useRankingKeyboard } from './hooks/useRankingKeyboard'
+import { useRankingSession } from './hooks/useRankingSession'
+import { rankContainerId, UNRANKED_CONTAINER_ID, type RankingContainerId } from './model/containers'
+import { boardColumns } from './model/layout'
+import { withImageLabels } from './imageLabels'
+import type { RankingInstance } from './types'
+import { pendingRankChanges, type InstanceSession } from './model/session'
+import './ranking.css'
 
-type ImageView = {
-  url: string
-  sourcePath: string
+type ColumnProps = {
+  rank?: number
+  ids: string[]
+  over: boolean
+  canWrite: boolean
+  canAssign: boolean
+  selected: string | null
+  assign: (index: number) => void
+  render: (id: string, container: RankingContainerId) => JSX.Element | null
 }
 
-const DEFAULT_DOT_COLOR = RANKING_DOT_COLORS[0]
+function RankingColumn({ rank, ids, over, selected, canWrite, canAssign, assign, render }: ColumnProps) {
+  const container = rank == null ? UNRANKED_CONTAINER_ID : rankContainerId(rank)
+  const { setNodeRef } = useDroppable({ id: container, data: { containerId: container }, disabled: !canWrite })
+  const assigned = Boolean(selected && ids.includes(selected))
+  const title = rank == null ? 'Unassigned images' : `Rank ${rank + 1}`
+  const kind = rank == null ? 'unranked' : 'rank'
 
-function FullscreenIcon() {
   return (
-    <svg
-      width="13"
-      height="13"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
+    <section
+      ref={setNodeRef}
+      aria-label={title}
+      className={`ranking-column ranking-column-${kind}${over ? ' is-drag-over' : ''}`}
+      data-empty={!ids.length}
     >
-      <path d="M8 3H3v5" />
-      <path d="M16 3h5v5" />
-      <path d="M3 16v5h5" />
-      <path d="M21 16v5h-5" />
-    </svg>
-  )
-}
-
-function cardLabel(sourcePath: string): string {
-  const name = sourcePath.split('/').filter(Boolean).pop()
-  return name || sourcePath
-}
-
-type RankingCardContentProps = {
-  image: ImageView
-  label: string
-  dotColor: string
-  onOpenFullscreen?: () => void
-}
-
-type SortableRankingCardProps = RankingCardContentProps & {
-  imageId: string
-  containerId: RankingContainerId
-  isSelected: boolean
-  draggingDisabled: boolean
-  onSelect: () => void
-  registerCardRef: (imageId: string, element: HTMLElement | null) => void
-}
-
-type RankingDropColumnProps = {
-  containerId: RankingContainerId
-  title: string
-  imageIds: string[]
-  className: string
-  cardsClassName: string
-  cardsStyle?: CSSProperties
-  isDragOver: boolean
-  showHeader?: boolean
-  headerContent?: ReactNode
-  renderCard: (imageId: string, containerId: RankingContainerId) => ReactNode
-}
-
-function RankingCardContent({
-  image,
-  label,
-  dotColor,
-  onOpenFullscreen,
-}: RankingCardContentProps) {
-  return (
-    <>
-      {onOpenFullscreen ? (
+      {rank != null && (
         <button
           type="button"
-          className="ranking-card-fullscreen"
-          onPointerDown={(event) => {
-            event.preventDefault()
-            event.stopPropagation()
-          }}
-          onClick={(event) => {
-            event.preventDefault()
-            event.stopPropagation()
-            onOpenFullscreen()
-          }}
-          aria-label={`Open ${label} fullscreen`}
+          className="ranking-rank-button"
+          onFocus={revealRankOnFocus}
+          onClick={() => assign(rank)}
+          disabled={!canAssign}
+          aria-pressed={assigned}
+          aria-keyshortcuts={canAssign && rank < 9 ? String(rank + 1) : undefined}
+          aria-label={canWrite ? `Assign rank ${rank + 1}` : title}
+          aria-description={ids.length > 1 ? `${ids.length} images share this rank` : undefined}
+          title={canAssign ? `Assign selected image to rank ${rank + 1}` : title}
         >
-          <FullscreenIcon />
-          <span className="sr-only">Fullscreen</span>
+          <span>{rank + 1}</span>
+          {ids.length > 1 && <small>{ids.length} tied</small>}
         </button>
-      ) : null}
-      <div className="ranking-card-image-shell">
-        <img src={image.url} alt={image.sourcePath} loading="lazy" draggable={false} />
-      </div>
-      <div className="ranking-card-meta">
-        <span
-          className="ranking-card-dot"
-          style={{ backgroundColor: dotColor }}
-          aria-hidden="true"
-        />
-        <div className="ranking-card-label">{label}</div>
-      </div>
-    </>
-  )
-}
-
-function SortableRankingCard({
-  imageId,
-  image,
-  label,
-  dotColor,
-  containerId,
-  isSelected,
-  draggingDisabled,
-  onSelect,
-  onOpenFullscreen,
-  registerCardRef,
-}: SortableRankingCardProps) {
-  const { attributes, listeners, setNodeRef, transform, isDragging } = useSortable({
-    id: imageId,
-    data: { containerId },
-    disabled: draggingDisabled,
-    transition: null,
-    animateLayoutChanges: () => false,
-  })
-  const style: CSSProperties = {
-    transform: CSS.Transform.toString(transform),
-    transition: 'none',
-  }
-  const className = [
-    'ranking-card',
-    containerId === UNRANKED_CONTAINER_ID ? 'is-unranked' : 'is-ranked',
-    isSelected && 'is-selected',
-    isDragging && 'is-dragging',
-  ]
-    .filter(Boolean)
-    .join(' ')
-  return (
-    <article
-      className={className}
-      ref={(element) => {
-        setNodeRef(element)
-        registerCardRef(imageId, element)
-      }}
-      style={style}
-      onClick={onSelect}
-      {...attributes}
-      {...listeners}
-    >
-      <RankingCardContent
-        image={image}
-        label={label}
-        dotColor={dotColor}
-        onOpenFullscreen={onOpenFullscreen}
-      />
-    </article>
-  )
-}
-
-function RankingDropColumn({
-  containerId,
-  title,
-  imageIds,
-  className,
-  cardsClassName,
-  cardsStyle,
-  isDragOver,
-  showHeader = true,
-  headerContent,
-  renderCard,
-}: RankingDropColumnProps) {
-  const { setNodeRef } = useDroppable({ id: containerId })
-  const strategy = containerId === UNRANKED_CONTAINER_ID
-    ? rectSortingStrategy
-    : verticalListSortingStrategy
-  const columnClassName = ['ranking-column', className, isDragOver && 'is-drag-over']
-    .filter(Boolean)
-    .join(' ')
-  return (
-    <section className={columnClassName}>
-      {showHeader ? (
-        <header className="ranking-column-header ranking-unselectable">
-          {headerContent ?? title}
-        </header>
-      ) : null}
-      <div ref={setNodeRef} className={`ranking-column-cards ${cardsClassName}`} style={cardsStyle}>
-        <SortableContext id={containerId} items={imageIds} strategy={strategy}>
-          {imageIds.map((imageId) => renderCard(imageId, containerId))}
+      )}
+      <div className={`ranking-column-cards ranking-column-cards-${kind} scrollbar-thin`}>
+        <SortableContext id={container} items={ids} strategy={rank == null ? rectSortingStrategy : verticalListSortingStrategy}>
+          {ids.map((id) => render(id, container))}
         </SortableContext>
       </div>
     </section>
   )
 }
 
-type RankingAppProps = {
-  bootStartedAtMs?: number
+type Session = ReturnType<typeof useRankingSession>
+type WorkspaceProps = {
+  instance: RankingInstance
+  session: InstanceSession
+  controller: Session
+  cards: ReturnType<typeof useRankingCards>
+  canWrite: boolean
 }
 
-export default function RankingApp({ bootStartedAtMs }: RankingAppProps) {
+function RankingWorkspace({ instance: source, session, controller, canWrite, cards }: WorkspaceProps) {
+  const instance = useMemo(() => withImageLabels(source), [source])
   const {
-    dataset,
-    currentIndex,
-    currentInstance,
-    currentSession,
-    currentImageOrder,
-    sessionsRef,
-    loading,
-    loadError,
-    canGoPrev,
-    canGoNext,
-    goPrev,
-    goNext,
-    moveCurrentImageToRank,
-    selectCurrentImage,
-  } = useRankingSession()
-  const showLoadingCopy = useDelayedVisibility(
-    loading,
-    BOOT_LOADING_COPY_DELAY_MS,
-    bootStartedAtMs,
-  )
-  const cardRefs = useRef<Record<string, HTMLElement | null>>({})
-  const workspaceRef = useRef<HTMLDivElement | null>(null)
+    dataset, currentIndex, sessionsRef, selectCurrentImage, moveCurrentImageToRank,
+    goPrev, goNext, canGoNext, canGoPrev, retrySave,
+  } = controller
+  const { board } = session
+  const workspace = useRef<HTMLDivElement>(null)
+  const { register, focusSelected } = cards
+  const [fullscreen, setFullscreen] = useState(false)
+  const [reviewing, setReviewing] = useState(false)
+  const [failedCards, setFailedCards] = useState(() => new Set<string>())
+  const [selectionReady, setSelectionReady] = useState(false)
+  const images = useMemo(() => new Map(instance.images.map((item) => [item.image_id, item])), [instance])
+  const selected = board.selectedImageId ? images.get(board.selectedImageId) : undefined
+  const selectionFailed = selected && failedCards.has(selected.image_id)
+  const unassigned = selected ? board.unranked.includes(selected.image_id) : false
+  const undoImage = unassigned && session.beforeAdvance?.selectedImageId
+    ? images.get(session.beforeAdvance.selectedImageId)
+    : undefined
+  const drag = useRankingDrag({
+    currentInstance: instance, currentSession: session, moveCurrentImageToRank, selectCurrentImage, sessionsRef,
+  })
+  const sizing = useUnrankedPanelSizing(workspace, instance.images.length, !drag.activeDragImageId)
 
-  const imageById = useMemo(() => {
-    const map = new Map<string, ImageView>()
-    if (!currentInstance) return map
-    for (const image of currentInstance.images) {
-      map.set(image.image_id, { url: image.url, sourcePath: image.source_path })
-    }
-    return map
-  }, [currentInstance])
-  const dotColorByImageId = useMemo(
-    () => buildDotColorByImageId(currentImageOrder),
-    [currentImageOrder],
-  )
+  function getBoard() {
+    return sessionsRef.current[instance.instance_id].board
+  }
 
-  const registerCardRef = useCallback((imageId: string, element: HTMLElement | null) => {
-    cardRefs.current[imageId] = element
-  }, [])
+  function undo() {
+    if (!controller.undoLastRank()) return false
+    focusSelected()
+    return true
+  }
 
-  const focusCard = useCallback((imageId: string | null) => {
-    if (!imageId || typeof window === 'undefined') return
-    window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => {
-        cardRefs.current[imageId]?.focus()
-      })
+  function open(id: string) {
+    selectCurrentImage(id)
+    setFullscreen(true)
+  }
+
+  function retryCard(id: string) {
+    if (!failedCards.has(id)) return
+    setFailedCards((previous) => {
+      const next = new Set(previous)
+      next.delete(id)
+      return next
     })
-  }, [])
+  }
 
-  const {
-    closeFullscreen,
-    fullscreenImageId,
-    fullscreenTransform,
-    handleFullscreenPointerDown,
-    handleFullscreenPointerEnd,
-    handleFullscreenPointerMove,
-    handleFullscreenWheel,
-    isFullscreenZoomed,
-    navigateFullscreenImage,
-    openFullscreenForImage,
-    resetFullscreenTransform,
-  } = useRankingFullscreen({
-    currentImageOrder,
-    currentInstanceId: currentInstance?.instance_id ?? null,
-    focusCard,
-    selectCurrentImage,
-  })
-  const fullscreenImage = fullscreenImageId ? imageById.get(fullscreenImageId) ?? null : null
-  const fullscreenTargetIdentity = fullscreenImageId && fullscreenImage
-    ? `${fullscreenImageId}\u0000${fullscreenImage.url}`
-    : null
-  const [presentedFullscreenImageId, setPresentedFullscreenImageId] = useState<string | null>(null)
-  const [fullscreenLoadErrorIdentity, setFullscreenLoadErrorIdentity] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (!fullscreenTargetIdentity || !fullscreenImageId || !fullscreenImage) {
-      setPresentedFullscreenImageId(null)
-      setFullscreenLoadErrorIdentity(null)
-      return
-    }
-
-    let active = true
-    const candidate = new Image()
-    const commitTarget = () => {
-      if (!active) return
-      setFullscreenLoadErrorIdentity(null)
-      setPresentedFullscreenImageId(fullscreenImageId)
-    }
-    const failTarget = () => {
-      if (active) setFullscreenLoadErrorIdentity(fullscreenTargetIdentity)
-    }
-    candidate.onload = () => {
-      void candidate.decode().then(commitTarget, failTarget)
-    }
-    candidate.onerror = failTarget
-    candidate.src = fullscreenImage.url
-    return () => {
-      active = false
-      candidate.onload = null
-      candidate.onerror = null
-    }
-  }, [fullscreenImage, fullscreenImageId, fullscreenTargetIdentity])
-  const presentedFullscreenImage = presentedFullscreenImageId
-    ? imageById.get(presentedFullscreenImageId) ?? null
-    : null
-  const fullscreenTargetFailed = fullscreenLoadErrorIdentity === fullscreenTargetIdentity
-
-  const {
-    activeDragImageId,
-    clearDragState,
-    dragOverlayModifiers,
-    dragOverContainerId,
-    handleDragEnd,
-    handleDragOver,
-    handleDragStart,
-    sensors,
-  } = useRankingDrag({
-    currentInstance,
-    currentSession,
-    moveCurrentImageToRank,
-    selectCurrentImage,
-    sessionsRef,
-  })
-
-  const {
-    isResizingSplit,
-    onUnrankedResizeStart,
-    setUnrankedThumbSizePx,
-    unrankedHeightPx,
-    unrankedThumbSizePx,
-  } = useUnrankedPanelSizing({
-    activeDragImageId,
-    clearDragState,
-    currentIndex,
-    layoutIdentity: !loading ? currentInstance?.instance_id ?? null : null,
-    workspaceRef,
-  })
+  function assign(index: number | null) {
+    const id = fullscreen ? selected?.image_id : getBoard().selectedImageId
+    if (!canWrite || !id) return
+    // Rapid keys can advance the board before React renders the next
+    // selection. Check the decoded thumbnail for the actual target.
+    if (!fullscreen && index !== null && !cards.thumbnail(id)) return
+    moveCurrentImageToRank(id, index, { autoAdvance: !fullscreen })
+    if (!fullscreen) focusSelected()
+  }
 
   useRankingKeyboard({
-    closeFullscreen,
-    currentInstance,
-    currentSession,
-    focusCard,
-    fullscreenImageId,
+    getBoard,
+    blocked: fullscreen || reviewing || Boolean(drag.activeDragImageId) || sizing.resizing,
+    assign,
+    undo,
+    open,
+    select: (id) => {
+      selectCurrentImage(id)
+      focusSelected()
+    },
     goNext,
     goPrev,
-    moveCurrentImageToRank,
-    navigateFullscreenImage,
-    openFullscreenForImage,
-    selectCurrentImage,
-    sessionsRef,
   })
 
-  if (loading) {
-    return <BootShell showLoadingCopy={showLoadingCopy} />
-  }
-
-  if (loadError || !currentInstance || !currentSession || !dataset) {
-    return (
-      <div className="ranking-error">
-        <p>Failed to load ranking mode.</p>
-        <pre>{loadError ?? 'missing ranking dataset payload'}</pre>
-      </div>
-    )
-  }
-
-  const rankCount = Math.max(1, currentSession.board.rankColumns.length)
-  const rankHotkeyHint = `1-${rankCount}`
-  const exportHref = apiUrl('/rank/export?completed_only=true')
-  const fullscreenPosition = presentedFullscreenImageId
-    ? currentImageOrder.indexOf(presentedFullscreenImageId) + 1
-    : 0
-  const workspaceClassName = [
-    'ranking-workspace',
-    isResizingSplit && 'is-resizing',
-  ]
-    .filter(Boolean)
-    .join(' ')
-  const unrankedTrayStyle: CSSProperties = {
-    height: `${Math.max(0, Math.trunc(unrankedHeightPx))}px`,
-  }
-  const rootStyle = cssVars({
-    '--ranking-card-size-unranked': `${clampUnrankedThumbSizePx(unrankedThumbSizePx)}px`,
-  })
-
-  const renderCard = (imageId: string, containerId: RankingContainerId) => {
-    const image = imageById.get(imageId)
+  function renderCard(id: string, containerId: RankingContainerId) {
+    const image = images.get(id)
     if (!image) return null
-    const isSelected = currentSession.board.selectedImageId === imageId
-    const label = cardLabel(image.sourcePath)
-    const dotColor = dotColorByImageId[imageId] ?? DEFAULT_DOT_COLOR
     return (
-      <SortableRankingCard
-        key={imageId}
-        imageId={imageId}
+      <RankingCard
+        key={id}
         image={image}
-        label={label}
-        dotColor={dotColor}
+        failed={failedCards.has(id)}
+        onFailure={() => setFailedCards((previous) => new Set(previous).add(id))}
+        retry={() => retryCard(id)}
         containerId={containerId}
-        isSelected={isSelected}
-        draggingDisabled={isResizingSplit}
-        onSelect={() => selectCurrentImage(imageId)}
-        onOpenFullscreen={() => openFullscreenForImage(imageId)}
-        registerCardRef={registerCardRef}
+        selected={id === selected?.image_id}
+        onSelectionReady={setSelectionReady}
+        draggable={canWrite && !sizing.resizing}
+        select={selectCurrentImage}
+        open={open}
+        register={register}
       />
     )
   }
-  const dragOverlayImage = activeDragImageId ? imageById.get(activeDragImageId) ?? null : null
-  const dragOverlayLabel = dragOverlayImage ? cardLabel(dragOverlayImage.sourcePath) : null
-  const dragOverlayColor = activeDragImageId
-    ? dotColorByImageId[activeDragImageId] ?? DEFAULT_DOT_COLOR
-    : DEFAULT_DOT_COLOR
 
+  const overlayImage = drag.activeDragImageId ? images.get(drag.activeDragImageId) : null
+  const count = dataset?.instances.length ?? 0
+  const rankCount = board.rankColumns.length
+  const complete = board.unranked.length === 0
+  const exportReady = controller.hasCompleted && !controller.unsaved
+  const lastSet = currentIndex + 1 === count
+  const saveNotice = session.saveStatus === 'saving' ? 'Saving ranks…'
+    : session.saveStatus === 'conflict' ? 'Review your ranks to continue'
+    : session.saveStatus === 'error' ? 'Retry saving to continue'
+    : undefined
+  const exportHint = canWrite ? 'Complete a set to export rankings' : 'No completed sets to export'
+  const canAssign = canWrite && !!selected && selectionReady
+  const columns = { selected: board.selectedImageId, canWrite, canAssign, assign, render: renderCard }
   return (
-    <div className="ranking-root" style={rootStyle}>
-      <header className="ranking-header ranking-unselectable">
-        <div className="ranking-shell ranking-header-shell">
-          <div className="ranking-header-leading">
-            <h1 className="ranking-header-title">Image Ranking</h1>
-            <strong className="ranking-progress-pill">
-              {currentIndex + 1} / {dataset.instances.length}
-            </strong>
-          </div>
-
-          <div className="ranking-header-trailing">
-            <div
-              className="ranking-save-status"
-              aria-hidden={currentSession.saveError ? undefined : true}
-            >
-              {currentSession.saveError ? (
-                <div
-                  className="ranking-save-error"
-                  role="status"
-                  title={`Save failed: ${currentSession.saveError}`}
-                >
-                  Save failed: {currentSession.saveError}
-                </div>
-              ) : '\u00a0'}
-            </div>
-            <label className="ranking-thumb-size-control ranking-unselectable ranking-thumb-size-control-header">
-              <span>Thumbs</span>
-              <input
-                type="range"
-                min={UNRANKED_THUMB_SIZE_MIN_PX}
-                max={UNRANKED_THUMB_SIZE_MAX_PX}
-                step={UNRANKED_THUMB_SIZE_STEP_PX}
-                value={unrankedThumbSizePx}
-                onChange={(event) => {
-                  setUnrankedThumbSizePx(
-                    clampUnrankedThumbSizePx(Number(event.currentTarget.value)),
-                  )
-                }}
-                aria-label="Unassigned thumbnail size"
-              />
-              <span className="ranking-thumb-size-value">{unrankedThumbSizePx}px</span>
-            </label>
-            <a className="ranking-button ranking-export-button" href={exportHref} target="_blank" rel="noreferrer">
-              <Download className="ranking-button-icon" aria-hidden="true" />
-              Export
-            </a>
-            <div className="ranking-nav-group">
-              <button
-                type="button"
-                className="ranking-button"
-                onClick={goPrev}
-                disabled={!canGoPrev}
-              >
-                <ChevronLeft className="ranking-button-icon" aria-hidden="true" />
-                <span>{'Prev (Q)'}</span>
-              </button>
-              <span
-                className="ranking-next-tooltip"
-                title={!canGoNext ? 'Rank all images before continuing.' : undefined}
-              >
-                <button
-                  type="button"
-                  className="ranking-button ranking-button-primary"
-                  onClick={goNext}
-                  disabled={!canGoNext}
-                >
-                  <span>{'Next (E)'}</span>
-                  <ChevronRight className="ranking-button-icon" aria-hidden="true" />
-                </button>
-              </span>
-            </div>
-          </div>
-        </div>
+    <div className="ranking-root" data-complete={complete} data-dragging={Boolean(drag.activeDragImageId)} style={cssVars({
+      '--rank-card-width': `${sizing.thumb}px`,
+      '--rank-tray-columns': sizing.columns,
+      '--rank-columns': boardColumns(sizing.size, rankCount, complete),
+      '--rank-tray-height': `${sizing.height}px`,
+      '--rank-splitter': `${sizing.splitterHeight}px`,
+    })}>
+      <header className="ranking-header">
+        <Brand label="Ranking" />
+        <h1 className="truncate" title={instance.instance_id}>{instance.instance_id}</h1>
+        <RankingSaveStatus session={session} canWrite={canWrite} review={() => setReviewing(true)} retry={() => { retrySave(); focusSelected() }} />
+        <a
+          className={`btn ranking-export-button ${lastSet && complete && exportReady ? 'btn-primary' : 'btn-ghost'}`}
+          role="link"
+          aria-label="Export completed rankings"
+          aria-disabled={!exportReady}
+          title={exportReady ? 'Export completed rankings as JSON' : saveNotice ?? exportHint}
+          download="rankings.json"
+          href={exportReady ? workspaceResourceUrl('/rank/export?completed_only=true') : undefined}
+        >
+          <Download size={16} aria-hidden /><span>Export</span>
+        </a>
+        <nav className="ranking-nav" aria-label="Image sets">
+          <button type="button" className="btn btn-ghost" aria-label="Previous set" aria-keyshortcuts="Q" onClick={goPrev} disabled={!canGoPrev} title={saveNotice ?? 'Previous set (Q)'}>
+            <ChevronLeft size={18} aria-hidden />
+          </button>
+          <span aria-live="polite">Set {currentIndex + 1} of {count}</span>
+          <button
+            type="button"
+            className={`btn ranking-button-primary ${canGoNext ? 'btn-primary' : 'btn-ghost'}`}
+            aria-label="Next set"
+            aria-keyshortcuts="E"
+            onClick={goNext}
+            disabled={!canGoNext}
+            title={lastSet ? 'Last set' : saveNotice ?? (canWrite && !complete ? 'Rank all images to continue' : 'Next set (E)')}
+          >
+            <ChevronRight size={18} aria-hidden />
+          </button>
+        </nav>
       </header>
-
       <DndContext
-        sensors={sensors}
-        collisionDetection={(args) => {
-          const pointerCollisions = pointerWithin(args)
-          return pointerCollisions.length > 0 ? pointerCollisions : closestCenter(args)
+        accessibility={rankingDragAccessibility}
+        sensors={drag.sensors}
+        collisionDetection={pointerWithin}
+        onDragStart={drag.handleDragStart}
+        onDragOver={drag.handleDragOver}
+        onDragEnd={(event) => {
+          drag.handleDragEnd(event)
+          focusSelected()
         }}
-        onDragStart={handleDragStart}
-        onDragOver={handleDragOver}
-        onDragEnd={handleDragEnd}
-        onDragCancel={clearDragState}
+        onDragCancel={() => {
+          drag.clearDragState()
+          focusSelected()
+        }}
       >
         <main className="ranking-main">
-          <div className="ranking-shell ranking-main-shell">
-            <div className={workspaceClassName} ref={workspaceRef}>
-              <section className="ranking-unranked-panel">
-                <header className="ranking-unranked-head">
-                  <h1 className="ranking-title">Unassigned</h1>
-                  <p className="ranking-unranked-hint">
-                    Press {rankHotkeyHint} to assign selected, Enter for fullscreen
-                  </p>
-                </header>
-                <div className="ranking-unranked-tray" style={unrankedTrayStyle}>
-                  <RankingDropColumn
-                    containerId={UNRANKED_CONTAINER_ID}
-                    title="Unassigned"
-                    imageIds={currentSession.board.unranked}
-                    className="ranking-column-unranked"
-                    cardsClassName="ranking-column-cards-unranked"
-                    isDragOver={dragOverContainerId === UNRANKED_CONTAINER_ID}
-                    showHeader={false}
-                    renderCard={renderCard}
-                  />
-                </div>
-                <div className="ranking-unranked-resizer">
-                  <button
-                    type="button"
-                    className="ranking-unranked-resize-handle"
-                    onPointerDown={onUnrankedResizeStart}
-                    aria-label="Resize unassigned panel"
-                    title="Drag to resize unassigned panel"
-                  />
-                </div>
-              </section>
-              <section className="ranking-ranks-panel">
-                <div className="ranking-ranks-board">
-                  {currentSession.board.rankColumns.map((column, rankIdx) => (
-                    <RankingDropColumn
-                      key={rankIdx}
-                      containerId={rankContainerId(rankIdx)}
-                      title={`${rankIdx + 1}`}
-                      headerContent={<span className="ranking-rank-index">{rankIdx + 1}</span>}
-                      imageIds={column}
-                      className="ranking-column-rank"
-                      cardsClassName="ranking-column-cards-rank"
-                      isDragOver={dragOverContainerId === rankContainerId(rankIdx)}
-                      renderCard={renderCard}
-                    />
-                  ))}
-                </div>
-              </section>
-            </div>
-          </div>
-        </main>
-        <DragOverlay modifiers={dragOverlayModifiers} dropAnimation={null}>
-          {dragOverlayImage && dragOverlayLabel ? (
-            <article className="ranking-card ranking-card-overlay">
-              <RankingCardContent
-                image={dragOverlayImage}
-                label={dragOverlayLabel}
-                dotColor={dragOverlayColor}
-              />
-            </article>
-          ) : null}
-        </DragOverlay>
-      </DndContext>
-
-      {fullscreenImageId && fullscreenImage ? (
-        <div
-          className="ranking-fullscreen"
-          role="dialog"
-          aria-modal="true"
-          data-fullscreen-target-id={fullscreenImageId}
-          data-fullscreen-presented-id={presentedFullscreenImageId ?? ''}
-          data-fullscreen-error-id={fullscreenTargetFailed ? fullscreenImageId : undefined}
-        >
-          <header className="ranking-fullscreen-header">
-            <div className="ranking-fullscreen-meta" aria-live="polite">
-              {presentedFullscreenImage ? (
-                <>
-                  <strong>
-                    {fullscreenPosition} / {currentImageOrder.length}
-                  </strong>
-                  <span>{cardLabel(presentedFullscreenImage.sourcePath)}</span>
-                </>
-              ) : '\u00a0'}
-            </div>
-            <div className="ranking-fullscreen-hint">
-              Hotkeys: {rankHotkeyHint} rank, a/d image, Esc close
+          <header className="ranking-tools">
+            <h2>{complete ? 'All images ranked' : <>Unassigned <span>{board.unranked.length}</span></>}</h2>
+            <div className="ranking-instructions">
+              {selectionFailed ? <span>Image unavailable</span> : canWrite && !complete && (
+                <span>Choose a rank<span className="rank-keys"> or press <kbd>{rankCount === 1 ? '1' : `1–${Math.min(9, rankCount)}`}</kbd></span></span>
+              )}
+              {!selectionFailed && <span className="rank-keys"><kbd>Enter</kbd> for fullscreen</span>}
             </div>
             <button
               type="button"
-              className="ranking-button"
-              onClick={closeFullscreen}
+              className="btn btn-ghost ranking-open-selected"
+              aria-label="Open selected image fullscreen"
+              title="Open fullscreen (Enter)"
+              disabled={!selected}
+              onClick={() => selected && open(selected.image_id)}
             >
-              Close
+              <Expand size={17} aria-hidden />
             </button>
+            {canWrite && (
+              <button
+                type="button"
+                className="btn btn-ghost ranking-unassign"
+                onClick={undoImage ? undo : () => assign(null)}
+                disabled={!selected || (unassigned && !undoImage)}
+                aria-label={undoImage ? 'Undo last rank' : 'Unassign image'}
+                aria-description={undoImage?.label}
+                aria-keyshortcuts={undoImage ? 'Control+Z Meta+Z' : undefined}
+                title={undoImage ? `Undo rank for ${undoImage.label}` : 'Unassign selected image'}
+              >
+                {undoImage ? <Undo2 size={16} aria-hidden /> : <ArrowUpToLine size={16} aria-hidden />}
+                <span>{undoImage ? 'Undo' : 'Unassign'}</span>
+              </button>
+            )}
+            {!complete && (
+              <label className="ranking-size">
+                <span>Size</span>
+                <input className="zoom-slider" type="range" {...sizing.slider} aria-label="Unassigned thumbnail size" />
+              </label>
+            )}
           </header>
-          <div
-            className={`ranking-fullscreen-stage ${isFullscreenZoomed ? 'is-zoomed' : ''}`}
-            onWheel={handleFullscreenWheel}
-            onPointerDown={handleFullscreenPointerDown}
-            onPointerMove={handleFullscreenPointerMove}
-            onPointerUp={handleFullscreenPointerEnd}
-            onPointerCancel={handleFullscreenPointerEnd}
-            onDoubleClick={resetFullscreenTransform}
-          >
-            {presentedFullscreenImage ? (
-              <img
-                src={presentedFullscreenImage.url}
-                alt={presentedFullscreenImage.sourcePath}
-                data-fullscreen-image-id={presentedFullscreenImageId ?? undefined}
-                className="ranking-fullscreen-image"
-                draggable={false}
-                style={{
-                  transform: `translate3d(${fullscreenTransform.offsetX}px, ${fullscreenTransform.offsetY}px, 0) scale(${fullscreenTransform.zoom})`,
-                }}
-              />
-            ) : null}
-            {fullscreenTargetFailed ? (
-              <div className="media-error-overlay" role="status">
-                <div className="media-error-title">Image failed</div>
-                <div className="media-error-message">
-                  Could not decode {cardLabel(fullscreenImage.sourcePath)}.
-                </div>
-              </div>
-            ) : null}
+          <div className={`ranking-workspace${sizing.resizing ? ' is-resizing' : ''}`} ref={workspace}>
+            <div ref={sizing.tray} className="ranking-unranked-tray" aria-hidden={complete}>
+              <RankingColumn {...columns} ids={board.unranked} over={drag.dragOverContainerId === UNRANKED_CONTAINER_ID} />
+            </div>
+            <div className="ranking-unranked-resize-handle" {...sizing.separator} />
+            <div className="ranking-ranks-board scrollbar-thin" role="group" aria-label="Ranks">
+              {board.rankColumns.map((ids, rank) => (
+                <RankingColumn key={rank} {...columns} rank={rank} ids={ids} over={drag.dragOverContainerId === rankContainerId(rank)} />
+              ))}
+            </div>
           </div>
-        </div>
-      ) : null}
+          <span className="sr-only" role="status">
+            {selected ? `Selected ${selected.label}. ` : ''}
+            {selectionFailed && 'Image unavailable. '}
+            {board.unranked.length} unassigned.
+          </span>
+        </main>
+        <DragOverlay dropAnimation={null}>
+          {overlayImage && <RankingDragPreview image={overlayImage} thumbnail={cards.thumbnail} />}
+        </DragOverlay>
+      </DndContext>
+      {reviewing ? (
+        <RankingConflictDialog
+          instance={instance}
+          session={session}
+          close={() => setReviewing(false)}
+          resolve={(useMine) => {
+            setReviewing(false)
+            controller.resolveConflict(useMine)
+            if (!fullscreen) focusSelected()
+          }}
+        />
+      ) : fullscreen && selected && (
+        <RankingFullscreen
+          review={() => setReviewing(true)}
+          instance={instance}
+          session={session}
+          target={selected}
+          canWrite={canWrite}
+          retrySave={retrySave}
+          onDecoded={retryCard}
+          onSelect={selectCurrentImage}
+          onAssign={assign}
+          onClose={() => {
+            setFullscreen(false)
+            focusSelected()
+          }}
+        />
+      )}
     </div>
+  )
+}
+
+type RankingAppProps = {
+  bootStartedAtMs?: number
+  canWrite: boolean
+  pendingEdits?: { current: () => unknown[] }
+}
+
+export default function RankingApp({ bootStartedAtMs, canWrite, pendingEdits }: RankingAppProps) {
+  const controller = useRankingSession(canWrite)
+  const cards = useRankingCards(controller)
+  const { currentInstance, currentSession, sessionsRef, loading, loadError, retryLoad } = controller
+  // A workspace change may arrive during a save, before the board repaints.
+  useLayoutEffect(() => {
+    if (!pendingEdits || !currentInstance) return
+    pendingEdits.current = () => pendingRankChanges(currentInstance, sessionsRef.current[currentInstance.instance_id])
+    return () => { pendingEdits.current = () => [] }
+  }, [currentInstance, pendingEdits, sessionsRef])
+  const showLoadingCopy = useDelayedVisibility(loading, BOOT_LOADING_COPY_DELAY_MS, bootStartedAtMs)
+  if (loading) return <BootShell showLoadingCopy={showLoadingCopy} />
+  if (!loadError && controller.dataset?.instances.length === 0) {
+    return (
+      <main className="boot-error ranking-empty">
+        <h1>No image sets to rank</h1>
+        <p>Add an image set to the dataset, then restart Lenslet.</p>
+      </main>
+    )
+  }
+  if (loadError || !currentInstance || !currentSession) {
+    return <BootError message="Couldn’t load rankings" onRetry={retryLoad} />
+  }
+  return (
+    <RankingWorkspace
+      key={currentInstance.instance_id}
+      instance={currentInstance}
+      session={currentSession}
+      controller={controller}
+      cards={cards}
+      canWrite={canWrite}
+    />
   )
 }

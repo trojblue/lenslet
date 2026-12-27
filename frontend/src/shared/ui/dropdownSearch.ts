@@ -27,7 +27,7 @@ export function isDropdownGrouped<T extends DropdownSearchOption>(
 export function flattenDropdownOptions<T extends DropdownSearchOption>(
   options: DropdownSearchOptions<T>,
 ): T[] {
-  if (!isDropdownGrouped(options)) return [...options]
+  if (!isDropdownGrouped(options)) return options
   return options.flatMap((group) => group.options)
 }
 
@@ -68,6 +68,20 @@ export function findEnabledOption<T extends DropdownSearchOption>(
 ): T | null {
   if (value == null) return null
   return flattenDropdownOptions(options).find((option) => option.value === value && !option.disabled) ?? null
+}
+
+/** Freeform input keeps its typed value until an arrow key explicitly picks a suggestion. */
+export function getDropdownHighlight<T extends DropdownSearchOption>(
+  options: T[],
+  navigated: string | null,
+  selected: string | null,
+  editable: boolean,
+): string | null {
+  const active = findEnabledOption(options, navigated)
+  if (active || editable) return active?.value ?? null
+  return findEnabledOption(options, selected)?.value
+    ?? findFirstEnabledOption(options)?.value
+    ?? null
 }
 
 export function findNextEnabledOption<T extends DropdownSearchOption>(

@@ -1,12 +1,27 @@
+import { createFieldRecord } from '../../lib/metrics'
 import type { BrowseItemPayload, BrowseWindowProjection, StarRating } from '../../lib/types'
 
 export const BROWSE_ENTITY_MAX_UNREFERENCED = 2_000
 export const BROWSE_ENTITY_UNREFERENCED_TTL_MS = 5 * 60_000
 
+/** Merge the projections in order. Later groups own overlapping paths. */
+export function indexBrowseItems(...groups: (readonly BrowseItemPayload[])[]): ReadonlyMap<string, BrowseItemPayload> {
+  const byPath = new Map<string, BrowseItemPayload>()
+  let previous: readonly BrowseItemPayload[] | undefined
+  for (const items of groups) {
+    if (items === previous) continue
+    for (const item of items) byPath.set(item.path, item)
+    previous = items
+  }
+  return byPath
+}
+
 export type BrowseEntityPatch = {
   path: string
+  version?: number
   star?: StarRating
   notes?: string | null
+  tags?: string[]
   metrics?: Record<string, number | null> | null
 }
 
@@ -20,17 +35,26 @@ export function patchBrowseEntity(
   options: BrowseEntityPatchOptions = {},
 ): BrowseItemPayload {
   let next = current
+  if (patch.version !== undefined && current.version !== patch.version) {
+    next = { ...next, version: patch.version }
+  }
   if (Object.prototype.hasOwnProperty.call(patch, 'star') && current.star !== patch.star) {
     next = { ...next, star: patch.star ?? null }
   }
   if (patch.notes !== undefined && current.notes !== patch.notes) {
     next = { ...next, notes: patch.notes ?? '' }
   }
+  if (patch.tags && (
+    patch.tags.length !== current.tags?.length
+    || patch.tags.some((tag, index) => tag !== current.tags?.[index])
+  )) {
+    next = { ...next, tags: patch.tags }
+  }
   if (patch.metrics === undefined) return next
 
   const incoming = patch.metrics ?? {}
   const owned = new Set(current.mutable_metric_keys ?? [])
-  const metrics = { ...(current.metrics ?? {}) }
+  const metrics = createFieldRecord(current.metrics)
   if (options.replaceMutableMetrics) {
     for (const key of owned) delete metrics[key]
     owned.clear()
@@ -51,32 +75,45 @@ export function patchBrowseEntity(
   }
 }
 
-type Listener = () => void
-type ActiveOwner = object
+type Subscription = {
+  paths: ReadonlySet<string>
+  notify?: (changed: string[]) => void
+}
+
+type RatingDraft = {
+  star: StarRating
+  source?: BrowseItemPayload
+  presented?: BrowseItemPayload
+}
 
 export type BrowseEntityRequest = {
   sequence: number
   mutationVersion: number
-  metricKeys: readonly string[]
-  categoricalKeys: readonly string[]
+  projection: BrowseWindowProjection | 'complete'
 }
 
 type MutableFieldVersions = {
+  version?: number
   star?: number
   notes?: number
+  tags?: number
   metrics?: number
 }
 
+type PageEdits = Map<string, { patch: BrowseEntityPatch; options: BrowseEntityPatchOptions }>
+
 export class BrowseEntityStore {
   private readonly entities = new Map<string, BrowseItemPayload>()
-  private readonly listeners = new Map<string, Set<Listener>>()
-  private readonly activePathsByOwner = new Map<ActiveOwner, Set<string>>()
-  private readonly activeRefCounts = new Map<string, number>()
+  private readonly pendingPages = new Set<PageEdits>()
+  private readonly ratings = new Map<string, RatingDraft>()
+  private readonly changedRatings = new Set<string>()
+  private readonly subscriptions = new Set<Subscription>()
   private readonly unreferencedAt = new Map<string, number>()
-  private readonly lastRequestSequence = new Map<string, number>()
+  private readonly lastRequest = new Map<string, BrowseEntityRequest>()
   private readonly mutableFieldVersions = new Map<string, MutableFieldVersions>()
   private nextRequestSequence = 0
   private mutationVersion = 0
+  private notificationRevision = 0
 
   constructor(
     private readonly now: () => number = () => Date.now(),
@@ -85,16 +122,66 @@ export class BrowseEntityStore {
   ) {}
 
   get(path: string): BrowseItemPayload | undefined {
-    return this.entities.get(path)
+    const item = this.entities.get(path)
+    const draft = this.ratings.get(path)
+    if (!item || !draft || item.star === draft.star) return item
+    if (draft.source !== item) {
+      draft.source = item
+      draft.presented = { ...item, star: draft.star }
+    }
+    return draft.presented
   }
 
-  beginRequest(projection?: BrowseWindowProjection): BrowseEntityRequest {
+  // Keep the acknowledged entity intact. An earlier save, a newly loaded
+  // page or a peer edit can advance it while a newer rating is pending.
+  // Only the edit queue starts and retires these projections.
+  setPendingRating(path: string, star: StarRating | undefined): void {
+    if (this.ratings.get(path)?.star === star) return
+    const previous = this.get(path)?.star
+    if (star === undefined) this.ratings.delete(path)
+    else this.ratings.set(path, { star })
+
+    if (previous === this.get(path)?.star) return
+    // A bulk edit registers every path synchronously. Wake each view once
+    // with the complete selection, before the next paint.
+    if (!this.changedRatings.size) {
+      queueMicrotask(() => {
+        const paths = [...this.changedRatings]
+        this.changedRatings.clear()
+        this.notify(paths)
+      })
+    }
+    this.changedRatings.add(path)
+  }
+
+  beginRequest(
+    projection: BrowseEntityRequest['projection'] = { metric_keys: [], categorical_keys: [] },
+  ): BrowseEntityRequest {
     this.nextRequestSequence += 1
     return {
       sequence: this.nextRequestSequence,
       mutationVersion: this.mutationVersion,
-      metricKeys: projection?.metric_keys ?? [],
-      categoricalKeys: projection?.categorical_keys ?? [],
+      projection,
+    }
+  }
+
+  // A peer can edit a photo before its first page arrives. Keep just the
+  // latest snapshot for the lifetime of that read, without reloading the
+  // earlier pages of an order that is unaffected by the edit.
+  async withLiveEdits<T extends { items: BrowseItemPayload[] }>(pending: Promise<T>): Promise<T> {
+    const edits: PageEdits = new Map()
+    this.pendingPages.add(edits)
+    try {
+      const page = await pending
+      if (!edits.size) return page
+      const items = page.items.map(item => {
+        const edit = edits.get(item.path)
+        if (!edit || (edit.patch.version ?? 0) < (item.version ?? 0)) return item
+        return patchBrowseEntity(item, edit.patch, edit.options)
+      })
+      return { ...page, items }
+    } finally {
+      this.pendingPages.delete(edits)
     }
   }
 
@@ -109,25 +196,36 @@ export class BrowseEntityStore {
     const changed: string[] = []
     const now = this.now()
     for (const path of Array.from(byPath.keys()).sort()) {
-      if ((this.lastRequestSequence.get(path) ?? 0) > request.sequence) continue
       const current = this.entities.get(path)
       const fieldVersions = this.mutableFieldVersions.get(path)
       const incoming = byPath.get(path)!
-      let next = current
-        ? mergeProjectedBrowseEntity(current, incoming, request)
-        : incoming
+      const latest = this.lastRequest.get(path)
+      let next = incoming
+      if (latest && latest.sequence > request.sequence) {
+        if (request.projection !== 'complete' || latest.projection === 'complete' || !current) continue
+        // A narrower refresh can finish during a similarity search. Keep its
+        // newer values and removals, filling only the fields it did not own.
+        next = mergeProjectedBrowseEntity(incoming, current, latest.projection)
+      } else {
+        if (current && request.projection !== 'complete') {
+          next = mergeProjectedBrowseEntity(current, incoming, request.projection)
+        }
+        this.lastRequest.set(path, request)
+      }
       if (current && fieldVersions) {
         const updates: Partial<BrowseItemPayload> = {}
+        // An edit must use the revision that belongs to the projected values.
+        if ((fieldVersions.version ?? 0) > request.mutationVersion) updates.version = current.version
         if ((fieldVersions.star ?? 0) > request.mutationVersion) updates.star = current.star
         if ((fieldVersions.notes ?? 0) > request.mutationVersion) updates.notes = current.notes
+        if ((fieldVersions.tags ?? 0) > request.mutationVersion) updates.tags = current.tags
         if ((fieldVersions.metrics ?? 0) > request.mutationVersion) {
           Object.assign(updates, preserveCurrentMutableMetrics(next, current))
         }
         if (Object.keys(updates).length) next = { ...next, ...updates }
       }
       this.entities.set(path, next)
-      this.lastRequestSequence.set(path, request.sequence)
-      if (!this.activeRefCounts.has(path)) this.unreferencedAt.set(path, now)
+      if (!this.observed(path)) this.unreferencedAt.set(path, now)
       changed.push(path)
     }
     this.prune(now)
@@ -135,7 +233,7 @@ export class BrowseEntityStore {
     return changed
   }
 
-  seed(items: readonly BrowseItemPayload[]): string[] {
+  seed(items: Iterable<BrowseItemPayload>): string[] {
     const byPath = new Map<string, BrowseItemPayload>()
     for (const item of items) {
       if (item.path && !this.entities.has(item.path)) byPath.set(item.path, item)
@@ -144,7 +242,7 @@ export class BrowseEntityStore {
     const now = this.now()
     for (const path of changed) {
       this.entities.set(path, byPath.get(path)!)
-      if (!this.activeRefCounts.has(path)) this.unreferencedAt.set(path, now)
+      if (!this.observed(path)) this.unreferencedAt.set(path, now)
     }
     this.prune(now)
     this.notify(changed)
@@ -153,12 +251,17 @@ export class BrowseEntityStore {
 
   patch(patch: BrowseEntityPatch, options: BrowseEntityPatchOptions = {}): boolean {
     const current = this.entities.get(patch.path)
-    if (!current) return false
+    if (!current) {
+      for (const edits of this.pendingPages) edits.set(patch.path, { patch, options })
+      return false
+    }
     const next = patchBrowseEntity(current, patch, options)
     const changedFields: MutableFieldVersions = {}
     if (next === current) return false
+    if (next.version !== current.version) changedFields.version = 0
     if (next.star !== current.star) changedFields.star = 0
     if (next.notes !== current.notes) changedFields.notes = 0
+    if (next.tags !== current.tags) changedFields.tags = 0
     if (next.metrics !== current.metrics) changedFields.metrics = 0
     this.mutationVersion += 1
     const versions = this.mutableFieldVersions.get(patch.path) ?? {}
@@ -171,73 +274,49 @@ export class BrowseEntityStore {
     return true
   }
 
-  subscribe(path: string, listener: Listener): () => void {
-    const listeners = this.listeners.get(path) ?? new Set<Listener>()
-    listeners.add(listener)
-    this.listeners.set(path, listeners)
+  // One subscription per view. A result page or bulk edit wakes each
+  // interested view once, irrespective of how many of its rows changed.
+  subscribe(paths: readonly string[], notify?: Subscription['notify']): () => void {
+    const subscription = { paths: new Set(paths), notify }
+    this.subscriptions.add(subscription)
+    for (const path of subscription.paths) this.unreferencedAt.delete(path)
     return () => {
-      const current = this.listeners.get(path)
-      if (!current) return
-      current.delete(listener)
-      if (!current.size) this.listeners.delete(path)
-    }
-  }
-
-  setActivePaths(owner: ActiveOwner, paths: readonly string[]): void {
-    const previous = this.activePathsByOwner.get(owner) ?? new Set<string>()
-    const next = new Set(paths)
-    const now = this.now()
-    for (const path of previous) {
-      if (next.has(path)) continue
-      const count = (this.activeRefCounts.get(path) ?? 1) - 1
-      if (count <= 0) {
-        this.activeRefCounts.delete(path)
-        if (this.entities.has(path)) this.unreferencedAt.set(path, now)
-      } else {
-        this.activeRefCounts.set(path, count)
+      if (!this.subscriptions.delete(subscription)) return
+      const now = this.now()
+      for (const path of subscription.paths) {
+        if (this.entities.has(path) && !this.observed(path)) this.unreferencedAt.set(path, now)
       }
+      this.prune(now)
     }
-    for (const path of next) {
-      if (previous.has(path)) continue
-      this.activeRefCounts.set(path, (this.activeRefCounts.get(path) ?? 0) + 1)
-      this.unreferencedAt.delete(path)
-    }
-    if (next.size) this.activePathsByOwner.set(owner, next)
-    else this.activePathsByOwner.delete(owner)
-    this.prune(now)
   }
 
-  release(owner: ActiveOwner): void {
-    this.setActivePaths(owner, [])
+  private observed(path: string): boolean {
+    for (const view of this.subscriptions) if (view.paths.has(path)) return true
+    return false
   }
 
   evict(path: string): boolean {
-    if (this.activeRefCounts.has(path) || !this.entities.delete(path)) return false
+    if (this.observed(path) || !this.entities.delete(path)) return false
+    const draft = this.ratings.get(path)
+    if (draft) this.ratings.set(path, { star: draft.star })
     this.unreferencedAt.delete(path)
-    this.lastRequestSequence.delete(path)
+    this.lastRequest.delete(path)
     this.mutableFieldVersions.delete(path)
     return true
   }
 
   prune(now = this.now()): string[] {
     const removed: string[] = []
-    const candidates = Array.from(this.unreferencedAt.entries())
-      .filter(([path]) => this.entities.has(path) && !this.activeRefCounts.has(path))
-      .sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0]))
-    for (const [path, since] of candidates) {
-      if (now - since < this.unreferencedTtlMs) continue
-      if (this.entities.delete(path)) removed.push(path)
-      this.unreferencedAt.delete(path)
-      this.lastRequestSequence.delete(path)
-      this.mutableFieldVersions.delete(path)
+    for (const [path, since] of this.unreferencedAt) {
+      if (now - since >= this.unreferencedTtlMs && this.evict(path)) removed.push(path)
     }
-    const retained = candidates.filter(([path]) => this.entities.has(path))
-    const overflow = Math.max(0, retained.length - this.maxUnreferenced)
-    for (const [path] of retained.slice(0, overflow)) {
-      if (this.entities.delete(path)) removed.push(path)
-      this.unreferencedAt.delete(path)
-      this.lastRequestSequence.delete(path)
-      this.mutableFieldVersions.delete(path)
+    const overflow = this.unreferencedAt.size - this.maxUnreferenced
+    if (overflow > 0) {
+      const candidates = Array.from(this.unreferencedAt.entries())
+        .sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0]))
+      for (const [path] of candidates.slice(0, overflow)) {
+        if (this.evict(path)) removed.push(path)
+      }
     }
     return removed
   }
@@ -246,9 +325,17 @@ export class BrowseEntityStore {
     return this.entities.size
   }
 
+  revision(): number {
+    return this.notificationRevision
+  }
+
   private notify(paths: readonly string[]): void {
-    for (const path of paths) {
-      for (const listener of this.listeners.get(path) ?? []) listener()
+    if (!paths.length) return
+    this.notificationRevision++
+    for (const view of this.subscriptions) {
+      if (!view.notify) continue
+      const changed = paths.filter(path => view.paths.has(path))
+      if (changed.length) view.notify(changed)
     }
   }
 }
@@ -256,21 +343,21 @@ export class BrowseEntityStore {
 function mergeProjectedBrowseEntity(
   current: BrowseItemPayload,
   incoming: BrowseItemPayload,
-  request: BrowseEntityRequest,
+  projection: BrowseWindowProjection,
 ): BrowseItemPayload {
-  const metrics = replaceProjectedKeys(current.metrics, incoming.metrics, request.metricKeys)
+  const metrics = replaceProjectedKeys(current.metrics, incoming.metrics, projection.metric_keys)
   const metricLabels = replaceProjectedKeys(
     current.metric_labels ?? undefined,
     incoming.metric_labels ?? undefined,
-    request.metricKeys,
+    projection.metric_keys,
   )
   const categoricals = replaceProjectedKeys(
     current.categoricals ?? undefined,
     incoming.categoricals ?? undefined,
-    request.categoricalKeys,
+    projection.categorical_keys,
   )
   const mutableMetricKeys = new Set(current.mutable_metric_keys ?? [])
-  for (const key of request.metricKeys) mutableMetricKeys.delete(key)
+  for (const key of projection.metric_keys) mutableMetricKeys.delete(key)
   for (const key of incoming.mutable_metric_keys ?? []) mutableMetricKeys.add(key)
   return {
     ...current,
@@ -287,7 +374,7 @@ function replaceProjectedKeys<T>(
   incoming: Record<string, T> | undefined,
   projectedKeys: readonly string[],
 ): Record<string, T> | undefined {
-  const next = { ...(current ?? {}) }
+  const next = createFieldRecord(current)
   for (const key of projectedKeys) delete next[key]
   Object.assign(next, incoming ?? {})
   return Object.keys(next).length ? next : undefined
@@ -297,7 +384,7 @@ function preserveCurrentMutableMetrics(
   next: BrowseItemPayload,
   current: BrowseItemPayload,
 ): Pick<BrowseItemPayload, 'metrics' | 'mutable_metric_keys'> {
-  const metrics = { ...(next.metrics ?? {}) }
+  const metrics = createFieldRecord(next.metrics)
   for (const key of next.mutable_metric_keys ?? []) delete metrics[key]
   for (const key of current.mutable_metric_keys ?? []) {
     const value = current.metrics?.[key]

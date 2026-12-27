@@ -17,6 +17,7 @@ class TableCachedRowDimensions:
     logical_path: str
     width: int
     height: int
+    local_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,7 +44,10 @@ class TableIndexData:
     image_exts: tuple[str, ...]
     source_kind: str | None = None
     extensionless_source_all_trusted: bool = False
+    # None disables the workspace cache. An empty mapping is a cold launch.
     dimension_overrides: Mapping[int, TableCachedRowDimensions] | None = None
+    preceding_source_columns: tuple[str, ...] = ()
+    inspected_dimensions: Mapping[str, tuple[int, int]] | None = None
 
 
 @dataclass(frozen=True, slots=True)

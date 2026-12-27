@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 import time
+from copy import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -20,7 +21,12 @@ from ..index_assembly import ScannedRow, assemble_indexes
 from ..progress import ProgressBar
 from ..source.backed import SourceBackedConfig, SourceBackedServices, SourceBackedStorageBase
 from ..source.state import SourceBackedIndexState, SourceRowIndexState
-from ..image_media import ImageMime, read_dimensions_from_bytes
+from ..image_media import (
+    DEFAULT_THUMB_QUALITY,
+    DEFAULT_THUMB_SIZE,
+    ImageMime,
+    read_dimensions_from_bytes,
+)
 from ..source.paths import (
     canonical_sidecar_key,
     dedupe_path,
@@ -187,16 +193,19 @@ class DatasetStorage(SourceBackedStorageBase[DatasetBrowseItem]):
     def __init__(
         self,
         datasets: dict[str, list[str]],
-        thumb_size: int = 256,
-        thumb_quality: int = 70,
+        thumb_size: int = DEFAULT_THUMB_SIZE,
+        thumb_quality: int = DEFAULT_THUMB_QUALITY,
         include_source_in_search: bool = True,
+        *,
+        show_source: bool = True,
     ):
         self.datasets = datasets
+        self.show_source = show_source
         self._initialize_source_backed_state(
             config=SourceBackedConfig(
                 thumb_size=thumb_size,
                 thumb_quality=thumb_quality,
-                include_source_in_search=include_source_in_search,
+                include_source_in_search=include_source_in_search and show_source,
                 remote_header_bytes=self.REMOTE_HEADER_BYTES,
                 remote_dim_workers=self.REMOTE_DIM_WORKERS,
                 remote_dim_workers_max=self.REMOTE_DIM_WORKERS_MAX,
@@ -217,6 +226,14 @@ class DatasetStorage(SourceBackedStorageBase[DatasetBrowseItem]):
 
         self._build_all_indexes()
         self._browse_signature = self._compute_browse_signature()
+
+    def with_hidden_sources(self) -> DatasetStorage:
+        if not self.show_source:
+            return self
+        view = copy(self)
+        view.show_source = False
+        view._include_source_in_search = False
+        return view
 
     def _compute_browse_signature(self) -> str:
         digest = hashlib.sha256()
@@ -302,6 +319,10 @@ class DatasetStorage(SourceBackedStorageBase[DatasetBrowseItem]):
 
         if remote_tasks:
             self._probe_remote_dimensions(remote_tasks)
+
+    def is_known_leaf_folder(self, path: str) -> bool:
+        index = self._indexes.get(self._normalize_path(path))
+        return index is not None and not index.dirs
 
     def load_index(self, path: str) -> DatasetBrowseIndex | None:
         norm = self._normalize_path(path)

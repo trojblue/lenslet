@@ -42,7 +42,7 @@ from ..record_update import RecordUpdateFn
 from ..paths import canonical_path
 from ..runtime import AppRuntime
 from ..sync.labels import LabelPersistenceError
-from .base import create_api_app
+from .base import browse_workspace_id, create_api_app
 from .builder import (
     BrowseAppAdapters,
     BrowseAppAssembly,
@@ -55,7 +55,6 @@ from .health import (
     REFRESH_NOTE_TABLE_STATIC,
     _base_health_payload,
     _indexing_health_payload,
-    _workspace_id_for_root_path,
 )
 from .options import BrowseAppOptions, EmbeddingAppOptions, LocalAppOptions, StorageMode
 from .shared import (
@@ -440,19 +439,10 @@ def create_local_app(
     browse_options = options.browse
     embedding_options = options.embedding
 
-    app = create_api_app(description="Lightweight image gallery server")
-    workspace = resolve_local_workspace(root_path, options)
-    set_mutation_policy(
-        app,
-        mutation_policy_for_workspace(
-            workspace,
-            trusted_write_origins=options.trusted_write_origins,
-            allow_remote_writes=options.allow_remote_writes,
-        ),
-    )
+    requested_workspace = resolve_local_workspace(root_path, options)
     startup = resolve_local_storage_startup(
         root_path,
-        workspace,
+        requested_workspace,
         options=options,
         browse_options=browse_options,
         embedding_options=embedding_options,
@@ -460,6 +450,19 @@ def create_local_app(
     )
     storage = startup.storage
     workspace = startup.workspace
+    app = create_api_app(
+        description="Lightweight image gallery server",
+        workspace_id=browse_workspace_id(storage if startup.storage_origin == "parquet" else root_path, workspace),
+    )
+    # A temporary indexing workspace must not grant writes to a read-only launch.
+    set_mutation_policy(
+        app,
+        mutation_policy_for_workspace(
+            requested_workspace,
+            trusted_write_origins=options.trusted_write_origins,
+            allow_remote_writes=options.allow_remote_writes,
+        ),
+    )
 
     runtime = initialize_runtime(
         app,
@@ -574,7 +577,7 @@ def build_local_browse_adapters(
         return _base_health_payload(
             request=request,
             mode=context.storage_mode,
-            workspace_id=_workspace_id_for_root_path(root_path),
+            workspace_id=app.state.workspace_id,
             storage_origin=context.storage_origin,
             storage=context.storage,
             workspace=context.workspace,

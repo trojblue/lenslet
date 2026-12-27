@@ -10,6 +10,27 @@ describe('exportComparison api contract', () => {
   beforeEach(resetExportComparisonApiTestState)
   afterEach(resetExportComparisonApiTestState)
 
+  it('aborts a comparison request when its selection is superseded', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      const signal = init?.signal
+      if (!signal) throw new Error('Expected an abortable request')
+      return new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    })
+    const controller = new AbortController()
+    const download = api.exportComparison({
+      v: 2,
+      paths: ['/a.png', '/b.png'],
+      embed_metadata: false,
+      reverse_order: false,
+      output_format: 'png',
+      high_quality_gif: false,
+    }, { signal: controller.signal })
+    controller.abort()
+    await expect(download).rejects.toMatchObject({ name: 'AbortError' })
+  })
+
   it('posts export payload and returns a blob', async () => {
     const sourceBlob = new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'image/png' })
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(

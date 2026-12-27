@@ -63,6 +63,24 @@ describe('compare divider drag helpers', () => {
     expect(splitPctFromClientX(50, { left: 0, width: 0 })).toBeNull()
   })
 
+  it('preserves an off-center grip and hands the real contact to a pinch', () => {
+    const listenerTarget = new FakeEventTarget()
+    const target = new FakeEventTarget()
+    const values: number[] = []
+    const session = createDividerDragSession({
+      start: pointerEvent(7, 216),
+      offsetX: 16,
+      target: target as unknown as HTMLElement,
+      listenerTarget: listenerTarget as unknown as Window,
+      getStageRect: () => ({ left: 0, width: 400 }),
+      setSplitPct: (value) => values.push(value),
+    })
+    listenerTarget.dispatch('pointermove', pointerEvent(7, 219))
+    expect(values[0]).toBeCloseTo(50.75)
+    expect(session.contact().clientX).toBe(219)
+    session.cleanup()
+  })
+
   it('recomputes stage bounds on every move instead of reusing a stale rect', () => {
     const listenerTarget = new FakeEventTarget()
     const target = new FakeEventTarget()
@@ -73,7 +91,8 @@ describe('compare divider drag helpers', () => {
     ]
 
     createDividerDragSession({
-      pointerId: 7,
+      start: pointerEvent(7),
+      offsetX: 0,
       target: target as unknown as HTMLElement,
       listenerTarget: listenerTarget as unknown as Window,
       getStageRect: () => rects.shift() ?? { left: 0, width: 200 },
@@ -91,7 +110,8 @@ describe('compare divider drag helpers', () => {
     const target = new FakeEventTarget()
     const values: number[] = []
     const session = createDividerDragSession({
-      pointerId: 3,
+      start: pointerEvent(3),
+      offsetX: 0,
       target: target as unknown as HTMLElement,
       listenerTarget: listenerTarget as unknown as Window,
       getStageRect: () => ({ left: 0, width: 100 }),
@@ -117,7 +137,8 @@ describe('compare divider drag helpers', () => {
     const target = new FakeEventTarget()
     const values: number[] = []
     const session = createDividerDragSession({
-      pointerId: 11,
+      start: pointerEvent(11),
+      offsetX: 0,
       target: target as unknown as HTMLElement,
       listenerTarget: listenerTarget as unknown as Window,
       getStageRect: () => ({ left: 0, width: 100 }),

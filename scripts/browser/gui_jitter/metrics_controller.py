@@ -12,6 +12,7 @@ def install_facet_controller(page: Any) -> None:
           const originalFetch = window.fetch.bind(window);
           const controller = {
             delays: {},
+            hold: null,
             emptyFields: [],
             explicitEmptyFields: [],
             errorFields: [],
@@ -62,8 +63,10 @@ def install_facet_controller(page: Any) -> None:
               delayMs,
             });
             const responseInit = { ...init };
-            if (fields.includes('late_group')) delete responseInit.signal;
+            const held = fields.includes(controller.hold?.field) ? controller.hold : null;
+            if (held) delete responseInit.signal;
             const response = await originalFetch(input, responseInit);
+            if (held) await held.wait;
             if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs));
             controller.completions.push({
               at: performance.now(),
@@ -134,3 +137,18 @@ def configure_facets(page: Any, **updates: Any) -> None:
         }""",
         updates,
     )
+
+
+def hold_facet(page: Any, field: str) -> None:
+    page.evaluate("""field => {
+      const gate = window.__lensletFacetController.hold = { field };
+      gate.wait = new Promise(resolve => { gate.release = resolve; });
+    }""", field)
+
+
+def release_facet(page: Any) -> None:
+    page.evaluate("""() => {
+      const controller = window.__lensletFacetController;
+      controller.hold.release();
+      controller.hold = null;
+    }""")

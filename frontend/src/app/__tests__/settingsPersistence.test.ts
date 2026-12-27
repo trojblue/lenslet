@@ -46,6 +46,8 @@ function makeSettings(overrides: Partial<PersistedAppShellSettings> = {}): Persi
     autoloadImageMetadata: true,
     compareOrderMode: 'gallery',
     proxyHttpOriginals: false,
+    compactCaptions: false,
+    showMagnifier: true,
     ...overrides,
   }
 }
@@ -104,6 +106,17 @@ describe('settings persistence scheduling', () => {
 })
 
 describe('settings persistence view-state contract', () => {
+  it('keeps an independent caption choice made in another window during a resize', () => {
+    const storage = new MemoryStorage()
+    const before = makeSettings()
+    writePersistedSettingsToStorage(storage, before)
+    writePersistedSettingsToStorage(storage, { ...before, compactCaptions: true }, before)
+    writePersistedSettingsToStorage(storage, { ...before, gridItemSize: 260 }, before)
+    expect(readPersistedSettingsFromStorage(storage)).toMatchObject({
+      compactCaptions: true, gridItemSize: 260,
+    })
+  })
+
   it('persists personal display settings and clears stored analysis state', () => {
     const storage = new MemoryStorage()
     storage.setItem('viewState', JSON.stringify({
@@ -117,6 +130,8 @@ describe('settings persistence view-state contract', () => {
     writePersistedSettingsToStorage(storage, makeSettings({
       viewMode: 'grid',
       gridItemSize: 260,
+      compactCaptions: true,
+      showMagnifier: false,
       leftOpen: false,
       compareOrderMode: 'selection',
       proxyHttpOriginals: true,
@@ -130,11 +145,23 @@ describe('settings persistence view-state contract', () => {
     expect(readPersistedSettingsFromStorage(storage)).toEqual({
       viewMode: 'grid',
       gridItemSize: 260,
+      compactCaptions: true,
+      showMagnifier: false,
       leftOpen: false,
+      rightOpen: true,
       autoloadImageMetadata: true,
       compareOrderMode: 'selection',
       proxyHttpOriginals: true,
     })
+  })
+
+  it('only persists explicit panel choices, leaving the default layout responsive', () => {
+    const storage = new MemoryStorage()
+    writePersistedSettingsToStorage(storage, makeSettings({ leftOpen: undefined, rightOpen: undefined }))
+    expect(storage.getItem('leftOpen')).toBeNull()
+    expect(storage.getItem('rightOpen')).toBeNull()
+    writePersistedSettingsToStorage(storage, makeSettings({ leftOpen: true, rightOpen: true }))
+    expect(readPersistedSettingsFromStorage(storage)).toMatchObject({ leftOpen: true, rightOpen: true })
   })
 
   it('does not restore legacy separate sort, filter, or selected metric keys', () => {
@@ -151,6 +178,8 @@ describe('settings persistence view-state contract', () => {
     storage.setItem('viewMode', 'masonry')
     storage.setItem('gridItemSize', '9999')
     storage.setItem('leftOpen', 'sometimes')
+    storage.setItem('showMagnifier', 'bad')
+    storage.setItem('compactCaptions', '')
     storage.setItem('rightOpen', '0')
     storage.setItem('autoloadImageMetadata', 'true')
     storage.setItem('compareOrderMode', 'side-by-side')

@@ -1,33 +1,31 @@
-import type { MouseEvent, PointerEvent } from 'react'
-import { Calculator } from 'lucide-react'
+import SmartFolders, { type SmartFolderControls } from './SmartFolders'
+import { Calculator, ChartColumn, Folder } from 'lucide-react'
 import FolderTree from '../../features/folders/FolderTree'
 import DerivedScorePanel from '../../features/metrics/DerivedScorePanel'
 import MetricsPanel from '../../features/metrics/MetricsPanel'
 import type {
-  CompareOrderMode,
   DerivedMetricSpec,
   FilterAST,
   BrowseFacetsPayload,
   BrowseFacetFields,
   BrowseFolderPayload,
   BrowseItemPayload,
-  LaunchSessionPayload,
+  MetricBounds,
   MetricDisplayNames,
-  SavedView,
-  TableLaunchStatusPayload,
-  TableSourceColumnsPayload,
+  OpenFolderActions,
 } from '../../lib/types'
 import type { DerivedMetricEvaluation } from '../../features/metrics/model/derivedMetric'
 import type {
   FacetFieldQueryStates,
   FacetQueryState,
+  FacetSchemaRequest,
+  FacetSelection,
 } from '../../features/metrics/model/facetPresentation'
 import type {
   MetricsFacetDemand,
   MetricsFacetDemandAction,
 } from '../../features/metrics/model/facetDemand'
-import type { ThemePresetId } from '../../theme/runtime'
-import ThemeSettingsMenu from '../../shared/ui/ThemeSettingsMenu'
+import ThemeSettingsMenu, { type GallerySettings } from '../../shared/ui/ThemeSettingsMenu'
 import type { LeftTool } from '../layout/sidebarLayout'
 
 type LeftSidebarProps = {
@@ -35,72 +33,51 @@ type LeftSidebarProps = {
   leftTool: LeftTool
   contentOpen: boolean
   onToolChange: (tool: LeftTool) => void
-  compareEnabled: boolean
-  compareActive: boolean
-  onOpenCompare: () => void
-  views: SavedView[]
-  activeViewId: string | null
-  onActivateView: (view: SavedView) => void
-  onSaveView: () => void
+  smartFolders: SmartFolderControls
+  canSaveView: boolean
+  hasSelection: boolean
+  resultCount: number | null
   current: string
   data?: BrowseFolderPayload
+  initialRootCount?: number
   onOpenFolder: (path: string) => void
-  onOpenFolderActions: (path: string, anchor: { x: number; y: number }) => void
+  onOpenFolderActions: OpenFolderActions
   onPullRefreshFolders?: () => Promise<void>
-  onContextMenu: (event: MouseEvent, path: string) => void
-  countVersion: number
   items: BrowseItemPayload[]
   filteredItems: BrowseItemPayload[]
   metricKeys: string[]
   categoricalKeys: string[]
   metricDisplayNames?: MetricDisplayNames | null
   metricsFacets?: BrowseFacetsPayload | null
+  metricsFilteredFacets?: BrowseFacetsPayload | null
   metricsFacetsState?: FacetQueryState
+  metricsSchema?: FacetSchemaRequest
   metricsFacetFieldStates?: FacetFieldQueryStates
+  onRetryMetrics?: () => void
   metricsPopulationItemsComplete?: boolean
   metricsFilteredItemsComplete?: boolean
   metricsPresentationResetKey: string
+  derivedPresentationResetKey: string
   derivedDraftResetKey: string
   derivedMetric: DerivedMetricEvaluation
   derivedRankDisabledReason?: string | null
   derivedMetricBackendAuthoritative?: boolean
-  selectedItems?: BrowseItemPayload[]
+  selectedItems?: FacetSelection
   selectedMetric?: string
   metricsFacetDemand: MetricsFacetDemand
   onSelectMetric: (key: string) => void
   onApplyDerivedMetric: (spec: DerivedMetricSpec | null) => void
   onRankByDerivedMetric: (spec: DerivedMetricSpec) => void
   filters: FilterAST
-  onChangeRange: (key: string, range: { min: number; max: number } | null) => void
+  onChangeRange: (key: string, range: MetricBounds | null) => void
   onChangeCategoricalValues: (key: string, values: string[] | null) => void
   onChangeFilters: (filters: FilterAST) => void
   onMetricsFacetDemandAction: (action: MetricsFacetDemandAction) => void
   onDerivedFacetFieldsChange?: (fields: BrowseFacetFields) => void
-  onResize: (event: PointerEvent<HTMLDivElement>) => void
-  themePreset: ThemePresetId
-  onThemePresetChange: (themeId: ThemePresetId) => void
-  autoloadImageMetadata: boolean
-  onAutoloadImageMetadataChange: (enabled: boolean) => void
-  proxyHttpOriginals: boolean
-  onProxyHttpOriginalsChange: (enabled: boolean) => void
-  compareOrderMode: CompareOrderMode
-  onCompareOrderModeChange: (mode: CompareOrderMode) => void
-  tableSourceColumns?: TableSourceColumnsPayload | null
-  tableLaunchStatus?: TableLaunchStatusPayload | null
-  launchSession?: LaunchSessionPayload | null
-  tableSourceSwitching?: boolean
-  onTableSourceColumnChange?: (sourceColumn: string) => void
+  settings: GallerySettings
 }
 
-const ROOTS = [{ label: 'Root', path: '/' }]
-const SIDEBAR_ICON_BUTTON_BASE = 'w-11 h-11 rounded-md border border-border flex items-center justify-center transition-colors'
-const SIDEBAR_ICON_BUTTON_ACTIVE = 'bg-accent-muted text-accent'
-const SIDEBAR_ICON_BUTTON_INACTIVE = 'bg-surface text-text hover:bg-surface-hover'
-
-function getSidebarIconButtonClass(active: boolean): string {
-  return `${SIDEBAR_ICON_BUTTON_BASE} ${active ? SIDEBAR_ICON_BUTTON_ACTIVE : SIDEBAR_ICON_BUTTON_INACTIVE}`
-}
-
+const ROOTS = [{ label: 'All images', path: '/' }]
 function setInert(element: HTMLDivElement | null, inert: boolean): void {
   element?.toggleAttribute('inert', inert)
 }
@@ -110,31 +87,31 @@ export default function LeftSidebar({
   leftTool,
   contentOpen,
   onToolChange,
-  compareEnabled,
-  compareActive,
-  onOpenCompare,
-  views,
-  activeViewId,
-  onActivateView,
-  onSaveView,
+  smartFolders,
+  canSaveView,
+  hasSelection,
+  resultCount,
   current,
   data,
+  initialRootCount,
   onOpenFolder,
   onOpenFolderActions,
   onPullRefreshFolders,
-  onContextMenu,
-  countVersion,
   items,
   filteredItems,
   metricKeys,
   categoricalKeys,
   metricDisplayNames,
   metricsFacets,
+  metricsFilteredFacets,
   metricsFacetsState = 'settled',
+  metricsSchema,
   metricsFacetFieldStates,
+  onRetryMetrics,
   metricsPopulationItemsComplete,
   metricsFilteredItemsComplete,
   metricsPresentationResetKey,
+  derivedPresentationResetKey,
   derivedDraftResetKey,
   derivedMetric,
   derivedRankDisabledReason,
@@ -151,29 +128,10 @@ export default function LeftSidebar({
   onChangeFilters,
   onMetricsFacetDemandAction,
   onDerivedFacetFieldsChange,
-  onResize,
-  themePreset,
-  onThemePresetChange,
-  autoloadImageMetadata,
-  onAutoloadImageMetadataChange,
-  proxyHttpOriginals,
-  onProxyHttpOriginalsChange,
-  compareOrderMode,
-  onCompareOrderModeChange,
-  tableSourceColumns,
-  tableLaunchStatus,
-  launchSession,
-  tableSourceSwitching,
-  onTableSourceColumnChange,
+  settings,
 }: LeftSidebarProps): JSX.Element {
   const metricsActive = visible && contentOpen && leftTool === 'metrics'
   const derivedActive = visible && contentOpen && leftTool === 'derived'
-  const folderButtonClass = getSidebarIconButtonClass(leftTool === 'folders')
-  const metricsButtonClass = getSidebarIconButtonClass(leftTool === 'metrics')
-  const derivedButtonClass = getSidebarIconButtonClass(leftTool === 'derived')
-  const compareButtonClass = getSidebarIconButtonClass(compareActive)
-  const githubButtonClass = `${getSidebarIconButtonClass(false)} cursor-pointer`
-
   return (
     <div
       className="app-left-panel col-start-1 row-start-2 relative border-r border-border bg-panel overflow-visible"
@@ -183,85 +141,48 @@ export default function LeftSidebar({
       aria-hidden={!visible || undefined}
       ref={(element) => setInert(element, !visible)}
     >
-      <div className="absolute inset-y-0 left-0 w-12 border-r border-border flex flex-col items-center gap-2 py-3 bg-surface-overlay">
+      <div className="tool-rail" role="group" aria-label="Gallery tools">
         <button
-          className={folderButtonClass}
+          className="rail-button"
           title="Folders"
           aria-label="Folders"
-          aria-pressed={leftTool === 'folders'}
+          aria-pressed={contentOpen && leftTool === 'folders'}
           onClick={() => onToolChange('folders')}
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M3 7.5h6l2-2h10a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z" />
-          </svg>
+          <Folder size={20} strokeWidth={1.8} aria-hidden />
         </button>
         <button
-          className={metricsButtonClass}
-          title="Metrics / Filters"
+          className="rail-button"
+          title="Metrics and filters"
           aria-label="Metrics and Filters"
-          aria-pressed={leftTool === 'metrics'}
+          aria-pressed={contentOpen && leftTool === 'metrics'}
           onClick={() => onToolChange('metrics')}
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M4 19V9" />
-            <path d="M10 19V5" />
-            <path d="M16 19v-7" />
-            <path d="M3 19h18" />
-          </svg>
+          <ChartColumn size={20} strokeWidth={1.8} aria-hidden />
         </button>
         <button
-          className={derivedButtonClass}
-          title="Derived Score"
+          className="rail-button"
+          title="Derived score"
           aria-label="Derived Score"
-          aria-pressed={leftTool === 'derived'}
+          aria-pressed={contentOpen && leftTool === 'derived'}
           onClick={() => onToolChange('derived')}
         >
-          <Calculator size={15} strokeWidth={1.8} aria-hidden="true" />
-        </button>
-        <div className="w-6 h-px bg-border/70 my-1" />
-        <button
-          className={`${compareButtonClass} ${compareEnabled ? '' : 'opacity-40 cursor-not-allowed'}`}
-          title={compareEnabled ? 'Compare selected images' : 'Compare (select 2+)'}
-          aria-label="Compare selected images"
-          aria-pressed={compareActive}
-          aria-disabled={!compareEnabled}
-          disabled={!compareEnabled}
-          onClick={() => { if (compareEnabled) onOpenCompare() }}
-        >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <rect x="3" y="4" width="8" height="16" rx="1" />
-            <rect x="13" y="4" width="8" height="16" rx="1" />
-          </svg>
+          <Calculator size={20} strokeWidth={1.8} aria-hidden="true" />
         </button>
         <div className="flex-1" />
         <a
-          className={githubButtonClass}
+          className="rail-button"
           href="https://github.com/trojblue/lenslet"
           title="Lenslet on GitHub"
           aria-label="Lenslet on GitHub"
           target="_blank"
           rel="noreferrer"
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <path d="M12 .5C5.73.5.5 5.74.5 12.02c0 5.1 3.29 9.42 7.86 10.95.58.11.79-.25.79-.56v-2.17c-3.2.7-3.88-1.55-3.88-1.55-.53-1.35-1.29-1.71-1.29-1.71-1.05-.72.08-.71.08-.71 1.16.08 1.78 1.2 1.78 1.2 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.23-1.29-5.23-5.74 0-1.27.45-2.31 1.19-3.13-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.19.92-.26 1.91-.39 2.89-.39.98 0 1.97.13 2.89.39 2.2-1.5 3.18-1.19 3.18-1.19.63 1.59.23 2.76.11 3.05.74.82 1.19 1.86 1.19 3.13 0 4.46-2.69 5.45-5.25 5.73.41.36.78 1.07.78 2.16v3.2c0 .31.21.67.8.56 4.56-1.53 7.85-5.85 7.85-10.95C23.5 5.74 18.27.5 12 .5z" />
           </svg>
         </a>
-        <ThemeSettingsMenu
-          value={themePreset}
-          onChange={onThemePresetChange}
-          placement="sidebar"
-          autoloadImageMetadata={autoloadImageMetadata}
-          onAutoloadImageMetadataChange={onAutoloadImageMetadataChange}
-          proxyHttpOriginals={proxyHttpOriginals}
-          onProxyHttpOriginalsChange={onProxyHttpOriginalsChange}
-          compareOrderMode={compareOrderMode}
-          onCompareOrderModeChange={onCompareOrderModeChange}
-          sourceColumns={tableSourceColumns}
-          tableLaunchStatus={tableLaunchStatus}
-          launchSession={launchSession}
-          sourceColumnSwitching={tableSourceSwitching}
-          onSourceColumnChange={onTableSourceColumnChange}
-        />
+        <ThemeSettingsMenu {...settings} placement="sidebar" />
       </div>
       <div
         className="ml-12 h-full overflow-hidden"
@@ -276,48 +197,22 @@ export default function LeftSidebar({
           ref={(element) => setInert(element, leftTool !== 'folders')}
           data-left-tool-panel="folders"
         >
-          <div className="px-2 py-2 border-b border-border">
-            <div className="flex items-center justify-between mb-2">
-              <div className="text-[11px] uppercase tracking-wide text-muted">Smart Folders</div>
-              <button
-                className="btn btn-sm btn-ghost text-xs"
-                onClick={onSaveView}
-                title="Save current view as Smart Folder"
-              >
-                + New
-              </button>
-            </div>
-            {views.length ? (
-              <div className="flex flex-col gap-1">
-                {views.map((view) => {
-                  const active = view.id === activeViewId
-                  return (
-                    <button
-                      key={view.id}
-                      className={`text-left px-2 py-2 rounded-md text-sm ${active ? 'bg-accent-muted text-accent' : 'hover:bg-hover text-text'}`}
-                      onClick={() => onActivateView(view)}
-                    >
-                      {view.name}
-                    </button>
-                  )
-                })}
-              </div>
-            ) : (
-              <div className="text-xs text-muted px-1 py-1.5">No saved Smart Folders yet.</div>
-            )}
-          </div>
+          <SmartFolders
+            controls={smartFolders}
+            canCreate={canSaveView}
+            hasSelection={hasSelection}
+            resultCount={resultCount}
+          />
           <FolderTree
             active={visible && contentOpen && leftTool === 'folders'}
             current={current}
             roots={ROOTS}
             data={data}
+            initialRootCount={initialRootCount}
             onOpen={onOpenFolder}
             onPullRefresh={onPullRefreshFolders}
-            onContextMenu={onContextMenu}
             onOpenActions={onOpenFolderActions}
-            countVersion={countVersion}
             className="flex-1 min-h-0 overflow-auto scrollbar-thin"
-            showResizeHandle={false}
           />
         </div>
         <div
@@ -329,6 +224,8 @@ export default function LeftSidebar({
         >
           <MetricsPanel
             active={metricsActive}
+            folder={current}
+            schemaRequest={metricsSchema}
             items={items}
             filteredItems={filteredItems}
             metricKeys={metricKeys}
@@ -337,10 +234,12 @@ export default function LeftSidebar({
             facets={metricsFacets}
             facetsState={metricsFacetsState}
             facetFieldStates={metricsFacetFieldStates}
+            onRetry={onRetryMetrics}
             populationItemsComplete={metricsPopulationItemsComplete}
             filteredItemsComplete={metricsFilteredItemsComplete}
             selectedItems={selectedItems}
             selectedMetric={selectedMetric}
+            filteredFacets={metricsFilteredFacets}
             facetDemand={metricsFacetDemand}
             presentationResetKey={metricsPresentationResetKey}
             onSelectMetric={onSelectMetric}
@@ -367,8 +266,9 @@ export default function LeftSidebar({
             facets={metricsFacets}
             facetsState={metricsFacetsState}
             facetFieldStates={metricsFacetFieldStates}
+            onRetry={onRetryMetrics}
             populationItemsComplete={metricsPopulationItemsComplete}
-            presentationResetKey={derivedDraftResetKey}
+            presentationResetKey={derivedPresentationResetKey}
             draftResetKey={derivedDraftResetKey}
             derivedMetric={derivedMetric}
             backendAuthoritative={derivedMetricBackendAuthoritative}
@@ -379,12 +279,6 @@ export default function LeftSidebar({
           />
         </div>
       </div>
-      {contentOpen && (
-        <div
-          className="toolbar-offset sidebar-resize-handle sidebar-resize-handle-left absolute bottom-0"
-          onPointerDown={onResize}
-        />
-      )}
     </div>
   )
 }

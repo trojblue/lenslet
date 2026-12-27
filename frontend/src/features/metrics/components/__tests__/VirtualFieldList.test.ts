@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { fieldKeyboardTarget } from '../../model/fieldNavigation'
 
 import {
   alignedFacetBatchKeys,
@@ -6,7 +7,6 @@ import {
   resolveVirtualFieldIndices,
   resolveVisibleFacetBatch,
   virtualFieldViewportIndices,
-  virtualFieldKeyboardTarget,
 } from '../VirtualFieldList'
 
 describe('virtual field facet demand', () => {
@@ -35,23 +35,23 @@ describe('virtual field facet demand', () => {
   })
 
   it('maps keyboard navigation to bounded virtual field indices', () => {
-    expect(virtualFieldKeyboardTarget('End', 0, 300, 4)).toBe(299)
-    expect(virtualFieldKeyboardTarget('Home', 299, 300, 4)).toBe(0)
-    expect(virtualFieldKeyboardTarget('PageDown', 20, 300, 4)).toBe(24)
-    expect(virtualFieldKeyboardTarget('PageUp', 2, 300, 4)).toBe(0)
-    expect(virtualFieldKeyboardTarget('ArrowDown', 299, 300, 4)).toBe(299)
-    expect(virtualFieldKeyboardTarget('Tab', 0, 300, 4)).toBeNull()
+    expect(fieldKeyboardTarget('End', 0, 300, 4)).toBe(299)
+    expect(fieldKeyboardTarget('Home', 299, 300, 4)).toBe(0)
+    expect(fieldKeyboardTarget('PageDown', 20, 300, 4)).toBe(24)
+    expect(fieldKeyboardTarget('PageUp', 2, 300, 4)).toBe(0)
+    expect(fieldKeyboardTarget('ArrowDown', 299, 300, 4)).toBe(299)
+    expect(fieldKeyboardTarget('Tab', 0, 300, 4)).toBeNull()
   })
 
   it('computes the overscanned target range synchronously from a scroll event', () => {
-    expect(virtualFieldViewportIndices(24 * 396, 576, 30, 384)).toEqual(
+    expect(virtualFieldViewportIndices(24 * 256, 500, 30, 244)).toEqual(
       Array.from({ length: 10 }, (_, offset) => offset + 20),
     )
   })
 
   it('re-seeds numeric indices when field schema identity changes', () => {
     expect(resolveVirtualFieldIndices(
-      'schema-a', 0, [24, 25], 'schema-b', 1, 30, 384,
+      'schema-a', 0, [24, 25], 'schema-b', 1, 30, 244,
     )).toEqual(
       [0, 1, 2, 3, 4, 5],
     )
@@ -59,7 +59,7 @@ describe('virtual field facet demand', () => {
 
   it('does not resurrect indices when an earlier schema identity returns', () => {
     expect(resolveVirtualFieldIndices(
-      'schema-a', 0, [24, 25], 'schema-a', 2, 30, 384,
+      'schema-a', 0, [24, 25], 'schema-a', 2, 30, 244,
     )).toEqual([0, 1, 2, 3, 4, 5])
   })
 })

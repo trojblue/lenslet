@@ -21,6 +21,7 @@ interface DerivedScorePanelProps {
   facets?: BrowseFacetsPayload | null
   facetsState?: FacetQueryState
   facetFieldStates?: FacetFieldQueryStates
+  onRetry?: () => void
   populationItemsComplete?: boolean
   presentationResetKey?: string
   draftResetKey?: string
@@ -41,6 +42,7 @@ export default function DerivedScorePanel({
   facets = null,
   facetsState = 'settled',
   facetFieldStates,
+  onRetry,
   populationItemsComplete = true,
   presentationResetKey = 'default',
   draftResetKey = 'default',
@@ -52,7 +54,7 @@ export default function DerivedScorePanel({
   onFacetFieldsChange,
 }: DerivedScorePanelProps): JSX.Element {
   return (
-    <div className="h-full flex flex-col gap-3 p-3 overflow-auto scrollbar-thin">
+    <div className="derived-panel h-full flex flex-col p-2 overflow-auto scrollbar-thin">
       <DerivedScoreCard
         active={active}
         items={items}
@@ -62,6 +64,7 @@ export default function DerivedScorePanel({
         facets={facets}
         facetsState={facetsState}
         facetFieldStates={facetFieldStates}
+        onRetry={onRetry}
         populationItemsComplete={populationItemsComplete}
         presentationResetKey={presentationResetKey}
         draftResetKey={draftResetKey}

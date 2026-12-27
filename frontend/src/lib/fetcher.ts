@@ -1,16 +1,37 @@
+import { notifyWorkspaceChanged, startWorkspaceRequest, type RequestScope } from './workspace'
+
 type FetchOpts = RequestInit & { timeoutMs?: number }
 
 export class FetchError extends Error {
   status: number
   url: string
   body: unknown
+  readonly imageColumnChanged: boolean
 
   constructor(status: number, message: string, url: string, body?: unknown) {
-    super(message)
+    const imageColumnChanged = status === 409 && (body as { detail?: unknown } | null)?.detail === 'image_column_changed'
+    super(imageColumnChanged ? 'The image column changed.' : message)
     this.name = 'FetchError'
     this.status = status
     this.url = url
     this.body = body
+    this.imageColumnChanged = imageColumnChanged
+  }
+}
+
+export function isImageColumnError(error: unknown): boolean {
+  return error instanceof FetchError && error.imageColumnChanged
+}
+
+// Missing paths and rejected reads cannot recover by repeating the same
+// request. A concurrent analysis can settle, but the column picker owns
+// recovery when another reviewer has changed the source.
+export function retryImageRead(limit: number) {
+  return (failures: number, error: unknown) => {
+    if (failures >= limit || isImageColumnError(error)) return false
+    if (!(error instanceof FetchError)) return true
+    const { status } = error
+    return status < 400 || status >= 500 || [408, 409, 425, 429].includes(status)
   }
 }
 
@@ -33,7 +54,12 @@ function parseBodyText(text: string, contentType: string): unknown {
 
 async function readResponseBody(res: Response): Promise<unknown> {
   const text = await res.text().catch(() => '')
-  return parseBodyText(text, res.headers.get('content-type') || '')
+  const body = parseBodyText(text, res.headers.get('content-type') || '')
+  if (res.status === 409 && body && typeof body === 'object' && 'error' in body &&
+      body.error === 'workspace_changed') {
+    notifyWorkspaceChanged()
+  }
+  return body
 }
 
 function formatValidationDetail(detail: unknown): string | null {
@@ -67,12 +93,16 @@ function buildMessage(status: number, body: unknown, url: string): string {
   return `HTTP ${status} for ${url}`
 }
 
-function createAbortBridge(timeoutMs: number | undefined, signal: AbortSignal | null | undefined) {
+function createAbortBridge(
+  timeoutMs: number | undefined,
+  signal: AbortSignal | null | undefined,
+  timeoutError?: () => Error,
+) {
   const ctrl = new AbortController()
-  let timeoutId: number | undefined
+  let timeoutId: ReturnType<typeof setTimeout> | undefined
   const abortFromSignal = () => ctrl.abort(signal?.reason)
   if (timeoutMs) {
-    timeoutId = window.setTimeout(() => ctrl.abort(), timeoutMs)
+    timeoutId = setTimeout(() => ctrl.abort(timeoutError?.()), timeoutMs)
   }
   if (signal?.aborted) {
     ctrl.abort(signal.reason)
@@ -83,42 +113,73 @@ function createAbortBridge(timeoutMs: number | undefined, signal: AbortSignal | 
     signal: ctrl.signal,
     abort: () => ctrl.abort(),
     cleanup: () => {
-      if (timeoutId) window.clearTimeout(timeoutId)
+      if (timeoutId !== undefined) clearTimeout(timeoutId)
       signal?.removeEventListener('abort', abortFromSignal)
     },
   }
 }
 
-export function fetchJSON<T>(url: string, opts: FetchOpts = {}) {
-  const { timeoutMs, signal, ...init } = opts
+// Cancel one consumer's wait even if the underlying read is shared or stalled.
+export function withAbortSignal<T>(read: Promise<T>, signal: AbortSignal, onAbort?: () => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      reject(signal.reason)
+      onAbort?.()
+    }
+    if (signal.aborted) abort()
+    else signal.addEventListener('abort', abort, { once: true })
+    read.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+  })
+}
+
+async function fetchResponse(url: string, options: RequestInit, scope?: RequestScope): Promise<Response> {
+  const { response, rejectColumn } = startWorkspaceRequest(url, options, scope)
+  const res = await response
+  if (res.ok) return res
+  const body = await readResponseBody(res)
+  const error = new FetchError(res.status, buildMessage(res.status, body, url), url, body)
+  if (error.imageColumnChanged) rejectColumn?.()
+  throw error
+}
+
+export function fetchJSON<T>(url: string, opts: FetchOpts & { scope?: RequestScope } = {}) {
+  const { timeoutMs, signal, scope, ...init } = opts
   const abortBridge = createAbortBridge(timeoutMs, signal)
 
-  const promise = fetch(url, { ...init, signal: abortBridge.signal }).then(async (res) => {
-    const body = await readResponseBody(res)
-    if (!res.ok) {
-      throw new FetchError(res.status, buildMessage(res.status, body, url), url, body)
-    }
-    return body as T
-  }).finally(() => {
-    abortBridge.cleanup()
-  })
+  const promise = fetchResponse(url, { ...init, signal: abortBridge.signal }, scope)
+    .then(res => readResponseBody(res) as Promise<T>)
+    .finally(abortBridge.cleanup)
 
   return { promise, abort: abortBridge.abort }
 }
 
+// A thumbnail response can be the first measurement of a table photo. Keep
+// it with the exact bytes through prefetch, eviction and image-column changes.
+export type ImageDimensions = Readonly<{ width: number; height: number }>
+const imageDimensions = new WeakMap<Blob, ImageDimensions>()
+
+export function originalImageDimensions(blob: Blob) {
+  return imageDimensions.get(blob)
+}
+
+async function readBlob(res: Response) {
+  const blob = await res.blob()
+  const value = res.headers.get('X-Lenslet-Image-Dimensions')
+  if (value && /^[1-9]\d{0,9}x[1-9]\d{0,9}$/.test(value)) {
+    const [width, height] = value.split('x').map(Number)
+    imageDimensions.set(blob, { width, height })
+  }
+  return blob
+}
+
 export function fetchBlob(url: string, opts: FetchOpts = {}) {
   const { timeoutMs, signal, ...init } = opts
-  const abortBridge = createAbortBridge(timeoutMs, signal)
+  const abortBridge = createAbortBridge(timeoutMs, signal, () => new FetchError(504, 'Request timed out.', url))
 
-  const promise = fetch(url, { ...init, signal: abortBridge.signal }).then(async (res) => {
-    if (!res.ok) {
-      const body = await readResponseBody(res)
-      throw new FetchError(res.status, buildMessage(res.status, body, url), url, body)
-    }
-    return res.blob()
-  }).finally(() => {
-    abortBridge.cleanup()
-  })
+  const read = fetchResponse(url, { ...init, signal: abortBridge.signal }, 'image-column').then(readBlob)
 
-  return { promise, abort: abortBridge.abort }
+  // A stalled response body may ignore cancellation or surface a generic
+  // AbortError. A deadline must release its slot and leave a retryable error.
+  const pending = timeoutMs ? withAbortSignal(read, abortBridge.signal) : read
+  return { promise: pending.finally(abortBridge.cleanup), abort: abortBridge.abort }
 }

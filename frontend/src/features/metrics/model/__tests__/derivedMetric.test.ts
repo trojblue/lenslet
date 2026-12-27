@@ -217,6 +217,36 @@ describe('derived metric evaluation', () => {
     expect(result.items[2].metrics?.['@derived/rubric_1']).toBeCloseTo(Math.sqrt(3 / 2))
   })
 
+  it.each([
+    [[1.7323e12, 1.7323e12 + 1, 1.7323e12 + 2], [-Math.sqrt(1.5), 0, Math.sqrt(1.5)]],
+    [[1e16, 1e16 + 2], [-1, 1]],
+    [[1e16, 30, 31, 32, 33], [2, -0.5, -0.5, -0.5, -0.5]],
+    [[0, 1e-313, 2e-313], [-Math.sqrt(1.5), 0, Math.sqrt(1.5)]],
+    [[-1e308, 0, 1e308], [-Math.sqrt(1.5), 0, Math.sqrt(1.5)]],
+    [[1e308, 1e308, 1e308], [0, 0, 0]],
+  ])('normalizes finite values %j and excludes missing inputs', (values, expected) => {
+    const items = values.map((value, i) => makeItem(`/${i}.jpg`, { metrics: { q1: value } }))
+    const result = evaluateDerivedMetric({
+      items: [...items, makeItem('/missing.jpg')],
+      metricKeys: ['q1'],
+      categoricalKeys: [],
+      spec: makeSpec({
+        intercept: 0,
+        numericTerms: [{ key: 'q1', weight: 1, missing: 'invalid', zNormalize: true }],
+        categoricalTerms: [],
+      }),
+    })
+    expect(result.validCount).toBe(values.length)
+    expect(result.invalidCount).toBe(1)
+    const scores = result.items.map((item) => item.metrics?.['@derived/rubric_1'] ?? NaN)
+    expected.forEach((score, index) => {
+      expect(scores[index]).toBeCloseTo(score, 10)
+      if (index && values[index] > values[index - 1]) {
+        expect(scores[index]).toBeGreaterThan(scores[index - 1])
+      }
+    })
+  })
+
   it('surfaces missing metric inputs and loaded-window warning metadata', () => {
     const items = [makeItem('/a.jpg', { metrics: { q1: 1 } })]
     const result = evaluateDerivedMetric({

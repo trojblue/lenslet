@@ -55,7 +55,7 @@ The core invariants are:
 - Normal browse membership, order, totals, facet truth, and derived metric truth are backend-owned.
 - Frontend windows, loaded rows, and visible cards never masquerade as full-population truth.
 - The canonical analysis query identity excludes offset, limit, request generation, and transport-only fields; window request tokens may include them.
-- Sort/filter/search/view-mode transitions preserve selected or top-anchor context when the path still exists.
+- The original position rule for sort, filter, search and layout changes is superseded by [DESIGN_SYSTEM.md, R2](../DESIGN_SYSTEM.md#r2--one-settled-identity-owns-a-browse-presentation). In particular, clearing or editing a filter at the very top with no selection shows the new first result. A reader who has scrolled retains the leading image when it remains in the loaded window.
 - Folder scope changes clear or revalidate selection and inspector state.
 - Backend owns original-media policy; frontend rendering can choose the display path but must not infer policy from `http` string checks alone.
 - Dimension caches are namespaced by table fingerprint, source identity, and row identity so switching source columns cannot reuse wrong dimensions.

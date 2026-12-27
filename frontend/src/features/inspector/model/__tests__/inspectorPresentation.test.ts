@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { BrowseItemPayload, Sidecar } from '../../../../lib/types'
 import {
   buildInspectorTargetCandidate,
+  inspectorIdentity,
   inspectorPresentationIsTransitioning,
   selectInspectorPresentation,
   type InspectorMetadataPresentation,
@@ -44,7 +45,7 @@ const preview = (path: string): InspectorPreviewPresentation => ({
 function readyCandidate(path: string, resetKey = 'workspace-a') {
   return buildInspectorTargetCandidate({
     resetKey,
-    identity: JSON.stringify([path, [path]]),
+    identity: inspectorIdentity(resetKey, path, [path], [path]),
     path,
     selectedPaths: [path],
     comparePaths: [path],
@@ -61,7 +62,7 @@ describe('Inspector presentation settlement', () => {
     const candidateA = readyCandidate('/a.png')
     expect(candidateA.status).toBe('ready')
     if (candidateA.status !== 'ready') throw new Error('candidate A did not settle')
-    const stored: StoredInspectorPresentation = { resetKey: 'workspace-a', snapshot: candidateA.snapshot }
+    const stored: StoredInspectorPresentation = { scopeKey: 'workspace-a', snapshot: candidateA.snapshot }
     const candidateB = buildInspectorTargetCandidate({
       resetKey: 'workspace-a',
       identity: JSON.stringify(['/b.png', ['/b.png']]),
@@ -75,7 +76,7 @@ describe('Inspector presentation settlement', () => {
       preview: { status: 'ready', value: preview('/b.png') },
     })
 
-    expect(selectInspectorPresentation(stored, candidateB, 'workspace-a')).toBe(candidateA.snapshot)
+    expect(selectInspectorPresentation(stored, candidateB, 'workspace-a', 'workspace-a')).toBe(candidateA.snapshot)
     expect(inspectorPresentationIsTransitioning(candidateB, candidateA.snapshot)).toBe(true)
   })
 
@@ -85,7 +86,7 @@ describe('Inspector presentation settlement', () => {
     if (candidateA.status !== 'ready' || candidateB.status !== 'ready') {
       throw new Error('fixtures did not settle')
     }
-    const stored = { resetKey: 'workspace-a', snapshot: candidateA.snapshot }
+    const stored = { scopeKey: 'workspace-a', snapshot: candidateA.snapshot }
     const pendingC = buildInspectorTargetCandidate({
       resetKey: 'workspace-a',
       identity: JSON.stringify(['/c.png', ['/c.png']]),
@@ -99,8 +100,8 @@ describe('Inspector presentation settlement', () => {
       preview: { status: 'pending' },
     })
 
-    expect(selectInspectorPresentation(stored, candidateB, 'workspace-a')?.path).toBe('/b.png')
-    expect(selectInspectorPresentation(stored, pendingC, 'workspace-a')?.path).toBe('/a.png')
+    expect(selectInspectorPresentation(stored, candidateB, 'workspace-a', 'workspace-a')?.path).toBe('/b.png')
+    expect(selectInspectorPresentation(stored, pendingC, 'workspace-a', 'workspace-a')?.path).toBe('/a.png')
   })
 
   it.each(['item', 'sidecar', 'metadata', 'preview'] as const)(
@@ -164,26 +165,40 @@ describe('Inspector presentation settlement', () => {
   it('clears retained presentation synchronously at a hard reset', () => {
     const candidateA = readyCandidate('/a.png')
     if (candidateA.status !== 'ready') throw new Error('fixture did not settle')
-    const stored = { resetKey: 'workspace-a', snapshot: candidateA.snapshot }
+    const stored = { scopeKey: 'workspace-a', snapshot: candidateA.snapshot }
     const pendingB = { status: 'pending', identity: 'b', resetKey: 'workspace-b' } as const
 
-    expect(selectInspectorPresentation(stored, pendingB, 'workspace-b')).toBeNull()
-    expect(selectInspectorPresentation(stored, candidateA, 'workspace-b')).toBeNull()
+    expect(selectInspectorPresentation(stored, pendingB, 'workspace-b', 'workspace-b')).toBeNull()
+    expect(selectInspectorPresentation(stored, candidateA, 'workspace-b', 'workspace-b')).toBeNull()
 
     const freshCandidate = readyCandidate('/a.png', 'workspace-b')
-    expect(selectInspectorPresentation(stored, freshCandidate, 'workspace-b')?.resetKey)
+    expect(selectInspectorPresentation(stored, freshCandidate, 'workspace-b', 'workspace-b')?.resetKey)
       .toBe('workspace-b')
+  })
+
+  it('retains a complete preview only within its source while refreshing the same path', () => {
+    const old = readyCandidate('/a.png', 'first')
+    const next = readyCandidate('/a.png', 'second')
+    if (old.status !== 'ready' || next.status !== 'ready') throw new Error('fixtures did not settle')
+    const stored = { scopeKey: 'photos', snapshot: old.snapshot }
+    const pending = { status: 'pending', identity: next.identity, resetKey: 'second' } as const
+
+    expect(selectInspectorPresentation(stored, pending, 'second', 'photos')).toBe(old.snapshot)
+    expect(inspectorPresentationIsTransitioning(pending, old.snapshot)).toBe(true)
+    expect(selectInspectorPresentation(stored, pending, 'second', 'copies')).toBeNull()
+    expect(selectInspectorPresentation(stored, next, 'second', 'photos')).toBe(next.snapshot)
   })
 
   it('clears retained presentation synchronously when selection becomes idle', () => {
     const candidateA = readyCandidate('/a.png')
     if (candidateA.status !== 'ready') throw new Error('fixture did not settle')
-    const stored = { resetKey: 'workspace-a', snapshot: candidateA.snapshot }
+    const stored = { scopeKey: 'workspace-a', snapshot: candidateA.snapshot }
 
     expect(
       selectInspectorPresentation(
         stored,
         { status: 'idle', identity: null, resetKey: 'workspace-a' },
+        'workspace-a',
         'workspace-a',
       ),
     ).toBeNull()

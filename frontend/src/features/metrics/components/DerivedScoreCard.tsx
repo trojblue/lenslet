@@ -1,5 +1,5 @@
 import { Plus, Sigma, Trash2 } from 'lucide-react'
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useMemo, useRef } from 'react'
 import type {
   BrowseFacetsPayload,
   BrowseFacetFields,
@@ -13,20 +13,13 @@ import {
   type DerivedMetricEvaluation,
 } from '../model/derivedMetric'
 import {
-  applyDerivedMetricFormulaCode,
   buildDerivedMetricFormulaCode,
-  buildDerivedMetricFormulaPreview,
   buildDerivedMetricSpecFromDraft,
   collectCategoricalValuesByKey,
-  createCategoricalDraftTerm,
-  createDerivedMetricDraft,
-  createNumericDraftTerm,
   derivedFacetFieldsFromDraft,
-  derivedMetricEditorResetToken,
   evaluateDerivedMetricDraft,
   type DerivedMetricFormulaDiagnostics,
   type DerivedMetricCategoricalDraftTerm,
-  type DerivedMetricDraft,
   type DerivedMetricNumericDraftTerm,
 } from '../model/derivedMetricDraft'
 import { computeHistogramFromValues, type Histogram } from '../model/histogram'
@@ -35,12 +28,17 @@ import {
   getMetricValues,
   metricHistogramFromFacet,
 } from '../model/metricValues'
-import Dropdown from '../../../shared/ui/Dropdown'
+import { useDerivedScoreDraft } from '../hooks/useDerivedScoreDraft'
+import { useTermFocus } from '../hooks/useTermFocus'
+import Dropdown, { type DropdownOption } from '../../../shared/ui/Dropdown'
 import DerivedMetricMiniHistogram from './DerivedMetricMiniHistogram'
+import FacetHeading from './FacetHeading'
+import ScoreFormula from './ScoreFormula'
 import {
   facetFieldQueryState,
   resolveFacetFieldState,
   useFacetFieldPresentation,
+  usePrepaintEffect,
   type FacetFieldQueryStates,
   type FacetFieldState,
   type FacetQueryState,
@@ -55,6 +53,7 @@ interface DerivedScoreCardProps {
   facets?: BrowseFacetsPayload | null
   facetsState?: FacetQueryState
   facetFieldStates?: FacetFieldQueryStates
+  onRetry?: () => void
   populationItemsComplete?: boolean
   presentationResetKey?: string
   draftResetKey?: string
@@ -66,68 +65,26 @@ interface DerivedScoreCardProps {
   onFacetFieldsChange?: (fields: BrowseFacetFields) => void
 }
 
-type DerivedScoreCardEditorProps = Omit<DerivedScoreCardProps, 'metricKeys'> & {
-  sourceMetricKeys: string[]
-}
-
 const MISSING_VALUE_OPTIONS = [
   { value: 'invalid', label: 'Require value' },
   { value: 'zero', label: 'Missing = 0' },
 ]
 
-const draftTermIdentityByObject = new WeakMap<object, string>()
-let draftTermIdentitySequence = 0
-
-function draftTermIdentity(term: object, kind: 'numeric' | 'categorical'): string {
-  const existing = draftTermIdentityByObject.get(term)
-  if (existing) return existing
-  draftTermIdentitySequence += 1
-  const identity = `${kind}-${draftTermIdentitySequence}`
-  draftTermIdentityByObject.set(term, identity)
-  return identity
-}
-
-function transferDraftTermIdentity(previous: object, next: object): void {
-  const identity = draftTermIdentityByObject.get(previous)
-  if (identity) draftTermIdentityByObject.set(next, identity)
-}
-
-function transferDraftTermIdentities(
-  previous: object[],
-  next: object[],
-  kind: 'numeric' | 'categorical',
-): void {
-  next.forEach((term, index) => {
-    const previousTerm = previous[index]
-    if (!previousTerm) return
-    draftTermIdentityByObject.set(term, draftTermIdentity(previousTerm, kind))
-  })
-}
-
 export default function DerivedScoreCard(props: DerivedScoreCardProps): JSX.Element {
-  const sourceMetricKeys = props.metricKeys.filter((key) => !isDerivedMetricKey(key))
-  const resetToken = derivedMetricEditorResetToken(
-    props.derivedMetric,
-    props.draftResetKey ?? 'default',
-  )
-  return (
-    <DerivedScoreCardEditor
-      key={resetToken}
-      {...props}
-      sourceMetricKeys={sourceMetricKeys}
-    />
-  )
+  return <DerivedScoreCardEditor key={props.draftResetKey} {...props} />
 }
 
 function DerivedScoreCardEditor({
   active = true,
   items,
-  sourceMetricKeys,
+  metricKeys,
   categoricalKeys,
+  draftResetKey = 'default',
   metricDisplayNames,
   facets = null,
   facetsState = 'settled',
   facetFieldStates,
+  onRetry,
   populationItemsComplete = true,
   presentationResetKey = 'default',
   derivedMetric,
@@ -136,7 +93,10 @@ function DerivedScoreCardEditor({
   onApplyDerivedMetric,
   onRankByDerivedMetric,
   onFacetFieldsChange,
-}: DerivedScoreCardEditorProps): JSX.Element {
+}: DerivedScoreCardProps): JSX.Element {
+  const sourceMetricKeys = useMemo(() => metricKeys.filter((key) => !isDerivedMetricKey(key)), [metricKeys])
+  const nameRef = useRef<HTMLInputElement>(null)
+  const results = useRef<HTMLDivElement>(null)
   const categoricalValuesByKey = useMemo(() => {
     if (!active) return new Map<string, string[]>()
     const values = populationItemsComplete
@@ -144,18 +104,23 @@ function DerivedScoreCardEditor({
       : new Map<string, string[]>()
     categoricalKeys.forEach((key) => {
       const facet = facets?.categoricals[key]
-      if (facet) values.set(key, facet.values.map((entry) => entry.value))
+      if (facet) values.set(key, facet.values.map((entry) => entry.value).filter((value) => value.trim()))
     })
     return values
   },
     [active, categoricalKeys, facets, items, populationItemsComplete],
   )
-  const [draft, setDraft] = useState<DerivedMetricDraft>(() => (
-    createDerivedMetricDraft(derivedMetric.spec, sourceMetricKeys)
-  ))
-  const [formulaCode, setFormulaCode] = useState(() => buildDerivedMetricFormulaCode(draft))
-  const [formulaDirty, setFormulaDirty] = useState(false)
-  const [formulaDiagnostics, setFormulaDiagnostics] = useState<DerivedMetricFormulaDiagnostics | null>(null)
+  const {
+    draft, edited, formula, formulaApplied, setFormula, setDraft, applyFormula,
+    addNumericTerm, addCategoricalTerm, updateCategoricalTerm,
+  } = useDerivedScoreDraft({
+    score: derivedMetric,
+    draftResetKey,
+    metricKeys: sourceMetricKeys,
+    categoricalKeys,
+    categoricalValues: categoricalValuesByKey,
+    onFacetFieldsChange,
+  })
   const numericMetricOptions = useMemo(() => [
     { value: '', label: 'Metric', keywords: ['metric'] },
     ...sourceMetricKeys.map((key) => ({
@@ -172,11 +137,8 @@ function DerivedScoreCardEditor({
       keywords: [key],
     })),
   ], [categoricalKeys])
-  const formulaCodeFromDraft = useMemo(() => buildDerivedMetricFormulaCode(draft), [draft])
-  useEffect(() => {
-    if (!formulaDirty) setFormulaCode(formulaCodeFromDraft)
-  }, [formulaCodeFromDraft, formulaDirty])
-
+  const generatedFormula = useMemo(() => buildDerivedMetricFormulaCode(draft), [draft])
+  const formulaDiagnostics = formula?.diagnostics ?? null
   const draftBuild = useMemo(() => buildDerivedMetricSpecFromDraft(draft), [draft])
   const draftRankState = useMemo(() => active
     ? evaluateDerivedMetricDraft(draft, {
@@ -187,10 +149,6 @@ function DerivedScoreCardEditor({
       })
     : { disabledReason: rankDisabledReason, evaluation: null },
   [active, categoricalKeys, draft, items, rankDisabledReason, sourceMetricKeys])
-  const formulaPreview = useMemo(
-    () => buildDerivedMetricFormulaPreview(draft, metricDisplayNames),
-    [draft, metricDisplayNames],
-  )
   const formulaDiagnosticText = useMemo(
     () => formatFormulaDiagnostics(formulaDiagnostics),
     [formulaDiagnostics],
@@ -206,6 +164,7 @@ function DerivedScoreCardEditor({
           facetFieldStates,
           items,
           metricKeys: numericTermKeys,
+          availableMetricKeys: sourceMetricKeys,
           populationItemsComplete,
         })
       : new Map<string, DerivedHistogram>(),
@@ -216,10 +175,10 @@ function DerivedScoreCardEditor({
       facetsState,
       items,
       numericTermKeys,
+      sourceMetricKeys,
       populationItemsComplete,
     ],
   )
-  const applyDisabledReason = draftBuild.errors[0] ?? null
   const backendSchemaReason = !draftRankState.evaluation
     || draftRankState.evaluation.status === 'unavailable'
     || draftRankState.evaluation.status === 'invalid'
@@ -228,13 +187,9 @@ function DerivedScoreCardEditor({
   const rankReason = backendAuthoritative
     ? rankDisabledReason ?? backendSchemaReason
     : draftRankState.disabledReason
-  const activeCounts = derivedMetric.status === 'none' ? draftRankState.evaluation : derivedMetric
-  const validCount = activeCounts?.validCount ?? 0
-  const invalidCount = activeCounts?.invalidCount ?? items.length
-  const activeStatusText = useMemo(
-    () => formatActiveDerivedMetricStatus(derivedMetric),
-    [derivedMetric],
-  )
+  const activeStatusText = draftRankState.evaluation?.definitionIdentity === derivedMetric.definitionIdentity
+    ? formatActiveDerivedMetricStatus(derivedMetric)
+    : null
   const scorePreview = useMemo(() => {
     if (!active) return null
     const evaluation = draftRankState.evaluation
@@ -252,11 +207,12 @@ function DerivedScoreCardEditor({
       values,
       facets,
       facetsState,
-      facetFieldStates,
+      facetFieldStates: categoricalKeys.includes(key) ? facetFieldStates : undefined,
       populationItemsComplete,
     })]
   })), [
     categoricalTermKeys,
+    categoricalKeys,
     categoricalValuesByKey,
     facetFieldStates,
     facets,
@@ -266,334 +222,311 @@ function DerivedScoreCardEditor({
   const scorePreviewState = resolveScorePreviewState({
     histogram: scorePreview?.histogram ?? null,
     populationItemsComplete,
+    projectionFailed: facetFieldStates?.projectionFailed,
     requiredStates: [
       ...Array.from(histogramsByMetric.values(), (entry) => entry.state),
       ...categoricalTermKeys.map((key) => categoricalTermStates.get(key) ?? 'pending'),
     ],
   })
-  const unavailableInputs = draftRankState.evaluation?.status === 'unavailable'
+  const unavailableInputs = draftRankState.evaluation?.status === 'unavailable' && facetsState !== 'pending'
     ? [
       ...draftRankState.evaluation.missingMetricKeys,
       ...draftRankState.evaluation.missingCategoricalKeys,
     ].sort()
     : []
+  const unavailableReason = unavailableInputs.length ? `Unavailable inputs: ${unavailableInputs.join(', ')}.` : null
 
-  const updateNumericTerm = (index: number, patch: Partial<DerivedMetricNumericDraftTerm>) => {
-    setFormulaDiagnostics(null)
-    const nextTerms = draft.numericTerms.map((term, idx) => {
-      if (idx !== index) return term
-      const next = { ...term, ...patch }
-      transferDraftTermIdentity(term, next)
-      return next
-    })
-    const nextDraft = { ...draft, numericTerms: nextTerms }
-    if (patch.key !== undefined) onFacetFieldsChange?.(derivedFacetFieldsFromDraft(nextDraft))
-    setDraft(nextDraft)
-  }
-
-  const updateCategoricalTerm = (index: number, patch: Partial<DerivedMetricCategoricalDraftTerm>) => {
-    setFormulaDiagnostics(null)
-    const nextTerms = draft.categoricalTerms.map((term, idx) => {
-      if (idx !== index) return term
-      const next = { ...term, ...patch }
-      transferDraftTermIdentity(term, next)
-      return next
-    })
-    const nextDraft = { ...draft, categoricalTerms: nextTerms }
-    if (patch.key !== undefined) onFacetFieldsChange?.(derivedFacetFieldsFromDraft(nextDraft))
-    setDraft(nextDraft)
-  }
-
-  const applyDraft = () => {
-    if (!draftBuild.spec) return
-    onApplyDerivedMetric(draftBuild.spec)
-  }
-
-  const rankDraft = () => {
-    if (!draftBuild.spec || rankReason) return
-    onRankByDerivedMetric(draftBuild.spec)
-  }
-
-  const handleApplyFormula = () => {
-    const result = applyDerivedMetricFormulaCode(formulaCode, draft, {
-      metricKeys: sourceMetricKeys,
-      categoricalKeys,
-    })
-    setFormulaDiagnostics(result.diagnostics)
-    if (!result.applied) return
-    const nextCode = buildDerivedMetricFormulaCode(result.draft)
-    transferDraftTermIdentities(draft.numericTerms, result.draft.numericTerms, 'numeric')
-    transferDraftTermIdentities(draft.categoricalTerms, result.draft.categoricalTerms, 'categorical')
-    onFacetFieldsChange?.(derivedFacetFieldsFromDraft(result.draft))
-    setDraft(result.draft)
-    setFormulaCode(nextCode)
-    setFormulaDirty(false)
-  }
-
-  const handleUseCurrentFormula = () => {
-    setFormulaCode(formulaCodeFromDraft)
-    setFormulaDirty(false)
-    setFormulaDiagnostics(null)
-  }
-
-  const addNumericTerm = () => {
-    const nextDraft = {
-      ...draft,
-      numericTerms: [...draft.numericTerms, createNumericDraftTerm(sourceMetricKeys)],
-    }
-    onFacetFieldsChange?.(derivedFacetFieldsFromDraft(nextDraft))
-    setDraft(nextDraft)
-  }
-
-  const removeNumericTerm = (index: number) => {
-    const nextDraft = {
-      ...draft,
-      numericTerms: draft.numericTerms.filter((_term, idx) => idx !== index),
-    }
-    onFacetFieldsChange?.(derivedFacetFieldsFromDraft(nextDraft))
-    setDraft(nextDraft)
-  }
-
-  const addCategoricalTerm = () => {
-    const nextDraft = {
-      ...draft,
-      categoricalTerms: [
-        ...draft.categoricalTerms,
-        createCategoricalDraftTerm(categoricalKeys, categoricalValuesByKey),
-      ],
-    }
-    onFacetFieldsChange?.(derivedFacetFieldsFromDraft(nextDraft))
-    setDraft(nextDraft)
-  }
-
-  const removeCategoricalTerm = (index: number) => {
-    const nextDraft = {
-      ...draft,
-      categoricalTerms: draft.categoricalTerms.filter((_term, idx) => idx !== index),
-    }
-    onFacetFieldsChange?.(derivedFacetFieldsFromDraft(nextDraft))
-    setDraft(nextDraft)
-  }
-
+  const previewKey = scorePreview?.key ?? 'Derived score preview'
   const hasInputs = sourceMetricKeys.length > 0 || categoricalKeys.length > 0
+  const canEdit = hasInputs || !!derivedMetric.spec || edited
+  // Formula edits can change the name and several terms at once. Present the
+  // inputs, labels, generated formula and distributions from a single response.
+  const { presentation, retained } = useFacetFieldPresentation({
+    key: previewKey,
+    state: active && canEdit ? scorePreviewState : 'pending',
+    value: {
+      draft,
+      histogramsByMetric,
+      categoricalValuesByKey,
+      categoricalTermStates,
+      numericMetricOptions,
+      categoricalKeyOptions,
+      metricDisplayNames,
+      rankReason,
+      histogram: scorePreview?.histogram ?? null,
+      generatedFormula,
+      submission: formulaApplied ? formula : null,
+      errors: draftBuild.errors,
+      unavailableReason,
+      excluded: draftRankState.evaluation?.invalidCount ?? 0,
+      label: populationItemsComplete ? 'Score preview' : 'Preview of loaded images',
+      feedback: rankReason ?? activeStatusText,
+    },
+  }, presentationResetKey)
+  const preview = presentation.value
+  const retry = presentation.state === 'error' && onRetry
+    ? { run: onRetry, retained, retrying: facetFieldStates?.retrying }
+    : undefined
+  // Only a new submission can be updating. A folder refresh keeps the
+  // settled formula, even if the submitted shorthand had different spacing.
+  const formulaUpdating = formulaApplied && preview.submission !== formula
+  const formulaCode = formula && (!formulaApplied || formulaUpdating) ? formula.text : preview.generatedFormula
+  const formulaDirty = !!formula && !formulaApplied
+  const formulaWarning = formulaDirty
+    ? formulaDiagnosticText ?? (formulaCode.trim() ? 'Update terms to preview your changes.' : 'Enter a formula or revert your edit.')
+    : null
+  const errors = Object.entries(preview.errors)
+  const applyDisabledReason = errors[0]?.[1] ?? preview.unavailableReason ?? undefined
+  const feedback = preview.unavailableReason ?? preview.feedback
+  const numeric = useTermFocus('numeric', preview.draft.numericTerms.length, active)
+  const categorical = useTermFocus('categorical', preview.draft.categoricalTerms.length, active)
+  usePrepaintEffect(() => {
+    if (formulaApplied && !formulaUpdating && results.current?.contains(document.activeElement)) {
+      results.current.scrollIntoView({ block: 'nearest' })
+    }
+  }, [formulaApplied, formulaUpdating])
+  const updateNumericTerm = (index: number, patch: Partial<DerivedMetricNumericDraftTerm>) => {
+    const numericTerms = draft.numericTerms.map((term, i) => i === index ? { ...term, ...patch } : term)
+    setDraft({ ...draft, numericTerms })
+  }
+  const removeNumericTerm = (index: number) => {
+    numeric.focusAfterEdit(index)
+    setDraft({ ...draft, numericTerms: draft.numericTerms.filter((_, i) => i !== index) })
+  }
+  const removeCategoricalTerm = (index: number) => {
+    categorical.focusAfterEdit(index)
+    setDraft({ ...draft, categoricalTerms: draft.categoricalTerms.filter((_, i) => i !== index) })
+  }
+
+  if (!canEdit && (!retained || facetsState !== 'pending')) {
+    return (
+      <div className="ui-card" data-derived-score-card>
+        <h2 className="ui-section-title">Derived Score</h2>
+        <p className="mt-2 text-muted" role="status">
+          {facetsState === 'pending' ? 'Loading fields…'
+            : facetsState === 'error' ? 'Could not load score inputs.'
+              : 'No score inputs in this view.'}
+        </p>
+      </div>
+    )
+  }
 
   return (
     <div className="ui-card" data-derived-score-card>
-      <div className="ui-card-header">
-        <div className="ui-section-title">Derived Score</div>
-        <div className="text-[11px] text-muted tabular-nums">
-          Valid: {validCount} Invalid: {invalidCount}
-        </div>
-      </div>
+      <FacetHeading title="Derived Score" retry={retry} />
 
-      <div className="space-y-3">
-        <div>
-          <label className="ui-label" htmlFor="derived-score-name">Score name</label>
-          <input
-            id="derived-score-name"
-            data-derived-score-name
-            className="ui-input w-full"
-            value={draft.name}
-            onChange={(event) => setDraft((prev) => ({ ...prev, name: event.currentTarget.value }))}
-          />
+      <div className="space-y-2">
+        <div className="score-fields">
+          <label htmlFor="derived-score-name">
+            <span className="ui-label">Score name</span>
+            <input
+              id="derived-score-name"
+              ref={nameRef}
+              data-derived-score-name
+              className="ui-input w-full"
+              value={preview.draft.name}
+              readOnly={retained}
+              onChange={(event) => setDraft({ ...draft, name: event.currentTarget.value })}
+            />
+          </label>
+          <label htmlFor="derived-score-intercept">
+            <span className="ui-label">Intercept</span>
+            <input
+              id="derived-score-intercept"
+              data-derived-score-intercept
+              {...fieldValidation(preview.errors, 'intercept')}
+              type="text"
+              inputMode="decimal"
+              autoComplete="off"
+              spellCheck={false}
+              className="ui-input ui-number w-full"
+              value={preview.draft.intercept}
+              readOnly={retained}
+              onChange={(event) => setDraft({ ...draft, intercept: event.currentTarget.value })}
+            />
+          </label>
         </div>
 
-        <div>
-          <label className="ui-label" htmlFor="derived-score-intercept">Intercept</label>
-          <input
-            id="derived-score-intercept"
-            data-derived-score-intercept
-            type="text"
-            inputMode="decimal"
-            autoComplete="off"
-            spellCheck={false}
-            className="ui-input ui-number w-full"
-            value={draft.intercept}
-            onChange={(event) => setDraft((prev) => ({ ...prev, intercept: event.currentTarget.value }))}
-          />
-        </div>
-
-        <div className="space-y-2">
+        <div className="space-y-1" ref={numeric.group}>
           <div className="flex items-center justify-between gap-2">
-            <div className="ui-label mb-0">Numeric terms</div>
+            <div className="ui-subsection-title">Numeric terms</div>
             <button
               type="button"
               className="btn btn-xs btn-ghost"
-              onClick={addNumericTerm}
+              aria-disabled={retained || undefined}
+              onClick={retained ? undefined : () => {
+                numeric.focusAfterEdit(draft.numericTerms.length)
+                addNumericTerm()
+              }}
               disabled={!sourceMetricKeys.length}
+              aria-label="Add numeric term"
               title="Add numeric term"
             >
               <Plus size={12} aria-hidden="true" />
               <span>Add</span>
             </button>
           </div>
-          {draft.numericTerms.length ? (
+          {preview.draft.numericTerms.length ? (
             <div className="space-y-2">
-              {draft.numericTerms.map((term, index) => (
+              {preview.draft.numericTerms.map((term, index) => (
                 <DerivedNumericTermRow
-                  key={draftTermIdentity(term, 'numeric')}
+                  key={term.rowId}
+                  errors={preview.errors}
+                  unavailable={!!preview.unavailableReason && !preview.numericMetricOptions.some(({ value }) => value === term.key)}
                   index={index}
                   term={term}
                   candidate={term.key.trim()
-                    ? histogramsByMetric.get(term.key.trim()) ?? {
+                    ? preview.histogramsByMetric.get(term.key.trim()) ?? {
                         histogram: null,
                         state: 'pending',
                       }
                     : { histogram: null, state: 'empty' }}
-                  metricOptions={numericMetricOptions}
-                  metricDisplayNames={metricDisplayNames}
-                  presentationResetKey={presentationResetKey}
+                  metricOptions={preview.numericMetricOptions}
+                  metricDisplayNames={preview.metricDisplayNames}
+                  requestedKey={draft.numericTerms[index]?.key.trim()}
+                  retained={retained}
                   onChange={(patch) => updateNumericTerm(index, patch)}
                   onRemove={() => removeNumericTerm(index)}
                 />
               ))}
             </div>
-          ) : (
-            <div className="text-xs text-muted">No numeric terms.</div>
-          )}
+          ) : null}
         </div>
 
-        <div className="space-y-2">
+        <div className="space-y-1" ref={categorical.group}>
           <div className="flex items-center justify-between gap-2">
-            <div className="ui-label mb-0">Categorical bonuses</div>
+            <div className="ui-subsection-title">Categorical bonuses</div>
             <button
               type="button"
               className="btn btn-xs btn-ghost"
-              onClick={addCategoricalTerm}
+              aria-disabled={retained || undefined}
+              onClick={retained ? undefined : () => {
+                categorical.focusAfterEdit(draft.categoricalTerms.length)
+                addCategoricalTerm()
+              }}
               disabled={!categoricalKeys.length}
+              aria-label="Add categorical bonus"
               title="Add categorical bonus"
             >
               <Plus size={12} aria-hidden="true" />
               <span>Add</span>
             </button>
           </div>
-          {draft.categoricalTerms.length ? (
+          {preview.draft.categoricalTerms.length ? (
             <div className="space-y-2">
-              {draft.categoricalTerms.map((term, index) => (
+              {preview.draft.categoricalTerms.map((term, index) => (
                 <DerivedCategoricalTermRow
-                  key={draftTermIdentity(term, 'categorical')}
+                  key={term.rowId}
+                  errors={preview.errors}
+                  unavailable={!!preview.unavailableReason && !preview.categoricalKeyOptions.some(({ value }) => value === term.key)}
                   index={index}
                   term={term}
                   candidate={{
-                    values: categoricalValuesByKey.get(term.key) ?? [],
+                    values: preview.categoricalValuesByKey.get(term.key) ?? [],
                     state: term.key
-                      ? categoricalTermStates.get(term.key) ?? 'pending'
+                      ? preview.categoricalTermStates.get(term.key) ?? 'pending'
                       : 'empty',
                   }}
-                  fieldOptions={categoricalKeyOptions}
-                  presentationResetKey={presentationResetKey}
-                  onFieldChange={(nextKey) => updateCategoricalTerm(index, {
-                    key: nextKey,
-                    value: categoricalValuesByKey.get(nextKey)?.[0] ?? '',
-                  })}
+                  fieldOptions={preview.categoricalKeyOptions}
+                  requestedKey={draft.categoricalTerms[index]?.key.trim()}
+                  retained={retained}
+                  onFieldChange={(key) => updateCategoricalTerm(index, { key })}
                   onChange={(patch) => updateCategoricalTerm(index, patch)}
                   onRemove={() => removeCategoricalTerm(index)}
                 />
               ))}
             </div>
-          ) : (
-            <div className="text-xs text-muted">No categorical bonuses.</div>
-          )}
+          ) : null}
         </div>
 
-        <div
-          className="h-16 overflow-auto scrollbar-thin rounded-md border border-border/60 bg-surface-inset px-2 py-1.5 text-[12px] text-text break-words"
-          data-derived-formula-preview
-          tabIndex={0}
-          title={formulaPreview}
-        >
-          {formulaPreview}
-        </div>
-
-        <div className="h-10 overflow-auto scrollbar-thin text-[11px] text-muted" data-derived-score-status tabIndex={0}>
-          {!hasInputs
-            ? 'No score inputs in this view.'
-            : unavailableInputs.length
-              ? `Unavailable inputs: ${unavailableInputs.join(', ')}.`
-              : applyDisabledReason ?? rankReason ?? activeStatusText ?? 'Score ready.'}
-        </div>
-        <div data-derived-score-preview-histogram>
-          <DerivedNumericTermHistogram
-            index="score-preview"
-            metricKey={scorePreview?.key ?? 'Derived score preview'}
-            candidate={{ histogram: scorePreview?.histogram ?? null, state: scorePreviewState }}
-            presentationResetKey={presentationResetKey}
+        <div className="space-y-2" ref={results}>
+          <ScoreFormula
+            code={formulaCode}
+            editing={formulaDirty}
+            updating={formulaUpdating}
+            invalid={formulaDirty && !!formulaDiagnostics?.errors.length}
+            onEdit={(text) => setFormula(!retained && text === preview.generatedFormula ? null : { text })}
+            onUpdate={() => applyFormula(formulaCode)}
+            onRevert={() => setFormula(null)}
           />
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            className="btn btn-sm"
-            data-derived-score-apply
-            disabled={!draftBuild.spec}
-            title={applyDisabledReason ?? 'Apply score'}
-            onClick={applyDraft}
+          <div
+            className="overflow-auto scrollbar-thin"
+            data-derived-score-status
+            id="derived-score-status"
+            role="status"
+            aria-busy={retained || undefined}
+            tabIndex={errors.length || feedback || formulaWarning || preview.excluded > 0 ? 0 : -1}
           >
-            Apply
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm btn-active"
-            data-derived-score-rank
-            disabled={!draftBuild.spec || !!rankReason}
-            title={rankReason ?? 'Sort by this score'}
-            onClick={rankDraft}
-          >
-            Sort by score
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            data-derived-score-clear
-            onClick={() => onApplyDerivedMetric(null)}
-          >
-            Clear
-          </button>
-        </div>
-
-        <div className="space-y-2 border-t border-border/60 pt-3">
-          <div className="flex items-center justify-between gap-2">
-            <label className="ui-label mb-0" htmlFor="derived-formula-code">Formula code</label>
-            <button
-              type="button"
-              className="btn btn-xs btn-ghost"
-              data-derived-formula-use-current
-              onClick={handleUseCurrentFormula}
-            >
-              Use current
-            </button>
+            {formulaWarning && (
+              <span className={formulaDiagnostics?.errors.length ? 'block text-danger' : 'block'}>
+                {formulaWarning}
+              </span>
+            )}
+            {formulaApplied && !formulaUpdating && <span className="block">Terms updated.</span>}
+            {errors.length ? errors.map(([field, message]) => (
+              <span key={field} id={`derived-${field}-error`} className="block text-danger">{message}</span>
+            )) : !formulaDirty && (feedback ?? preview.label)}
+            {!formulaDirty && !errors.length && !feedback && presentation.state === 'ready' && preview.excluded > 0 &&
+              <span className="block">{preview.excluded.toLocaleString()} unscored {preview.excluded === 1 ? 'image' : 'images'}</span>}
           </div>
-          <textarea
-            id="derived-formula-code"
-            className="ui-textarea font-mono h-24 w-full resize-none text-[12px]"
-            data-derived-formula-code
-            value={formulaCode}
-            spellCheck={false}
-            onChange={(event) => {
-              setFormulaCode(event.currentTarget.value)
-              setFormulaDirty(true)
-              setFormulaDiagnostics(null)
-            }}
-          />
-          <div className="flex flex-wrap items-center gap-2">
+          <div data-derived-score-preview-histogram>
+            <div
+              data-derived-numeric-histogram-slot="score-preview"
+              data-facet-requested-field={previewKey}
+              data-facet-presented-field={presentation.key}
+              aria-busy={retained || retry?.retrying || undefined}
+            >
+              <DerivedMetricMiniHistogram
+                metricKey={presentation.key}
+                histogram={preview.histogram}
+                state={presentation.state}
+                emptyLabel={errors.length ? 'Complete the score to preview it.' : 'No scores to preview'}
+              />
+            </div>
+          </div>
+
+          <div className="score-actions">
             <button
               type="button"
               className="btn btn-sm"
-              data-derived-formula-apply
-              disabled={!formulaCode.trim()}
-              onClick={handleApplyFormula}
+              data-derived-score-apply
+              aria-label="Apply score"
+              disabled={!!applyDisabledReason || !!formulaDirty}
+              aria-disabled={retained || undefined}
+              title={formulaWarning ?? applyDisabledReason ?? 'Apply score'}
+              onClick={() => {
+                if (!retained && draftBuild.spec) onApplyDerivedMetric(draftBuild.spec)
+              }}
             >
-              Apply formula
+              <span>Apply<span className="score-action-object"> score</span></span>
             </button>
-          </div>
-          <div
-            className="h-14 overflow-auto scrollbar-thin text-[11px] text-muted"
-            data-derived-formula-diagnostics
-            tabIndex={0}
-            title={formulaDiagnosticText ?? undefined}
-          >
-            {formulaDiagnosticText}
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              data-derived-score-rank
+              disabled={!!applyDisabledReason || !!preview.rankReason || !!formulaDirty}
+              aria-disabled={retained || undefined}
+              title={formulaWarning ?? applyDisabledReason ?? preview.rankReason ?? 'Sort by this score'}
+              onClick={() => {
+                if (!retained && draftBuild.spec) onRankByDerivedMetric(draftBuild.spec)
+              }}
+            >
+              Sort by score
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              data-derived-score-clear
+              disabled={!derivedMetric.spec}
+              aria-label="Clear score"
+              onClick={() => {
+                nameRef.current?.focus()
+                onApplyDerivedMetric(null)
+              }}
+            >
+              Clear
+            </button>
           </div>
         </div>
       </div>
@@ -601,10 +534,67 @@ function DerivedScoreCardEditor({
   )
 }
 
-function valueControlPlaceholder(state: 'pending' | 'error' | 'empty' | 'ready'): string {
+function fieldValidation(errors: Record<string, string>, field: string, unavailable = false) {
+  if (unavailable) return { 'aria-invalid': true, 'aria-describedby': 'derived-score-status' }
+  return errors[field] ? { 'aria-invalid': true, 'aria-describedby': `derived-${field}-error` } : undefined
+}
+
+function DerivedTermSlot({
+  kind, index, requestedKey, presentedKey, retained, children,
+}: {
+  kind: 'numeric' | 'categorical'
+  index: number
+  requestedKey?: string
+  presentedKey: string
+  retained: boolean
+  children: React.ReactNode
+}) {
+  const group = useRef<HTMLDivElement>(null)
+  const focused = useRef<HTMLElement | null>(null)
+  const setRow = useCallback((row: HTMLDivElement | null) => {
+    if (!row) return
+    // Keep Tab at the same place while the previous row is inert. Restore
+    // the trigger only if the user has not moved to another control.
+    const active = document.activeElement
+    if (retained && active instanceof HTMLElement && row.contains(active)) {
+      focused.current = active
+      group.current?.focus({ preventScroll: true })
+    }
+    row.toggleAttribute('inert', retained)
+    if (!retained && focused.current) {
+      if (active === group.current && row.contains(focused.current)) {
+        focused.current.focus({ preventScroll: true })
+      }
+      focused.current = null
+    }
+  }, [retained])
+  return (
+    <div
+      ref={group}
+      className="derived-term"
+      role="group"
+      aria-label={`${kind === 'numeric' ? 'Numeric term' : 'Categorical bonus'} ${index + 1}`}
+      aria-busy={retained || undefined}
+      tabIndex={-1}
+    >
+      <div
+        data-derived-numeric-term-slot={kind === 'numeric' ? index : undefined}
+        data-derived-categorical-term-slot={kind === 'categorical' ? index : undefined}
+        data-facet-requested-field={requestedKey}
+        data-facet-presented-field={presentedKey}
+        aria-busy={retained || undefined}
+        aria-disabled={retained || undefined}
+        ref={setRow}
+      >
+        {children}
+      </div>
+    </div>
+  )
+}
+
+function valueControlPlaceholder(state: FacetFieldState): string {
   if (state === 'pending') return 'Loading values…'
-  if (state === 'error') return 'Enter a value'
-  if (state === 'empty') return 'Enter a value'
+  if (state === 'error' || state === 'empty') return 'Enter a value'
   return 'Value'
 }
 
@@ -648,77 +638,76 @@ function resolveCategoricalTermState({
 export function resolveScorePreviewState({
   histogram,
   populationItemsComplete,
+  projectionFailed,
   requiredStates,
 }: {
   histogram: Histogram | null
   populationItemsComplete: boolean
+  projectionFailed?: boolean
   requiredStates: readonly FacetFieldState[]
 }): FacetFieldState {
   if (populationItemsComplete) return histogram ? 'ready' : 'empty'
   if (requiredStates.length === 0) return 'empty'
-  if (requiredStates.some((state) => state === 'error')) return 'error'
-  return 'pending'
-}
-
-type DerivedNumericMetricOption = {
-  value: string
-  label: string
-  keywords: string[]
-}
-
-type DerivedCategoricalFieldOption = {
-  value: string
-  label: string
-  keywords: string[]
+  if (requiredStates.includes('pending')) return 'pending'
+  // Source distributions can load independently of the rows needed to
+  // evaluate a draft score. An incomplete sample is not an empty score.
+  if (projectionFailed || requiredStates.includes('error')) return 'error'
+  return histogram ? 'ready' : 'empty'
 }
 
 function DerivedCategoricalTermRow({
   index,
+  errors,
+  unavailable,
   term,
   candidate,
   fieldOptions,
-  presentationResetKey,
+  requestedKey,
+  retained,
   onFieldChange,
   onChange,
   onRemove,
 }: {
   index: number
+  errors: Record<string, string>
+  unavailable: boolean
   term: DerivedMetricCategoricalDraftTerm
   candidate: { values: string[]; state: FacetFieldState }
-  fieldOptions: DerivedCategoricalFieldOption[]
-  presentationResetKey: string
+  fieldOptions: DropdownOption[]
+  requestedKey?: string
+  retained: boolean
   onFieldChange: (key: string) => void
   onChange: (patch: Partial<DerivedMetricCategoricalDraftTerm>) => void
   onRemove: () => void
 }): JSX.Element {
-  const requestedKey = term.key.trim() || 'Unselected field'
-  const { presentation, retained } = useFacetFieldPresentation({
-    key: requestedKey,
-    state: candidate.state,
-    value: { term, values: candidate.values },
-  }, presentationResetKey)
-  const presentedTerm = presentation.value.term
-  const presentedValues = presentation.value.values
+  const presentedKey = term.key.trim() || 'Unselected field'
+  const valueHost = useRef<HTMLDivElement>(null)
+  function showPathEnd() {
+    const input = valueHost.current?.querySelector('input')
+    if (input && document.activeElement !== input && /[\\/]/.test(input.value)) {
+      input.scrollLeft = input.scrollWidth
+    }
+  }
+  usePrepaintEffect(showPathEnd, [term.value])
   return (
-    <div
-      className="rounded-md border border-border/60 bg-surface-inset p-2"
-      data-derived-categorical-term-slot={index}
-      data-facet-requested-field={requestedKey}
-      data-facet-presented-field={presentation.key}
-      aria-busy={retained || undefined}
-      aria-disabled={retained || undefined}
-      ref={(element) => element?.toggleAttribute('inert', retained)}
+    <DerivedTermSlot
+      kind="categorical"
+      index={index}
+      requestedKey={requestedKey}
+      presentedKey={presentedKey}
+      retained={retained}
     >
-      <div className="flex flex-wrap items-end gap-2">
-        <div className="flex min-w-[12rem] flex-[1_1_14rem] flex-col gap-1">
-          <span className="ui-label mb-0 text-[10px]">Field</span>
+      <div className="derived-term-fields">
+        <div>
+          <span className="ui-label">Field</span>
           <div data-derived-categorical-key={index}>
             <Dropdown
-              value={presentedTerm.key}
+              value={term.key}
               onChange={onFieldChange}
               options={fieldOptions}
+              {...fieldValidation(errors, `categorical-${index}-key`, unavailable)}
               aria-label={`Categorical field ${index + 1}`}
-              title={presentedTerm.key || 'Field'}
+              title={term.key || 'Field'}
               triggerClassName="w-full min-w-0 justify-between"
               width="trigger"
               searchable="auto"
@@ -727,42 +716,46 @@ function DerivedCategoricalTermRow({
             />
           </div>
         </div>
-        <label className="flex min-w-[12rem] flex-[1_1_14rem] flex-col gap-1">
-          <span className="ui-label mb-0 text-[10px]">Value</span>
+        <div>
+          <span className="ui-label">Value</span>
           <div
+            ref={valueHost}
+            onBlur={showPathEnd}
             data-derived-categorical-value={index}
-            data-facet-state={presentation.state}
+            data-facet-state={candidate.state}
             data-facet-requested-field={requestedKey}
-            data-facet-presented-field={presentation.key}
+            data-facet-presented-field={presentedKey}
           >
             <Dropdown
-              value={presentedTerm.value}
+              value={term.value}
               onChange={(nextValue) => onChange({ value: nextValue })}
-              options={presentedValues.map((value) => ({
+              options={candidate.values.map((value) => ({
                 value,
                 label: value,
                 keywords: [value],
               }))}
+              {...fieldValidation(errors, `categorical-${index}-value`)}
               aria-label={`Categorical value ${index + 1}`}
-              title={presentation.state === 'pending'
+              title={candidate.state === 'pending'
                 ? 'Loading known values…'
-                : presentedTerm.value || 'Value'}
-              placeholder={valueControlPlaceholder(presentation.state)}
+                : term.value || 'Value'}
+              placeholder={valueControlPlaceholder(candidate.state)}
               triggerClassName="w-full min-w-0"
               panelClassName="min-w-[12rem]"
               width="trigger"
               editable
-              emptyMessage={presentation.state === 'error'
-                ? 'Known values could not be loaded; enter a custom value.'
-                : 'No known values; enter a custom value.'}
+              emptyMessage={candidate.state === 'error'
+                ? 'Couldn’t load values. Enter a value.'
+                : 'Enter a value.'}
             />
           </div>
-        </label>
-        <label className="flex w-24 flex-col gap-1">
-          <span className="ui-label mb-0 text-[10px]">Bonus</span>
+        </div>
+        <label>
+          <span className="ui-label">Bonus</span>
           <input
             className="ui-input ui-number w-full"
-            value={presentedTerm.weight}
+            value={term.weight}
+            {...fieldValidation(errors, `categorical-${index}-weight`)}
             aria-label={`Categorical weight ${index + 1}`}
             data-derived-categorical-weight={index}
             type="text"
@@ -782,57 +775,56 @@ function DerivedCategoricalTermRow({
           <Trash2 size={12} aria-hidden="true" />
         </button>
       </div>
-    </div>
+    </DerivedTermSlot>
   )
 }
 
 function DerivedNumericTermRow({
   index,
+  errors,
+  unavailable,
   term,
   candidate,
   metricOptions,
   metricDisplayNames,
-  presentationResetKey,
+  requestedKey,
+  retained,
   onChange,
   onRemove,
 }: {
   index: number
+  errors: Record<string, string>
+  unavailable: boolean
   term: DerivedMetricNumericDraftTerm
   candidate: DerivedHistogram
-  metricOptions: DerivedNumericMetricOption[]
+  metricOptions: DropdownOption[]
   metricDisplayNames?: MetricDisplayNames | null
-  presentationResetKey: string
+  requestedKey?: string
+  retained: boolean
   onChange: (patch: Partial<DerivedMetricNumericDraftTerm>) => void
   onRemove: () => void
 }): JSX.Element {
-  const requestedKey = term.key.trim() || 'Unselected metric'
-  const { presentation, retained } = useFacetFieldPresentation({
-    key: requestedKey,
-    state: candidate.state,
-    value: { term, histogram: candidate.histogram },
-  }, presentationResetKey)
-  const presentedTerm = presentation.value.term
+  const presentedKey = term.key.trim() || 'Unselected metric'
   return (
-    <div
-      className="rounded-md border border-border/60 bg-surface-inset p-2"
-      data-derived-numeric-term-slot={index}
-      data-facet-requested-field={requestedKey}
-      data-facet-presented-field={presentation.key}
-      aria-busy={retained || undefined}
-      aria-disabled={retained || undefined}
-      ref={(element) => element?.toggleAttribute('inert', retained)}
+    <DerivedTermSlot
+      kind="numeric"
+      index={index}
+      requestedKey={requestedKey}
+      presentedKey={presentedKey}
+      retained={retained}
     >
-      <div className="flex flex-wrap items-end gap-2">
-        <div className="flex min-w-[14rem] flex-[1_1_16rem] flex-col gap-1">
-          <span className="ui-label mb-0 text-[10px]">Metric</span>
+      <div className="derived-term-fields">
+        <div>
+          <span className="ui-label">Metric</span>
           <div data-derived-numeric-key={index}>
             <Dropdown
-              value={presentedTerm.key}
+              value={term.key}
               onChange={(nextKey) => onChange({ key: nextKey })}
               options={metricOptions}
+              {...fieldValidation(errors, `numeric-${index}-key`, unavailable)}
               aria-label={`Numeric metric ${index + 1}`}
-              title={presentedTerm.key
-                ? getMetricDisplayName(presentedTerm.key, metricDisplayNames)
+              title={term.key
+                ? getMetricDisplayName(term.key, metricDisplayNames)
                 : 'Metric'}
               triggerClassName="w-full min-w-0 justify-between"
               width="trigger"
@@ -842,11 +834,12 @@ function DerivedNumericTermRow({
             />
           </div>
         </div>
-        <label className="flex w-24 flex-col gap-1">
-          <span className="ui-label mb-0 text-[10px]">Weight</span>
+        <label>
+          <span className="ui-label">Weight</span>
           <input
             className="ui-input ui-number w-full"
-            value={presentedTerm.weight}
+            value={term.weight}
+            {...fieldValidation(errors, `numeric-${index}-weight`)}
             aria-label={`Numeric weight ${index + 1}`}
             data-derived-numeric-weight={index}
             type="text"
@@ -856,31 +849,32 @@ function DerivedNumericTermRow({
             onChange={(event) => onChange({ weight: event.currentTarget.value })}
           />
         </label>
-        <div className="flex min-w-[10rem] flex-[0_0_10.5rem] flex-col gap-1">
-          <span className="ui-label mb-0 text-[10px]">Missing</span>
+        <div>
+          <span className="ui-label">Missing</span>
           <div data-derived-numeric-missing={index}>
             <Dropdown
-              value={presentedTerm.missing}
+              value={term.missing}
               onChange={(nextValue) => onChange({
                 missing: nextValue === 'zero' ? 'zero' : 'invalid',
               })}
               options={MISSING_VALUE_OPTIONS}
+              {...fieldValidation(errors, `numeric-${index}-missing`)}
               aria-label={`Numeric missing ${index + 1}`}
-              title={presentedTerm.missing === 'zero' ? 'Missing = 0' : 'Require value'}
+              title={term.missing === 'zero' ? 'Missing = 0' : 'Require value'}
               triggerClassName="w-full justify-between"
               width="trigger"
             />
           </div>
         </div>
-        <div className="ml-auto flex items-center gap-1 self-end">
+        <div className="term-actions">
           <button
             type="button"
-            className={`btn btn-xs h-8 px-2 ${presentedTerm.zNormalize ? 'btn-active' : 'btn-ghost'}`}
+            className={`btn btn-xs h-8 px-2 ${term.zNormalize ? 'btn-active' : 'btn-ghost'}`}
             aria-label={`Z-normalize numeric term ${index + 1}`}
-            aria-pressed={presentedTerm.zNormalize}
+            aria-pressed={term.zNormalize}
             title="Z-normalize this metric"
             data-derived-numeric-znormalize={index}
-            onClick={() => onChange({ zNormalize: !presentedTerm.zNormalize })}
+            onClick={() => onChange({ zNormalize: !term.zNormalize })}
           >
             <Sigma size={12} aria-hidden="true" />
             <span>Z</span>
@@ -900,49 +894,16 @@ function DerivedNumericTermRow({
         className="mt-2"
         data-derived-numeric-histogram-slot={index}
         data-facet-requested-field={requestedKey}
-        data-facet-presented-field={presentation.key}
+        data-facet-presented-field={presentedKey}
         aria-busy={retained || undefined}
       >
         <DerivedMetricMiniHistogram
-          metricKey={presentation.key}
-          histogram={presentation.value.histogram}
-          state={presentation.state}
+          metricKey={presentedKey}
+          histogram={candidate.histogram}
+          state={candidate.state}
         />
       </div>
-    </div>
-  )
-}
-
-function DerivedNumericTermHistogram({
-  index,
-  metricKey,
-  candidate,
-  presentationResetKey,
-}: {
-  index: number | 'score-preview'
-  metricKey: string
-  candidate: DerivedHistogram
-  presentationResetKey: string
-}): JSX.Element {
-  const { presentation, retained } = useFacetFieldPresentation({
-    key: metricKey,
-    state: candidate.state,
-    value: candidate.histogram,
-  }, presentationResetKey)
-  return (
-    <div
-      className={index === 'score-preview' ? '' : 'mt-2'}
-      data-derived-numeric-histogram-slot={index}
-      data-facet-requested-field={metricKey}
-      data-facet-presented-field={presentation.key}
-      aria-busy={retained || undefined}
-    >
-      <DerivedMetricMiniHistogram
-        metricKey={presentation.key}
-        histogram={presentation.value}
-        state={presentation.state}
-      />
-    </div>
+    </DerivedTermSlot>
   )
 }
 
@@ -952,6 +913,7 @@ function buildNumericTermHistograms({
   facetFieldStates,
   items,
   metricKeys,
+  availableMetricKeys,
   populationItemsComplete,
 }: {
   facets: BrowseFacetsPayload | null
@@ -959,6 +921,7 @@ function buildNumericTermHistograms({
   facetFieldStates?: FacetFieldQueryStates
   items: BrowseItemPayload[]
   metricKeys: readonly string[]
+  availableMetricKeys: readonly string[]
   populationItemsComplete: boolean
 }): Map<string, DerivedHistogram> {
   const histograms = new Map<string, DerivedHistogram>()
@@ -976,7 +939,11 @@ function buildNumericTermHistograms({
     const state = resolveFacetFieldState({
       facetDataState: !hasFacet ? 'absent' : facetHistogram ? 'ready' : 'empty',
       localDataState: !populationItemsComplete ? 'absent' : localHistogram ? 'ready' : 'empty',
-      queryState: facetFieldQueryState(facetFieldStates, 'metrics', key, facetsState),
+      // Fields missing from the current schema have no per-field request.
+      // They settle with the schema, including after history navigation.
+      queryState: availableMetricKeys.includes(key)
+        ? facetFieldQueryState(facetFieldStates, 'metrics', key, facetsState)
+        : facetsState,
     })
     histograms.set(key, {
       histogram: hasFacet ? facetHistogram : localHistogram,
@@ -988,20 +955,9 @@ function buildNumericTermHistograms({
 
 function formatFormulaDiagnostics(diagnostics: DerivedMetricFormulaDiagnostics | null): string | null {
   if (!diagnostics) return null
-  const parts: string[] = []
-  if (diagnostics.errors.length) {
-    parts.push(diagnostics.errors.join(' '))
-  }
-  if (diagnostics.missingMetricKeys.length) {
-    parts.push(`Missing metrics: ${diagnostics.missingMetricKeys.join(', ')}.`)
-  }
-  if (diagnostics.missingCategoricalKeys.length) {
-    parts.push(`Missing fields: ${diagnostics.missingCategoricalKeys.join(', ')}.`)
-  }
-  if (diagnostics.skippedTerms.length) {
-    parts.push(`Skipped ${diagnostics.skippedTerms.length} term${diagnostics.skippedTerms.length === 1 ? '' : 's'}.`)
-  }
-  return parts.length ? parts.join(' ') : 'Formula applied.'
+  const missing = [...diagnostics.missingMetricKeys, ...diagnostics.missingCategoricalKeys]
+  if (missing.length) return `Unknown ${missing.length === 1 ? 'field' : 'fields'} ${missing.map(key => `“${key}”`).join(', ')}.`
+  return diagnostics.errors[0] ?? null
 }
 
 function formatActiveDerivedMetricStatus(derivedMetric: DerivedMetricEvaluation): string | null {
@@ -1018,7 +974,7 @@ function formatActiveDerivedMetricStatus(derivedMetric: DerivedMetricEvaluation)
   }
   const population = derivedMetric.scorePopulationCount ?? derivedMetric.totalItems
   if (population != null && population !== derivedMetric.loadedCount) {
-    return `Score ready across ${population} query-filtered items.`
+    return `Score applied to ${population.toLocaleString()} ${population === 1 ? 'image' : 'images'}. Preview shows loaded images.`
   }
-  return 'Score ready.'
+  return 'Score applied.'
 }

@@ -1,6 +1,6 @@
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import { api } from './client'
-import type { EmbeddingsResponse, EmbeddingSearchRequest, EmbeddingSearchResponse } from '../lib/types'
+import type { EmbeddingsResponse } from '../lib/types'
 
 export const embeddingsQueryKey = () => ['embeddings'] as const
 
@@ -12,11 +12,5 @@ export function useEmbeddings() {
     gcTime: 5 * 60_000,
     retry: 1,
     refetchOnWindowFocus: false,
-  })
-}
-
-export function useEmbeddingSearch() {
-  return useMutation<EmbeddingSearchResponse, Error, EmbeddingSearchRequest>({
-    mutationFn: api.searchEmbeddings,
   })
 }

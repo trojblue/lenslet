@@ -72,6 +72,23 @@ def _build_dataset_storage(root: Path) -> tuple[SidecarStateStorage, str]:
 StorageBuilder = Callable[[Path], tuple[SidecarStateStorage, str]]
 
 
+def test_sidecars_do_not_cross_whitespace_distinct_folders(tmp_path: Path) -> None:
+    first, second = " Album/rain.jpg", "Album/rain.jpg"
+    for relative in (first, second):
+        _make_image(tmp_path / relative)
+    rows = [{"path": path, "source": path} for path in (first, second)]
+    table = TableStorage(
+        rows,
+        options=TableStorageOptions(root=str(tmp_path), source_column="source", path_column="path"),
+    )
+    for storage in (table, MemoryStorage(str(tmp_path))):
+        state = storage.get_sidecar_readonly(first)
+        state["notes"] = "first only"
+        storage.set_sidecar(first, state)
+        assert storage.get_sidecar_readonly(f"/{first}")["notes"] == "first only"
+        assert storage.get_sidecar_readonly(second)["notes"] == ""
+
+
 @pytest.mark.parametrize(
     "builder",
     [

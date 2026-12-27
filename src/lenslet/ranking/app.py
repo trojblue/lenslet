@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -7,6 +8,7 @@ from fastapi import FastAPI, Request
 
 from ..web.app.base import create_api_app
 from ..web.frontend import mount_frontend
+from ..web.workspace_scope import opaque_workspace_id
 from ..web.auth import (
     READ_ONLY_MUTATION_POLICY,
     request_can_mutate,
@@ -31,9 +33,14 @@ def create_ranking_app(
         dataset.all_image_paths(),
         override_path=results_path,
     )
-    results_store = RankingResultsStore(resolved_results_path)
+    results_store = RankingResultsStore(resolved_results_path, dataset)
 
-    app = create_api_app(description="Lightweight image ranking server")
+    assignments = [(instance.instance_id, instance.image_signature) for instance in dataset.instances]
+    seed = json.dumps(["ranking", str(dataset.dataset_path), str(resolved_results_path), assignments])
+    app = create_api_app(
+        description="Lightweight image ranking server",
+        workspace_id=opaque_workspace_id(seed),
+    )
     origins = tuple(trusted_write_origins or ())
     policy = trusted_local_mutation_policy(origins) if origins else READ_ONLY_MUTATION_POLICY
     set_mutation_policy(app, policy)
@@ -46,6 +53,7 @@ def create_ranking_app(
         return RankingHealthResponse(
             ok=True,
             mode="ranking",
+            workspace_id=app.state.workspace_id,
             can_write=request_can_mutate(request, writes_enabled=True),
             dataset_path=str(dataset.dataset_path),
             results_path=str(results_store.results_path),

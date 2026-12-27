@@ -245,6 +245,15 @@ def test_inspector_identity_summary_allows_complete_retained_a_and_rejects_mixed
         sentinels_by_path={"/alpha.png": ("alpha.png",), "/beta.png": ("beta.png",)},
         rgb_by_path={"/alpha.png": (10, 20, 30), "/beta.png": (40, 50, 60)},
     )
+    assert any("load error" in value for value in summary["violations"])
+    assert any("retry action" in value for value in summary["violations"])
+    panel["text"] = "alpha.png alpha prompt Couldn’t load notes or tags. Retry loading"
+    panel["inspectorActions"].append({"label": "Retry loading", "visible": True})
+    summary = summarize_inspector_identity_trace(
+        {"frames": [frame]},
+        sentinels_by_path={"/alpha.png": ("alpha.png",), "/beta.png": ("beta.png",)},
+        rgb_by_path={"/alpha.png": (10, 20, 30), "/beta.png": (40, 50, 60)},
+    )
     assert summary["violations"] == []
 
     summary = summarize_inspector_identity_trace(
@@ -318,31 +327,36 @@ def test_inspector_hard_reset_summary_allows_neutral_then_decoded_target_only() 
         "token": "node-preview",
         "path": "/beta.png",
     }
+    quick_view = _surface("quick_view", text="beta prompt")
     trace = {"staged_preview_tokens": [{"token": "node-preview", "path": "/beta.png"}], "frames": [
         {
             "marker": marker,
             "surfaces": {"panel": neutral_panel, "preview_card": staged_preview},
         },
-        {"marker": marker, "surfaces": {"panel": target_panel, "preview_card": preview}},
+        {"marker": marker, "surfaces": {"panel": target_panel, "preview_card": preview, "quick_view": quick_view}},
     ]}
     summary = summarize_inspector_hard_reset_trace(
         trace,
         previous_reset_key="scope-a",
         expected_path="/beta.png",
         expected_rgb=(40, 50, 60),
+        expected_prompt="beta prompt",
     )
     assert summary["neutral_frames"] == 1
     assert summary["target_frames"] == 1
     assert summary["violations"] == []
 
     target_panel["attrs"]["data"]["data-inspector-presented-reset-key"] = "scope-a"
+    quick_view["text"] = ""
     summary = summarize_inspector_hard_reset_trace(
         trace,
         previous_reset_key="scope-a",
         expected_path="/beta.png",
         expected_rgb=(40, 50, 60),
+        expected_prompt="beta prompt",
     )
     assert any("mixed requested/presented scopes" in value for value in summary["violations"])
+    assert any("Quick View lost" in value for value in summary["violations"])
 
 
 def test_request_attribution_enforces_exact_and_max_counts() -> None:

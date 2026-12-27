@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -69,15 +71,11 @@ class ViewerNavigationSample:
     trace: ViewerNavigationTrace
 
 
-def collect_viewer_open_samples(
-    page: Any,
-    *,
-    name: str,
-    frames: int,
-    interval_ms: int,
-) -> dict[str, Any]:
-    return page.evaluate(
-        """async ({ name, frames, intervalMs }) => {
+def install_viewer_open_sampler(page: Any, config: ViewerOpenProbeConfig) -> None:
+    # Playwright can take several frames to return from a click or keypress.
+    # Start at the input event so those frames and their elapsed time count.
+    page.evaluate(
+        """({ frames, intervalMs }) => {
           const sleep = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
           const rectPayload = (rect) => ({
             x: rect.x,
@@ -184,6 +182,7 @@ def collect_viewer_open_samples(
             });
           };
           const read = (frame, startedAt) => {
+            const elapsedMs = Math.round(performance.now() - startedAt);
             const dialog = document.querySelector('[role="dialog"][aria-label="Image viewer"]');
             const images = dialog
               ? Array.from(dialog.querySelectorAll('img')).map(imagePayload).filter(Boolean)
@@ -208,7 +207,7 @@ def collect_viewer_open_samples(
               : null;
             return {
               frame,
-              elapsedMs: Math.round(performance.now() - startedAt),
+              elapsedMs,
               dialog: describeElement(dialog),
               dialogCount: document.querySelectorAll('[role="dialog"][aria-label="Image viewer"]').length,
               currentPath: dialog instanceof HTMLElement ? dialog.getAttribute('data-current-path') : null,
@@ -231,16 +230,39 @@ def collect_viewer_open_samples(
               },
             };
           };
-          const startedAt = performance.now();
-          const samples = [];
-          for (let frame = 0; frame < frames; frame += 1) {
-            samples.push(read(frame, startedAt));
-            if (frame !== frames - 1) await sleep(intervalMs);
+          let generation = 0;
+          async function sample(startedAt, current) {
+            const samples = [];
+            await new Promise(resolve => requestAnimationFrame(resolve));
+            for (let frame = 0; frame < frames && current === generation; frame += 1) {
+              samples.push(read(frame, startedAt));
+              if (frame !== frames - 1) await sleep(intervalMs);
+            }
+            return samples;
           }
-          return { name, frames, intervalMs, samples };
+          const start = () => {
+            window.lensletViewerSamples = sample(performance.now(), ++generation);
+          };
+          window.addEventListener('dblclick', start, true);
+          window.addEventListener('keydown', event => {
+            if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') start();
+          }, true);
         }""",
-        {"name": name, "frames": frames, "intervalMs": interval_ms},
+        {"frames": config.frames, "intervalMs": config.interval_ms},
     )
+
+
+def collect_viewer_open_samples(
+    page: Any,
+    *,
+    name: str,
+    frames: int,
+    interval_ms: int,
+) -> dict[str, Any]:
+    samples = page.evaluate("() => window.lensletViewerSamples")
+    if not isinstance(samples, list) or len(samples) != frames:
+        raise ViewerProbeFailure(f"Missing Viewer samples after {name}.")
+    return {"name": name, "frames": frames, "intervalMs": interval_ms, "samples": samples}
 
 
 def install_file_delay_route(page: Any, delayed_ms: int) -> None:
@@ -253,15 +275,16 @@ def install_file_delay_route(page: Any, delayed_ms: int) -> None:
           const delayedMs = {int(delayed_ms)};
           const originalFetch = window.fetch.bind(window);
           window.fetch = (input, init) => {{
-            const rawUrl = typeof input === 'string' ? input : input?.url;
-            let pathname = '';
+            let url;
             try {{
-              pathname = new URL(rawUrl, window.location.href).pathname;
+              url = new URL(input instanceof Request ? input.url : input, window.location.href);
             }} catch {{}}
-            if (pathname !== '/file') return originalFetch(input, init);
-            return new Promise((resolve) => {{
+            if (url?.pathname !== '/file') return originalFetch(input, init);
+            const hold = window.lensletFileHold;
+            const start = hold?.paths.includes(url.searchParams.get('path')) ? hold.ready : Promise.resolve();
+            return start.then(() => new Promise((resolve) => {{
               window.setTimeout(resolve, delayedMs);
-            }}).then(() => originalFetch(input, init));
+            }})).then(() => originalFetch(input, init));
           }};
         }})()"""
     )
@@ -303,6 +326,7 @@ def _new_probe_page(
     page.set_viewport_size(config.viewport_size())
     page.goto(base_url, wait_until="domcontentloaded")
     wait_for_shell(page, config.timeout_ms)
+    install_viewer_open_sampler(page, config)
     return page, requests
 
 
@@ -370,6 +394,20 @@ def zoom_presented_viewer(page: Any) -> str | None:
     return transform if isinstance(transform, str) else None
 
 
+@contextmanager
+def _defer_navigation_files(page: Any, paths: list[str]) -> Iterator[None]:
+    # Prefetch starts alongside the first original. Start the simulated
+    # delay at navigation so a slow test client cannot warm the targets.
+    page.evaluate("""paths => {
+      const hold = window.lensletFileHold = {paths};
+      hold.ready = new Promise(resolve => { hold.release = resolve; });
+    }""", paths)
+    try:
+        yield
+    finally:
+        page.evaluate("() => { window.lensletFileHold.release(); delete window.lensletFileHold; }")
+
+
 def run_rapid_navigation_probe(
     context: Any,
     base_url: str,
@@ -384,16 +422,15 @@ def run_rapid_navigation_probe(
     )
     cell_ids = wait_for_visible_grid_cell_ids(page, 4, config.timeout_ms)
     paths = [path_from_cell_id(cell_id) for cell_id in cell_ids[:4]]
-    opened_path, _ = open_first_viewer(page, config.timeout_ms)
-    wait_for_viewer_ready(page, opened_path, config.timeout_ms)
-    retained_transform = zoom_presented_viewer(page)
+    with _defer_navigation_files(page, paths[1:]):
+        opened_path, _ = open_first_viewer(page, config.timeout_ms)
+        wait_for_viewer_ready(page, opened_path, config.timeout_ms)
+        retained_transform = zoom_presented_viewer(page)
+        for path in paths[1:]:
+            page.keyboard.press("ArrowRight")
+            wait_for_viewer_path(page, path, config.timeout_ms)
 
     results: list[dict[str, Any]] = []
-    page.keyboard.press("ArrowRight")
-    wait_for_viewer_path(page, paths[1], config.timeout_ms)
-    page.keyboard.press("ArrowRight")
-    wait_for_viewer_path(page, paths[2], config.timeout_ms)
-    page.keyboard.press("ArrowRight")
     results.append(
         collect_navigation_samples(
             page,
@@ -503,12 +540,13 @@ def run_corrupt_navigation_probe(
     paths = [path_from_cell_id(cell_id) for cell_id in cell_ids]
     if corrupt_path not in paths:
         raise ViewerProbeFailure(f"Corrupt Viewer target was not visible: {paths!r}")
-    opened_path, _ = open_first_viewer(page, config.timeout_ms)
-    wait_for_viewer_ready(page, opened_path, config.timeout_ms)
     corrupt_index = paths.index(corrupt_path)
-    for _ in range(corrupt_index):
-        page.keyboard.press("ArrowRight")
-    wait_for_viewer_path(page, corrupt_path, config.timeout_ms)
+    with _defer_navigation_files(page, paths[1:corrupt_index + 1]):
+        opened_path, _ = open_first_viewer(page, config.timeout_ms)
+        wait_for_viewer_ready(page, opened_path, config.timeout_ms)
+        for _ in range(corrupt_index):
+            page.keyboard.press("ArrowRight")
+        wait_for_viewer_path(page, corrupt_path, config.timeout_ms)
     samples = collect_viewer_open_samples(
         page,
         name="corrupt-target",

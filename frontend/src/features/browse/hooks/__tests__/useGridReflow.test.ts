@@ -1,0 +1,49 @@
+import { describe, expect, it } from 'vitest'
+import type { BrowseItemPayload, ViewMode } from '../../../../lib/types'
+import { buildVirtualGridLayout, getAdaptiveRowMetrics, getGridHeight } from '../../model/virtualGridLayout'
+import { getReorderedFocusTop } from '../useGridReflow'
+
+function frame(paths: string[], viewMode: ViewMode, top = 0, width = 210) {
+  const options = { viewMode, gap: 10, captionH: 30, targetCell: 100, aspect: { w: 1, h: 1 } }
+  const items = paths.map(path => ({ path, width: 100, height: 100 } as BrowseItemPayload))
+  const layout = buildVirtualGridLayout(width, items, options)
+  return {
+    top, height: 210, inset: 10, items, options, width, layout,
+    adaptiveRowMeta: getAdaptiveRowMetrics(layout),
+    pathToIndex: new Map(paths.map((path, index) => [path, index])),
+    virtualRows: [],
+  }
+}
+
+describe('keyboard focus after a live gallery reorder', () => {
+  it('keeps the focused caption visible when a new page fills out the trailing row', () => {
+    const before = frame(['a', 'b', 'c'], 'adaptive', 90, 230)
+    const after = frame(['a', 'b', 'c', 'd', 'e'], 'adaptive', 90, 230)
+    expect(getReorderedFocusTop(before, after, 'c', 200)).toBe(100)
+    expect(getReorderedFocusTop({ ...before, top: 20 }, after, 'c', 200)).toBeNull()
+  })
+
+  it('reveals the neighboring caption when a rating removes the last photo', () => {
+    const before = frame(['a', 'b', 'c', 'd'], 'adaptive', 50, 180)
+    const after = frame(['a', 'b', 'c'], 'adaptive', 50, 180)
+    expect(getReorderedFocusTop(before, after, 'd', 200)).toBe(65)
+    expect(getReorderedFocusTop(before, after, 'd', 130)).toBe(130)
+    expect(getReorderedFocusTop({ ...before, top: 0 }, after, 'd', 200)).toBeNull()
+    const relocated = frame(['c', 'a', 'b'], 'adaptive', 50, 180)
+    expect(getReorderedFocusTop(before, relocated, 'd', 200)).toBeNull()
+  })
+
+  it.each(['grid', 'adaptive'] as const)('follows the active photo to either end in %s', mode => {
+    const first = frame(['a', 'b', 'c', 'd', 'e', 'f'], mode)
+    const last = frame(['b', 'c', 'd', 'e', 'f', 'a'], mode, 220)
+    expect(getGridHeight(last.layout, last.adaptiveRowMeta)).toBe(420)
+    expect(getReorderedFocusTop(first, last, 'a', 200)).toBe(220)
+    expect(getReorderedFocusTop(last, first, 'a', 200)).toBe(0)
+    expect(getReorderedFocusTop(first, first, 'a', 200)).toBeNull()
+    expect(getReorderedFocusTop(first, frame(['b', 'c'], mode), 'a', 200)).toBeNull()
+
+    // A trailing caption can still be mounted after the user scrolls away.
+    expect(getReorderedFocusTop({ ...first, top: 110 }, last, 'a', 200)).toBeNull()
+    expect(getReorderedFocusTop(last, first, 'b', 200)).toBeNull()
+  })
+})

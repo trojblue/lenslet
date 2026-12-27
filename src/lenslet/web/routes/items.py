@@ -12,8 +12,7 @@ from ..browse import (
     build_image_metadata,
     build_sidecar,
     build_sidecar_from_state,
-    ensure_image,
-    storage_from_request,
+    resolve_image_request,
 )
 from ..context import get_app_context, get_request_context
 from ..models import (
@@ -27,7 +26,6 @@ from ..models import (
 )
 from ..permissions import deny_if_mutation_forbidden
 from ..record_update import RecordUpdateFn, RecordUpdateResult
-from ..paths import canonical_path
 from ..request_headers import parse_if_match
 from ..sidecars import (
     apply_patch_to_sidecar,
@@ -80,13 +78,6 @@ def _stale_context_response() -> JSONResponse:
         "application_context_changed",
         "the dataset refreshed while the mutation was waiting; retry",
     )
-
-
-def _resolve_image_request(path: str, request: Request) -> tuple[ItemRouteStorage, str]:
-    storage = storage_from_request(request)
-    resolved_path = canonical_path(path)
-    ensure_image(storage, resolved_path)
-    return storage, resolved_path
 
 
 def _put_item_sidecar_state(
@@ -189,12 +180,12 @@ def register_item_routes(
 
     @app.get("/item")
     def get_item(path: str, request: Request) -> Sidecar:
-        storage, path = _resolve_image_request(path, request)
+        storage, path = resolve_image_request(path, request)
         return build_sidecar(storage, path)
 
     @app.get("/item/detail", response_model=BrowseItemPayload)
     def get_item_detail(path: str, request: Request) -> BrowseItemPayload:
-        storage, path = _resolve_image_request(path, request)
+        storage, path = resolve_image_request(path, request)
         try:
             item = storage.get_browse_item(path)
         except FileNotFoundError as exc:
@@ -203,7 +194,7 @@ def register_item_routes(
 
     @app.get("/metadata", response_model=ImageMetadataResponse)
     def get_metadata(path: str, request: Request) -> ImageMetadataResponse:
-        storage, path = _resolve_image_request(path, request)
+        storage, path = resolve_image_request(path, request)
         return build_image_metadata(storage, path)
 
     @app.put("/item", response_model=Sidecar, responses=mutation_error_responses)
@@ -212,7 +203,7 @@ def register_item_routes(
         context = get_request_context(request)
         if denied := deny_if_mutation_forbidden(request, writes_enabled=context.workspace.can_write):
             return denied
-        storage, path = _resolve_image_request(path, request)
+        storage, path = resolve_image_request(path, request, for_write=True)
         runtime = context.runtime
         updated_by = updated_by_from_request(request)
         with request_phase("mutation"):
@@ -252,7 +243,7 @@ def register_item_routes(
         context = get_request_context(request)
         if denied := deny_if_mutation_forbidden(request, writes_enabled=context.workspace.can_write):
             return denied
-        storage, path = _resolve_image_request(path, request)
+        storage, path = resolve_image_request(path, request, for_write=True)
         runtime = context.runtime
         idempotency_cache = runtime.idempotency_cache
         idem_key = request.headers.get("Idempotency-Key")

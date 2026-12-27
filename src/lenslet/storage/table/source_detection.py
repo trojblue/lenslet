@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import os
 import re
 from collections.abc import Callable, Iterable
@@ -55,22 +54,30 @@ _EXACT_SOURCE_NAME_PRIORITIES = {
 }
 
 
-def normalized_source_text(value: object) -> str | None:
+def table_path_text(value: object) -> str:
+    """Preserve literal file and gallery names, trimming only empty cells and remote URIs."""
     if value is None:
-        return None
-    if hasattr(value, "as_py"):
-        try:
-            value = value.as_py()
-        except Exception:
-            return None
-    if isinstance(value, float) and math.isnan(value):
-        return None
-    if isinstance(value, os.PathLike):
-        value = os.fspath(value)
+        return ""
     if not isinstance(value, str):
-        return None
-    candidate = value.strip()
-    return candidate or None
+        value = os.fspath(value) if isinstance(value, os.PathLike) else str(value)
+    trimmed = value.strip()
+    if not trimmed or trimmed == value or is_remote_source(trimmed):
+        return trimmed
+    return value
+
+
+def normalized_source_text(value: object) -> str | None:
+    if not isinstance(value, str):
+        if hasattr(value, "as_py"):
+            try:
+                value = value.as_py()
+            except Exception:
+                return None
+        if isinstance(value, os.PathLike):
+            value = os.fspath(value)
+        if not isinstance(value, str):
+            return None
+    return table_path_text(value) or None
 
 
 def is_remote_source(value: str) -> bool:

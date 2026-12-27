@@ -4,6 +4,8 @@ from typing import Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
 
+MAX_SAVE_SEQUENCE = 2**53 - 1
+
 
 class RankingImagePayload(BaseModel):
     image_id: str
@@ -27,6 +29,7 @@ class RankingDatasetResponse(BaseModel):
 class RankingHealthResponse(BaseModel):
     ok: bool
     mode: Literal["ranking"]
+    workspace_id: str
     can_write: bool
     dataset_path: str
     results_path: str
@@ -35,6 +38,7 @@ class RankingHealthResponse(BaseModel):
 
 class RankingSaveResponse(BaseModel):
     ok: bool
+    save_seq: int
     instance_id: str
     instance_index: int
     completed: bool
@@ -44,15 +48,16 @@ class _RankingResultEntryRequired(TypedDict):
     instance_id: str
     instance_index: int
     completed: bool
+    save_seq: int
 
 
 class RankingResultEntry(_RankingResultEntryRequired, total=False):
     final_ranks: list[list[str]]
+    rank_positions: list[int]
     missing_image_ids: list[str]
     started_at: str
     submitted_at: str
     duration_ms: int
-    save_seq: int
 
 
 class RankingProgressResponse(BaseModel):
@@ -68,6 +73,7 @@ class RankingExportEntry(BaseModel):
     instance_id: str
     instance_index: int | None = None
     final_ranks: list[list[str]] | None = None
+    rank_positions: list[int] | None = None
     completed: bool | None = None
     missing_image_ids: list[str] | None = None
     started_at: str | None = None
@@ -76,8 +82,14 @@ class RankingExportEntry(BaseModel):
     save_seq: int | None = None
 
 
+class RankingConflictResponse(BaseModel):
+    error: Literal["ranking_changed"] = "ranking_changed"
+    message: str = "These ranks changed elsewhere. Review both versions before saving."
+    current: RankingExportEntry | None
+
+
 class RankingExportResponse(BaseModel):
-    dataset_path: str
-    results_path: str
+    dataset_path: str = Field(description="Dataset filename without local directories.")
+    results_path: str = Field(description="Results filename without local directories.")
     count: int
     results: list[RankingExportEntry] = Field(default_factory=list)

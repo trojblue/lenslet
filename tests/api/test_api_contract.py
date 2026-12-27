@@ -110,7 +110,7 @@ def test_launch_option_defaults_match_public_server_defaults() -> None:
     assert options.blocking is False
     assert options.host == "127.0.0.1"
     assert options.port == 7070
-    assert options.thumb_size == 256
+    assert options.thumb_size == 384
     assert options.thumb_quality == 70
     assert options.show_source is True
     assert options.verbose is False

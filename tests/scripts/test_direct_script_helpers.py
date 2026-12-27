@@ -54,6 +54,7 @@ BROWSER_SCRIPT_FILES = (
     "scripts/browser/viewer_probe/back.py",
     "scripts/browser/viewer_probe/config.py",
     "scripts/browser/viewer_probe/fixtures.py",
+    "scripts/browser/viewer_probe/inspector.py",
     "scripts/browser/viewer_probe/interaction_checks.py",
     "scripts/browser/viewer_probe/interactions.py",
     "scripts/browser/viewer_probe/open.py",
@@ -359,6 +360,7 @@ def test_programmatic_api_example_calls_launch_with_expected_shapes(monkeypatch:
 
 def test_viewer_flicker_dispatches_acceptance_modes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(viewer_flicker_back_browser, "viewer_acceptance_failures", lambda raw: ["viewer"])
+    monkeypatch.setattr(viewer_flicker_back_browser, "inspector_probe_failures", lambda raw: ["inspector"])
     monkeypatch.setattr(viewer_flicker_back_browser, "back_acceptance_failures", lambda raw: ["back"])
     monkeypatch.setattr(
         viewer_flicker_back_browser,
@@ -366,11 +368,12 @@ def test_viewer_flicker_dispatches_acceptance_modes(monkeypatch: pytest.MonkeyPa
         lambda raw: ["interactions"],
     )
 
-    scenarios = {"viewerOpen": [], "backHitTarget": [], "interactions": {}}
+    scenarios = {"viewerOpen": [], "viewerInspector": {}, "backHitTarget": [], "interactions": {}}
 
-    assert viewer_flicker_back_browser.acceptance_failures_for_mode("viewer", scenarios) == ["viewer"]
+    assert viewer_flicker_back_browser.acceptance_failures_for_mode("viewer", scenarios) == ["viewer", "inspector"]
     assert viewer_flicker_back_browser.acceptance_failures_for_mode("all", scenarios) == [
         "viewer",
+        "inspector",
         "back",
         "interactions",
     ]

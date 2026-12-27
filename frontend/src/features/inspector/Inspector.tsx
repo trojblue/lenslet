@@ -1,16 +1,19 @@
-import React, { Fragment, useEffect, useMemo, useCallback, useLayoutEffect, useRef } from 'react'
-import { DndContext, PointerSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from '@dnd-kit/core'
-import { SortableContext, verticalListSortingStrategy } from '@dnd-kit/sortable'
-import { useQueryClient } from '@tanstack/react-query'
-import { useUpdateSidecar, bulkUpdateSidecars, queueSidecarUpdate, useSidecarConflict } from '../../api/items'
-import { makeIdempotencyKey } from '../../api/client'
-import type { BrowseItemPayload, MetricDisplayNames, SortSpec, StarRating } from '../../lib/types'
-import { isInputElement } from '../../lib/keyboard'
+import { galleryPathLabel } from '../../lib/imageLabels'
+import React, { Fragment, useImperativeHandle, useMemo, useCallback, useLayoutEffect, useRef, useState } from 'react'
+import {
+  DndContext, KeyboardSensor, PointerSensor, pointerWithin, useSensor, useSensors,
+  type CollisionDetection, type DragEndEvent,
+} from '@dnd-kit/core'
+import { SortableContext, sortableKeyboardCoordinates, verticalListSortingStrategy } from '@dnd-kit/sortable'
+import type { BrowseItemPayload, MetricDisplayNames, Sidecar, SortSpec, StarRating } from '../../lib/types'
+import MediaErrorMessage from '../../shared/ui/MediaErrorMessage'
+import { copyToClipboard } from '../../shared/ui/toolbar/clipboard'
 import {
   buildMetadataPathCopyPayload,
   buildJsonRenderNode,
   buildCompareMetadataMatrixFromNormalized,
   buildDisplayMetadataFromNormalized,
+  compareImageLabel,
   hasPilInfoMetadata,
   normalizeMetadataRecord,
 } from './model/metadataCompare'
@@ -22,85 +25,116 @@ import {
   buildQuickViewRows,
   shouldShowQuickViewSection,
 } from './model/quickViewFields'
-import { resolveFindSimilarAvailability } from './model/findSimilarAvailability'
+import { EmptyInspector } from './sections/EmptyInspector'
+import { InspectorCopyFallback } from './sections/InspectorCopyFallback'
+import { InspectorFilename } from './sections/InspectorFilename'
+import './inspector.css'
 import { INSPECTOR_WIDGETS, type InspectorWidgetContext } from './inspectorWidgets'
 import { resolveCompareMetadataTargets } from './hooks/metadataRequestGuards'
 import { useInspectorCompareExport } from './hooks/useInspectorCompareExport'
 import { useInspectorCompareMetadata } from './hooks/useInspectorCompareMetadata'
 import { useInspectorSidecarWorkflow } from './hooks/useInspectorSidecarWorkflow'
-import { useInspectorPresentation } from './hooks/useInspectorPresentation'
+import { useInspectorPresentation, type InspectorPresentationProps } from './hooks/useInspectorPresentation'
+import { useInspectorScroll } from './hooks/useInspectorScroll'
 import { useInspectorUiState } from './hooks/useInspectorUiState'
 
-interface InspectorProps {
+// The grip may travel a full section while the center of a tall card stays put.
+// Keyboard sorting aligns the leading edge of the drag with the next section.
+const sectionUnderGrip: CollisionDetection = (args) => {
+  if (args.pointerCoordinates) return pointerWithin(args)
+  const { active, collisionRect, droppableRects } = args
+  const origin = droppableRects.get(active.id)
+  const down = origin && collisionRect.top > origin.top
+  const y = down ? collisionRect.bottom - 1 : collisionRect.top + 1
+  return pointerWithin({ ...args, pointerCoordinates: { x: collisionRect.left + 1, y } })
+}
+
+export type InspectorRatingTarget = {
+  paths: string[]
+  items: BrowseItemPayload[]
+  sidecar?: Sidecar
+  ratingVisible: () => boolean
+  reviewVisible: () => boolean
+}
+
+interface InspectorProps extends InspectorPresentationProps {
   path: string | null
+  imageColumn?: string | null
+  columnIssue?: { message: string; onRetry: () => void } | null
+  similarityScores?: ReadonlyMap<string, number>
   selectedPaths?: string[]
+  gallerySelection: string[] | null
+  selectionBlocked?: boolean
   comparePaths?: string[]
   items?: BrowseItemPayload[]
+  presentationScopeKey: string
   presentationResetKey?: string
+  sourceKey: string
   visible?: boolean
-  viewerCompareActive?: boolean
-  compareA?: BrowseItemPayload | null
-  compareB?: BrowseItemPayload | null
-  onOpenCompare?: () => void
-  onResize?: (e: React.PointerEvent<HTMLDivElement>) => void
-  onStarChanged?: (paths: string[], val: StarRating) => void
+  canWrite?: boolean
+  ratingTarget: React.Ref<InspectorRatingTarget | null>
+  onRate: (value: StarRating) => void
+  reviewPath: string | null
+  onReviewed: () => void
   sortSpec?: SortSpec
   metricDisplayNames?: MetricDisplayNames | null
   onFindSimilar?: () => void
   embeddingsAvailable?: boolean
-  embeddingsLoading?: boolean
   autoloadImageMetadata?: boolean
-  onLocalTypingChange?: (active: boolean) => void
+  onDraftChange?: (active: boolean) => void
   onActionStart?: () => void
-  onActionError?: (action: string, error: unknown) => void
 }
 
 const METRICS_PREVIEW_LIMIT = 12
-const COMPARE_MATRIX_LIMIT = 120
 const COMPARE_MATRIX_MAX_DEPTH = 8
 const COMPARE_MATRIX_MAX_ARRAY = 80
-const QUICK_VIEW_ERROR_ROWS = [
-  { id: 'default:prompt', label: 'Prompt', value: '', sourcePath: 'prompt' },
-  { id: 'default:model', label: 'Model', value: '', sourcePath: 'model' },
-  { id: 'default:lora', label: 'LoRA', value: '', sourcePath: 'lora' },
-]
 const INSPECTOR_WIDGET_MAP = new Map(
   INSPECTOR_WIDGETS.map((widget) => [widget.id, widget] as const),
 )
 
 export default function Inspector({
   path,
+  imageColumn,
+  columnIssue,
+  similarityScores,
   selectedPaths = [],
+  gallerySelection,
+  selectionBlocked = false,
+  waitForGallery,
   comparePaths,
   items = [],
+  presentationScopeKey,
   presentationResetKey = 'default',
+  sourceKey,
   visible = true,
-  viewerCompareActive = false,
-  compareA = null,
-  compareB = null,
-  onOpenCompare,
-  onResize,
-  onStarChanged,
+  presentedViewer,
+  onViewerStatus,
+  onPendingRefreshChange,
+  canWrite = false,
+  ratingTarget,
+  onRate,
+  reviewPath,
+  onReviewed,
   sortSpec,
   metricDisplayNames,
   onFindSimilar,
   embeddingsAvailable = false,
-  embeddingsLoading = false,
   autoloadImageMetadata = true,
-  onLocalTypingChange,
+  onDraftChange,
   onActionStart,
-  onActionError,
 }: InspectorProps) {
-  const qc = useQueryClient()
   const {
-    presentation,
+    presentation: settled,
     requestedIdentity,
-    transitioning,
-    showMetadataLoadingCopy,
+    transitioning: presentationPending,
+    sidecarRetrying,
+    previewRetrying,
+    metadataPending,
+    showLoadingCopy,
+    previewRef,
     previewStage,
     decodeTargetPreview,
     failTargetPreview,
-    setTargetMetadataError,
     setTargetShowPilInfo,
     fetchTargetMetadata,
   } = useInspectorPresentation({
@@ -108,10 +142,20 @@ export default function Inspector({
     selectedPaths,
     comparePaths: comparePaths ?? selectedPaths,
     items,
+    similarityScore: path ? similarityScores?.get(path) : undefined,
+    scopeKey: presentationScopeKey,
     resetKey: presentationResetKey,
+    waitForGallery,
     visible,
     autoloadMetadata: autoloadImageMetadata,
+    presentedViewer,
+    onViewerStatus,
+    onPendingRefreshChange,
   })
+  // A rejected column invalidates every section at once. Keep the source
+  // check reachable while the obsolete image actions are unavailable.
+  const presentation = columnIssue ? null : settled
+  const transitioning = !columnIssue && (presentationPending || selectionBlocked)
   const presentedPath = presentation?.path ?? null
   const presentedSelectedPaths = presentation?.selectedPaths ?? []
   const presentedComparePaths = presentation?.comparePaths ?? presentedSelectedPaths
@@ -119,49 +163,25 @@ export default function Inspector({
   const data = presentation?.sidecar ?? undefined
   const enabled = !!presentedPath
   const selectedCount = presentedSelectedPaths.length
-  const activePresentationIdentityRef = useRef<string | null>(presentation?.identity ?? null)
-  const activeRequestedIdentityRef = useRef<string | null>(requestedIdentity)
-  activePresentationIdentityRef.current = presentation?.identity ?? null
-  activeRequestedIdentityRef.current = requestedIdentity
-  const copyContextIsCurrent = useCallback((context: string | null) => (
-    context !== null
-    && activePresentationIdentityRef.current === context
-    && activeRequestedIdentityRef.current === context
-  ), [])
   const multi = selectedCount > 1
   const comparisonPathsKey = JSON.stringify(presentedComparePaths)
 
-  const { canFindSimilar, disabledReason: findSimilarDisabledReason } = useMemo(
-    () => resolveFindSimilarAvailability({
-      enabled: !!onFindSimilar,
-      embeddingsAvailable,
-      embeddingsLoading,
-      selectedCount,
-    }),
-    [embeddingsAvailable, embeddingsLoading, onFindSimilar, selectedCount],
+  // Get star from item list (optimistic local value) or sidecar
+  const itemStarFromList = useMemo(
+    () => presentedItems.find((i) => i.path === presentedPath)?.star,
+    [presentedItems, presentedPath],
   )
 
-  // Get star from item list (optimistic local value) or sidecar
-  const itemStarFromList = useMemo((): StarRating | null => {
-    const star = presentedItems.find((i) => i.path === presentedPath)?.star
-    return star ?? null
-  }, [presentedItems, presentedPath])
-
-  const star = itemStarFromList ?? data?.star ?? null
-  const conflict = useSidecarConflict(!multi ? presentedPath : null)
 
   const compareTargets = useMemo(
     () => resolveCompareMetadataTargets(selectedCount >= 2, presentedComparePaths),
     [selectedCount, comparisonPathsKey],
   )
-  const compareTargetPaths = compareTargets.paths
-  const metadataCompareAvailable = compareTargetPaths.length >= 2
+  const metadataCompareAvailable = compareTargets.paths.length >= 2
   const {
     sectionOrder,
     reorderSectionOrder,
-    metadataCompareActive,
     metadataCompareReady,
-    toggleMetadataCompareActive,
     openSections,
     toggleQuickViewSection,
     toggleOverviewSection,
@@ -189,62 +209,48 @@ export default function Inspector({
     feedbackContextKey: presentation
       ? `${presentationResetKey}\n${presentation.identity}`
       : null,
-    comparePaths: compareTargetPaths,
-    selectedCount,
     metadataCompareAvailable,
     autoloadMetadataCompare: autoloadImageMetadata,
   })
-  const compareSectionOpen = metadataCompareReady && openSections.compare
-  const metadataSectionOpen = !multi && openSections.metadata
-  const mut = useUpdateSidecar(presentedPath ?? '', presentationResetKey)
-
-  const mutateSidecar = useCallback(
-    (patch: { notes?: string; tags?: string[]; star?: StarRating | null }, baseVersion: number) => {
-      mut.mutate({ patch, baseVersion, idempotencyKey: makeIdempotencyKey('patch') })
-    },
-    [mut],
-  )
-
   const {
-    tags,
-    notes,
-    conflictFields,
-    commitSidecar,
-    applyConflict,
-    keepTheirs,
-    handleNotesChange,
-    handleNotesBlur,
-    handleTagsChange,
-    handleTagsBlur,
+    pendingStar, mixedRatings, ratingReview, retry, discard, notesState,
   } = useInspectorSidecarWorkflow({
     path: presentedPath,
     selectedPaths: presentedSelectedPaths,
+    items: presentedItems,
+    scopeKey: presentationScopeKey,
     resetKey: presentationResetKey,
+    sourceKey,
     multi,
     sidecar: data,
-    conflict,
-    star,
-    queryClient: qc,
-    mutateSidecar,
-    onStarChanged,
-    onLocalTypingChange,
+    onDraftChange,
+    onActionStart,
   })
+  const star = pendingStar !== undefined ? pendingStar : itemStarFromList ?? data?.star ?? null
+  const [inlineReviewPath, setInlineReviewPath] = useState<string | null>(null)
 
   const metaRaw = presentation?.metadata.raw ?? null
   const metaError = presentation?.metadata.error ?? null
-  const metaState = presentation?.metadata.state ?? 'idle'
+  const metaState = presentation?.metadata.state ?? (metadataPending ? 'loading' : 'idle')
   const showPilInfo = presentation?.metadata.showPilInfo ?? false
 
   const {
     compareMetaState,
+    compareMetaPending,
+    showCompareLoadingCopy,
     compareMetaError,
     compareMetaByPath,
+    presentedCompareTargets,
     compareIncludePilInfo,
     setCompareIncludePilInfo,
     reloadCompareMetadata,
   } = useInspectorCompareMetadata({
     compareReady: metadataCompareReady,
-    comparePaths: compareTargetPaths,
+    targets: compareTargets,
+    selectedPaths,
+    scopeKey: presentationScopeKey,
+    requestKey: presentationResetKey,
+    waitForGallery,
     enabled: visible,
   })
 
@@ -262,9 +268,11 @@ export default function Inspector({
     handleCompareExportHighQualityGifChange,
     runComparisonExport,
   } = useInspectorCompareExport({
-    selectedPaths: compareTargetPaths,
+    selectedPaths: presentedComparePaths,
+    gallerySelection,
+    scopeKey: presentationScopeKey,
+    presentationPending,
     onActionStart,
-    onActionError,
   })
 
   const selectedItems = useMemo(() => {
@@ -277,51 +285,7 @@ export default function Inspector({
     [selectedItems],
   )
 
-  useEffect(() => {
-    if (!presentedPath || transitioning || !visible) return
-
-    const onKey = (e: KeyboardEvent) => {
-      if (isInputElement(e.target)) return
-
-      const k = e.key
-      if (!/^[0-5]$/.test(k)) return
-
-      e.preventDefault()
-      const val: StarRating = k === '0' ? null : (Number(k) as 1 | 2 | 3 | 4 | 5)
-
-      if (multi) {
-        commitSidecar({ star: val })
-        onStarChanged?.(presentedSelectedPaths, val)
-        return
-      }
-      commitSidecar({ star: val })
-      onStarChanged?.([presentedPath], val)
-    }
-
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [
-    commitSidecar,
-    multi,
-    onStarChanged,
-    presentedPath,
-    presentedSelectedPaths,
-    transitioning,
-    visible,
-  ])
-
-  const filename = presentedPath ? presentedPath.split('/').pop() || presentedPath : ''
-  const ext = useMemo(() => {
-    if (filename.includes('.')) {
-      return filename.slice(filename.lastIndexOf('.') + 1).toUpperCase()
-    }
-    const it = presentedItems.find((i) => i.path === presentedPath)
-    if (it?.mime?.includes('/')) {
-      return it.mime.split('/')[1].toUpperCase()
-    }
-    return ''
-  }, [filename, presentedItems, presentedPath])
-
+  const filename = presentedPath ? galleryPathLabel(presentedPath) : ''
   const currentItem = presentation?.item ?? presentedItems.find((i) => i.path === presentedPath) ?? null
   const sourceValue = useMemo(() => {
     if (!presentedPath) return ''
@@ -339,14 +303,14 @@ export default function Inspector({
 
   const normalizedMetaRaw = useMemo(() => normalizeMetadataRecord(metaRaw), [metaRaw])
 
-  const metaDisplayValue = useMemo(
-    () => buildDisplayMetadataFromNormalized(normalizedMetaRaw, showPilInfo),
-    [normalizedMetaRaw, showPilInfo],
-  )
+  const metaDisplayValue = useMemo(() => {
+    // File-only images have a single disclosure. Keep its content mounted
+    // so reopening preserves the reader's scroll position and resized height.
+    return buildDisplayMetadataFromNormalized(normalizedMetaRaw, showPilInfo)
+      ?? buildDisplayMetadataFromNormalized(normalizedMetaRaw, true)
+  }, [normalizedMetaRaw, showPilInfo])
   const quickViewRows = useMemo(
-    () => (metaState === 'error'
-      ? QUICK_VIEW_ERROR_ROWS
-      : buildQuickViewRows(metaRaw, quickViewCustomPaths)),
+    () => buildQuickViewRows(metaRaw, quickViewCustomPaths, metaState === 'error'),
     [metaRaw, metaState, quickViewCustomPaths],
   )
   const quickViewVisible = useMemo(
@@ -357,14 +321,14 @@ export default function Inspector({
     }),
     [autoloadImageMetadata, metaRaw, multi],
   )
-  const quickViewReserved = !multi && metaState === 'error'
+  const quickViewReserved = !multi && autoloadImageMetadata && metaState === 'error'
 
   const compareColumns = useMemo(
-    () => compareTargetPaths.map((comparePath) => ({
+    () => presentedCompareTargets.paths.map((comparePath) => ({
       path: comparePath,
-      label: comparePath.split('/').pop() || comparePath,
+      label: compareImageLabel(comparePath, presentedCompareTargets.paths),
     })),
-    [compareTargetPaths],
+    [presentedCompareTargets.paths],
   )
 
   const normalizedCompareMatrixInputs = useMemo(
@@ -376,70 +340,49 @@ export default function Inspector({
     [compareColumns, compareMetaByPath],
   )
 
-  const copyMetadata = useCallback(() => {
-    if (!metaRawText) return
-    const context = presentation?.identity ?? null
-    onActionStart?.()
-    navigator.clipboard?.writeText(metaRawText).then(() => {
-      if (!copyContextIsCurrent(context)) return
-      markMetadataCopied()
-    }).catch((err) => {
-      if (!copyContextIsCurrent(context)) return
-      const msg = err instanceof Error ? err.message : 'Copy failed'
-      setTargetMetadataError(msg)
-      onActionError?.('Copy metadata failed', err)
-    })
-  }, [
-    copyContextIsCurrent,
-    markMetadataCopied,
-    metaRawText,
-    onActionError,
-    onActionStart,
-    presentation?.identity,
-    setTargetMetadataError,
-  ])
+  const copyIdentity = visible && !transitioning && presentation?.identity === requestedIdentity
+    ? requestedIdentity : null
+  const copyTrigger = useRef<HTMLElement | null>(null)
+  const [manualCopy, setManualCopy] = useState<{ text: string; trigger: HTMLElement } | null>(null)
+  const pendingCopy = useRef<{ text: string; write: Promise<boolean> } | null>(null)
+  // A clipboard write can outlive a round trip to a different selection.
+  useLayoutEffect(() => {
+    setManualCopy(null)
+    return () => {
+      pendingCopy.current = null
+      copyTrigger.current = null
+    }
+  }, [copyIdentity, presentationResetKey])
+  const copyText = useCallback(async (text: string, onCopied: () => void) => {
+    const trigger = copyTrigger.current
+    if (!copyIdentity || !text || !trigger) return
+    const focus = document.activeElement
+    const previous = pendingCopy.current
+    const write = previous?.text === text ? previous.write : copyToClipboard(text)
+    const request = { text, write }
+    pendingCopy.current = request
+    if (write !== previous?.write) onActionStart?.()
+    const copied = await write
+    if (pendingCopy.current !== request) return
+    pendingCopy.current = null
+    // Never steal focus back from an editor after a delayed denial.
+    if (copied) onCopied()
+    else if (focus === document.activeElement && trigger === copyTrigger.current && trigger.isConnected) {
+      setManualCopy({ text, trigger })
+    }
+  }, [copyIdentity, onActionStart])
 
-  const metaDisplayNode = useMemo(() => {
-    if (!metadataSectionOpen || !metaDisplayValue) return null
-    return buildJsonRenderNode(metaDisplayValue)
-  }, [metadataSectionOpen, metaDisplayValue])
-
-  const copyMetadataValue = useCallback((pathLabel: string, copyText: string) => {
-    const context = presentation?.identity ?? null
-    onActionStart?.()
-    navigator.clipboard?.writeText(copyText).then(() => {
-      if (!copyContextIsCurrent(context)) return
-      markMetadataValueCopied(pathLabel)
-    }).catch((err) => {
-      if (!copyContextIsCurrent(context)) return
-      onActionError?.('Copy metadata value failed', err)
-    })
-  }, [
-    copyContextIsCurrent,
-    markMetadataValueCopied,
-    onActionError,
-    onActionStart,
-    presentation?.identity,
-  ])
-
+  const metaDisplayNode = useMemo(
+    () => !multi && metaDisplayValue ? buildJsonRenderNode(metaDisplayValue) : null,
+    [multi, metaDisplayValue],
+  )
+  const copyMetadata = () => { void copyText(metaRawText, markMetadataCopied) }
+  const copyMetadataValue = useCallback((pathLabel: string, value: string) => {
+    void copyText(value, () => markMetadataValueCopied(pathLabel))
+  }, [copyText, markMetadataValueCopied])
   const handleCopyQuickViewValue = useCallback((rowId: string, value: string) => {
-    if (!value) return
-    const context = presentation?.identity ?? null
-    onActionStart?.()
-    navigator.clipboard?.writeText(value).then(() => {
-      if (!copyContextIsCurrent(context)) return
-      markQuickViewValueCopied(rowId)
-    }).catch((err) => {
-      if (!copyContextIsCurrent(context)) return
-      onActionError?.('Copy quick view value failed', err)
-    })
-  }, [
-    copyContextIsCurrent,
-    markQuickViewValueCopied,
-    onActionError,
-    onActionStart,
-    presentation?.identity,
-  ])
+    void copyText(value, () => markQuickViewValueCopied(rowId))
+  }, [copyText, markQuickViewValueCopied])
 
   const handleMetaPathCopy = useCallback((path: Array<string | number>) => {
     if (!metaDisplayValue) return
@@ -447,77 +390,38 @@ export default function Inspector({
     copyMetadataValue(payload.pathLabel, payload.copyText)
   }, [metaDisplayValue, copyMetadataValue])
 
-  let metaContent = metaDisplayValue ? '' : 'PNG metadata not loaded yet.'
-  if (metaState === 'loading') {
-    metaContent = showMetadataLoadingCopy ? 'Loading metadata…' : ''
+  const hasPilInfo = hasPilInfoMetadata(metaRaw)
+  let metaContent = 'Metadata not loaded yet.'
+  if (metaState === 'loaded') {
+    metaContent = 'No embedded metadata.'
+  }
+  if (metaState === 'loading' || (metaState === 'idle' && metadataPending && !transitioning)) {
+    metaContent = ''
   } else if (metaState === 'error' && metaError) {
     metaContent = metaError
   }
-  const metadataLoading = metaState === 'loading'
+  const metadataLoading = metaState === 'loading' || (metadataPending && !transitioning)
   const metaLoaded = metaState === 'loaded' && !!metaRawText
-  const metaHeightClass = presentedPath && autoloadImageMetadata ? 'h-48' : (metaLoaded ? 'h-48' : 'h-24')
-  let metadataActionLabel = 'Load meta'
-  if (metadataLoading) {
-    metadataActionLabel = showMetadataLoadingCopy ? 'Loading…' : '\u00a0'
-  } else if (metaLoaded) {
-    metadataActionLabel = metaCopied ? 'Copied' : 'Copy'
+  const metaHeightClass = metaDisplayNode || (autoloadImageMetadata && !metaLoaded) ? 'h-32' : 'h-10'
+  let metadataActionLabel = metaState === 'error' ? 'Retry' : 'Load metadata'
+  if (metaLoaded) {
+    metadataActionLabel = metaCopied ? 'Copied' : 'Copy all'
   }
-  const metadataActionAriaLabel = metadataLoading ? 'Loading metadata' : metadataActionLabel
+  const metadataActionAriaLabel = metaLoaded && !metaCopied ? 'Copy all metadata' : metadataActionLabel
   const handleMetadataAction = metaLoaded ? copyMetadata : fetchTargetMetadata
 
-  const hasPilInfo = hasPilInfoMetadata(metaRaw)
-
   const compareMatrix = useMemo(() => {
-    if (!compareSectionOpen) return null
+    if (compareMetaState !== 'loaded') return null
     return buildCompareMetadataMatrixFromNormalized(normalizedCompareMatrixInputs, {
       includePilInfo: compareIncludePilInfo,
-      limit: COMPARE_MATRIX_LIMIT,
       maxDepth: COMPARE_MATRIX_MAX_DEPTH,
       maxArray: COMPARE_MATRIX_MAX_ARRAY,
     })
-  }, [compareSectionOpen, normalizedCompareMatrixInputs, compareIncludePilInfo])
+  }, [compareMetaState, normalizedCompareMatrixInputs, compareIncludePilInfo])
 
   const copyInfo = useCallback((key: string, text: string) => {
-    if (!text) return
-    const context = presentation?.identity ?? null
-    onActionStart?.()
-    navigator.clipboard?.writeText(text).then(() => {
-      if (!copyContextIsCurrent(context)) return
-      markInfoCopied(key)
-    }).catch((err) => {
-      if (!copyContextIsCurrent(context)) return
-      onActionError?.('Copy item info failed', err)
-    })
-  }, [
-    copyContextIsCurrent,
-    markInfoCopied,
-    onActionError,
-    onActionStart,
-    presentation?.identity,
-  ])
-
-  const handleSelectStar = useCallback((value: StarRating) => {
-    onActionStart?.()
-    if (multi) {
-      onStarChanged?.(presentedSelectedPaths, value)
-      void bulkUpdateSidecars(presentedSelectedPaths, { star: value }).catch((error) => {
-        onActionError?.('Bulk rating update failed', error)
-      })
-      return
-    }
-    if (!presentedPath) return
-    onStarChanged?.([presentedPath], value)
-    void queueSidecarUpdate(presentedPath, { star: value }).catch((error) => {
-      onActionError?.('Rating update failed', error)
-    })
-  }, [
-    multi,
-    onActionError,
-    onActionStart,
-    onStarChanged,
-    presentedPath,
-    presentedSelectedPaths,
-  ])
+    void copyText(text, () => markInfoCopied(key))
+  }, [copyText, markInfoCopied])
 
   const handleToggleShowPilInfo = useCallback(() => {
     setTargetShowPilInfo((prev) => !prev)
@@ -532,6 +436,7 @@ export default function Inspector({
     useSensor(PointerSensor, {
       activationConstraint: { distance: 6 },
     }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   )
   const handleSectionDragEnd = useCallback((event: DragEndEvent) => {
     const activeId = event.active.id
@@ -541,14 +446,9 @@ export default function Inspector({
     reorderSectionOrder(activeId, overId)
   }, [reorderSectionOrder])
 
-  const showNotesConflictBanner = !multi && !!conflict && (conflictFields.tags || conflictFields.notes)
-  const hasStarConflict = !multi && !!conflict && conflictFields.star
-
-  const resizeHandleClass = 'toolbar-offset sidebar-resize-handle sidebar-resize-handle-right absolute bottom-0'
   const widgetContext: InspectorWidgetContext = {
     multi,
-    viewerCompareActive,
-    metadataCompareReady,
+    metadataCompareAvailable,
     quickViewVisible,
     quickViewReserved,
     quickViewProps: {
@@ -561,7 +461,8 @@ export default function Inspector({
       onCopyQuickViewValue: handleCopyQuickViewValue,
       quickViewCustomPathsDraft,
       onQuickViewCustomPathsDraftChange: setQuickViewCustomPathsDraft,
-      onSaveQuickViewCustomPaths: saveQuickViewCustomPaths,
+      onSaveQuickViewCustomPaths: quickViewCustomPathsDraft !== quickViewCustomPaths.join('\n')
+        ? saveQuickViewCustomPaths : undefined,
       quickViewCustomPathsError,
       statusMessage: metaState === 'error' ? (metaError ?? 'Metadata unavailable.') : null,
     },
@@ -572,11 +473,6 @@ export default function Inspector({
       sortableEnabled: true,
       selectedCount,
       totalSize,
-      viewerCompareActive,
-      metadataCompareActive,
-      metadataCompareAvailable,
-      onOpenCompare,
-      onToggleMetadataCompare: toggleMetadataCompareActive,
       compareExportLabelsText,
       onCompareExportLabelsTextChange: handleCompareExportLabelsTextChange,
       compareExportEmbedMetadata,
@@ -596,15 +492,18 @@ export default function Inspector({
       sortableId: 'compareMetadata',
       sortableEnabled: true,
       compareMetaState,
+      compareMetaPending,
+      showCompareLoadingCopy,
       compareMetaError,
       compareColumns,
+      hasPilInfo: compareColumns.some(({ path }) => hasPilInfoMetadata(compareMetaByPath[path] ?? null)),
       compareIncludePilInfo,
       onToggleCompareIncludePilInfo: handleToggleCompareIncludePilInfo,
       onReload: reloadCompareMetadata,
       compareCopiedPath: metaValueCopiedPath,
       onCopyCompareValue: copyMetadataValue,
       compareMatrix,
-      compareSelectionTruncatedCount: compareTargets.truncatedCount,
+      compareSelectionTruncatedCount: presentedCompareTargets.truncatedCount,
     },
     basicsProps: {
       open: openSections.basics,
@@ -612,13 +511,18 @@ export default function Inspector({
       sortableId: 'basics',
       sortableEnabled: true,
       multi,
-      star,
-      onSelectStar: handleSelectStar,
-      hasStarConflict,
-      onApplyConflict: applyConflict,
-      onKeepTheirs: keepTheirs,
+      star: mixedRatings ? null : star,
+      mixedRatings,
+      ratingUnavailable: !multi && !!presentation?.sidecarError && itemStarFromList === undefined,
+      onSelectStar: onRate,
+      ratingReview,
+      onReviewEdits: notesState.showConflictBanner ? () => setInlineReviewPath(presentedPath) : undefined,
+      onApplyConflict: retry,
+      onKeepTheirs: discard,
       currentItem,
       sourceValue,
+      imageColumn,
+      similarityScore: presentation?.similarityScore,
       sortSpec,
       metricDisplayNames,
       copiedField,
@@ -630,8 +534,8 @@ export default function Inspector({
       statusMessage: presentation?.itemError ?? null,
       controlsDisabled: transitioning,
       onFindSimilar,
-      canFindSimilar,
-      findSimilarDisabledReason,
+      canWrite,
+      canFindSimilar: embeddingsAvailable && selectedCount === 1,
     },
     metadataProps: {
       open: openSections.metadata,
@@ -653,24 +557,21 @@ export default function Inspector({
       metaContent,
       metaError,
       onMetaPathCopy: handleMetaPathCopy,
-      transitionStatusVisible: showMetadataLoadingCopy,
     },
     notesProps: {
+      ...notesState,
       open: openSections.notes,
       onToggle: toggleNotesSection,
       sortableId: 'notes',
       sortableEnabled: true,
       multi,
-      showConflictBanner: showNotesConflictBanner,
-      onApplyConflict: applyConflict,
-      onKeepTheirs: keepTheirs,
-      notes,
-      onNotesChange: handleNotesChange,
-      onNotesBlur: handleNotesBlur,
-      tags,
-      onTagsChange: handleTagsChange,
-      onTagsBlur: handleTagsBlur,
+      onApplyConflict: retry,
+      onKeepTheirs: discard,
+      readOnly: !canWrite,
+      copiedField,
+      onCopyInfo: copyInfo,
       disabled: transitioning || !!presentation?.sidecarError,
+      retryingLoad: sidecarRetrying,
       statusMessage: presentation?.sidecarError ?? null,
     },
   }
@@ -686,18 +587,84 @@ export default function Inspector({
     [orderedVisibleWidgets],
   )
 
-  const panelRef = useRef<HTMLDivElement | null>(null)
+  const panelRef = useInspectorScroll(
+    visible, path && !columnIssue ? presentationScopeKey : null, presentedPath, presentedViewer !== undefined,
+  )
+  const retryPreview = presentation?.preview.status === 'error' ? presentation.preview.retry : null
+  const previewRetryFocus = useRef<string | null>(null)
   useLayoutEffect(() => {
-    const panel = panelRef.current
-    panel?.toggleAttribute('inert', transitioning || !visible)
+    if (retryPreview) return
+    if (presentedPath && presentedPath === previewRetryFocus.current && document.activeElement === document.body) {
+      panelRef.current?.querySelector<HTMLElement>('.inspector-preview-card [tabindex]')?.focus({ preventScroll: true })
+    }
+    previewRetryFocus.current = null
+  }, [retryPreview, presentedPath])
+
+  useLayoutEffect(() => {
     if (!transitioning && visible) return
     const activeElement = document.activeElement
-    if (activeElement instanceof HTMLElement && panel?.contains(activeElement)) activeElement.blur()
+    if (activeElement instanceof HTMLElement && panelRef.current?.contains(activeElement)) activeElement.blur()
   }, [transitioning, visible])
+
+  useImperativeHandle(ratingTarget, () => {
+    if (!visible || !canWrite || transitioning || !presentedPath) return null
+    function inView(selector: string) {
+      const row = panelRef.current?.querySelector(selector)?.getBoundingClientRect()
+      const panel = panelRef.current?.getBoundingClientRect()
+      return !!(row?.height && panel && row.top >= panel.top && row.bottom <= panel.bottom)
+    }
+    return {
+      paths: multi ? presentedSelectedPaths : [presentedPath],
+      items: presentedItems,
+      sidecar: data,
+      ratingVisible: () => inView('.rating-slot'),
+      reviewVisible: () => inView('.notes-conflict, .rating-conflict'),
+    }
+  })
+
+  const pendingReviewScroll = useRef<number | null>(null)
+  useLayoutEffect(() => {
+    const target = reviewPath ?? inlineReviewPath
+    if (!target || !visible || transitioning) return
+    if (presentedSelectedPaths.includes(target)) {
+      const notes = notesState.showConflictBanner
+      if (notes && !openSections.notes) return toggleNotesSection()
+      if (ratingReview && !openSections.basics) return toggleBasicsSection()
+      // Focusing just the values can strand both decisions below the fold.
+      const controls = panelRef.current?.querySelector(notes ? '.notes-conflict' : '.rating-conflict')
+      controls?.scrollIntoView({ block: 'center', inline: 'nearest' })
+      controls?.querySelector<HTMLElement>(notes ? '[role="region"]' : 'button')?.focus({ preventScroll: true })
+      pendingReviewScroll.current = compareMetaPending ? panelRef.current?.scrollTop ?? null : null
+    }
+    if (inlineReviewPath) setInlineReviewPath(null)
+    if (reviewPath) onReviewed()
+  }, [reviewPath, inlineReviewPath, visible, transitioning, presentedSelectedPaths, notesState.showConflictBanner,
+    ratingReview, openSections, toggleNotesSection, toggleBasicsSection, onReviewed, compareMetaPending])
+
+  useLayoutEffect(() => {
+    if (compareMetaPending) return
+    // A newly loaded matrix can push both decisions below the fold.
+    // Respect a user who has since scrolled or moved focus elsewhere.
+    const top = pendingReviewScroll.current
+    pendingReviewScroll.current = null
+    const panel = panelRef.current
+    if (panel && panel.scrollTop === top) {
+      panel.querySelector('.notes-conflict:focus-within, .rating-conflict:focus-within')
+        ?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
+  }, [compareMetaPending])
 
   const panelProps = {
     ref: panelRef,
+    // A pointer click does not focus buttons in every browser.
+    onClickCapture: (event: React.MouseEvent) => {
+      copyTrigger.current = event.target instanceof Element
+        ? event.target.closest<HTMLElement>('button, [role="button"]') : null
+    },
     hidden: !visible,
+    // Remove inert before child layout effects restore editor focus. On a
+    // first load there are no retained controls, just an accessible status.
+    inert: (transitioning && enabled) || !visible ? '' : undefined,
     'aria-hidden': !visible || undefined,
     'aria-busy': transitioning || undefined,
     'data-inspector-panel': true,
@@ -719,62 +686,85 @@ export default function Inspector({
     'data-inspector-export-high-quality': compareExportHighQualityGif ? 'true' : 'false',
   } as const
 
-  return (
+  const panel = (
     <div className="app-right-panel inspector-panel col-start-3 row-start-2 border-l border-border bg-panel overflow-auto scrollbar-thin relative" {...panelProps}>
-      <div
-        className={`inspector-preview-shell p-3 border-b border-border justify-center ${enabled && !multi ? 'flex' : 'hidden'}`}
-        aria-hidden={!enabled || multi || undefined}
-      >
-        <div className="inspector-preview-block space-y-2">
-          <div
-            className="inspector-preview-card relative rounded-lg overflow-hidden border border-border bg-panel select-none"
-            data-preview-state={presentation?.preview.status ?? 'idle'}
-          >
-              {presentation?.preview.status === 'ready' && (
-                <img
-                  key={presentation.preview.url}
-                  src={presentation.preview.url}
-                  alt="thumb"
-                  className="inspector-preview-image block"
-                  data-preview-path={presentedPath ?? ''}
-                />
+      {manualCopy && <InspectorCopyFallback {...manualCopy} onDismiss={() => setManualCopy(null)} />}
+      {!path && !enabled && <EmptyInspector canWrite={canWrite} />}
+      {path && columnIssue && (
+        <div className="p-3 text-sm space-y-2">
+          <div role="alert">{columnIssue.message}</div>
+          <button type="button" className="btn btn-sm" onClick={columnIssue.onRetry}>Retry</button>
+        </div>
+      )}
+      <div className="inspector-preview-shell" hidden={!enabled || multi}>
+        <div className="inspector-preview-title">
+          <InspectorFilename
+            filename={filename}
+            path={presentedPath}
+            copied={copiedField === 'imagePath'}
+            onCopy={(path) => copyInfo('imagePath', path)}
+          />
+        </div>
+        <div
+          className="inspector-preview-card relative overflow-hidden select-none"
+          data-preview-state={presentation?.preview.status ?? 'idle'}
+        >
+          {presentation?.preview.status === 'ready' && (
+            <img
+              ref={previewRef}
+              key={presentation.preview.url}
+              src={presentation.preview.url}
+              alt={filename}
+              tabIndex={-1}
+              className="inspector-preview-image block"
+              data-preview-path={presentedPath ?? ''}
+            />
+          )}
+          {previewStage && previewStage.url !== (
+            presentation?.preview.status === 'ready' ? presentation.preview.url : null
+          ) && (
+            <img
+              key={previewStage.url}
+              src={previewStage.url}
+              alt=""
+              aria-hidden="true"
+              className="absolute inset-0 invisible h-full w-full"
+              data-preview-candidate-path={previewStage.path}
+              onLoad={(event) => decodeTargetPreview(event.currentTarget, previewStage)}
+              onError={() => failTargetPreview(previewStage)}
+            />
+          )}
+          {presentation?.preview.status === 'error' && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-3 text-center text-[11px] text-danger">
+              <MediaErrorMessage className="inspector-preview-error" role="status">
+                {presentation.preview.message}
+              </MediaErrorMessage>
+              {retryPreview && (
+                <button
+                  type="button"
+                  className="btn btn-sm shrink-0"
+                  aria-disabled={previewRetrying || undefined}
+                  aria-busy={previewRetrying || undefined}
+                  onFocus={() => { previewRetryFocus.current = presentedPath }}
+                  onBlur={() => { previewRetryFocus.current = null }}
+                  onKeyDown={(event) => {
+                    if (event.repeat && event.key === 'Enter') event.preventDefault()
+                  }}
+                  onClick={(event) => {
+                    if (!previewRetrying && event.detail <= 1) retryPreview()
+                  }}
+                >
+                  Retry preview
+                </button>
               )}
-              {previewStage && previewStage.url !== (
-                presentation?.preview.status === 'ready' ? presentation.preview.url : null
-              ) && (
-                <img
-                  key={previewStage.url}
-                  src={previewStage.url}
-                  alt=""
-                  aria-hidden="true"
-                  className="absolute inset-0 invisible h-full w-full"
-                  data-preview-candidate-path={previewStage.path}
-                  onLoad={(event) => decodeTargetPreview(event.currentTarget, previewStage)}
-                  onError={() => failTargetPreview(previewStage)}
-                />
-              )}
-              {presentation?.preview.status === 'error' && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-3 text-center text-[11px] text-danger">
-                  <span>{presentation.preview.message}</span>
-                  <button type="button" className="btn btn-sm" onClick={presentation.preview.retry}>
-                    Retry preview
-                  </button>
-                </div>
-              )}
-              {!!ext && <div className="absolute top-1.5 left-1.5 bg-surface border border-border text-text text-xs px-1.5 py-0.5 rounded-md select-none">{ext}</div>}
-          </div>
-          <div className="space-y-0.5">
-            <div className="text-[10px] uppercase tracking-wide text-muted">Filename</div>
-            <div className="inspector-value-clamp h-9 [overflow-wrap:anywhere] text-[12px] leading-relaxed" title={filename || undefined}>
-              {filename || '—'}
             </div>
-          </div>
+          )}
         </div>
       </div>
       {enabled && (
         <DndContext
           sensors={sectionOrderSensors}
-          collisionDetection={closestCenter}
+          collisionDetection={sectionUnderGrip}
           onDragEnd={handleSectionDragEnd}
         >
           <SortableContext items={visibleWidgetIds} strategy={verticalListSortingStrategy}>
@@ -784,7 +774,15 @@ export default function Inspector({
           </SortableContext>
         </DndContext>
       )}
-      <div className={resizeHandleClass} onPointerDown={onResize} />
     </div>
+  )
+  // Keep progress outside both the inert snapshot and its scrolling area.
+  return (
+    <>
+      {panel}
+      <div role="status" className="inspector-progress" hidden={!visible}>
+        {path && !columnIssue && showLoadingCopy && (metadataPending ? 'Loading metadata…' : 'Loading details…')}
+      </div>
+    </>
   )
 }

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { formatPathLabel } from '../metadataCompare'
 import {
   buildQuickViewRows,
   parseQuickViewCustomPathsInput,
@@ -48,6 +49,34 @@ describe('quick view field model', () => {
 
     const unsupportedToken = parseQuickViewPath('quick_fields[0]/name')
     expect(unsupportedToken.ok).toBe(false)
+    expect(parseQuickViewPath('prompt["missing close]').ok).toBe(false)
+    expect(parseQuickViewPath('prompt[9007199254740992]').ok).toBe(false)
+  })
+
+  it('reads copied paths through embedded PNG text without trimming the selected value', () => {
+    const key = 'film "test" [2].safetensors'
+    const raw = JSON.stringify({ settings: { [key]: '  Blue mist  ' } })
+    const segments = ['found_text_chunks', 0, 'text', 'settings', key]
+    const path = formatPathLabel(segments)
+    expect(parseQuickViewPath(path)).toEqual({ ok: true, path, segments })
+    const rows = buildQuickViewRows(
+      { ...SAMPLE_META, found_text_chunks: [{ text: raw }] },
+      [path, 'found_text_chunks[0].text', 'constructor', '__proto__'],
+    )
+    expect(rows.slice(3).map((row) => row.value)).toEqual(['  Blue mist  ', raw, '', ''])
+  })
+
+  it('distinguishes literal custom values and retains all configured fields on failure', () => {
+    const paths = ['optional', 'empty', 'absent', 'dash', 'spaces', 'word']
+    const rows = buildQuickViewRows({
+      ...SAMPLE_META, optional: null, empty: '', dash: '—', spaces: '  ', word: 'null',
+    }, paths)
+    expect(rows.slice(3).map((row) => row.value)).toEqual(['null', '""', '', '"—"', '"  "', '"null"'])
+    expect(rows.slice(-3).map((row) => row.copyText)).toEqual(['—', '  ', 'null'])
+    const failed = buildQuickViewRows(null, paths, true)
+    expect(failed.map((row) => row.id)).toEqual(rows.map((row) => row.id))
+    expect(failed.every((row) => !row.value)).toBe(true)
+    expect(buildQuickViewRows(null, paths)).toEqual([])
   })
 
   it('parses custom quick-view path input and rejects invalid lines with line numbers', () => {

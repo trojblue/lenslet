@@ -123,7 +123,7 @@ def main() -> int:
         dataset_dir = Path(tempfile.mkdtemp(prefix="lenslet-jitter-probe-")).resolve()
         cleanup_dataset = not args.keep_dataset
         try:
-            _build_fixture_dataset(dataset_dir)
+            _build_fixture_dataset(dataset_dir, nested_scope=args.scenario == "toolbar")
         except Exception:
             if cleanup_dataset:
                 shutil.rmtree(dataset_dir, ignore_errors=True)
@@ -167,12 +167,15 @@ def main() -> int:
                     metric_filter_min=args.metric_filter_min,
                     metric_filter_max=args.metric_filter_max,
                     fixture_profile=args.fixture_profile,
+                    generated_fixture=args.dataset_dir is None,
                 )
             )
         elif args.scenario == "inspector":
             result = run_inspector_probe(base_url, args.max_delta_px, args.browser_timeout_ms)
         else:
-            result = run_metrics_probe(base_url, args.max_delta_px, args.browser_timeout_ms)
+            result = run_metrics_probe(
+                base_url, args.max_delta_px, args.browser_timeout_ms, generated_fixture=args.dataset_dir is None,
+            )
 
         summary = {
             "status": "passed",

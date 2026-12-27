@@ -2,32 +2,15 @@ import { describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { TableLaunchStatusPayload } from '../../../lib/types'
 import ThemeSettingsMenu, {
-  LaunchSessionMenuSection,
-  copyLaunchCommandToClipboard,
-  formatSourceRefresh,
   getThemeMenuPanelMaxHeight,
   getThemeMenuPanelPosition,
-  reduceThemeSettingsMenuOpenState,
+  ImageColumnSetting,
   resolveSourceColumnMenuState,
   resolveThemeMenuSelection,
 } from '../ThemeSettingsMenu'
 
-describe('ThemeSettingsMenu open-state model', () => {
-  it('toggles open state from trigger intent', () => {
-    const opened = reduceThemeSettingsMenuOpenState(false, 'toggle')
-    const closed = reduceThemeSettingsMenuOpenState(opened, 'toggle')
-
-    expect(opened).toBe(true)
-    expect(closed).toBe(false)
-  })
-
-  it('closes menu on close intents', () => {
-    expect(reduceThemeSettingsMenuOpenState(true, 'escape')).toBe(false)
-    expect(reduceThemeSettingsMenuOpenState(true, 'outside_click')).toBe(false)
-    expect(reduceThemeSettingsMenuOpenState(true, 'select')).toBe(false)
-    expect(reduceThemeSettingsMenuOpenState(true, 'close')).toBe(false)
-  })
-})
+import SettingsSource, { formatSourceRefresh } from '../SettingsSource'
+import { copyToClipboard } from '../toolbar/clipboard'
 
 describe('ThemeSettingsMenu selection model', () => {
   it('normalizes unknown selection to default', () => {
@@ -85,7 +68,7 @@ describe('ThemeSettingsMenu selection model', () => {
     expect(formatSourceRefresh({
       ...base,
       source_refresh: { state: 'current', generation: 'generation-a' },
-    })).toBe('Source snapshot: current')
+    })).toBe('Up to date')
     expect(formatSourceRefresh({
       ...base,
       source_refresh: {
@@ -97,52 +80,117 @@ describe('ThemeSettingsMenu selection model', () => {
   })
 })
 
+describe('Image column feedback', () => {
+  const columns = ['original', 'preview'].map((name) => ({
+    name, selected: name === 'original', sample_total: 1, sample_loadable: 1, sample_usable: 1,
+  }))
+
+  it.each([1, 2])('describes the shared impact only for a switchable picker (%s options)', (count) => {
+    const html = renderToStaticMarkup(
+      <ImageColumnSetting columns={columns.slice(0, count)} value="original"
+        switching={false} error={null} onChange={vi.fn()} />,
+    )
+    const trigger = html.match(/<button[^>]*aria-label="Image column original"[^>]*>/)?.[0]
+    const id = html.match(/id="([^"]+)">Resets everyone’s view<\/span>/)?.[1]
+    expect(Boolean(id)).toBe(count > 1)
+    if (id) expect(trigger).toContain(`aria-describedby="${id}"`)
+    else expect(trigger).not.toContain('aria-describedby')
+  })
+
+  it.each([true, false])('keeps the known source when options are unavailable (pending=%s)', (pending) => {
+    const html = renderToStaticMarkup(
+      <ImageColumnSetting
+        columns={[]}
+        value=""
+        load={{ value: 'original', pending, retry: vi.fn() }}
+        switching={false}
+        error={null}
+        onChange={vi.fn()}
+      />,
+    )
+    const trigger = html.match(/<button[^>]*aria-label="Image column original"[^>]*>/)?.[0]
+    expect(trigger).toContain('disabled')
+    expect(trigger?.includes('aria-busy="true"')).toBe(pending)
+    expect(html).toContain(pending ? 'Loading image columns' : 'Couldn’t load image columns')
+    expect(html.includes('Retry')).toBe(!pending)
+  })
+
+  it.each([
+    { state: 'pending', switching: true, error: null },
+    { state: 'failed', switching: false, error: 'Permission denied.' },
+    { state: 'settled', switching: false, error: null },
+  ])('retains the selected column and associates the current status when $state', ({ switching, error }) => {
+    const html = renderToStaticMarkup(
+      <ImageColumnSetting
+        columns={columns}
+        value="original"
+        onChange={() => {}}
+        switching={switching}
+        error={error}
+      />,
+    )
+    const trigger = html.match(/<button[^>]*aria-label="Image column original"[^>]*>/)?.[0]
+    const id = html.match(/id="([^"]+)" role="status"/)?.[1]
+    expect(html).toContain('>original</span>')
+    expect(trigger?.includes('disabled')).toBe(switching)
+    expect(trigger?.includes('aria-busy="true"')).toBe(switching)
+    expect(trigger?.includes(`aria-describedby="${id}"`)).toBe(Boolean(switching || error))
+    expect(html.includes('Switching…')).toBe(switching)
+    expect(html.includes('Change failed')).toBe(Boolean(error))
+    if (error) expect(html).toContain(error)
+  })
+})
+
 describe('ThemeSettingsMenu panel positioning', () => {
-  it('clamps mobile panel into viewport above trigger', () => {
+  it('aligns the mobile panel with a trigger away from the viewport edge', () => {
     const pos = getThemeMenuPanelPosition({
       placement: 'mobile',
-      anchorRect: { left: 380, right: 420, top: 790, bottom: 830 },
-      panelSize: { width: 200, height: 260 },
+      anchorRect: { left: 22, right: 120, top: 790, bottom: 830 },
       viewport: { left: 0, top: 0, width: 390, height: 844, right: 390, bottom: 844 },
     })
 
-    expect(pos.x).toBe(182)
-    expect(pos.y).toBe(522)
+    expect(pos.left).toBe(22)
+    expect(pos.bottomEdge).toBe(782)
   })
 
   it('positions sidebar panel to the right with vertical clamp', () => {
     const pos = getThemeMenuPanelPosition({
       placement: 'sidebar',
       anchorRect: { left: 12, right: 50, top: 730, bottom: 760 },
-      panelSize: { width: 120, height: 300 },
-      viewport: { left: 0, top: 0, width: 390, height: 800, right: 390, bottom: 800 },
+      viewport: { left: 0, top: 0, width: 510, height: 800, right: 510, bottom: 800 },
     })
 
-    expect(pos.x).toBe(60)
-    expect(pos.y).toBe(460)
+    expect(pos.left).toBe(60)
+    expect(pos.bottomEdge).toBe(760)
   })
 
   it('keeps the panel inside an offset visual viewport', () => {
     const pos = getThemeMenuPanelPosition({
       placement: 'sidebar',
       anchorRect: { left: 8, right: 42, top: 318, bottom: 348 },
-      panelSize: { width: 160, height: 180 },
       viewport: { left: 32, top: 96, width: 300, height: 260, right: 332, bottom: 356 },
     })
 
-    expect(pos.x).toBe(52)
-    expect(pos.y).toBe(168)
+    expect(pos.left).toBe(40)
+    expect(pos.bottomEdge).toBe(348)
   })
 
-  it('pins an oversized async panel to every viewport edge', () => {
+  it('keeps the entire panel inside the viewport and above its trigger', () => {
     const pos = getThemeMenuPanelPosition({
       placement: 'mobile',
       anchorRect: { left: 380, right: 420, top: 790, bottom: 830 },
-      panelSize: { width: 500, height: 900 },
       viewport: { left: 0, top: 0, width: 390, height: 844, right: 390, bottom: 844 },
     })
 
-    expect(pos).toEqual({ x: 8, y: 8 })
+    expect(pos).toEqual({ left: 72, bottomEdge: 782, width: 310, maxHeight: 774 })
+  })
+
+  it('uses the viewport in landscape when a toolbar drawer occupies the bottom half', () => {
+    expect(getThemeMenuPanelMaxHeight(
+      'mobile',
+      { left: 324, right: 480, top: 151, bottom: 195 },
+      { left: 0, top: 0, width: 740, height: 360, right: 740, bottom: 360 },
+    )).toBe(344)
   })
 
   it('caps async growth at the trigger-anchored bottom edge', () => {
@@ -184,38 +232,37 @@ describe('ThemeSettingsMenu mounts', () => {
   })
 })
 
-describe('LaunchSessionMenuSection', () => {
+describe('SettingsSource', () => {
   it('renders remote HF launch provenance with copy command', () => {
     const html = renderToStaticMarkup(
-      <LaunchSessionMenuSection
+      <SettingsSource
         launchSession={{
           kind: 'hf_dataset',
           loaded_from_label: 'Hugging Face dataset',
           target_label: 'incantor/aes-composite-x0.2-additional-images',
           title_label: 'incantor/aes-composite-x0.2-additional-images',
-          detail_label: 'Remote table · read-only',
+          detail_label: 'Read-only session',
           copy_command: 'lenslet incantor/aes-composite-x0.2-additional-images',
         }}
       />,
     )
 
-    expect(html).toContain('Session')
-    expect(html).toContain('Loaded from')
+    expect(html).toContain('Source details')
     expect(html).toContain('Hugging Face dataset')
     expect(html).toContain('incantor/aes-composite-x0.2-additional-images')
-    expect(html).toContain('Remote table · read-only')
+    expect(html).toContain('Read-only session')
     expect(html).toContain('Copy command')
   })
 
   it('omits copy command when backend marks the session unsafe to copy', () => {
     const html = renderToStaticMarkup(
-      <LaunchSessionMenuSection
+      <SettingsSource
         launchSession={{
           kind: 'local_parquet',
           loaded_from_label: 'Local Parquet',
           target_label: '.../items.parquet',
           title_label: 'items.parquet',
-          detail_label: 'Table · writable sidecar',
+          detail_label: 'Changes saved alongside the table',
           copy_command: null,
         }}
       />,
@@ -226,6 +273,17 @@ describe('LaunchSessionMenuSection', () => {
     expect(html).not.toContain('Copy command')
   })
 
+  it('allows manual copying when the clipboard property itself is blocked', async () => {
+    vi.stubGlobal('navigator', {
+      get clipboard() { throw new Error('Clipboard access blocked') },
+    })
+    try {
+      await expect(copyToClipboard('lenslet owner/repo')).resolves.toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('returns false instead of throwing when clipboard copy fails', async () => {
     const clipboard = {
       writeText: vi.fn(async () => {
@@ -233,7 +291,7 @@ describe('LaunchSessionMenuSection', () => {
       }),
     }
 
-    await expect(copyLaunchCommandToClipboard('lenslet owner/repo', clipboard)).resolves.toBe(false)
+    await expect(copyToClipboard('lenslet owner/repo', clipboard)).resolves.toBe(false)
     expect(clipboard.writeText).toHaveBeenCalledWith('lenslet owner/repo')
   })
 })

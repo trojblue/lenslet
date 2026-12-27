@@ -1,73 +1,102 @@
-import { useCallback } from 'react'
-import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { useRef, useState, type FocusEvent, type KeyboardEvent } from 'react'
+import { flushSync } from 'react-dom'
+import type { TreeRow } from './useFolderTreeRows'
 
-interface FolderTreeKeyboardNavOptions {
-  path: string
-  isLeaf: boolean
-  isExpanded: boolean
-  setExpanded: (updater: (s: Set<string>) => Set<string>) => void
-  onOpen: (path: string) => void
+const ITEM = '.tree-row[role="treeitem"]'
+const NAVIGATION = new Set(['Home', 'End', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'])
+
+function adjacentItem(rows: TreeRow[], index: number, key: string): number {
+  const row = rows[index]
+  if (key === 'ArrowRight') return rows[index + 1]?.depth > row.depth ? index + 1 : -1
+  const direction = key === 'ArrowDown' || key === 'Home' ? 1 : -1
+  const from = key === 'Home' ? 0 : key === 'End' ? rows.length - 1 : index + direction
+  for (let i = from; i >= 0 && i < rows.length; i += direction) {
+    if (rows[i].kind === 'status') continue
+    if (key !== 'ArrowLeft' || rows[i].depth < row.depth) return i
+  }
+  return -1
 }
 
-const TREE_ITEM_SELECTOR = '[role="tree"] [role="treeitem"]'
+type Search = { prefix: string; time: number }
 
-function getTreeItems(): HTMLElement[] {
-  return Array.from(document.querySelectorAll(TREE_ITEM_SELECTOR)) as HTMLElement[]
+function findByPrefix(rows: TreeRow[], index: number, search: Search, key: string, time: number): number {
+  const letter = key.toLocaleLowerCase()
+  const extend = time - search.time < 500 && search.prefix && search.prefix !== letter
+  search.prefix = extend ? search.prefix + letter : letter
+  search.time = time
+  // Start at the current item only when refining a partial match.
+  for (let i = extend ? 0 : 1; i < rows.length; i++) {
+    const next = (index + i) % rows.length
+    const row = rows[next]
+    if (row.kind === 'folder' && row.label.toLocaleLowerCase().startsWith(search.prefix)) return next
+  }
+  return -1
 }
 
-function focusRelativeTreeItem(target: HTMLElement, key: string) {
-  const items = getTreeItems()
-  const idx = items.findIndex(el => el === target)
-  if (idx === -1) return
-  let nextIdx = idx
-  if (key === 'ArrowDown') nextIdx = Math.min(items.length - 1, idx + 1)
-  else if (key === 'ArrowUp') nextIdx = Math.max(0, idx - 1)
-  else if (key === 'Home') nextIdx = 0
-  else if (key === 'End') nextIdx = items.length - 1
-  items[nextIdx]?.focus()
-}
+export function useFolderTreeKeyboardNav(rows: TreeRow[]) {
+  const [focusedPath, setFocusedPath] = useState<string | null>(null)
+  const search = useRef({ prefix: '', time: 0 })
 
-export function useFolderTreeKeyboardNav({
-  path,
-  isLeaf,
-  isExpanded,
-  setExpanded,
-  onOpen,
-}: FolderTreeKeyboardNavOptions) {
-  return useCallback((e: ReactKeyboardEvent<HTMLElement>) => {
-    if (e.key === 'Enter') {
-      e.preventDefault()
-      onOpen(path)
+  function onFocus(event: FocusEvent<HTMLDivElement>) {
+    const path = event.target.closest<HTMLElement>(ITEM)?.dataset.path
+    if (path) setFocusedPath(path)
+  }
+
+  function onBlur(event: FocusEvent<HTMLDivElement>) {
+    if (event.currentTarget.contains(event.relatedTarget)) return
+    search.current.prefix = ''
+    // The actions menu restores focus to its opener on dismissal.
+    if (!event.relatedTarget?.closest('[role="menu"]')) setFocusedPath(null)
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return
+    const row = event.target
+    if (!(row instanceof HTMLElement) || !row.matches(ITEM)) return
+    const { key } = event
+    const expanded = row.getAttribute('aria-expanded')
+    if (key.length !== 1) search.current.prefix = ''
+
+    if (key === 'Enter' || key === ' ') {
+      event.preventDefault()
+      if (!event.repeat) row.click()
       return
     }
-
-    if (e.key === 'ArrowRight') {
-      if (!isLeaf && !isExpanded) {
-        e.preventDefault()
-        setExpanded(prev => {
-          const next = new Set(prev)
-          next.add(path)
-          return next
-        })
+    if (key === 'ContextMenu' || (event.shiftKey && key === 'F10')) {
+      const actions = row.querySelector<HTMLButtonElement>('button.tree-row-action-btn')
+      if (actions) {
+        event.preventDefault()
+        actions.click()
       }
       return
     }
-
-    if (e.key === 'ArrowLeft') {
-      if (!isLeaf && isExpanded) {
-        e.preventDefault()
-        setExpanded(prev => {
-          const next = new Set(prev)
-          next.delete(path)
-          return next
-        })
-      }
+    if ((key === 'ArrowRight' && expanded === 'false') || (key === 'ArrowLeft' && expanded === 'true')) {
+      event.preventDefault()
+      row.querySelector<HTMLButtonElement>('.tree-expand-btn')?.click()
       return
     }
 
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
-      e.preventDefault()
-      focusRelativeTreeItem(e.currentTarget as HTMLElement, e.key)
+    if (key.length !== 1 && !NAVIGATION.has(key)) return
+    event.preventDefault()
+    const index = Number(row.dataset.index)
+    if (key === 'ArrowRight' && rows[index + 1]?.kind === 'status') {
+      const status = row.nextElementSibling
+      if (status?.matches('.tree-child-state')) status.querySelector('button')?.focus()
+      return
     }
-  }, [path, isLeaf, isExpanded, setExpanded, onOpen])
+    const next = key.length === 1
+      ? findByPrefix(rows, index, search.current, key, event.timeStamp)
+      : adjacentItem(rows, index, key)
+    if (next < 0) return
+    const selector = `[data-index="${next}"]`
+    let target = event.currentTarget.querySelector<HTMLElement>(selector)
+    // Pin an offscreen target before moving keyboard focus to it.
+    if (!target) {
+      flushSync(() => setFocusedPath(rows[next].path))
+      target = event.currentTarget.querySelector<HTMLElement>(selector)
+    }
+    target?.focus()
+  }
+
+  return { focusedPath, onFocus, onBlur, onKeyDown }
 }

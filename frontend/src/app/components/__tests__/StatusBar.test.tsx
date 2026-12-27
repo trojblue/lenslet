@@ -9,9 +9,9 @@ function renderStatusBar(
 ): string {
   return renderToStaticMarkup(
     <StatusBar
-      persistenceEnabled
       indexing={null}
-      offViewSummary={null}
+      updateCount={0}
+      onRevealOffView={noop}
       onClearOffView={noop}
       browserZoomPercent={null}
       {...overrides}
@@ -22,6 +22,36 @@ function renderStatusBar(
 describe('StatusBar indexing banner lifecycle', () => {
   it('renders nothing when all banners are inactive', () => {
     expect(renderStatusBar()).toBe('')
+  })
+
+  it('leaves the partial selection announcement to the grid and prioritizes failed checks', () => {
+    const partialSelection = { message: 'Selected 2 of 3 matches.', onDismiss: noop }
+    const html = renderStatusBar({ partialSelection })
+    expect(html).toContain(partialSelection.message)
+    expect(html).toContain('aria-live="off"')
+    expect(html).toContain('aria-label="Dismiss selection status"')
+
+    const failed = renderStatusBar({ partialSelection, onRetrySelection: noop })
+    expect(failed).toContain('Couldn’t check the selection')
+    expect(failed).not.toContain(partialSelection.message)
+  })
+
+  it('offers one recovery for retained results and prevents duplicate retries', () => {
+    const resultsFailure = { retrying: false, onRetry: noop }
+    const failed = renderStatusBar({ resultsFailure })
+    expect(failed).toContain('Couldn’t update results')
+    expect(failed).toContain('>Retry</button>')
+    expect(failed).not.toContain('disabled=')
+
+    const pending = renderStatusBar({ resultsFailure: { ...resultsFailure, retrying: true } })
+    expect(pending).toContain('aria-busy="true"')
+    expect(pending).toContain('disabled=""')
+    expect(pending).toContain('>Retry</button>')
+
+    const selection = renderStatusBar({ resultsFailure, onRetrySelection: noop })
+    expect(selection).toContain('Couldn’t check the selection')
+    expect(selection).not.toContain('Couldn’t update results')
+    expect(selection.match(/>Retry<\/button>/g)).toHaveLength(1)
   })
 
   it('shows indexing progress while startup indexing is running', () => {
@@ -35,7 +65,7 @@ describe('StatusBar indexing banner lifecycle', () => {
     })
 
     expect(html).toContain('Indexing in progress (/shots).')
-    expect(html).toContain('12 / 48 complete.')
+    expect(html).toContain('12 of 48 indexed')
   })
 
   it('hides the indexing banner once indexing is ready', () => {
@@ -68,27 +98,8 @@ describe('StatusBar indexing banner lifecycle', () => {
       onDismissBrowserZoomWarning: noop,
     })
 
-    expect(html).toContain('Browser zoom 110%.')
+    expect(html).toContain('Browser zoom 110%')
     expect(html).toContain('aria-label="Dismiss browser zoom warning"')
-  })
-
-  it('renders a dismiss action for the read-only workspace warning', () => {
-    const html = renderStatusBar({
-      persistenceEnabled: false,
-      onDismissPersistenceWarning: noop,
-    })
-
-    expect(html).toContain('Not persisted.')
-    expect(html).toContain('aria-label="Dismiss persistence warning"')
-  })
-
-  it('hides the read-only workspace warning after dismissal', () => {
-    const html = renderStatusBar({
-      persistenceEnabled: false,
-      showPersistenceWarning: false,
-    })
-
-    expect(html).not.toContain('Not persisted.')
   })
 
   it('renders a dismiss action for table source warnings', () => {
@@ -97,7 +108,7 @@ describe('StatusBar indexing banner lifecycle', () => {
       onDismissTableSourceWarning: noop,
     })
 
-    expect(html).toContain('Image source warning.')
+    expect(html).toContain('data-error="true"')
     expect(html).toContain('no loadable gallery entries')
     expect(html).toContain('aria-label="Dismiss image source warning"')
   })
@@ -107,16 +118,16 @@ describe('StatusBar indexing banner lifecycle', () => {
       derivedMetricWarning: 'Derived score inputs unavailable in this view: q2.',
     })
 
-    expect(html).toContain('Derived score.')
+    expect(html).toContain('Derived score inputs unavailable')
     expect(html).toContain('inputs unavailable')
     expect(html).toContain('q2')
   })
 
   it('distinguishes a new status kind while another warning remains', () => {
     const base = {
-      persistenceEnabled: true,
       indexing: null,
-      offViewSummary: null,
+      updateCount: 0,
+      onRevealOffView: noop,
       onClearOffView: noop,
       browserZoomPercent: 110,
     }

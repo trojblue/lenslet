@@ -5,6 +5,7 @@ from typing import Literal, TypeAlias
 
 from ...embeddings.config import EmbeddingConfig
 from ...indexing_status import IndexingListener
+from ...storage.image_media import DEFAULT_THUMB_QUALITY, DEFAULT_THUMB_SIZE
 from ...workspace import Workspace
 from ..models import LaunchSessionPayload
 
@@ -15,8 +16,8 @@ TableSourceRefreshMode: TypeAlias = Literal["untracked", "restart-required"]
 
 @dataclass(frozen=True, slots=True)
 class BrowseAppOptions:
-    thumb_size: int = 256
-    thumb_quality: int = 70
+    thumb_size: int = DEFAULT_THUMB_SIZE
+    thumb_quality: int = DEFAULT_THUMB_QUALITY
     thumb_cache: bool = True
     presence_view_ttl: float = 75.0
     presence_edit_ttl: float = 60.0

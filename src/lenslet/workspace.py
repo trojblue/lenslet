@@ -1,16 +1,20 @@
 from __future__ import annotations
+from collections.abc import Iterator
+from contextlib import contextmanager
 import json
 import os
 import tempfile
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
+from threading import Lock
 from typing import Any, BinaryIO, Generic, TypeVar
 
 from .atomic_write import atomic_write_json, atomic_write_text
 
 
 T = TypeVar("T")
+_VIEWS_FALLBACK_LOCK = Lock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,7 +127,7 @@ class Workspace:
         try:
             raw = path.read_text(encoding="utf-8")
             data = json.loads(raw)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             return WorkspaceReadResult(status="invalid", value=default, detail=str(exc))
         except OSError as exc:
             return WorkspaceReadResult(status="error", value=default, detail=str(exc))
@@ -149,12 +153,36 @@ class Workspace:
             )
         return WorkspaceReadResult(
             status="ok",
-            value={"version": version, "views": views},
+            # Preserve unknown keys for validation before an append can overwrite them.
+            value={"version": version, **data},
         )
 
     def ensure_writable(self) -> None:
         if not self.can_write:
             raise PermissionError("workspace is read-only")
+
+    @contextmanager
+    def views_write_lock(self) -> Iterator[None]:
+        """Serialize the entire read/modify/write across workspace instances."""
+        self.ensure_writable()
+        try:
+            import fcntl
+        except ImportError:  # pragma: no cover - Windows
+            with _VIEWS_FALLBACK_LOCK:
+                yield
+            return
+
+        # Atomic replacement changes the views file's inode. Lock a stable file
+        # in the workspace (or the table cache) for the whole transaction.
+        lock = self._views_override_cache_dir("views.lock")
+        if lock is None:
+            if self.root is None:
+                raise PermissionError("workspace is read-only")
+            lock = self.root / "views.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        with lock.open("ab") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            yield
 
     def write_views(self, payload: dict[str, Any]) -> None:
         path = self.views_path

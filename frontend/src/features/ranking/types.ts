@@ -27,15 +27,17 @@ export type RankingProgressResponse = {
 export type RankingSaveRequest = {
   instance_id: string
   final_ranks: string[][]
+  rank_positions?: number[]
   started_at?: string
   submitted_at?: string
   duration_ms?: number
   completed?: boolean
-  save_seq?: number
+  save_seq: number
 }
 
 export type RankingSaveResponse = {
   ok: boolean
+  save_seq: number
   instance_id: string
   instance_index: number
   completed: boolean
@@ -45,6 +47,7 @@ export type RankingExportEntry = {
   instance_id: string
   instance_index?: number
   final_ranks?: string[][]
+  rank_positions?: number[] | null
   completed?: boolean
   started_at?: string
   submitted_at?: string

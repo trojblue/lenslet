@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import stat
@@ -20,6 +21,7 @@ from ..media_errors import (
     RemoteMediaReadError,
 )
 from ..storage.base import MediaStorage
+from ..storage.image_media import local_image_identity
 from .cache.thumbs import ThumbCache
 from .thumbs import MAX_THUMBNAIL_WORKERS, ThumbnailBusy, ThumbnailScheduler
 
@@ -59,6 +61,7 @@ def thumb_worker_count() -> int:
 
 _FAST_PATH_FALLBACK_ERRORS = (OSError, ValueError)
 _MEDIA_RESPONSE_ERRORS = (FileNotFoundError, MediaError)
+_MEDIA_CACHE_CONTROL = "private, no-cache"
 _SAFE_STREAM_HEADERS = (
     "content-length",
     "content-range",
@@ -67,6 +70,18 @@ _SAFE_STREAM_HEADERS = (
     "etag",
     "last-modified",
 )
+
+
+def _media_headers(identity: bytes, dimensions: tuple[int, int] | None = None) -> dict[str, str]:
+    digest = hashlib.sha256(identity)
+    headers = {"cache-control": _MEDIA_CACHE_CONTROL}
+    if dimensions and min(dimensions) > 0:
+        # Distinct originals can produce identical reduced WebP bytes.
+        size = f"{dimensions[0]}x{dimensions[1]}"
+        headers["X-Lenslet-Image-Dimensions"] = size
+        digest.update(size.encode())
+    headers["etag"] = f'"{digest.hexdigest()}"'
+    return headers
 
 
 def _get_cached_thumbnail(storage: MediaStorage, path: str) -> bytes | None:
@@ -126,6 +141,9 @@ def _resolve_thumbnail(
     if thumb_cache is not None and cache_key:
         cached_disk = _read_disk_thumbnail(thumb_cache, cache_key)
         if cached_disk is not None:
+            inspect = getattr(storage, "inspect_local_dimensions", None)
+            if inspect is not None:
+                inspect(path)
             return _ThumbnailWorkResult(content=cached_disk, source="disk")
 
     content = storage.get_or_build_thumbnail(path)
@@ -226,6 +244,10 @@ def _remote_stream_response(
     }
     if "accept-ranges" not in headers:
         headers["accept-ranges"] = "bytes"
+    # An upstream max-age applies to its own URL. The same Lenslet path can
+    # resolve to a different original after an image-column switch.
+    if "no-store" not in headers.get("cache-control", "").lower():
+        headers["cache-control"] = _MEDIA_CACHE_CONTROL
     media_type = upstream_headers.get("content-type") or storage.guess_mime(path)
     status_code = 206 if getattr(stream, "status_code", 200) == 206 else 200
     return StreamingResponse(
@@ -244,7 +266,10 @@ async def thumb_response_async(
     thumb_cache: ThumbCache | None = None,
     hotpath_metrics: HotpathTelemetry | None = None,
 ) -> Response:
-    work_key = (id(storage), path)
+    # Separate table snapshots of one column share its generation object.
+    # Other backends use one live storage instance for the gallery.
+    generation = getattr(storage, "source_generation", None)
+    work_key = (generation if generation is not None else id(storage), path)
     try:
         future = queue.submit(
             work_key,
@@ -271,7 +296,11 @@ async def thumb_response_async(
 
     if hotpath_metrics is not None:
         hotpath_metrics.increment(f"thumbnail_{result.source}_total")
-    if thumb_cache is not None and result.persist_key:
+    if (
+        thumb_cache is not None
+        and result.persist_key
+        and generation is getattr(storage, "source_generation", None)
+    ):
         persist_key = result.persist_key
         accepted = queue.submit_background(
             ("persist", persist_key),
@@ -281,7 +310,9 @@ async def thumb_response_async(
             logger.warning("thumbnail cache persistence skipped: coordinator busy")
             if hotpath_metrics is not None:
                 hotpath_metrics.increment("thumbnail_cache_persist_skipped_total")
-    return Response(content=result.content, media_type="image/webp")
+    get_dimensions = getattr(storage, "get_dimensions", None)
+    dimensions = get_dimensions(path) if get_dimensions is not None else None
+    return Response(content=result.content, media_type="image/webp", headers=_media_headers(result.content, dimensions))
 
 
 FilePrefetchContext = Literal["viewer", "compare"]
@@ -312,9 +343,16 @@ def file_response(
     local_hit = _resolve_local_file_path(storage, path)
     if local_hit is not None:
         local_path, stat_result = local_hit
+        inspect = getattr(storage, "inspect_local_dimensions", None)
+        if inspect is not None:
+            inspect(path, local_hit)
+        identity = local_image_identity(local_path, stat_result)
         if hotpath_metrics is not None:
             hotpath_metrics.increment("file_response_local_stream_total")
-        return FileResponse(path=local_path, media_type=media_type, stat_result=stat_result)
+        return FileResponse(
+            path=local_path, media_type=media_type, stat_result=stat_result,
+            headers=_media_headers(identity.encode()),
+        )
     remote_stream = _remote_stream_response(storage, path, request)
     if remote_stream is not None:
         if hotpath_metrics is not None:
@@ -329,4 +367,4 @@ def file_response(
     except _FAST_PATH_FALLBACK_ERRORS as exc:
         read_error = MediaReadError.from_exception(path, exc)
         raise media_failure_to_http_error(read_error) from exc
-    return Response(content=data, media_type=media_type)
+    return Response(content=data, media_type=media_type, headers={"cache-control": _MEDIA_CACHE_CONTROL})

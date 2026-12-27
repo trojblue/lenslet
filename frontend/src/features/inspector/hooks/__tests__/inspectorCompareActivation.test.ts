@@ -1,26 +1,31 @@
 import { describe, expect, it } from 'vitest'
-import {
-  shouldAutoActivateMetadataCompare,
-  shouldDisableMetadataCompare,
-} from '../useInspectorUiState'
+import { resolveCompareMetadataTargets } from '../metadataRequestGuards'
+import { resolveMetadataComparison } from '../useInspectorUiState'
 
-describe('inspector metadata compare activation guards', () => {
-  it('disables metadata compare below two selections or when compare targets are unavailable', () => {
-    expect(shouldDisableMetadataCompare(1, false)).toBe(true)
-    expect(shouldDisableMetadataCompare(1, true)).toBe(true)
-    expect(shouldDisableMetadataCompare(2, false)).toBe(true)
-    expect(shouldDisableMetadataCompare(2, true)).toBe(false)
-    expect(shouldDisableMetadataCompare(3, true)).toBe(false)
+describe('inspector metadata comparison', () => {
+  const automatic = { available: true, autoload: true, requested: false, expanded: true }
+  const manual = { ...automatic, autoload: false }
+
+  it('requires a selection with two usable targets even for an explicit request', () => {
+    for (const targets of [
+      resolveCompareMetadataTargets(false, ['/a.png', '/b.png']),
+      resolveCompareMetadataTargets(true, ['/a.png', '']),
+    ]) {
+      const available = targets.paths.length >= 2
+      expect(resolveMetadataComparison({ ...automatic, available })).toEqual({ ready: false, open: false })
+      expect(resolveMetadataComparison({ ...manual, available, requested: true })).toEqual({ ready: false, open: false })
+    }
   })
 
-  it('auto-activates metadata compare only when autoload is on and at least two are selected', () => {
-    expect(shouldAutoActivateMetadataCompare(false, 1, false)).toBe(false)
-    expect(shouldAutoActivateMetadataCompare(false, 2, true)).toBe(false)
-    expect(shouldAutoActivateMetadataCompare(false, 3, true)).toBe(false)
+  it('hydrates automatic metadata even when the saved disclosure is closed', () => {
+    expect(resolveMetadataComparison(automatic)).toEqual({ ready: true, open: true })
+    expect(resolveMetadataComparison({ ...automatic, expanded: false })).toEqual({ ready: true, open: false })
+  })
 
-    expect(shouldAutoActivateMetadataCompare(true, 1, true)).toBe(false)
-    expect(shouldAutoActivateMetadataCompare(true, 2, false)).toBe(false)
-    expect(shouldAutoActivateMetadataCompare(true, 2, true)).toBe(true)
-    expect(shouldAutoActivateMetadataCompare(true, 3, true)).toBe(true)
+  it('waits for a manual request even when the saved disclosure is open, then retains loaded data', () => {
+    expect(resolveMetadataComparison(manual)).toEqual({ ready: false, open: false })
+    const requested = { ...manual, requested: true }
+    expect(resolveMetadataComparison(requested)).toEqual({ ready: true, open: true })
+    expect(resolveMetadataComparison({ ...requested, expanded: false })).toEqual({ ready: true, open: false })
   })
 })

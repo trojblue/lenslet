@@ -64,11 +64,13 @@ function validateLabelLines(
   }
 
   const sanitized = lines.map((line) => sanitizeLabelLine(line))
-  const hasTooLongLabel = sanitized.some((label) => label.length > MAX_EXPORT_COMPARISON_LABEL_CHARS)
+  // Match the server's code point count. A valid label needs at most two UTF-16 units per point.
+  const limit = MAX_EXPORT_COMPARISON_LABEL_CHARS
+  const hasTooLongLabel = sanitized.some((label) => label.length > 2 * limit || Array.from(label).length > limit)
   if (hasTooLongLabel) {
     return {
       ok: false,
-      message: `Each label must be at most ${MAX_EXPORT_COMPARISON_LABEL_CHARS} characters.`,
+      message: `Each label must be at most ${limit} characters.`,
     }
   }
 

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   buildBoardState,
   finalRanksFromBoard,
+  sparseRankPositions,
   isBoardComplete,
   moveImageToRank,
   moveImageToRankWithAutoAdvance,
@@ -56,6 +57,15 @@ describe('ranking board state contracts', () => {
     expect(movedToHead.rankColumns[0]).toEqual(['c', 'b', 'a'])
   })
 
+  it('keeps the same saved rank groups for a tray reorder or a drop back in place', () => {
+    const board = buildBoardState(['a', 'b', 'c', 'd'], 4, [['c', 'd']])
+    const moved = moveImageToRank(board, 'b', null, 0)
+    expect(moved.unranked).toEqual(['b', 'a'])
+    expect(moved.rankColumns).toBe(board.rankColumns)
+    expect(moveImageToRank(board, 'c', 0, 0)).toBe(board)
+    expect(moveImageToRank(board, 'd', 0, 2)).toBe(board)
+  })
+
   it('serializes final ranks and completion state', () => {
     const board = buildBoardState(['a', 'b'], 2, null)
     const first = moveImageToRank(board, 'a', 0)
@@ -71,6 +81,8 @@ describe('ranking board state contracts', () => {
     const sparseMove = moveImageToRank(board, 'a', 2)
 
     expect(sparseMove.rankColumns).toEqual([[], [], ['a']])
+    expect(sparseRankPositions(sparseMove)).toEqual([3])
+    expect(moveImageToRank(sparseMove, 'a', 2)).toBe(sparseMove)
     expect(finalRanksFromBoard(sparseMove)).toEqual([['a']])
   })
 
@@ -82,6 +94,11 @@ describe('ranking board state contracts', () => {
     expect(orderedImageIds(withSelection)).toEqual(['a', 'c', 'b'])
     expect(selectNeighborImage(withSelection, 'right')).toBe('c')
     expect(selectNeighborImage(withSelection, 'left')).toBe('a')
+  })
+
+  it('starts a completed board on the first displayed image, including sparse ranks and ties', () => {
+    const board = buildBoardState(['a', 'b', 'c'], 3, [[], ['c', 'b'], ['a']])
+    expect(board.selectedImageId).toBe('c')
   })
 
   it('ignores moves for unknown image ids', () => {

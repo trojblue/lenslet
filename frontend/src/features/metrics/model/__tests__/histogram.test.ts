@@ -4,11 +4,12 @@ import {
   clamp01,
   computeHistogramFromValues,
   formatInputValue,
-  formatNumber,
+  formatHistogramBounds,
+  formatHistogramValue,
   histogramBarHeights,
-  isApprox,
   normalizeRange,
   parseNumberInput,
+  resolveRangeDraft,
 } from '../histogram'
 
 describe('metrics histogram model utilities', () => {
@@ -16,14 +17,18 @@ describe('metrics histogram model utilities', () => {
     expect(computeHistogramFromValues([], 40)).toBeNull()
   })
 
-  it('expands degenerate domains where min equals max', () => {
+  it('keeps a constant domain intact for the population and overlays', () => {
     const histogram = computeHistogramFromValues([7, 7, 7], 4)
 
-    expect(histogram).not.toBeNull()
-    expect(histogram?.min).toBe(7)
-    expect(histogram?.max).toBe(8)
-    expect(histogram?.count).toBe(3)
-    expect(histogram?.bins).toEqual([3, 0, 0, 0])
+    expect(histogram).toEqual({ min: 7, max: 7, count: 3, bins: [3, 0, 0, 0] })
+    expect(computeHistogramFromValues([6, 8], 4, histogram ?? undefined))
+      .toEqual({ min: 7, max: 7, count: 2, bins: [2, 0, 0, 0] })
+  })
+
+  it('keeps isolated, very large and very small finite values in visible bins', () => {
+    expect(computeHistogramFromValues([1.7e18], 4)?.bins).toEqual([1, 0, 0, 0])
+    expect(computeHistogramFromValues([-1e308, 0, 1e308], 4)?.bins).toEqual([1, 0, 1, 1])
+    expect(computeHistogramFromValues([0, 1e-313, 2e-313], 4)?.bins).toEqual([1, 0, 1, 1])
   })
 
   it('reuses base histogram domain for secondary histograms', () => {
@@ -39,6 +44,19 @@ describe('metrics histogram model utilities', () => {
 
   it('keeps secondary histogram bars on the population vertical scale', () => {
     expect(histogramBarHeights([0, 5, 10], 20)).toEqual([0, 25, 50])
+    expect(histogramBarHeights([0, 1, 1000], 1000)).toEqual([0, 1.5, 100])
+  })
+
+  it('preserves the applied range on an incomplete or reversed edit and accepts a corrected pair', () => {
+    const current = { min: 2, max: 5 }
+    const min = { value: '7', badInput: false }
+    const max = { value: '9', badInput: false }
+    expect(resolveRangeDraft({ min: { value: '', badInput: true } }, current))
+      .toEqual({ range: current, error: 'min' })
+    expect(resolveRangeDraft({ min }, current)).toEqual({ range: current, error: 'order' })
+    expect(resolveRangeDraft({ min, max }, current)).toEqual({ range: { min: 7, max: 9 } })
+    expect(resolveRangeDraft({ min: { value: '', badInput: false } }, current))
+      .toEqual({ range: { max: 5 } })
   })
 
   it('normalizes ranges regardless of drag direction', () => {
@@ -46,15 +64,52 @@ describe('metrics histogram model utilities', () => {
     expect(normalizeRange(-4, 3)).toEqual({ min: -4, max: 3 })
   })
 
-  it('formats numbers with stable threshold precision', () => {
-    expect(formatNumber(null)).toBe('–')
-    expect(formatNumber(1234.56)).toBe('1235')
-    expect(formatNumber(12.3456)).toBe('12.35')
-    expect(formatNumber(1.23456)).toBe('1.235')
+  it('preserves explicit bounds even when the range covers every value or matches none', () => {
+    const domain = { min: 0, max: 1 }
+    const bound = (value: string) => ({ value, badInput: false })
+    // Setting the whole domain still excludes records with a missing metric.
+    expect(resolveRangeDraft({ min: bound('0') }, domain)).toEqual({ range: domain })
+    expect(resolveRangeDraft({ min: bound('0') }, null)).toStrictEqual({ range: { min: 0 } })
+    expect(resolveRangeDraft({ max: bound('3e-1') }, null)).toStrictEqual({ range: { max: 0.3 } })
+    expect(resolveRangeDraft({ min: bound('2'), max: bound('3') }, domain))
+      .toEqual({ range: { min: 2, max: 3 } })
+    expect(resolveRangeDraft({ min: bound('-4'), max: bound('5') }, domain))
+      .toEqual({ range: { min: -4, max: 5 } })
+    expect(resolveRangeDraft({ min: bound(''), max: bound('') }, domain)).toEqual({ range: null })
+    expect(resolveRangeDraft({ max: bound('') }, { max: 0.3 })).toEqual({ range: null })
+  })
+
+  it('shows distinct bounds even when the compact labels would coincide', () => {
+    expect(formatHistogramBounds({ min: 1e-8, max: 2e-8 })).toEqual(['1e-8', '2e-8'])
+    expect(formatHistogramBounds({ min: 1732300000000, max: 1732300000002 }))
+      .toEqual(['1732300000000', '1732300000002'])
+  })
+
+  it('keeps displayed values within their domain and resolves nearby points on the same plot', () => {
+    const min = 0.1019915391993
+    const max = 0.1019919011993
+    const domain = { min, max }
+    const labels = Array.from({ length: 301 }, (_, index) =>
+      Number(formatHistogramValue(min + index * (max - min) / 300, domain)))
+    expect(new Set(labels).size).toBe(labels.length)
+    expect(Math.min(...labels)).toBeGreaterThanOrEqual(min)
+    expect(Math.max(...labels)).toBeLessThanOrEqual(max)
+    expect(formatHistogramValue(0, { min: 0, max: 1 })).toBe('0.000')
+    for (const [min, max] of [
+      [0, Number.MIN_VALUE], [1, 1 + Number.EPSILON], [-Number.MAX_VALUE, Number.MAX_VALUE],
+    ]) {
+      const bounds = { min, max }
+      const low = Number(formatHistogramValue(min, bounds))
+      const high = Number(formatHistogramValue(max, bounds))
+      expect(low).toBeGreaterThanOrEqual(min)
+      expect(high).toBeLessThanOrEqual(max)
+      expect(low).toBeLessThan(high)
+    }
   })
 
   it('formats and parses numeric input fields', () => {
     expect(formatInputValue(1e-6)).toBe('0.000001')
+    expect(parseNumberInput(formatInputValue(1.234e-9)).value).toBe(1.234e-9)
     expect(formatInputValue(12.5)).toBe('12.5')
     expect(parseNumberInput('')).toEqual({ value: null, valid: true })
     expect(parseNumberInput('  9.5 ')).toEqual({ value: 9.5, valid: true })
@@ -62,14 +117,12 @@ describe('metrics histogram model utilities', () => {
     expect(parseNumberInput('Infinity')).toEqual({ value: null, valid: false })
   })
 
-  it('clamps values and approximates floating-point comparisons', () => {
+  it('clamps values to the requested interval', () => {
     expect(clamp(-3, 0, 5)).toBe(0)
     expect(clamp(7, 0, 5)).toBe(5)
     expect(clamp(3, 0, 5)).toBe(3)
     expect(clamp01(-0.2)).toBe(0)
     expect(clamp01(0.6)).toBe(0.6)
     expect(clamp01(1.2)).toBe(1)
-    expect(isApprox(1_000_000, 1_000_000.5)).toBe(true)
-    expect(isApprox(1, 1.01)).toBe(false)
   })
 })

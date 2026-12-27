@@ -9,7 +9,8 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlunparse
+from urllib.parse import quote, urlencode, urljoin, urlunparse
+from uuid import uuid4
 
 from scripts.smoke_harness import SmokeFailure
 
@@ -73,6 +74,40 @@ def build_base_url(host: str, port: int) -> str:
 
 def wait_for_grid(page: Any, timeout_ms: float) -> None:
     page.wait_for_selector('[role="gridcell"][id^="cell-"]', timeout=timeout_ms)
+
+
+def open_filtered_anchor(page: Any, base_url: str, path: str) -> None:
+    """Clear a filename search to center the Unrated window on that row."""
+    query = urlencode({
+        "q": path.rsplit("/", 1)[-1],
+        "sort": "builtin:row:asc",
+        "filters": json.dumps({"and": [{"starsIn": {"values": [0]}}]}),
+    })
+    page.goto(f"{base_url}?{query}#/metrics", wait_until="domcontentloaded")
+    cell = page.locator(f'[id="cell-{quote(path, safe="")}"]')
+    cell.locator('img[data-thumbnail-reveal="decoded"]').wait_for()
+    cell.click()
+    page.get_by_role("button", name="Clear search", exact=True).click()
+    page.locator('[data-grid-presentation-phase="steady"][data-grid-loaded-count="1000"]').wait_for()
+    cell.focus()
+    cell.locator('img[data-thumbnail-reveal="decoded"]').wait_for()
+
+
+def set_peer_rating(page: Any, base_url: str, path: str, star: int | None) -> None:
+    """Edit a generated fixture from outside the active page's mutation queue."""
+    item = urljoin(base_url, f"item?path={quote(path, safe='')}")
+    response = page.request.patch(
+        item, headers={"Origin": base_url.rstrip("/"), "Idempotency-Key": str(uuid4())},
+        data={"set_star": star, "base_version": page.request.get(item).json()["version"]},
+    )
+    if not response.ok:
+        raise SmokeFailure(f"Peer rating failed with HTTP {response.status}")
+
+
+def wait_for_selectable_cell(cell: Any) -> None:
+    """Bring an overscan cell into view and wait for its photo or explicit error."""
+    cell.scroll_into_view_if_needed()
+    cell.locator('.thumb-card:not([aria-busy="true"])').wait_for(state="visible")
 
 
 def set_local_storage(page: Any, values: dict[str, str | None]) -> None:

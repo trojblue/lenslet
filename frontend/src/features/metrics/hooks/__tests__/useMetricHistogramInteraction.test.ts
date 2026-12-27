@@ -15,6 +15,7 @@ describe('metrics histogram interaction helpers', () => {
     expect(histogramValueFromClientX(-20, rect, domain)).toBe(0)
     expect(histogramValueFromClientX(110, rect, domain)).toBe(50)
     expect(histogramValueFromClientX(260, rect, domain)).toBe(100)
+    expect(histogramValueFromClientX(110, rect, { min: -1e308, max: 1e308 })).toBe(0)
   })
 
   it('keeps drag threshold behavior and null-safe starts', () => {

@@ -271,6 +271,24 @@ def test_table_browse_cache_signature_tracks_payload_metric_changes(tmp_path: Pa
     assert first.browse_cache_signature() != second.browse_cache_signature()
 
 
+def test_table_signature_includes_image_identity_between_metadata_samples() -> None:
+    rows = [
+        {"path": f"run/{i:03d}.png", "source": f"https://example.test/{i}.png"}
+        for i in range(300)
+    ]
+
+    def signature() -> str:
+        storage = _table_storage(rows, source_column="source", path_column="path", skip_dimension_probe=True)
+        return storage.browse_cache_signature()
+
+    original = signature()
+    assert original == signature()
+    rows[150]["source"] = "https://example.test/other.png"
+    assert signature() != original
+    rows[150] = {"path": "run/150b.png", "source": "https://example.test/150.png"}
+    assert signature() != original
+
+
 def test_duplicate_logical_paths_keep_stable_row_mappings(tmp_path: Path) -> None:
     first = tmp_path / "first.jpg"
     second = tmp_path / "second.jpg"
@@ -769,6 +787,90 @@ def test_source_column_switch_rebuilds_table_index(
         "https://images.example.test/a.jpg",
         "https://images.example.test/b.jpg",
     ]
+
+
+@pytest.mark.parametrize("skip_probe", [True, False])
+def test_source_switch_reuses_file_metadata_only_for_the_same_image(
+    tmp_path: Path, skip_probe: bool,
+) -> None:
+    original = tmp_path / "original.png"
+    alternate = tmp_path / "alternate.jpg"
+    Image.new("RGB", (36, 12), color="red").save(original)
+    Image.new("RGB", (14, 30), color="blue").save(alternate)
+    metadata = dict(source=original.name, width=36, height=12, mime="image/png", size=100, mtime=1234)
+    rows = [
+        dict(metadata, path="changed.png", name="legacy.png", alternate=alternate.name),
+        dict(metadata, path="same.png", alternate=original.name, width=240, height=80),
+    ]
+    storage = _table_storage(
+        rows, root=str(tmp_path), source_column="source", path_column="path", skip_dimension_probe=skip_probe,
+    )
+
+    for _ in range(2):
+        storage.switch_source_column("alternate")
+        items = {item.path: item for item in _root_items(storage)}
+        changed = items["changed.png"]
+        expected = (0, 0) if skip_probe else (14, 30)
+        assert (changed.width, changed.height) == expected
+        assert changed.mime == "image/jpeg"
+        assert changed.size == alternate.stat().st_size
+        assert changed.mtime == alternate.stat().st_mtime
+        same = items["same.png"]
+        assert (same.width, same.height, same.mime, same.size, same.mtime) == (240, 80, "image/png", 100, 1234)
+
+        storage.switch_source_column("source")
+        restored = next(item for item in _root_items(storage) if item.path == "changed.png")
+        assert (restored.width, restored.height) == (36, 12)
+        assert (restored.mime, restored.size, restored.mtime) == ("image/png", 100, 1234)
+
+
+def test_sparse_launch_column_stays_available_with_a_distinct_link_id() -> None:
+    rows = [
+        {"a": None if i < 100 else "https://example.test/a.jpg", "b": f"https://example.test/b{i}.jpg"}
+        for i in range(101)
+    ]
+    storage = _table_storage(rows, source_column="a", skip_dimension_probe=True)
+    original = storage.table_source_column_state()
+    switched = storage.switch_source_column("b")
+    assert original.source_column_id and switched.source_column_id
+    assert original.source_column_id != switched.source_column_id
+    assert [column.name for column in switched.columns] == ["b", "a"]
+    assert storage.switch_source_column("a").source_column_id == original.source_column_id
+
+
+def test_path_alias_and_source_switch_distinguish_local_whitespace(tmp_path: Path) -> None:
+    Image.new("RGB", (12, 14), color="red").save(tmp_path / "red.png")
+    alternate = tmp_path / " red.png"
+    Image.new("RGB", (72, 35), color="blue").save(alternate)
+    storage = _table_storage(
+        [dict(source="red.png", path=alternate.name, alternate=alternate.name, width=12, height=14, size=78)],
+        root=str(tmp_path), source_column="source",
+    )
+    [original] = _root_items(storage)
+    assert (original.path, original.source) == (alternate.name, "red.png")
+
+    storage.switch_source_column("alternate")
+    [changed] = _root_items(storage)
+    assert (changed.path, changed.source) == (alternate.name, alternate.name)
+    assert (changed.width, changed.height, changed.size) == (72, 35, alternate.stat().st_size)
+
+
+def test_http_source_switch_uses_source_suffix_and_ignores_uri_padding() -> None:
+    source = "https://example.test/red.jpg"
+    storage = _table_storage(
+        [
+            dict(path="a.jpg", name="legacy.jpg", source=source, mime="image/jpeg",
+                 s3key=" https://example.test/blue.webp?width=32 "),
+            dict(path="b.jpg", name="legacy.jpg", source=source, mime="image/png", s3key=f" {source} "),
+            dict(path="c.png", name="legacy.jpg", source=source, s3key="https://example.test/file.asset"),
+        ],
+        source_column="source", path_column="path", skip_dimension_probe=True,
+    )
+    storage.switch_source_column("s3key")
+    changed, same, opaque = _root_items(storage)
+    assert (changed.name, changed.mime) == ("legacy.jpg", "image/webp")
+    assert (same.source, same.mime) == (source, "image/png")
+    assert opaque.mime == "image/png"
 
 
 def test_explicit_extensionless_source_column_skips_rows_when_probe_fails(

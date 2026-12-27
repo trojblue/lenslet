@@ -1,19 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import {
-  canCommitCompareMembership,
-  reconcileSettledSearchSelection,
+  mergeSelectionWindow,
+  reconcileSettledSelection,
   resolveRetainedCompareItems,
-  resolveRetainedSelectedItems,
   resolveCompareOrderedItems,
   resolveAdjacentImagePath,
-  resolveGalleryOrderedItems,
   resolveSelectionOrderedItems,
-  resolveOverlayPopstateResult,
   resolveScopeBoundaryViewerPath,
   resolveViewerGridRestorePath,
-  shouldCloseCompareForSelectionChange,
+  extendViewerOrder,
 } from '../useAppSelectionViewerCompare'
 import type { BrowseItemPayload } from '../../../lib/types'
+import { indexBrowseItems } from '../../model/browseEntityStore'
 
 function buildItem(path: string, name: string): BrowseItemPayload {
   return {
@@ -29,6 +27,44 @@ function buildItem(path: string, name: string): BrowseItemPayload {
 }
 
 describe('useAppSelectionViewerCompare guards', () => {
+  it('adds adjacent pages to a viewer without changing peer or edited-view navigation', () => {
+    const paths = ['/3.jpg', '/4.jpg']
+    const current = { paths, revision: 1 }
+    const loaded = ['/2.jpg', ...paths, '/5.jpg']
+    expect(extendViewerOrder({ paths: [] }, paths, 1)).toBe(paths)
+    expect(extendViewerOrder(current, loaded, 1)).toBe(loaded)
+    expect(extendViewerOrder(current, loaded, 2)).toBeNull()
+    expect(extendViewerOrder({ ...current, selection: [] }, loaded, 1)).toBeNull()
+    expect(extendViewerOrder(current, ['/2.jpg', '/4.jpg', '/3.jpg'], 1)).toBeNull()
+    expect(extendViewerOrder(current, ['/3.jpg', '/5.jpg', '/4.jpg'], 1)).toBeNull()
+    expect(extendViewerOrder(current, ['/3.jpg', '/5.jpg'], 1)).toBeNull()
+    const refreshed = [...paths]
+    expect(extendViewerOrder(current, refreshed, 1)).toBe(refreshed)
+  })
+
+  it('keeps locally rated photos in place while paging through the remaining matches', () => {
+    const paths = ['b', 'c', 'd', 'e']
+    const visit = { paths, revision: 1, excludedByRating: new Set(['b', 'd']) }
+    expect(extendViewerOrder(visit, ['c', 'e'], 1)).toBe(paths)
+    expect(extendViewerOrder(visit, ['a', 'c', 'e', 'f'], 1)).toEqual(['a', ...paths, 'f'])
+    expect(extendViewerOrder(visit, ['a', 'b', 'c', 'e', 'f'], 1)).toEqual(['a', ...paths, 'f'])
+    expect(extendViewerOrder(visit, ['c', 'd', 'e', 'b'], 1)).toBeNull()
+    expect(extendViewerOrder(visit, ['c', 'f', 'e'], 1)).toBeNull()
+    expect(extendViewerOrder(visit, ['c', 'f'], 1)).toBeNull()
+    expect(extendViewerOrder(visit, ['c', 'e', 'f'], 2)).toBeNull()
+    expect(extendViewerOrder({ ...visit, paths: ['b', 'd'] }, ['f'], 1)).toBeNull()
+  })
+
+  it('can page again after undo pushes a visited neighbor out of the loaded window', () => {
+    const paths = ['a', 'b', 'c', 'd']
+    const restored = { paths, revision: 1 }
+    expect(extendViewerOrder(restored, ['a', 'b', 'c'], 1)).toBe(paths)
+    expect(extendViewerOrder(restored, ['b', 'c', 'd'], 1)).toBe(paths)
+    expect(extendViewerOrder(restored, ['a', 'c', 'd'], 1)).toBeNull()
+    expect(extendViewerOrder(restored, ['a', 'b', 'c', 'e'], 1)).toBeNull()
+    expect(extendViewerOrder(restored, [...paths, 'e'], 1)).toEqual([...paths, 'e'])
+  })
+
   it('resolves compare/selection items in selected path order', () => {
     const selectedPaths = ['/images/b.png', '/images/a.png', '/images/missing.png']
     const selectionPool = [
@@ -40,7 +76,7 @@ describe('useAppSelectionViewerCompare guards', () => {
       buildItem('/images/b.png', 'b-from-items'),
     ]
 
-    const ordered = resolveSelectionOrderedItems(selectedPaths, selectionPool, items)
+    const ordered = resolveSelectionOrderedItems(selectedPaths, indexBrowseItems(items, selectionPool))
     expect(ordered.map((item) => item.path)).toEqual(['/images/b.png', '/images/a.png'])
     expect(ordered.map((item) => item.name)).toEqual(['b-from-pool', 'a-from-pool'])
   })
@@ -53,7 +89,8 @@ describe('useAppSelectionViewerCompare guards', () => {
       buildItem('/images/c.png', 'c-from-items'),
     ]
 
-    const ordered = resolveGalleryOrderedItems(selectedPaths, items)
+    const selection = resolveSelectionOrderedItems(selectedPaths, indexBrowseItems(items))
+    const ordered = resolveCompareOrderedItems(selection, items, 'gallery')
     expect(ordered.map((item) => item.path)).toEqual(['/images/a.png', '/images/b.png'])
     expect(ordered.map((item) => item.name)).toEqual(['a-from-items', 'b-from-items'])
   })
@@ -69,11 +106,27 @@ describe('useAppSelectionViewerCompare guards', () => {
       buildItem('/images/b.png', 'b-from-items'),
     ]
 
-    const galleryOrdered = resolveCompareOrderedItems(selectedPaths, selectionPool, items, 'gallery')
+    const selection = resolveSelectionOrderedItems(selectedPaths, indexBrowseItems(items, selectionPool))
+    const galleryOrdered = resolveCompareOrderedItems(selection, items, 'gallery')
     expect(galleryOrdered.map((item) => item.path)).toEqual(['/images/a.png', '/images/b.png'])
 
-    const selectionOrdered = resolveCompareOrderedItems(selectedPaths, selectionPool, items, 'selection')
+    const selectionOrdered = resolveCompareOrderedItems(selection, items, 'selection')
+    expect(selectionOrdered).toBe(selection)
     expect(selectionOrdered.map((item) => item.path)).toEqual(['/images/b.png', '/images/a.png'])
+  })
+
+  it('keeps earlier and later selected photos in gallery order around an anchored page', () => {
+    const [first, second, third, fourth] = ['a', 'b', 'c', 'd'].map(path => buildItem(path, path))
+    const loaded = [second, third]
+    const sparse = [first, fourth]
+    const positions = new Map([['a', 0], ['d', 1804]])
+    const selection = [third, fourth, first]
+    const order = mergeSelectionWindow(loaded, 538, sparse, positions)
+    expect(resolveCompareOrderedItems(selection, order, 'gallery')).toEqual([first, third, fourth])
+    expect(resolveCompareOrderedItems(selection, order, 'selection')).toBe(selection)
+    expect(mergeSelectionWindow(loaded, 538, [first], positions)).toEqual([first, second, third])
+    expect(mergeSelectionWindow(loaded, 0, [fourth], positions)).toEqual([second, third, fourth])
+    expect(mergeSelectionWindow(loaded, 0, [], new Map())).toBe(loaded)
   })
 
   it('resolves fullscreen next and previous from the supplied sorted path order', () => {
@@ -91,39 +144,19 @@ describe('useAppSelectionViewerCompare guards', () => {
       '/images/next.png',
       '/images/original.png',
     )).toBe('/images/next.png')
+    expect(resolveViewerGridRestorePath(['/old.png'], '/requested.png', '/old.png')).toBe('/requested.png')
     expect(resolveViewerGridRestorePath([], '/images/current.png', '/images/original.png')).toBe('/images/current.png')
     expect(resolveViewerGridRestorePath([], null, '/images/original.png')).toBe('/images/original.png')
-  })
-
-  it('auto-closes compare only when compare is open and selection drops below compare support', () => {
-    expect(shouldCloseCompareForSelectionChange(false, false)).toBe(false)
-    expect(shouldCloseCompareForSelectionChange(false, true)).toBe(false)
-    expect(shouldCloseCompareForSelectionChange(true, true)).toBe(false)
-    expect(shouldCloseCompareForSelectionChange(true, false)).toBe(true)
-  })
-
-  it('retains Compare membership until a target can prove the selected paths', () => {
-    const selectedPaths = ['/images/a.png', '/images/b.png']
-    const partial = [buildItem('/images/a.png', 'a')]
-    const complete = [
-      buildItem('/images/a.png', 'a'),
-      buildItem('/images/b.png', 'b'),
-    ]
-
-    expect(canCommitCompareMembership(selectedPaths, [], false, false)).toBe(false)
-    expect(canCommitCompareMembership(selectedPaths, partial, true, false)).toBe(false)
-    expect(canCommitCompareMembership(selectedPaths, complete, true, false)).toBe(true)
-    expect(canCommitCompareMembership(selectedPaths, partial, true, true)).toBe(true)
   })
 
   it('reconciles selection only against complete settled membership', () => {
     const selectedPaths = ['/images/a.png', '/images/b.png']
 
-    expect(reconcileSettledSearchSelection(selectedPaths, ['/images/a.png'], false)).toBe(selectedPaths)
-    expect(reconcileSettledSearchSelection(selectedPaths, ['/images/a.png'], true)).toEqual([
+    expect(reconcileSettledSelection(selectedPaths, ['/images/a.png'], false)).toBe(selectedPaths)
+    expect(reconcileSettledSelection(selectedPaths, ['/images/a.png'], true)).toEqual([
       '/images/a.png',
     ])
-    expect(reconcileSettledSearchSelection(selectedPaths, [], true)).toEqual([])
+    expect(reconcileSettledSelection(selectedPaths, [], true)).toEqual([])
   })
 
   it('projects retained entities only for paths that remain explicitly selected', () => {
@@ -132,9 +165,10 @@ describe('useAppSelectionViewerCompare guards', () => {
       buildItem('/images/b.png', 'b'),
     ]
 
-    expect(resolveRetainedSelectedItems(['/images/b.png'], retained).map((item) => item.path))
+    const byPath = indexBrowseItems(retained)
+    expect(resolveSelectionOrderedItems(['/images/b.png'], byPath).map((item) => item.path))
       .toEqual(['/images/b.png'])
-    expect(resolveRetainedSelectedItems([], retained)).toEqual([])
+    expect(resolveSelectionOrderedItems([], byPath)).toEqual([])
   })
 
   it('drops retained Compare items immediately when selection is explicitly cleared', () => {
@@ -146,25 +180,6 @@ describe('useAppSelectionViewerCompare guards', () => {
     expect(resolveRetainedCompareItems([], retained, retained)).toEqual([])
     expect(resolveRetainedCompareItems(['/images/b.png'], retained, retained).map((item) => item.path))
       .toEqual(['/images/b.png'])
-  })
-
-  it('resolves popstate overlays by clearing active viewer/compare overlays only', () => {
-    expect(resolveOverlayPopstateResult(null, false)).toEqual({
-      resetViewer: false,
-      resetCompare: false,
-    })
-    expect(resolveOverlayPopstateResult('/images/a.png', false)).toEqual({
-      resetViewer: true,
-      resetCompare: false,
-    })
-    expect(resolveOverlayPopstateResult(null, true)).toEqual({
-      resetViewer: false,
-      resetCompare: true,
-    })
-    expect(resolveOverlayPopstateResult('/images/a.png', true)).toEqual({
-      resetViewer: true,
-      resetCompare: true,
-    })
   })
 
   it('keeps only explicit viewer hash targets across folder scope changes', () => {

@@ -1,5 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
+import { useMediaQuery } from '../../../shared/hooks/useMediaQuery'
+import { fieldKeyboardTarget, revealFocusedField } from '../model/fieldNavigation'
 import { alignedFacetBatchKeys, facetSchemaKey } from '../model/facetDemand'
 import { usePrepaintEffect } from '../model/facetPresentation'
 
@@ -11,7 +13,6 @@ export {
 
 interface VirtualFieldListProps {
   keys: readonly string[]
-  estimateSize: number
   kind: 'metric' | 'categorical'
   schemaRevision: number
   active?: boolean
@@ -19,9 +20,40 @@ interface VirtualFieldListProps {
   renderCard: (key: string) => React.ReactNode
 }
 
+const CARD_GAP = 12
+
+// Keep the field and fractional offset, since hiding the list can reset
+// scrollTop and resizing can clamp it before ResizeObserver runs.
+function useFieldViewport(scrollRef: React.RefObject<HTMLDivElement>, active: boolean, cardLimit: number) {
+  const [viewport, setViewport] = useState(cardLimit)
+  const height = Math.min(viewport, cardLimit)
+  const position = useRef<number | 'end'>(0)
+  const currentHeight = React.useCallback(() => {
+    const next = scrollRef.current?.clientHeight
+    if (!next || next === viewport) return height
+    flushSync(() => setViewport(next))
+    return Math.min(next, cardLimit)
+  }, [cardLimit, height, scrollRef, viewport])
+  usePrepaintEffect(() => {
+    const list = scrollRef.current
+    if (!list || !active) return
+    if (list.clientHeight && list.clientHeight !== viewport) {
+      setViewport(list.clientHeight)
+      return
+    }
+    list.scrollTop = position.current === 'end'
+      ? list.scrollHeight
+      : position.current * (height + CARD_GAP)
+    if (list.contains(document.activeElement)) revealFocusedField(document.activeElement)
+    const observer = new ResizeObserver(currentHeight)
+    observer.observe(list)
+    return () => observer.disconnect()
+  }, [active, currentHeight, height, scrollRef, viewport])
+  return { height, viewport, position, currentHeight }
+}
+
 export default function VirtualFieldList({
   keys,
-  estimateSize,
   kind,
   schemaRevision,
   active = true,
@@ -29,6 +61,9 @@ export default function VirtualFieldList({
   renderCard,
 }: VirtualFieldListProps): JSX.Element {
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  // Match the single-field plot and fit whole option rows in either input mode.
+  const cardLimit = useMediaQuery('(pointer: coarse)') ? 262 : 244
+  const { height: estimateSize, viewport, position, currentHeight } = useFieldViewport(scrollRef, active, cardLimit)
   const schemaKey = facetSchemaKey(keys)
   const [ownedRange, setOwnedRange] = useState(() => ({
     schemaKey,
@@ -55,10 +90,13 @@ export default function VirtualFieldList({
     schemaRevision,
   ])
   usePrepaintEffect(() => {
-    if (!rangeCompatible && scrollRef.current) scrollRef.current.scrollTop = 0
+    if (!rangeCompatible && scrollRef.current) {
+      position.current = 0
+      scrollRef.current.scrollTop = 0
+    }
   })
-  const stride = estimateSize + 12
-  const totalSize = keys.length ? keys.length * stride - 12 : 0
+  const stride = estimateSize + CARD_GAP
+  const totalSize = keys.length ? keys.length * stride - CARD_GAP : 0
   const renderedKeys = active ? visibleIndices.map((index) => keys[index]) : []
 
   const publishVisibleIndices = (indices: readonly number[]) => {
@@ -78,26 +116,43 @@ export default function VirtualFieldList({
 
   const handleScroll = (event: React.UIEvent<HTMLDivElement>) => {
     if (!active) return
-    publishVisibleIndices(virtualFieldViewportIndices(
-      event.currentTarget.scrollTop,
-      event.currentTarget.clientHeight,
-      keys.length,
-      estimateSize,
-    ))
+    const { scrollTop, clientHeight, scrollHeight } = event.currentTarget
+    if (clientHeight !== viewport) return
+    // At the bottom, the penultimate card can be exactly top-aligned.
+    // Keep an explicit ArrowDown target there distinct from End.
+    if (position.current === 'end' || Math.abs(position.current * stride - scrollTop) > 1) {
+      position.current = scrollTop > 0 && scrollHeight - scrollTop <= clientHeight + 1
+        ? 'end'
+        : scrollTop / stride
+    }
+    publishVisibleIndices(virtualFieldViewportIndices(scrollTop, clientHeight, keys.length, estimateSize))
   }
 
   const handleKeyboardScroll = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (event.target !== event.currentTarget) return
-    const scrollTop = scrollRef.current?.scrollTop ?? 0
-    const currentIndex = Math.min(
-      keys.length - 1,
-      Math.max(0, Math.floor(scrollTop / stride)),
-    )
-    const pageSize = Math.max(
-      1,
-      Math.floor((scrollRef.current?.clientHeight ?? estimateSize) / estimateSize),
-    )
-    const targetIndex = virtualFieldKeyboardTarget(
+    // Layout can change just before a key, ahead of ResizeObserver delivery.
+    const fieldHeight = currentHeight()
+    const stride = fieldHeight + CARD_GAP
+    const { scrollTop, clientHeight } = event.currentTarget
+    // End and the previous field can share the same two-card viewport.
+    const currentIndex = position.current === 'end'
+      ? keys.length - 1
+      : Math.min(keys.length - 1, Math.max(0, Math.round(scrollTop / stride)))
+    if (event.key === 'Tab' && !event.shiftKey) {
+      // Overscan puts several offscreen controls before the visible card.
+      // Enter the current field without scrolling back to those earlier rows.
+      const current = event.currentTarget.querySelector(`[data-index="${currentIndex}"]`)
+      const control = current?.querySelector<HTMLElement>(
+        'button:enabled:not([tabindex="-1"]), input:enabled',
+      )
+      if (control && !control.closest('[inert]')) {
+        event.preventDefault()
+        control.focus()
+      }
+      return
+    }
+    const pageSize = Math.max(1, Math.floor((clientHeight + CARD_GAP) / stride))
+    const targetIndex = fieldKeyboardTarget(
       event.key,
       currentIndex,
       keys.length,
@@ -105,7 +160,6 @@ export default function VirtualFieldList({
     )
     if (targetIndex == null) return
     event.preventDefault()
-    const clientHeight = scrollRef.current?.clientHeight ?? estimateSize
     const targetScrollTop = event.key === 'End'
       ? Math.max(0, (targetIndex + 1) * stride - clientHeight)
       : targetIndex * stride
@@ -113,15 +167,21 @@ export default function VirtualFieldList({
       targetScrollTop,
       clientHeight,
       keys.length,
-      estimateSize,
+      fieldHeight,
     ))
-    if (scrollRef.current) scrollRef.current.scrollTop = targetScrollTop
+    position.current = targetIndex === keys.length - 1 ? 'end' : targetIndex
+    event.currentTarget.scrollTop = targetScrollTop
   }
 
   return (
     <div
       ref={scrollRef}
-      className="h-[min(55vh,36rem)] shrink-0 overflow-auto scrollbar-thin"
+      className="overflow-auto scrollbar-thin"
+      style={{
+        '--field-height': `${estimateSize}px`,
+        '--field-limit': `${cardLimit}px`,
+        '--field-gap': `${CARD_GAP}px`,
+      } as React.CSSProperties}
       data-virtual-field-list={kind}
       data-rendered-field-keys={JSON.stringify(renderedKeys)}
       role="region"
@@ -154,23 +214,6 @@ export default function VirtualFieldList({
   )
 }
 
-export function virtualFieldKeyboardTarget(
-  key: string,
-  currentIndex: number,
-  count: number,
-  pageSize: number,
-): number | null {
-  if (count <= 0) return null
-  const lastIndex = count - 1
-  if (key === 'Home') return 0
-  if (key === 'End') return lastIndex
-  if (key === 'ArrowDown') return Math.min(lastIndex, currentIndex + 1)
-  if (key === 'ArrowUp') return Math.max(0, currentIndex - 1)
-  if (key === 'PageDown') return Math.min(lastIndex, currentIndex + Math.max(1, pageSize))
-  if (key === 'PageUp') return Math.max(0, currentIndex - Math.max(1, pageSize))
-  return null
-}
-
 export function virtualFieldViewportIndices(
   scrollTop: number,
   clientHeight: number,
@@ -179,7 +222,7 @@ export function virtualFieldViewportIndices(
   overscan = 4,
 ): number[] {
   if (count <= 0) return []
-  const stride = estimateSize + 12
+  const stride = estimateSize + CARD_GAP
   const first = Math.max(0, Math.floor(scrollTop / stride) - overscan)
   const viewportBottom = scrollTop + Math.max(clientHeight, estimateSize)
   const last = Math.min(count - 1, Math.ceil(viewportBottom / stride) + overscan)

@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from threading import Event
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 from PIL import Image
 
+from lenslet.storage import local_io
+from lenslet.storage.local import preindex
 from lenslet.storage.local.preindex import ensure_local_preindex
-import lenslet.storage.table.launch as table_launch_module
+from lenslet.storage.table import TableStorage
 import lenslet.web.app.factory as server_factory
 import lenslet.web.app.local as local_app
+from lenslet.web.context import get_app_context
 from lenslet.workspace import Workspace
 
 
@@ -18,22 +24,85 @@ def _make_image(path: Path) -> None:
     Image.new("RGB", (12, 9), color=(24, 64, 96)).save(path, format="JPEG")
 
 
-def test_preindex_storage_uses_strict_local_validation(tmp_path: Path, monkeypatch) -> None:
+def test_parallel_scan_retains_row_order_through_skips(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "source=training"
+    for run in reversed(range(32)):
+        file = root / f"run_{run:02d}" / "frame.jpg"
+        file.parent.mkdir(parents=True)
+        Image.new("RGB", (10 + run, 9), "red").save(file)
+    _make_image(root / ".hidden" / "a.jpg")
+    _make_image(root / "_scratch" / "a.jpg")
+    (root / "loop").symlink_to(root, target_is_directory=True)
+    (root / "run_25" / "frame.jpg").write_bytes(b"broken")
+    outside = tmp_path / "outside.jpg"
+    _make_image(outside)
+    linked = root / "run_26" / "frame.jpg"
+    linked.unlink()
+    linked.symlink_to(outside)
+
+    # Simulate a slow mount without making correctness depend on a timing threshold.
+    monkeypatch.setattr(local_io, "_SLOW_SAMPLE_SECONDS", 0)
+    second_read = Event()
+    probe = preindex._probe_dimensions
+
+    def out_of_order(path: Path) -> tuple[tuple[int, int] | None, str | None]:
+        if path.parent.name == "run_16":
+            assert second_read.wait(5)
+        result = probe(path)
+        if path.parent.name == "run_24":
+            second_read.set()
+        return result
+
+    monkeypatch.setattr(preindex, "_probe_dimensions", out_of_order)
+    workspace = Workspace.for_dataset(str(root), can_write=True)
+    result = ensure_local_preindex(root, workspace)
+    assert result is not None
+    assert result.image_count == 31
+    assert [item.path for item in result.skipped_image_examples] == ["run_25/frame.jpg"]
+    storage = local_app.load_preindex_storage(
+        str(root), workspace, thumb_size=256, thumb_quality=70, skip_dimension_probe=True,
+    )
+    assert storage is not None
+    assert storage.total_items() == 30
+    assert storage.path_for_row_index(25) is None  # symlink outside the gallery
+    for index, run in ((0, 0), (16, 16), (24, 24), (26, 27), (30, 31)):
+        path = f"run_{run:02d}/frame.jpg"
+        assert storage.path_for_row_index(index) == path
+        assert storage.get_dimensions(path) == (10 + run, 9)
+
+
+def test_preindex_detects_reoriented_replacement_with_same_length_and_mtime(tmp_path: Path) -> None:
+    workspace = Workspace.for_dataset(str(tmp_path), can_write=True)
+    source = tmp_path / "photo.jpg"
+    stamp = 1_700_000_000_000_000_000
+    photo = Image.new("RGB", (12, 9), "red")
+    for orientation, expected in ((1, (12, 9)), (6, (9, 12))):
+        replacement = tmp_path / "next.jpg"
+        exif = Image.Exif()
+        exif[274] = orientation
+        photo.save(replacement, exif=exif)
+        if source.exists():
+            assert source.stat().st_size == replacement.stat().st_size
+        os.utime(replacement, ns=(stamp, stamp))
+        os.replace(replacement, source)
+        fresh = ensure_local_preindex(tmp_path, workspace)
+        assert fresh is not None and not fresh.reused
+        warm = ensure_local_preindex(tmp_path, workspace)
+        assert warm is not None and warm.reused
+        storage = local_app.load_preindex_storage(
+            str(tmp_path), workspace, thumb_size=384, thumb_quality=70, skip_dimension_probe=True,
+        )
+        assert storage is not None
+        assert storage.get_dimensions("/photo.jpg") == expected
+
+
+def test_preindex_storage_uses_strict_local_validation(tmp_path: Path) -> None:
     root = tmp_path / "gallery"
     _make_image(root / "a.jpg")
 
     workspace = Workspace.for_dataset(str(root), can_write=True)
     preindex = ensure_local_preindex(root, workspace)
     assert preindex is not None
-
-    captured: dict = {}
-
-    class SpyTableStorage:
-        def __init__(self, *args, **kwargs):
-            _ = args
-            captured.update(kwargs)
-
-    monkeypatch.setattr(local_app, "TableStorage", SpyTableStorage)
 
     storage = local_app.load_preindex_storage(
         str(root),
@@ -45,42 +114,19 @@ def test_preindex_storage_uses_strict_local_validation(tmp_path: Path, monkeypat
     )
 
     assert storage is not None
-    assert captured["options"].skip_local_realpath_validation is False
+    assert storage.table_launch_status().root_policy == "base-dir"
 
 
-def test_create_app_folder_items_parquet_uses_strict_local_validation(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
+def test_create_app_folder_items_parquet_uses_strict_local_validation(tmp_path: Path) -> None:
     root = tmp_path / "gallery"
     _make_image(root / "a.jpg")
     table = pa.table({"source": ["a.jpg"], "path": ["a.jpg"]})
     pq.write_table(table, root / "items.parquet")
 
-    captured: dict = {}
-
-    class SpyTableStorage:
-        def __init__(self, *args, **kwargs):
-            _ = args
-            captured.update(kwargs)
-
-        def row_dimensions(self):
-            return {}
-
-        def dimension_cache_rows(self):
-            return []
-
-        def set_source_refresh_tracker(self, tracker):
-            captured["source_refresh_tracker"] = tracker
-
-        def load_index(self, path: str):
-            _ = path
-            return None
-
-    monkeypatch.setattr(table_launch_module, "TableStorage", SpyTableStorage)
     app = server_factory.create_app(str(root))
-    assert app is not None
-    assert captured["options"].skip_local_realpath_validation is False
+    storage = get_app_context(app).storage
+    assert isinstance(storage, TableStorage)
+    assert storage.table_launch_status().root_policy == "base-dir"
 
 
 def test_preindex_storage_reports_symlink_target_outside_root(

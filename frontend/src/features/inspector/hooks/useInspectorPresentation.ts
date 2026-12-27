@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { useItemDetail, useSidecar } from '../../../api/items'
 import { api } from '../../../api/client'
+import { thumbCache } from '../../../lib/blobCache'
 import {
   browserDecodeMediaError,
   mediaErrorFromUnknown,
@@ -14,6 +15,7 @@ import {
 } from '../../browse/model/thumbnailObjectUrlCache'
 import {
   buildInspectorTargetCandidate,
+  inspectorIdentity,
   inspectorPresentationIsTransitioning,
   selectInspectorPresentation,
   type InspectorDependency,
@@ -22,25 +24,37 @@ import {
   type InspectorPreviewPresentation,
   type StoredInspectorPresentation,
 } from '../model/inspectorPresentation'
-import { useInspectorSingleMetadata } from './useInspectorSingleMetadata'
+import { useInspectorSingleMetadata, useMetadataLoadingCopy } from './useInspectorSingleMetadata'
 
 type PreviewCandidate =
   | { path: null; status: 'idle' }
   | { path: string; status: 'pending'; resourceKey: string }
   | { path: string; status: 'staging'; resourceKey: string; url: string }
   | { path: string; status: 'ready'; resourceKey: string; url: string }
-  | { path: string; status: 'error'; resourceKey: string; message: string; retry: () => void }
+  | { path: string; status: 'error'; resourceKey: string; message: string; retry: (() => void) | null }
 
-export type InspectorPreviewStage = {
-  path: string
-  url: string
+type InspectorPreviewStage = Extract<PreviewCandidate, { status: 'staging' | 'ready' }>
+
+export type InspectorViewerStatus = {
+  readyFor: string | null
+  hasFilename: boolean
 }
 
-type UseInspectorPresentationParams = {
+export type InspectorPresentationProps = {
+  // Undefined outside Viewer, null until its first photo or error is presented.
+  presentedViewer?: string | null
+  onViewerStatus?: (status: InspectorViewerStatus | undefined) => void
+  waitForGallery: boolean
+  onPendingRefreshChange?: (pending: { resetKey: string; path: string } | null) => void
+}
+
+type UseInspectorPresentationParams = InspectorPresentationProps & {
   path: string | null
   selectedPaths: string[]
   comparePaths: string[]
   items: BrowseItemPayload[]
+  similarityScore?: number
+  scopeKey: string
   resetKey: string
   visible: boolean
   autoloadMetadata: boolean
@@ -50,11 +64,14 @@ type UseInspectorPresentationResult = {
   presentation: InspectorPresentationSnapshot | null
   requestedIdentity: string | null
   transitioning: boolean
-  showMetadataLoadingCopy: boolean
+  sidecarRetrying: boolean
+  previewRetrying: boolean
+  metadataPending: boolean
+  showLoadingCopy: boolean
+  previewRef: RefObject<HTMLImageElement>
   previewStage: InspectorPreviewStage | null
   decodeTargetPreview: (image: HTMLImageElement, stage: InspectorPreviewStage) => void
   failTargetPreview: (stage: InspectorPreviewStage) => void
-  setTargetMetadataError: ReturnType<typeof useInspectorSingleMetadata>['setMetaError']
   setTargetShowPilInfo: ReturnType<typeof useInspectorSingleMetadata>['setShowPilInfo']
   fetchTargetMetadata: ReturnType<typeof useInspectorSingleMetadata>['fetchMetadata']
 }
@@ -64,11 +81,16 @@ function errorMessage(error: unknown, fallback: string): string {
   return fallback
 }
 
+function previewKey(resetKey: string, path: string): string {
+  return JSON.stringify([resetKey, path])
+}
+
 function useDecodedInspectorPreview(
   path: string | null,
   enabled: boolean,
-  retainedPath: string | null,
-  scopeKey: string,
+  retainedKey: string | null,
+  resetKey: string,
+  previewRef: RefObject<HTMLImageElement>,
 ): {
   candidate: PreviewCandidate
   stage: InspectorPreviewStage | null
@@ -76,55 +98,44 @@ function useDecodedInspectorPreview(
   failStage: (stage: InspectorPreviewStage) => void
 } {
   const leasesRef = useRef(new Map<string, ThumbnailObjectUrlLease>())
-  const requestIdRef = useRef(0)
   const [retryToken, setRetryToken] = useState(0)
   const retry = useCallback(() => setRetryToken((token) => token + 1), [])
   const [candidate, setCandidate] = useState<PreviewCandidate>({ path: null, status: 'idle' })
-  const candidateRef = useRef(candidate)
-  candidateRef.current = candidate
-  const resourceKey = path ? JSON.stringify([scopeKey, path]) : null
-  const retainedKey = retainedPath ? JSON.stringify([scopeKey, retainedPath]) : null
+  // The shared cache evicts by folder path. Keep request generations local
+  // so the previous lease survives until its replacement has decoded.
+  const resourceKey = path ? previewKey(resetKey, path) : null
 
+  // A newer request may already be queued when the previous decode
+  // resolves. Settle only the exact stage still in the state queue.
   const failStage = useCallback((stage: InspectorPreviewStage) => {
-    const current = candidateRef.current
-    if (current.status !== 'staging' || current.path !== stage.path || current.url !== stage.url) return
-    const failedLease = leasesRef.current.get(current.resourceKey)
-    if (failedLease) {
-      thumbnailObjectUrlCache.evictPrefix(current.resourceKey)
-      failedLease.release()
-      leasesRef.current.delete(current.resourceKey)
-    }
-    setCandidate({
+    setCandidate((current) => current !== stage || stage.status !== 'staging' ? current : {
       path: stage.path,
       status: 'error',
-      resourceKey: current.resourceKey,
+      resourceKey: stage.resourceKey,
       message: mediaErrorSummary(browserDecodeMediaError()),
-      retry,
+      retry: null,
     })
-  }, [retry])
+  }, [])
 
   const decodeStage = useCallback((image: HTMLImageElement, stage: InspectorPreviewStage) => {
     void decodeThumbnailBeforeReveal(image).then(() => {
-      const current = candidateRef.current
-      if (
-        current.status !== 'staging'
-        || current.path !== stage.path
-        || current.url !== stage.url
-        || !image.naturalWidth
-        || !image.naturalHeight
-      ) {
-        if (!image.naturalWidth || !image.naturalHeight) failStage(stage)
-        return
-      }
-      leasesRef.current.get(current.resourceKey)?.markDecoded()
-      setCandidate({
-        path: current.path,
-        status: 'ready',
-        resourceKey: current.resourceKey,
-        url: current.url,
-      })
+      if (!image.naturalWidth || !image.naturalHeight) return failStage(stage)
+      setCandidate((current) => current === stage && stage.status === 'staging'
+        ? { ...stage, status: 'ready' }
+        : current)
     }).catch(() => failStage(stage))
   }, [failStage])
+
+  useEffect(() => {
+    if (candidate.status !== 'error') return
+    const failedLease = leasesRef.current.get(candidate.resourceKey)
+    if (!failedLease) return
+    if (thumbnailObjectUrlCache.peekUrl(candidate.path) === failedLease.url) {
+      thumbnailObjectUrlCache.evictPrefix(candidate.path)
+    }
+    failedLease.release()
+    leasesRef.current.delete(candidate.resourceKey)
+  }, [candidate])
 
   useEffect(() => {
     for (const [leasedKey, lease] of leasesRef.current) {
@@ -132,59 +143,51 @@ function useDecodedInspectorPreview(
       lease.release()
       leasesRef.current.delete(leasedKey)
     }
+  }, [resourceKey, retainedKey])
+
+  useEffect(() => {
     if (!path || !resourceKey || !enabled) return
     const existingLease = leasesRef.current.get(resourceKey)
-      ?? thumbnailObjectUrlCache.acquireExisting(resourceKey)
+      ?? thumbnailObjectUrlCache.acquireExisting(path)
     if (existingLease && !leasesRef.current.has(resourceKey)) {
       leasesRef.current.set(resourceKey, existingLease)
     }
     if (existingLease) {
-      const current = candidateRef.current
-      if (current.status === 'ready' && current.path === path && current.url === existingLease.url) return
-      setCandidate({ path, status: 'staging', resourceKey, url: existingLease.url })
+      // Returning to the retained photo reuses its decoded node. No new
+      // candidate mounts for that URL, so there won't be another load event.
+      const image = previewRef.current
+      const reused = image?.currentSrc === existingLease.url && image.complete && image.naturalWidth > 0
+      const stage: PreviewCandidate = { path, status: reused ? 'ready' : 'staging', resourceKey, url: existingLease.url }
+      setCandidate((current) => {
+        if ((current.status === 'ready' || (current.status === 'staging' && !reused))
+          && current.resourceKey === resourceKey && current.url === existingLease.url) return current
+        return stage
+      })
       return
     }
-    const requestId = requestIdRef.current + 1
-    requestIdRef.current = requestId
-    let alive = true
+    const request = new AbortController()
     setCandidate({ path, status: 'pending', resourceKey })
 
-    void (async () => {
-      const lease = existingLease
-        ?? thumbnailObjectUrlCache.acquire(resourceKey, await api.getThumb(path))
-      if (!leasesRef.current.has(resourceKey)) leasesRef.current.set(resourceKey, lease)
-      if (!alive || requestIdRef.current !== requestId) {
-        lease.release()
-        if (leasesRef.current.get(resourceKey) === lease) leasesRef.current.delete(resourceKey)
-        return
-      }
+    void api.getThumb(path, request.signal).then((blob) => {
+      if (request.signal.aborted) return
+      const lease = thumbnailObjectUrlCache.acquire(path, blob)
+      leasesRef.current.set(resourceKey, lease)
       setCandidate({ path, status: 'staging', resourceKey, url: lease.url })
-    })().catch((error) => {
-      if (!alive || requestIdRef.current !== requestId) return
-      const failedLease = leasesRef.current.get(resourceKey)
-      if (failedLease) {
-        thumbnailObjectUrlCache.evictPrefix(resourceKey)
-        failedLease.release()
-        leasesRef.current.delete(resourceKey)
-      }
-      const mediaError = error && typeof error === 'object' && 'category' in error
-        ? error
-        : mediaErrorFromUnknown(error, 'Preview failed to load.')
+    }).catch((error) => {
+      if (request.signal.aborted) return
+      const mediaError = mediaErrorFromUnknown(error, 'Preview failed to load.')
       setCandidate({
         path,
         status: 'error',
         resourceKey,
-        message: mediaErrorSummary(mediaError as ReturnType<typeof mediaErrorFromUnknown>),
-        retry,
+        message: mediaErrorSummary(mediaError),
+        retry: mediaError.retryable ? retry : null,
       })
     })
-    return () => {
-      alive = false
-    }
-  }, [enabled, path, resourceKey, retainedKey, retry, retryToken])
+    return () => request.abort()
+  }, [enabled, path, resourceKey, retry, retryToken, previewRef])
 
   useEffect(() => () => {
-    requestIdRef.current += 1
     for (const lease of leasesRef.current.values()) lease.release()
     leasesRef.current.clear()
   }, [])
@@ -192,6 +195,12 @@ function useDecodedInspectorPreview(
   const candidateMatchesTarget = candidate.status !== 'idle'
     && candidate.path === path
     && candidate.resourceKey === resourceKey
+  useEffect(() => {
+    if (enabled && path && candidateMatchesTarget && candidate.status === 'error') {
+      return thumbCache.onAvailable(path, retry)
+    }
+  }, [candidate.status, candidateMatchesTarget, enabled, path, retry])
+
   const projectedCandidate: PreviewCandidate = !path || !resourceKey
     ? { path: null, status: 'idle' }
     : !enabled
@@ -200,7 +209,7 @@ function useDecodedInspectorPreview(
         ? candidate
         : { path, status: 'pending', resourceKey }
   const stage = candidateMatchesTarget && (candidate.status === 'staging' || candidate.status === 'ready')
-    ? { path: candidate.path, url: candidate.url }
+    ? candidate
     : null
   return { candidate: projectedCandidate, stage, decodeStage, failStage }
 }
@@ -210,12 +219,19 @@ export function useInspectorPresentation({
   selectedPaths,
   comparePaths,
   items,
+  similarityScore,
+  scopeKey,
   resetKey,
+  waitForGallery,
+  onPendingRefreshChange,
   visible,
   autoloadMetadata,
+  presentedViewer,
+  onViewerStatus,
 }: UseInspectorPresentationParams): UseInspectorPresentationResult {
   const multi = selectedPaths.length > 1
-  const sidecarQuery = useSidecar(path ?? '', visible && !multi, resetKey)
+  const fallbackItem = items.find((item) => item.path === path) ?? null
+  const sidecarQuery = useSidecar(path ?? '', visible && !multi, resetKey, fallbackItem)
   const itemDetailQuery = useItemDetail(path ?? '', visible, resetKey)
   const metadataTarget = useInspectorSingleMetadata({
     path,
@@ -223,18 +239,20 @@ export function useInspectorPresentation({
     scopeKey: resetKey,
   })
   const [stored, setStored] = useState<StoredInspectorPresentation | null>(null)
-  const storedForReset = stored?.resetKey === resetKey ? stored : null
+  const storedForScope = stored?.scopeKey === scopeKey ? stored : null
+  const retained = storedForScope?.snapshot
   const requestedIdentity = path
-    ? JSON.stringify([resetKey, path, selectedPaths, comparePaths])
+    ? inspectorIdentity(resetKey, path, selectedPaths, comparePaths)
     : null
+  const previewRef = useRef<HTMLImageElement>(null)
   const previewResource = useDecodedInspectorPreview(
     path,
     visible && !multi,
-    storedForReset?.snapshot.path ?? null,
+    retained?.preview.status === 'ready' ? previewKey(retained.resetKey, retained.path) : null,
     resetKey,
+    previewRef,
   )
   const previewTarget = previewResource.candidate
-  const fallbackItem = items.find((item) => item.path === path) ?? null
   const previewUrl = previewTarget.status === 'ready' ? previewTarget.url : null
   const previewMessage = previewTarget.status === 'error' ? previewTarget.message : null
   const previewRetry = previewTarget.status === 'error' ? previewTarget.retry : null
@@ -243,7 +261,7 @@ export function useInspectorPresentation({
     if (previewTarget.status === 'ready' && previewUrl) {
       return { status: 'ready', value: { status: 'ready', url: previewUrl } }
     }
-    if (previewTarget.status === 'error' && previewMessage && previewRetry) {
+    if (previewTarget.status === 'error' && previewMessage) {
       return {
         status: 'error',
         message: previewMessage,
@@ -285,7 +303,7 @@ export function useInspectorPresentation({
       showPilInfo: metadataTarget.showPilInfo,
     }
     let metadataDependency: InspectorDependency<InspectorMetadataPresentation>
-    if (multi || !autoloadMetadata) {
+    if (multi || (!autoloadMetadata && metadataTarget.metaState !== 'loading')) {
       metadataDependency = { status: 'ready', value: metadataValue }
     } else if (!visible || metadataTarget.metaState === 'loading' || metadataTarget.metaState === 'idle') {
       metadataDependency = { status: 'pending' }
@@ -306,6 +324,7 @@ export function useInspectorPresentation({
       selectedPaths,
       comparePaths,
       items,
+      similarityScore,
       item: itemDependency,
       sidecar: sidecarDependency,
       metadata: metadataDependency,
@@ -331,47 +350,98 @@ export function useInspectorPresentation({
     sidecarQuery.data,
     sidecarQuery.error,
     sidecarQuery.isError,
+    similarityScore,
     targetPreviewDependency,
     visible,
   ])
-  const presentation = selectInspectorPresentation(stored, candidate, resetKey)
-  const transitioning = inspectorPresentationIsTransitioning(candidate, presentation)
+  // The gallery or viewer can advance while this panel is hidden. A
+  // sibling folder refresh leaves this path's thumbnail lease intact.
+  const viewerOpen = visible && presentedViewer !== undefined
+  const unchangedPreview = retained?.preview.status === 'ready'
+    && thumbnailObjectUrlCache.peekUrl(retained.path) === retained.preview.url
+  const matchesDisplayed = viewerOpen && presentedViewer
+    ? retained?.identity === presentedViewer
+      || (presentedViewer === requestedIdentity && retained?.path === path && unchangedPreview)
+    : waitForGallery || retained?.selectedPaths.length !== 1 || retained.resetKey === resetKey || unchangedPreview
+  const compatible = !visible || matchesDisplayed ? storedForScope : null
+  const next = selectInspectorPresentation(compatible, candidate, resetKey, scopeKey)
 
-  useEffect(() => {
-    if (candidate.status === 'idle') {
-      setStored(null)
-      return
-    }
-    if (candidate.status !== 'ready') return
-    setStored((current) => (
-      current?.resetKey === resetKey && current.snapshot === candidate.snapshot
-        ? current
-        : { resetKey, snapshot: candidate.snapshot }
-    ))
-  }, [candidate, resetKey])
+  // A first opening has no old photo to coordinate. Otherwise stage the
+  // next Inspector and original in parallel, including on a double-click
+  // that has already changed the gallery selection.
+  const waitForViewer = viewerOpen && (presentedViewer
+    ? presentedViewer !== requestedIdentity
+    : Boolean(retained && retained.identity !== requestedIdentity))
+
+  // Only outstanding reads or decoding can hold a same-path gallery refresh.
+  // Waiting for the gallery or Viewer itself must never hold either one.
+  const pendingRefreshPath = visible && !multi && retained?.selectedPaths.length === 1
+    && retained.path === path && retained.resetKey !== resetKey && candidate.status === 'pending'
+    ? path : null
+  useLayoutEffect(() => {
+    if (!pendingRefreshPath || !onPendingRefreshChange) return
+    onPendingRefreshChange({ resetKey, path: pendingRefreshPath })
+    return () => onPendingRefreshChange(null)
+  }, [onPendingRefreshChange, pendingRefreshPath, resetKey])
+
+  const waiting = waitForViewer || waitForGallery
+  const presentation = waiting ? compatible?.snapshot ?? null : next
+  // A cold Inspector can let the original appear before it has a heading.
+  // Keep the viewer's own filename until the panel actually presents one.
+  const readyFor = viewerOpen && (!next || next.identity === requestedIdentity) ? requestedIdentity : null
+  const hasFilename = viewerOpen && presentation?.selectedPaths.length === 1
+  useLayoutEffect(() => {
+    if (!viewerOpen || !onViewerStatus) return
+    onViewerStatus({ readyFor, hasFilename })
+    return () => onViewerStatus(undefined)
+  }, [onViewerStatus, viewerOpen, readyFor, hasFilename])
+  const transitioning = waiting || inspectorPresentationIsTransitioning(candidate, presentation)
+  const sidecarRetrying = !!presentation?.sidecarError && sidecarQuery.isFetching
+  const metadataPending = !multi && metadataTarget.metaState === 'loading'
+  // The preview and item fields can outlast metadata. Keep one delay for
+  // the whole transition, including when a previous photo is still visible.
+  // The gallery reports its own pending and failed navigation.
+  const showLoadingCopy = useMetadataLoadingCopy(
+    visible && (metadataPending || (transitioning && !waitForGallery)) ? requestedIdentity : null,
+  )
+
+  // A prefetched photo can settle immediately before another keypress.
+  // Save its snapshot in the same render so that navigation always keeps
+  // the displayed photo. A hard boundary drops the old lease and snapshot.
+  const settled = candidate.status === 'idle'
+    ? null
+    : candidate.status === 'ready' && !waiting ? candidate.snapshot : retained ?? null
+  if (settled !== (stored?.snapshot ?? null)) {
+    setStored(settled ? { scopeKey, snapshot: settled } : null)
+  }
 
   return useMemo(() => ({
     presentation,
     requestedIdentity,
     transitioning,
-    showMetadataLoadingCopy: transitioning && metadataTarget.showMetadataLoadingCopy,
+    sidecarRetrying,
+    previewRetrying: presentation?.preview.status === 'error'
+      && presentation.identity === requestedIdentity && previewTarget.status !== 'error',
+    metadataPending,
+    showLoadingCopy,
+    previewRef,
     previewStage: previewResource.stage,
     decodeTargetPreview: previewResource.decodeStage,
     failTargetPreview: previewResource.failStage,
-    setTargetMetadataError: metadataTarget.setMetaError,
     setTargetShowPilInfo: metadataTarget.setShowPilInfo,
     fetchTargetMetadata: metadataTarget.fetchMetadata,
   }), [
     metadataTarget.fetchMetadata,
-    metadataTarget.setMetaError,
+    metadataPending,
     metadataTarget.setShowPilInfo,
-    metadataTarget.showMetadataLoadingCopy,
+    showLoadingCopy,
     presentation,
     previewResource.decodeStage,
     previewResource.failStage,
     previewResource.stage,
     previewTarget,
     requestedIdentity,
+    sidecarRetrying,
     transitioning,
   ])
 }

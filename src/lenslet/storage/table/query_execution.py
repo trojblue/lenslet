@@ -8,6 +8,7 @@ from ...browse.query import (
     BrowseQuerySpec,
     browse_query_request_token,
     resolve_browse_window_offset,
+    selected_window_positions,
 )
 from ...diagnostics import request_phase
 from ..source.paths import normalize_item_path
@@ -114,7 +115,7 @@ def query_scope_from_analysis(
     row_store = storage._require_row_store()
     anchor_row_id = (
         row_store.row_index_for_path(spec.anchor_path)
-        if spec.offset == 0 and spec.anchor_path is not None
+        if spec.anchor_path is not None
         else None
     )
     anchor_index = None
@@ -123,12 +124,7 @@ def query_scope_from_analysis(
             anchor_index = ordered.ordered_row_ids.index(anchor_row_id)
         except ValueError:
             pass
-    start = resolve_browse_window_offset(
-        len(ordered.ordered_row_ids),
-        spec.offset,
-        spec.limit,
-        anchor_index,
-    )
+    start = resolve_browse_window_offset(spec, len(ordered.ordered_row_ids), anchor_index)
     storage.query_engine.window_key(
         ordered,
         spec,
@@ -136,7 +132,16 @@ def query_scope_from_analysis(
         categorical_keys=projected_categorical_keys,
     )
     with request_phase("projection"):
-        end = start + max(0, spec.limit)
+        positions: tuple[int, ...] = ()
+        if spec.window_paths:
+            wanted = {
+                row for path in spec.window_paths
+                if (row := row_store.row_index_for_path(path)) is not None
+            }
+            positions = selected_window_positions(ordered.ordered_row_ids, wanted, spec.limit)
+            window = tuple(ordered.ordered_row_ids[index] for index in positions)
+        else:
+            window = ordered.ordered_row_ids[start:start + max(0, spec.limit)]
         items = tuple(
             storage._materialize_query_item(
                 row_id,
@@ -144,7 +149,7 @@ def query_scope_from_analysis(
                 projected_metric_keys,
                 projected_categorical_keys,
             )
-            for row_id in ordered.ordered_row_ids[start:end]
+            for row_id in window
         )
     return BrowseQueryResult(
         path=_canonical_path(norm),
@@ -152,6 +157,7 @@ def query_scope_from_analysis(
         generation_token=_generation_token(
             storage.browse_cache_signature(),
             storage.browse_generation(),
+            analysis.dependency_stamp.star_generation,
         ),
         request_token=browse_query_request_token(spec),
         scope_total=len(rows),
@@ -159,6 +165,7 @@ def query_scope_from_analysis(
         offset=start,
         limit=spec.limit,
         items=items,
+        window_positions=positions,
         folders=folders,
         metric_keys=result_metric_keys,
         categorical_keys=categorical_keys,
@@ -219,6 +226,10 @@ def _canonical_path(path: str) -> str:
     return f"/{normalized}" if normalized else "/"
 
 
-def _generation_token(signature: str, generation: int) -> str:
+def _generation_token(signature: str, generation: int, star_generation: int) -> str:
     parts = [part for part in (str(signature).strip(), str(generation).strip()) if part]
+    # Revalidate off-page selections only when this analysis depends on
+    # ratings. Use the same snapshot as the rows even if another edit lands.
+    if star_generation:
+        parts.append(f"ratings={star_generation}")
     return "|".join(parts) if parts else "default"

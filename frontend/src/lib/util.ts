@@ -15,6 +15,7 @@ export function formatMetricNumber(value?: number | null): string {
   const metricValue = finiteMetricValue(value)
   if (metricValue == null) return '–'
   const abs = Math.abs(metricValue)
+  if (abs > 0 && (abs < 0.001 || abs >= 1_000_000)) return metricValue.toExponential(2)
   if (abs >= 1000) return metricValue.toFixed(0)
   if (abs >= 10) return metricValue.toFixed(2)
   return metricValue.toFixed(3)

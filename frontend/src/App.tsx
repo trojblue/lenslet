@@ -2,6 +2,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import AppModeRouter from './app/AppModeRouter'
 import './styles.css'
 import './utilitySurfaces.css'
+import './shared/ui/toolbar/toolbar.css'
+import './gallery.css'
 
 /**
  * React Query client with sensible defaults for a gallery app:

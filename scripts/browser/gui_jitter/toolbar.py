@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Any
 
-from scripts.browser.gui_jitter.shared import ProbeResult, state_delta, wait_for_grid
+from scripts.browser.gui_jitter.fixtures import register_embedding_fixture
+from scripts.browser.gui_jitter.forced_colors import exercise_forced_colors
+from scripts.browser.gui_jitter.shared import ProbeResult, state_delta, wait_for_grid, wait_for_selectable_cell
 from scripts.smoke_harness import SmokeFailure, import_playwright
-from scripts.browser.viewer_probe.page import wait_for_back_button
+from scripts.browser.viewer_probe.page import path_from_cell_id, wait_for_back_button
 
 
 @dataclass(slots=True)
 class ToolbarSnapshots:
+    refresh_enabled: bool
     desktop_browse: dict[str, Any]
     desktop_viewer: dict[str, Any]
     desktop_restored: dict[str, Any]
@@ -57,6 +61,9 @@ COLD_FIRST_FRAME_INIT_SCRIPT = """(() => {
         now,
         viewportWidth: window.innerWidth,
         viewportHeight: window.innerHeight,
+        toolbarHeight: toolbar.getBoundingClientRect().height,
+        displayedQuery: [...toolbar.querySelectorAll('input[data-toolbar-control^="search-"]')]
+          .find(visible)?.value,
         layoutMode: shell.getAttribute('data-layout-mode'),
         viewMode: shell.getAttribute('data-view-mode'),
         gridItemSize: Number(shell.getAttribute('data-grid-item-size')),
@@ -92,7 +99,14 @@ SURFACE_STABILITY_INIT_SCRIPT = """(() => {
     }));
   } catch {}
   const nativeFetch = window.fetch.bind(window);
-  const controller = { folderDelays: {}, similaritySearchDelayMs: 0, similaritySearchCount: 0 };
+  const controller = {
+    similaritySearchDelayMs: 0,
+    similaritySearchCount: 0,
+    holdFolder(key) {
+      this.held = key;
+      this.pending = new Promise(resolve => { this.releaseFolder = resolve; });
+    },
+  };
   window.__lensletSurfaceController = controller;
   window.fetch = async (input, init) => {
     const raw = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
@@ -102,17 +116,21 @@ SURFACE_STABILITY_INIT_SCRIPT = """(() => {
       controller.similaritySearchCount += 1;
       const delayMs = Number(controller.similaritySearchDelayMs || 0);
       if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs));
+      if (controller.failNextSimilaritySearch) {
+        controller.failNextSimilaritySearch = false;
+        return Response.json({ detail: 'Offline' }, { status: 503 });
+      }
       return new Response(JSON.stringify({ embedding: 'probe', items: [] }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    if (url.pathname === '/folders') {
-      const path = url.searchParams.get('path') || '/';
-      const recursive = url.searchParams.get('recursive') === 'true';
+    if (url.pathname === '/folders' || url.pathname === '/folders/query') {
+      const body = method === 'POST' ? JSON.parse(init.body) : null;
+      const path = body?.path ?? (url.searchParams.get('path') || '/');
+      const recursive = body?.recursive ?? (url.searchParams.get('recursive') === '1');
       const key = `${path}|${recursive ? 'recursive' : 'direct'}`;
-      const delayMs = Number(controller.folderDelays[key] || 0);
-      if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs));
+      if (controller.held === key) await controller.pending;
     }
     return nativeFetch(input, init);
   };
@@ -158,8 +176,11 @@ def _start_utility_paint_trace(page: Any, selector: str) -> None:
             const viewportTop = viewport?.offsetTop || 0;
             const viewportWidth = viewport?.width || window.innerWidth;
             const viewportHeight = viewport?.height || window.innerHeight;
+            const seed = node.querySelector('#similarity-path');
             samples.push({
               phase,
+              ...(seed && {seedEndVisible: seed.scrollLeft > 0
+                && seed.scrollWidth - seed.clientWidth - seed.scrollLeft <= 1}),
               opacity: Number(style.opacity),
               transform: style.transform,
               animationName: style.animationName,
@@ -245,8 +266,8 @@ def snapshot_toolbar(page: Any) -> dict[str, Any]:
           const shell = document.querySelector('.toolbar-shell');
           if (!shell) return null;
           const appShell = document.querySelector('.app-shell');
-          const slotNames = ['back', 'refresh', 'nav', 'upload', 'search-desktop', 'search-toggle', 'search-row'];
-          const controlNames = ['back', 'refresh', 'upload', 'search-desktop', 'search-toggle', 'search-mobile'];
+          const slotNames = ['back', 'refresh', 'nav', 'search-desktop', 'search-toggle', 'search-row'];
+          const controlNames = ['back', 'refresh', 'search-desktop', 'search-toggle', 'search-mobile'];
           const anchors = {};
           for (const slotName of slotNames) {
             const node = document.querySelector(`[data-toolbar-slot="${slotName}"]`);
@@ -392,13 +413,17 @@ def cold_first_frame_violations(
             if frame.get("layoutMode") != expected_layout:
                 violations.append(f"{name} cold load painted layout {frame.get('layoutMode')!r}")
                 break
-            expected_narrow = name != "desktop"
-            if bool(frame.get("desktopSearchVisible")) == expected_narrow:
+            expected_phone = name == "phone"
+            height = {"phone": 96, "narrow": 48, "desktop": 44}[name]
+            if frame.get("toolbarHeight") != height or frame.get("displayedQuery") != "sample":
+                violations.append(f"{name} cold load lost its query or toolbar height: {frame!r}")
+                break
+            if bool(frame.get("desktopSearchVisible")) == expected_phone:
                 violations.append(
                     f"{name} cold load painted contradictory desktop search structure: {frame!r}"
                 )
                 break
-            if bool(frame.get("searchToggleVisible")) != expected_narrow:
+            if bool(frame.get("searchToggleVisible")) != expected_phone:
                 violations.append(
                     f"{name} cold load painted contradictory narrow search structure: {frame!r}"
                 )
@@ -414,60 +439,6 @@ def cold_first_frame_violations(
                 )
                 break
     return violations
-
-
-def is_viewer_open(page: Any) -> bool:
-    raw = page.evaluate(
-        """() => {
-          const viewer = document.querySelector('[role="dialog"][aria-label="Image viewer"]');
-          if (!(viewer instanceof HTMLElement)) return false;
-          const rect = viewer.getBoundingClientRect();
-          return rect.width > 0 && rect.height > 0;
-        }"""
-    )
-    return bool(raw)
-
-
-def open_viewer_with_fallback(
-    page: Any,
-    browser_timeout_ms: float,
-    playwright_timeout_error: type[BaseException],
-    playwright_error: type[BaseException],
-) -> None:
-    attempts = [
-        lambda: page.locator('[role="gridcell"][id^="cell-"] > div').first.dblclick(),
-        lambda: (
-            page.locator('[role="gridcell"][id^="cell-"]').first.click(),
-            page.keyboard.press("Enter"),
-        ),
-        lambda: page.evaluate(
-            """() => {
-              const target = document.querySelector('[role="gridcell"][id^="cell-"] > div');
-              if (!(target instanceof HTMLElement)) return false;
-              target.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, detail: 2 }));
-              return true;
-            }"""
-        ),
-    ]
-    for attempt in attempts:
-        if is_viewer_open(page):
-            return
-        try:
-            attempt()
-        except playwright_error:
-            if is_viewer_open(page):
-                return
-            continue
-        if is_viewer_open(page):
-            return
-        try:
-            wait_for_back_button(page, min(5_000, browser_timeout_ms))
-            return
-        except playwright_timeout_error:
-            if is_viewer_open(page):
-                return
-            continue
-    raise SmokeFailure("Timed out waiting for viewer back button to become interactive.")
 
 
 def close_viewer(page: Any, browser_timeout_ms: float) -> None:
@@ -491,17 +462,17 @@ def wait_for_mobile_search(page: Any, *, disabled: bool, browser_timeout_ms: flo
 
 
 def _capture_dropdown_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
-    trigger = page.get_by_label("Sort and layout").first
-    trigger_rect = _rect(page, 'button[aria-label="Sort and layout"]')
-    _start_utility_paint_trace(page, '.dropdown-panel[aria-label="Sort and layout"]')
+    trigger = page.locator('button[aria-label^="Sort by "]').first
+    trigger_rect = _rect(page, 'button[aria-label^="Sort by "]')
+    _start_utility_paint_trace(page, '.dropdown-panel[aria-label="Sort by"]')
     trigger.click()
-    panel = page.locator('.dropdown-panel[aria-label="Sort and layout"]').first
+    panel = page.locator('.dropdown-panel[aria-label="Sort by"]').first
     panel.wait_for(state="visible", timeout=timeout_ms)
     samples = _stop_utility_paint_trace(page)
     geometry = page.evaluate(
         """() => {
-          const panel = document.querySelector('.dropdown-panel[aria-label="Sort and layout"]');
-          const trigger = document.querySelector('button[aria-label="Sort and layout"]');
+          const panel = document.querySelector('.dropdown-panel[aria-label="Sort by"]');
+          const trigger = document.querySelector('button[aria-label^="Sort by "]');
           if (!(panel instanceof HTMLElement) || !(trigger instanceof HTMLElement)) return null;
           const panelRect = panel.getBoundingClientRect();
           const triggerRect = trigger.getBoundingClientRect();
@@ -524,7 +495,7 @@ def _capture_dropdown_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
     page.keyboard.press("Escape")
     page.evaluate(
         """() => {
-          const trigger = document.querySelector('button[aria-label="Sort and layout"]');
+          const trigger = document.querySelector('button[aria-label^="Sort by "]');
           const container = trigger?.closest('.relative');
           if (!(container instanceof HTMLElement)) throw new Error('Missing Dropdown container');
           container.setAttribute('data-dropdown-growth-probe', 'true');
@@ -542,8 +513,8 @@ def _capture_dropdown_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
     panel.wait_for(state="visible", timeout=timeout_ms)
     above_before = page.evaluate(
         """() => {
-          const panel = document.querySelector('.dropdown-panel[aria-label="Sort and layout"]');
-          const trigger = document.querySelector('button[aria-label="Sort and layout"]');
+          const panel = document.querySelector('.dropdown-panel[aria-label="Sort by"]');
+          const trigger = document.querySelector('button[aria-label^="Sort by "]');
           if (!(panel instanceof HTMLElement) || !(trigger instanceof HTMLElement)) return null;
           const panelRect = panel.getBoundingClientRect();
           const triggerRect = trigger.getBoundingClientRect();
@@ -557,8 +528,8 @@ def _capture_dropdown_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
     page.set_viewport_size({"width": 1440, "height": 500})
     page.wait_for_function(
         """() => {
-          const panel = document.querySelector('.dropdown-panel[aria-label="Sort and layout"]');
-          const trigger = document.querySelector('button[aria-label="Sort and layout"]');
+          const panel = document.querySelector('.dropdown-panel[aria-label="Sort by"]');
+          const trigger = document.querySelector('button[aria-label^="Sort by "]');
           if (!(panel instanceof HTMLElement) || !(trigger instanceof HTMLElement)) return false;
           const panelRect = panel.getBoundingClientRect();
           const triggerRect = trigger.getBoundingClientRect();
@@ -568,8 +539,8 @@ def _capture_dropdown_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
     )
     above_after = page.evaluate(
         """() => {
-          const panel = document.querySelector('.dropdown-panel[aria-label="Sort and layout"]');
-          const trigger = document.querySelector('button[aria-label="Sort and layout"]');
+          const panel = document.querySelector('.dropdown-panel[aria-label="Sort by"]');
+          const trigger = document.querySelector('button[aria-label^="Sort by "]');
           if (!(panel instanceof HTMLElement) || !(trigger instanceof HTMLElement)) return null;
           const panelRect = panel.getBoundingClientRect();
           const triggerRect = trigger.getBoundingClientRect();
@@ -700,35 +671,40 @@ def _capture_count_and_sync_slots(page: Any, timeout_ms: float) -> dict[str, Any
     page.reload(wait_until="domcontentloaded")
     wait_for_grid(page, timeout_ms)
     first_cell = page.locator('[role="gridcell"][id^="cell-"]').first
+    wait_for_selectable_cell(first_cell)
     first_cell.click()
     notes = page.locator('textarea[aria-label="Notes"]').first
     notes.wait_for(state="visible", timeout=timeout_ms)
     sync_before = _rect(page, ".sync-indicator-button")
-    notes.fill("surface stability note")
-    try:
-        page.wait_for_function(
-            """() => document.querySelector('.sync-indicator-local')?.getAttribute('data-active') === 'true'""",
-            timeout=min(timeout_ms, 3_000),
-        )
-    except Exception as exc:
-        state = page.evaluate(
-            """() => ({
-              viewport: [window.innerWidth, window.innerHeight],
-              local: document.querySelector('.sync-indicator-local')?.outerHTML || null,
-              notes: document.querySelector('textarea[aria-label="Notes"]')?.value || null,
-              active: document.activeElement?.getAttribute('aria-label') || null,
-            })"""
-        )
-        raise SmokeFailure(f"Sync typing slot never became active: {state!r}") from exc
+    original = notes.input_value()
+    note = original + " surface stability note"
+    notes.evaluate("""el => {
+      window.draftFrames = [];
+      el.addEventListener('input', () => requestAnimationFrame(() => {
+        const control = document.querySelector('.sync-indicator-button');
+        window.draftFrames.push([
+          control?.getAttribute('title')?.split(',')[0],
+          control?.getAttribute('aria-label')?.split(', ')[1],
+          control?.querySelector('.sync-indicator-local')?.dataset.active
+        ]);
+      }));
+    }""")
+    # A draft must not be reported saved, including on the first painted
+    # frame. Restoring the original text without blurring cancels the draft.
+    for index, value in enumerate((note, original, note)):
+        notes.fill(value)
+        page.wait_for_function("i => window.draftFrames.length > i", arg=index, timeout=timeout_ms)
+    changed = ["Unsaved changes", "Unsaved changes", "true"]
+    frames = page.evaluate("window.draftFrames")
+    if frames != [changed, ["Saved", "Saved", "false"], changed]:
+        raise SmokeFailure(f"Draft and sync status diverged before blur: {frames!r}")
     sync_typing = _rect(page, ".sync-indicator-button")
     notes.blur()
-    try:
-        page.wait_for_function(
-            """() => document.querySelector('.sync-indicator-local')?.getAttribute('data-active') === 'false'""",
-            timeout=timeout_ms,
-        )
-    except Exception as exc:
-        raise SmokeFailure("Sync typing slot never became inactive") from exc
+    page.wait_for_function(
+        """() => document.querySelector('.sync-indicator-local')?.dataset.active === 'false'
+             && document.querySelector('.sync-indicator-button')?.title.startsWith('Saved,')""",
+        timeout=timeout_ms,
+    )
     sync_after = _rect(page, ".sync-indicator-button")
 
     _start_utility_paint_trace(page, ".sync-indicator-card")
@@ -746,7 +722,11 @@ def _capture_count_and_sync_slots(page: Any, timeout_ms: float) -> dict[str, Any
         raise SmokeFailure(f"Sync recent touch did not arrive; card={card_text!r}") from exc
     item_before = _rect(page, ".sync-indicator-item-name")
     time_before = _rect(page, ".sync-indicator-item-time")
-    page.locator(".sync-indicator-item-name").first.click()
+    edited = path_from_cell_id(first_cell.get_attribute("id"))
+    recent = page.locator(".sync-indicator-item-name").first
+    if recent.locator("bdi").inner_text() != edited.lstrip("/"):
+        raise SmokeFailure("Recent edits did not identify the edited image and its folder")
+    recent.click()
     try:
         page.wait_for_function(
             """() => (document.querySelector('.sync-indicator-item-time')?.textContent || '').trim() === 'Copied'""",
@@ -755,6 +735,8 @@ def _capture_count_and_sync_slots(page: Any, timeout_ms: float) -> dict[str, Any
     except Exception as exc:
         value = page.locator(".sync-indicator-item-time").first.inner_text()
         raise SmokeFailure(f"Sync copy feedback did not paint; value={value!r}") from exc
+    if page.evaluate("navigator.clipboard.readText()") != edited:
+        raise SmokeFailure("Recent edits copied a different image path")
     item_after = _rect(page, ".sync-indicator-item-name")
     time_after = _rect(page, ".sync-indicator-item-time")
     page.keyboard.press("Escape")
@@ -793,6 +775,32 @@ def _capture_count_and_sync_slots(page: Any, timeout_ms: float) -> dict[str, Any
     }
 
 
+def _hold_folder_children(page: Any) -> None:
+    page.evaluate("""() => {
+      const trace = window.__lensletSurfaceController;
+      trace.holdFolder('/scope_a|direct');
+      trace.children = [];
+      const visible = node => node?.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+      function sample() {
+        const parent = document.querySelector('.tree-row[data-path="/scope_a"]');
+        if (parent?.ariaExpanded === 'true' || trace.children.length) {
+          const child = parent?.nextElementSibling;
+          const pending = visible(child?.querySelector('[role="status"]')) &&
+            child.innerText.trim() === 'Loading folders…';
+          const label = child?.querySelector('.folder-name');
+          const ready = child?.dataset.path === '/scope_a/variations' &&
+            child.ariaLabel === 'variations' && !child.hasAttribute('aria-expanded') &&
+            child.querySelector('.tree-expand-btn')?.disabled &&
+            visible(label) && label.textContent === 'variations' &&
+            visible(child.querySelector('button[aria-label="Open actions for variations"]'));
+          trace.children.push(pending ? 'pending' : ready ? 'ready' : 'incomplete');
+        }
+        trace.frame = requestAnimationFrame(sample);
+      }
+      sample();
+    }""")
+
+
 def _capture_folder_and_context_surfaces(page: Any, timeout_ms: float) -> dict[str, Any]:
     row = page.locator('.tree-row', has=page.locator('span[title="scope_a"]')).first
     row.wait_for(state="visible", timeout=timeout_ms)
@@ -806,17 +814,23 @@ def _capture_folder_and_context_surfaces(page: Any, timeout_ms: float) -> dict[s
     before["action"] = action.evaluate(
         "node => { const r = node.getBoundingClientRect(); return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height}; }"
     )
-    page.evaluate(
-        """() => { window.__lensletSurfaceController.folderDelays['/scope_a|direct'] = 350; }"""
-    )
+    _hold_folder_children(page)
     row.get_by_role("button", name="Expand scope_a").click()
     page.locator(".tree-child-state", has_text="Loading folders").wait_for(state="visible", timeout=timeout_ms)
+    page.wait_for_function("() => window.__lensletSurfaceController.children.length", timeout=timeout_ms)
     pending = {
         "label": label.evaluate("node => { const r = node.getBoundingClientRect(); return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height}; }"),
         "count": count.evaluate("node => { const r = node.getBoundingClientRect(); return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height}; }"),
         "action": action.evaluate("node => { const r = node.getBoundingClientRect(); return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height}; }"),
     }
+    page.evaluate("() => window.__lensletSurfaceController.releaseFolder()")
     page.locator(".tree-child-state").wait_for(state="detached", timeout=timeout_ms)
+    child_frames = page.evaluate("""async () => {
+      const trace = window.__lensletSurfaceController;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      cancelAnimationFrame(trace.frame);
+      return trace.children;
+    }""")
     terminal = {
         "label": label.evaluate("node => { const r = node.getBoundingClientRect(); return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height}; }"),
         "count": count.evaluate("node => { const r = node.getBoundingClientRect(); return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height}; }"),
@@ -830,7 +844,7 @@ def _capture_folder_and_context_surfaces(page: Any, timeout_ms: float) -> dict[s
     )
 
     page.evaluate(
-        """() => { window.__lensletSurfaceController.folderDelays['/scope_a|recursive'] = 500; }"""
+        """() => { window.__lensletSurfaceController.holdFolder('/scope_a|recursive'); }"""
     )
     _start_utility_paint_trace(page, ".context-menu-panel")
     row.evaluate(
@@ -845,7 +859,7 @@ def _capture_folder_and_context_surfaces(page: Any, timeout_ms: float) -> dict[s
     menu.wait_for(state="visible", timeout=timeout_ms)
     context_samples = _stop_utility_paint_trace(page)
     menu_before = _rect(page, ".context-menu-panel")
-    menu.get_by_role("menuitem", name="Export metadata (CSV)").click()
+    menu.get_by_role("menuitem", name="Export folder metadata (CSV)").click()
     menu.get_by_role("menuitem", name="Exporting CSV…").wait_for(state="visible", timeout=timeout_ms)
     menu_after = _rect(page, ".context-menu-panel")
     context_delta = _rect_delta(menu_before, menu_after, "left", "top", "width", "height")
@@ -894,6 +908,8 @@ def _capture_folder_and_context_surfaces(page: Any, timeout_ms: float) -> dict[s
     page.set_viewport_size({"width": 1440, "height": 920})
     page.wait_for_timeout(100)
     page.keyboard.press("Escape")
+    menu.wait_for(state="detached", timeout=timeout_ms)
+    page.evaluate("() => window.__lensletSurfaceController.releaseFolder()")
     visual_overflow = max(
         0.0,
         float(visual_bounds["left"]) + 8.0 - float(visual_menu["left"]),
@@ -902,6 +918,8 @@ def _capture_folder_and_context_surfaces(page: Any, timeout_ms: float) -> dict[s
         float(visual_menu["bottom"]) - (float(visual_bounds["bottom"]) - 8.0),
     )
     violations = _first_paint_violations("ContextMenu", context_samples)
+    if [state for state, _ in groupby(child_frames)] != ["pending", "ready"]:
+        violations.append(f"FolderTree child was not ready on its first visible frame: {child_frames!r}")
     if folder_delta > 1.0:
         violations.append(f"FolderTree parent anchors moved {folder_delta:.3f}px during hydration")
     if context_delta > 1.0:
@@ -917,6 +935,7 @@ def _capture_folder_and_context_surfaces(page: Any, timeout_ms: float) -> dict[s
         )
     return {
         "folder_delta_px": folder_delta,
+        "folder_child_frames": child_frames,
         "context_delta_px": context_delta,
         "context_narrow": narrow_menu,
         "context_narrow_overflow_px": narrow_overflow,
@@ -930,6 +949,7 @@ def _capture_folder_and_context_surfaces(page: Any, timeout_ms: float) -> dict[s
 
 def _capture_similarity_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
     first_cell = page.locator('[role="gridcell"][id^="cell-"]').first
+    wait_for_selectable_cell(first_cell)
     first_cell.click()
     button = page.get_by_role("button", name="Find similar").first
     button.wait_for(state="visible", timeout=timeout_ms)
@@ -937,7 +957,9 @@ def _capture_similarity_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
         """() => !document.querySelector('button[title="Find similar"]')?.disabled""",
         timeout=timeout_ms,
     )
-    _start_utility_paint_trace(page, '[role="dialog"][aria-label="Find similar"]')
+    # Exercise a clipped run path even with this shared fixture's short names.
+    narrow = page.add_style_tag(content="#similarity-path { max-width: 9ch; }")
+    _start_utility_paint_trace(page, 'dialog.similarity-modal-shell[open]')
     button.click()
     dialog = page.get_by_role("dialog", name="Find similar")
     dialog.wait_for(state="visible", timeout=timeout_ms)
@@ -947,6 +969,13 @@ def _capture_similarity_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
         "header": _rect(page, ".similarity-modal-header"),
         "footer": _rect(page, ".similarity-modal-footer"),
     }
+    path = dialog.get_by_label("Image path")
+    selected_path = path.input_value()
+    if any(not frame.get("seedEndVisible") for frame in samples):
+        raise SmokeFailure("The similarity dialog clipped the end of its initial image path.")
+    path.press("Home")
+    path.press("ArrowRight")
+    path.press("Shift+ArrowLeft")
     dialog.get_by_role("button", name="Vector input").click()
     dialog.get_by_text("Vector (base64 float32)").wait_for(state="visible", timeout=timeout_ms)
     vector = {
@@ -956,6 +985,9 @@ def _capture_similarity_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
     }
     dialog.get_by_role("button", name="Find similar").click()
     dialog.get_by_role("alert").wait_for(state="visible", timeout=timeout_ms)
+    dialog.get_by_label("Vector (base64 float32)").and_(
+        page.locator('[aria-invalid="true"]:focus')
+    ).wait_for(state="visible", timeout=timeout_ms)
     error = {
         "shell": _rect(page, ".similarity-modal-shell"),
         "header": _rect(page, ".similarity-modal-header"),
@@ -978,11 +1010,36 @@ def _capture_similarity_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
         }"""
     )
     dialog.get_by_role("button", name="Selected image").click()
+    if not path.evaluate("""input => input.scrollLeft > 0
+        && input.scrollWidth - input.clientWidth - input.scrollLeft <= 1
+        && input.selectionStart === 0 && input.selectionEnd === 1 && input.selectionDirection === 'backward'"""):
+        raise SmokeFailure("Returning to the image path hid its filename or lost the text selection.")
+    narrow.evaluate("style => style.remove()")
+    page.evaluate("""() => {
+      const controller = window.__lensletSurfaceController;
+      controller.failNextSimilaritySearch = true;
+      controller.similaritySearchDelayMs = 100;
+    }""")
+    dialog.get_by_role("button", name="Find similar").focus()
+    page.keyboard.press("Enter")
+    failure = page.wait_for_function(
+        """() => {
+          const dialog = document.querySelector('dialog.similarity-modal-shell[open]');
+          if (!dialog?.querySelector('footer [role="alert"]')) return null;
+          return {
+            retryFocused: Boolean(dialog.querySelector('button[type="submit"]:enabled:focus-visible')),
+            path: dialog.querySelector('input[name="path"]')?.value,
+          };
+        }""",
+        timeout=timeout_ms,
+    ).json_value()
+    if not failure["retryFocused"] or failure["path"] != selected_path:
+        raise SmokeFailure(f"Failed similarity search lost keyboard focus or the selected path: {failure!r}")
     page.evaluate("() => { window.__lensletSurfaceController.similaritySearchDelayMs = 450; }")
-    dialog.get_by_role("button", name="Find similar").click()
-    dialog.get_by_role("button", name="Searching...").wait_for(state="visible", timeout=timeout_ms)
+    page.keyboard.press("Enter")
+    dialog.get_by_role("button", name="Searching…").wait_for(state="visible", timeout=timeout_ms)
     page.wait_for_function(
-        "() => window.__lensletSurfaceController.similaritySearchCount === 1",
+        "() => window.__lensletSurfaceController.similaritySearchCount === 2",
         timeout=timeout_ms,
     )
     dialog.get_by_role("button", name="Close").click()
@@ -992,15 +1049,16 @@ def _capture_similarity_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
     reopened.wait_for(state="visible", timeout=timeout_ms)
     page.wait_for_timeout(550)
     stale_lifetime = page.evaluate(
-        """() => {
-          const dialog = document.querySelector('[role="dialog"][aria-label="Find similar"]');
-          const useSelected = dialog?.querySelector('button[title="Use selected image"]');
+        """(path) => {
+          const dialog = document.querySelector('dialog.similarity-modal-shell[open]');
+          const input = dialog?.querySelector('input[name="path"]');
           return {
-            dialogVisible: dialog instanceof HTMLElement,
-            selectedPathStillAvailable: useSelected instanceof HTMLButtonElement && !useSelected.disabled,
+            dialogVisible: dialog instanceof HTMLDialogElement && dialog.contains(document.activeElement),
+            selectedPathStillAvailable: Boolean(path) && input?.value === path && !input.disabled,
             requestCount: window.__lensletSurfaceController.similaritySearchCount,
           };
-        }"""
+        }""",
+        selected_path,
     )
     reopened.get_by_role("button", name="Close").click()
     violations = _first_paint_violations("Similarity dialog", samples)
@@ -1016,6 +1074,7 @@ def _capture_similarity_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
         "samples": samples,
         "modal_delta_px": modal_delta,
         "body": body,
+        "failure": failure,
         "stale_lifetime": stale_lifetime,
         "violations": violations,
     }
@@ -1066,19 +1125,20 @@ def exercise_toolbar_probe(
     *,
     base_url: str,
     browser_timeout_ms: float,
-    playwright_timeout_error: type[BaseException],
-    playwright_error: type[BaseException],
 ) -> ToolbarSnapshots:
     page.goto(base_url, wait_until="domcontentloaded")
     wait_for_grid(page, browser_timeout_ms)
     desktop_browse = snapshot_toolbar(page)
 
-    open_viewer_with_fallback(page, browser_timeout_ms, playwright_timeout_error, playwright_error)
+    first_cell = page.locator('[role="gridcell"][id^="cell-"]').first
+    wait_for_selectable_cell(first_cell)
+    first_cell.dblclick()
+    wait_for_back_button(page, browser_timeout_ms)
     desktop_viewer = snapshot_toolbar(page)
     close_viewer(page, browser_timeout_ms)
     desktop_restored = snapshot_toolbar(page)
 
-    page.set_viewport_size({"width": 760, "height": 840})
+    page.set_viewport_size({"width": 480, "height": 840})
     page.reload(wait_until="domcontentloaded")
     wait_for_grid(page, browser_timeout_ms)
     narrow_closed = snapshot_toolbar(page)
@@ -1092,7 +1152,10 @@ def exercise_toolbar_probe(
     wait_for_mobile_search(page, disabled=True, browser_timeout_ms=browser_timeout_ms)
     narrow_restored = snapshot_toolbar(page)
 
+    # Match the permissions of the running UI, including its browser origin.
+    health = page.evaluate("async () => (await fetch('/health')).json()")
     return ToolbarSnapshots(
+        refresh_enabled=health["refresh"]["enabled"],
         desktop_browse=desktop_browse,
         desktop_viewer=desktop_viewer,
         desktop_restored=desktop_restored,
@@ -1104,7 +1167,7 @@ def exercise_toolbar_probe(
 
 def toolbar_slot_deltas(snapshots: ToolbarSnapshots) -> dict[str, float]:
     slot_deltas: dict[str, float] = {}
-    for slot_name in ("back", "refresh", "nav", "upload", "search-desktop", "search-toggle"):
+    for slot_name in ("back", "refresh", "nav", "search-desktop", "search-toggle"):
         comparisons = [
             delta
             for delta in (
@@ -1179,8 +1242,16 @@ def toolbar_violations(
         )
 
     assert_hidden_control_state(snapshots.desktop_browse, "back", "desktop browse state", violations)
-    assert_hidden_control_state(snapshots.desktop_viewer, "refresh", "desktop viewer state", violations)
-    assert_hidden_control_state(snapshots.desktop_viewer, "upload", "desktop viewer state", violations)
+    if snapshots.refresh_enabled:
+        for state in (snapshots.desktop_browse, snapshots.desktop_restored):
+            refresh = state["controls"]["refresh"]
+            if not refresh or refresh["ariaHidden"] or refresh["disabled"]:
+                violations.append("desktop browse state: root refresh unavailable on a refreshable folder")
+        assert_hidden_control_state(snapshots.desktop_viewer, "refresh", "desktop viewer state", violations)
+    elif any(state["controls"]["refresh"] for state in (
+        snapshots.desktop_browse, snapshots.desktop_viewer, snapshots.desktop_restored,
+    )):
+        violations.append("static source: toolbar includes an unavailable root refresh")
     assert_hidden_control_state(snapshots.desktop_viewer, "search-desktop", "desktop viewer state", violations)
     assert_hidden_control_state(snapshots.narrow_closed, "search-mobile", "narrow browse closed state", violations)
     if snapshots.narrow_closed.get("searchRowPointerEvents") != "none":
@@ -1255,22 +1326,13 @@ def run_toolbar_probe(base_url: str, max_delta_px: float, browser_timeout_ms: fl
                 page,
                 base_url=base_url,
                 browser_timeout_ms=browser_timeout_ms,
-                playwright_timeout_error=playwright_timeout_error,
-                playwright_error=playwright_error,
             )
             snapshots.cold_first_frames = cold_first_frames
             context.close()
             surface_context = browser.new_context(viewport={"width": 1440, "height": 920})
             surface_context.grant_permissions(["clipboard-read", "clipboard-write"], origin=base_url)
             surface_context.add_init_script(SURFACE_STABILITY_INIT_SCRIPT)
-            surface_context.route(
-                "**/embeddings",
-                lambda route: route.fulfill(
-                    status=200,
-                    content_type="application/json",
-                    body='{"embeddings":[{"name":"probe","dimension":4,"dtype":"float32","metric":"cosine"}],"rejected":[]}',
-                ),
-            )
+            register_embedding_fixture(surface_context)
             surface_page = surface_context.new_page()
             surface_page.set_default_timeout(browser_timeout_ms)
             snapshots.surface_stability = exercise_surface_stability(
@@ -1279,6 +1341,7 @@ def run_toolbar_probe(base_url: str, max_delta_px: float, browser_timeout_ms: fl
                 timeout_ms=browser_timeout_ms,
             )
             surface_context.close()
+            snapshots.surface_stability["forced_colors"] = exercise_forced_colors(browser, base_url, browser_timeout_ms)
             browser.close()
     except playwright_timeout_error as exc:
         raise SmokeFailure(f"playwright timeout: {exc}") from exc

@@ -1,7 +1,8 @@
 export const LONG_PRESS_DELAY_MS = 500
 export const LONG_PRESS_DELAY_MIN_MS = 450
 export const LONG_PRESS_DELAY_MAX_MS = 600
-export const LONG_PRESS_MOVE_TOLERANCE_PX = 8
+export const TAP_MOVE_TOLERANCE_PX = 8
+export const DOUBLE_CLICK_SUPPRESSION_MS = 450
 
 export type LongPressCancelReason =
   | 'movement'
@@ -49,7 +50,7 @@ export class LongPressController {
 
   constructor(options: LongPressControllerOptions) {
     this.delayMs = clampLongPressDelay(options.delayMs ?? LONG_PRESS_DELAY_MS)
-    this.moveTolerancePx = Math.max(0, options.moveTolerancePx ?? LONG_PRESS_MOVE_TOLERANCE_PX)
+    this.moveTolerancePx = Math.max(0, options.moveTolerancePx ?? TAP_MOVE_TOLERANCE_PX)
     this.onLongPress = options.onLongPress
     this.onCancel = options.onCancel
   }

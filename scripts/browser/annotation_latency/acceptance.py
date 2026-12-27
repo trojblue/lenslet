@@ -132,9 +132,9 @@ def _open_metrics_panel(page: Any) -> None:
 
 
 def _metric_dropdown_scrollbar_evidence(page: Any) -> dict[str, Any]:
-    trigger = page.get_by_role("button", name="Metric", exact=True).first
+    trigger = page.locator('[data-metric-selector] button[aria-haspopup="listbox"]').first
     trigger.click()
-    panel = page.locator('.dropdown-panel[role="listbox"][aria-label="Metric"]').first
+    panel = page.locator('.dropdown-panel[aria-label="Metric"]').first
     panel.wait_for(state="visible")
     evidence = panel.evaluate(
         """element => {
@@ -179,8 +179,10 @@ def _run_filter_and_wide_panel_acceptance(
 ) -> dict[str, Any]:
     input_box = page.get_by_role("textbox", name="Filename contains")
     evidence.phase = "committed_filter"
+    # Every row uses the same source JPEG. The filter matches gallery filenames.
+    filename = Path(visible_paths(page)[0]).stem
     input_box.click()
-    input_box.press_sequentially("shared.jpg", delay=10)
+    input_box.press_sequentially(filename, delay=10)
     commit_started = time.monotonic()
     page.wait_for_timeout(300)
     filter_quiescence = wait_for_quiescence(
@@ -190,6 +192,8 @@ def _run_filter_and_wide_panel_acceptance(
     filter_requests = evidence.phase_summary("committed_filter")
     if not filter_quiescence["completed"]:
         raise SmokeFailure(f"committed text filter did not quiesce: {filter_quiescence}")
+    if any(filename not in Path(path).name for path in visible_paths(page)):
+        raise SmokeFailure("filename filter kept an unrelated gallery item")
     if filter_requests["query_requests"] != 1 or filter_requests["facet_requests"] != 0:
         raise SmokeFailure(
             "ten characters did not commit one query while retaining population facets: "
@@ -211,7 +215,7 @@ def _run_filter_and_wide_panel_acceptance(
         raise SmokeFailure(f"Enter did not commit exactly once: {reset_requests}")
 
     evidence.phase = "filter_blur"
-    input_box.fill("shared.jp")
+    input_box.fill(filename[:-1])
     input_box.press("Tab")
     blur_quiescence = wait_for_quiescence(
         page, evidence, "filter_blur", timeout_ms=timeout_ms,
@@ -238,7 +242,7 @@ def _run_filter_and_wide_panel_acceptance(
     if input_box.input_value() != "" or not page.get_by_role(
         "button", name="Apply Filename contains",
     ).is_disabled():
-        raise SmokeFailure("committed Notes draft did not resynchronize after Apply")
+        raise SmokeFailure("committed filename draft did not resynchronize after Apply")
 
     metric_dropdown_scrollbar = _metric_dropdown_scrollbar_evidence(page)
     evidence.phase = "wide_panel"
@@ -325,7 +329,7 @@ def _run_annotation_round(
     owner_evidence.phase = phase
     remote_evidence.phase = phase
     owner_page.locator(f'[id="cell-{_encode_path(target_path)}"]').click()
-    star_button = owner_page.get_by_role("button", name="1 star")
+    star_button = owner_page.get_by_role("button", name="1 star", exact=True)
     star_button.wait_for(state="visible")
     install_projection_probe(owner_page, target_path)
     install_projection_probe(remote_page, target_path)

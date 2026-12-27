@@ -86,7 +86,7 @@ def finalize_browse_app(
         record_update=adapters.record_update,
     )
     register_presence_routes(app)
-    register_embedding_routes(app, assembly.embedding_manager)
+    register_embedding_routes(app, assembly.embedding_manager, adapters.to_item)
     if adapters.include_index_routes:
         register_og_routes(app, enabled=context.og_preview)
         register_index_routes(app, og_preview=context.og_preview)

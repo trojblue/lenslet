@@ -1,15 +1,19 @@
+import asyncio
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import httpx
 from PIL import Image
 
-from lenslet.server import create_app, create_app_from_storage
+from lenslet.server import LocalAppOptions, create_app, create_app_from_storage
+from lenslet.storage.dataset import DatasetStorage
 from lenslet.storage.memory import MemoryStorage
+from lenslet.storage.table import TableStorage, TableStorageOptions
 
 
-def _make_image(path: Path) -> None:
+def _make_image(path: Path, color: tuple[int, int, int] = (32, 64, 128)) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (4, 4), color=(32, 64, 128)).save(path, format="JPEG")
+    Image.new("RGB", (4, 4), color=color).save(path, format="JPEG")
 
 
 def _folders_request(client: TestClient, path: str, **params):
@@ -21,6 +25,89 @@ def _recursive(client: TestClient, path: str) -> dict:
     resp = _folders_request(client, path, recursive="1")
     assert resp.status_code == 200
     return resp.json()
+
+
+def test_indexed_child_kinds_match_across_folder_and_gallery_reads(tmp_path: Path) -> None:
+    paths = ["shots/day/a.jpg", "shots/daylight/b.jpg", "shots/daylight/sub/c.jpg"]
+    for path in paths:
+        _make_image(tmp_path / path)
+    table = TableStorage(
+        [{"path": path} for path in paths],
+        options=TableStorageOptions(root=str(tmp_path), source_column="path", skip_dimension_probe=True),
+    )
+    dataset = DatasetStorage({"shots": [str(tmp_path / path) for path in paths]})
+    expected = [{"name": "day", "kind": "leaf"}, {"name": "daylight", "kind": "branch"}]
+
+    async def check() -> None:
+        for storage in (table, dataset):
+            transport = httpx.ASGITransport(app=create_app_from_storage(storage))
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                for revision, recursive in enumerate((False, True), start=1):
+                    scope = {"path": "/shots", "recursive": recursive}
+                    summary = await client.get("/folders", params={**scope, "count_only": 1})
+                    headers = {
+                        "X-Lenslet-Client-Session": "child-kinds",
+                        "X-Lenslet-Query-Revision": str(revision),
+                    }
+                    gallery = await client.post("/folders/query", json=scope, headers=headers)
+                    for result in (summary, gallery):
+                        assert result.status_code == 200, result.text
+                        assert result.json()["folders"] == expected
+
+    asyncio.run(check())
+
+
+def test_memory_child_kind_does_not_trigger_an_unvisited_folder_read(tmp_path: Path) -> None:
+    _make_image(tmp_path / "shots/day/a.jpg")
+    storage = MemoryStorage(str(tmp_path))
+
+    async def check() -> None:
+        transport = httpx.ASGITransport(app=create_app_from_storage(storage))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            async def children() -> list[dict[str, str]]:
+                response = await client.get("/folders", params={"path": "/shots", "count_only": 1})
+                return response.json()["folders"]
+
+            assert await children() == [{"name": "day", "kind": "branch"}]
+            assert not storage._index_exists("shots/day")
+            storage.load_recursive_index("/shots/day")
+            assert await children() == [{"name": "day", "kind": "leaf"}]
+            _make_image(tmp_path / "shots/day/late/b.jpg")
+            storage.invalidate_subtree("/shots/day")
+            assert await children() == [{"name": "day", "kind": "branch"}]
+
+    asyncio.run(check())
+
+
+def test_local_scopes_keep_significant_spaces_across_query_and_cache(tmp_path: Path) -> None:
+    folders = ("Album", " Album", "Album\u00a0")
+    for index, folder in enumerate(folders):
+        _make_image(tmp_path / folder / "rain.jpg", (80 * index, 64, 128))
+    app = create_app(str(tmp_path), options=LocalAppOptions(no_write=True))
+
+    async def check() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            for revision, folder in enumerate((*folders, folders[0]), start=1):
+                path = f"/{folder}"
+                image_path = f"{path}/rain.jpg"
+                scope = {"path": path, "recursive": True}
+                listing = await client.get("/folders", params=scope)
+                headers = {
+                    "X-Lenslet-Client-Session": "literal-paths",
+                    "X-Lenslet-Query-Revision": str(revision),
+                }
+                query = await client.post("/folders/query", json=scope, headers=headers)
+                for response in (listing, query):
+                    assert response.status_code == 200, response.text
+                    payload = response.json()
+                    assert payload["path"] == path
+                    assert [item["path"] for item in payload["items"]] == [image_path]
+                original = await client.get("/file", params={"path": image_path})
+                assert original.status_code == 200
+                assert original.content == (tmp_path / folder / "rain.jpg").read_bytes()
+
+    asyncio.run(check())
 
 
 def test_recursive_returns_full_sorted_list(tmp_path: Path) -> None:

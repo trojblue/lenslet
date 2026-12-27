@@ -125,35 +125,113 @@ def exercise_operator_dropdowns(page: Any, timeout_ms: float) -> dict[str, Any]:
     return checks
 
 
+def _tab_from_empty_results(page: Any, minimum: Any, value: str, timeout_ms: float) -> list[dict[str, Any]]:
+    """Keep the population editable while a previously empty grid refreshes."""
+    page.wait_for_function(
+        """() => document.querySelector('[data-metric-card-host] [data-count-role="filtered"]')
+          ?.textContent === 'Filtered: 0'""",
+        timeout=timeout_ms,
+    )
+    minimum.fill(value)
+    minimum.evaluate(
+        """input => {
+          const card = input.closest('[data-metric-card-host]');
+          const max = card.querySelector('[aria-label="quality_score maximum"]');
+          window.__rangeFocus = new Promise(resolve => {
+            const frames = [];
+            const sample = () => {
+              frames.push({
+                focused: document.activeElement === max,
+                editable: !max.disabled && !max.closest('[inert]'),
+                minimum: input.value,
+                filtered: card.querySelector('[data-count-role="filtered"]')?.textContent,
+              });
+              if (frames.length === 3) resolve(frames);
+              else requestAnimationFrame(sample);
+            };
+            input.addEventListener('blur', () => requestAnimationFrame(sample), { once: true });
+          });
+        }"""
+    )
+    held: list[Any] = []
+
+    def hold(route: Any) -> None:
+        held.append(route)
+
+    page.route("**/folders/query", hold)
+    try:
+        with page.expect_request("**/folders/query", timeout=timeout_ms):
+            page.keyboard.press("Tab")
+        return page.evaluate("() => window.__rangeFocus")
+    finally:
+        page.unroute("**/folders/query", hold)
+        for route in held:
+            route.fallback()
+
+
+def _save_shared_projection(page: Any, timeout_ms: float) -> None:
+    """A connected peer must see the save without losing an in-progress draft."""
+    context = page.context.browser.new_context(viewport=page.viewport_size)
+    try:
+        peer = context.new_page()
+        peer.set_default_timeout(timeout_ms)
+        with peer.expect_response("**/events*"):
+            peer.goto(urlsplit(page.url)._replace(query="", fragment="").geturl(), wait_until="domcontentloaded")
+        peer.get_by_role("button", name="Save view", exact=True).click()
+        draft = peer.get_by_role("textbox", name="Folder name")
+        draft.fill("Peer draft")
+
+        page.get_by_role("button", name="Save view", exact=True).click()
+        page.get_by_role("textbox", name="Folder name").fill("Projection fixture")
+        with peer.expect_request("**/views"):
+            page.get_by_role("button", name="Save shared folder", exact=True).click()
+        for tab in (page, peer):
+            tab.get_by_role("button", name="Projection fixture", exact=True).wait_for(timeout=timeout_ms)
+        if draft.input_value() != "Peer draft" or not draft.evaluate("el => el === document.activeElement"):
+            raise AssertionError("A live smart folder update interrupted the peer's draft")
+    finally:
+        context.close()
+
+
 def _exercise_external_filter_projection(page: Any, timeout_ms: float) -> dict[str, Any]:
     width = page.get_by_label("Width pixels")
     minimum = page.get_by_label("quality_score minimum")
     maximum = page.get_by_label("quality_score maximum")
     filename = page.get_by_role("textbox", name="Filename contains", exact=True)
-    clear = page.locator('[data-grid-top-rail] button:has-text("Clear all")').first
+    clear = page.locator('[data-grid-top-stack] button:has-text("Clear all")').first
     domain_min = float(minimum.get_attribute("placeholder") or "0")
     domain_max = float(maximum.get_attribute("placeholder") or "1")
     range_min = f"{domain_min + (domain_max - domain_min) * 0.2:g}"
     range_max = f"{domain_min + (domain_max - domain_min) * 0.8:g}"
 
-    def set_committed_inputs() -> None:
+    def set_committed_inputs(*, advance: bool = False) -> None:
         width.fill("640")
         minimum.fill(range_min)
         minimum.press("Enter")
         maximum.fill(range_max)
         maximum.press("Enter")
         filename.fill("committed")
+        if advance:
+            filename.press("Tab")
         page.wait_for_timeout(300)
         clear.wait_for(state="visible", timeout=timeout_ms)
 
     def clear_without_focus_change() -> None:
         page.evaluate(
-            """() => Array.from(document.querySelectorAll('[data-grid-top-rail] button'))
+            """() => Array.from(document.querySelectorAll('[data-grid-top-stack] button'))
               .find(button => (button.textContent || '').trim() === 'Clear all')?.click()"""
         )
         page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => resolve(null)))")
 
-    set_committed_inputs()
+    set_committed_inputs(advance=True)
+    after_text_tab = page.evaluate("() => document.activeElement?.getAttribute('aria-label')")
+    adjusted_min = f"{domain_min + (domain_max - domain_min) * 0.3:g}"
+    empty_frames = _tab_from_empty_results(page, minimum, adjusted_min, timeout_ms)
+    maximum.fill(range_min)
+    maximum.press("Enter")
+    width.fill("-1")
+    width.press("Enter")
+    rejected = [field.get_attribute("aria-invalid") for field in (maximum, width)]
     filename.focus()
     clear_without_focus_change()
     page.wait_for_timeout(300)
@@ -178,8 +256,8 @@ def _exercise_external_filter_projection(page: Any, timeout_ms: float) -> dict[s
           === 'active-draft'""",
         timeout=timeout_ms,
     )
-    clear.wait_for(state="visible", timeout=timeout_ms)
-    clear.click()
+    # Only the filename chip remains after committing the active draft.
+    page.locator('[data-grid-top-rail] button[aria-label^="Clear filter Filename"]').click()
     page.wait_for_function(
         """() => {
           const value = selector => document.querySelector(selector)?.value || '';
@@ -214,7 +292,7 @@ def _exercise_external_filter_projection(page: Any, timeout_ms: float) -> dict[s
     width.press("Enter")
     page.wait_for_timeout(300)
     requests_after_commit = list(draft_requests)
-    clear.click()
+    page.locator('[data-grid-top-rail] button[aria-label^="Clear filter Width"]').click()
     page.wait_for_function(
         """() => (document.querySelector('[aria-label="Width pixels"]')?.value || '') === ''""",
         timeout=timeout_ms,
@@ -227,14 +305,12 @@ def _exercise_external_filter_projection(page: Any, timeout_ms: float) -> dict[s
     minimum.press("Enter")
     maximum.fill(range_max)
     maximum.press("Enter")
-    page.get_by_role("button", name="Folders").click()
-    page.once("dialog", lambda dialog: dialog.accept("Projection fixture"))
-    page.get_by_role("button", name="+ New").click()
-    page.get_by_role("button", name="Projection fixture").wait_for(timeout=timeout_ms)
+    page.get_by_role("button", name="Folders", exact=True).click()
+    _save_shared_projection(page, timeout_ms)
     page.get_by_role("button", name="Metrics and Filters", exact=True).click()
     clear.wait_for(state="visible", timeout=timeout_ms)
     clear.click()
-    page.get_by_role("button", name="Folders").click()
+    page.get_by_role("button", name="Folders", exact=True).click()
     page.get_by_role("button", name="Projection fixture").click()
     page.get_by_role("button", name="Metrics and Filters", exact=True).click()
     width.wait_for(state="visible", timeout=timeout_ms)
@@ -246,22 +322,28 @@ def _exercise_external_filter_projection(page: Any, timeout_ms: float) -> dict[s
     try:
         restored_page.goto(page.url, wait_until="domcontentloaded")
         restored_page.get_by_role("grid", name="Gallery").wait_for(timeout=timeout_ms)
-        restored_page.get_by_role("button", name="Metrics and Filters", exact=True).click()
+        # A shared URL must restore the tab and selected metric without further input.
         restored_page.get_by_label("Width pixels").wait_for(state="visible", timeout=timeout_ms)
-        metric_trigger = restored_page.locator(
-            '[data-metric-selector] button[aria-haspopup="listbox"]'
-        ).first
-        metric_trigger.click()
-        restored_page.get_by_role("option", name="quality_score", exact=True).click()
         restored_page.locator(
             '[data-metric-histogram-card="quality_score"][data-facet-state="ready"]'
         ).wait_for(state="visible", timeout=timeout_ms)
         restored = _filter_control_values(restored_page)
+        open_range = _clear_restored_minimum(restored_page, range_max, timeout_ms)
     finally:
         restored_page.close()
     clear.click()
 
     violations: list[str] = []
+    if after_text_tab != "Filename does not contain":
+        violations.append(f"committing a text filter interrupted Tab: {after_text_tab!r}")
+    if rejected != ["true", "true"]:
+        violations.append(f"invalid range and width were not flagged before Clear all: {rejected!r}")
+    if not empty_frames or any(
+        not frame["focused"] or not frame["editable"]
+        or frame["minimum"] != adjusted_min or frame["filtered"] != "Filtered: 0"
+        for frame in empty_frames
+    ):
+        violations.append(f"empty results interrupted Min to Max editing: {empty_frames!r}")
     expected_active_clear = {
         "operator": ">=",
         "width": "",
@@ -305,6 +387,8 @@ def _exercise_external_filter_projection(page: Any, timeout_ms: float) -> dict[s
             f"URL view restore projected stale controls: {restored!r}; url={shared_url!r}"
         )
     return {
+        "empty_result_frames": empty_frames,
+        "after_text_tab": after_text_tab,
         "active_clear": active_clear,
         "focus_only_text": focus_only_text,
         "focus_only_range": focus_only_range,
@@ -317,9 +401,43 @@ def _exercise_external_filter_projection(page: Any, timeout_ms: float) -> dict[s
         },
         "smart_folder": smart_folder,
         "restored": restored,
+        "open_range": open_range,
         "shared_url": shared_url,
         "violations": violations,
     }
+
+
+def _clear_restored_minimum(page: Any, upper: str, timeout_ms: float) -> dict[str, Any]:
+    """A blank input must stay open when the filter moves to another folder."""
+    minimum = page.get_by_label("quality_score minimum")
+    minimum.fill("")
+    minimum.evaluate("""input => {
+      const card = input.closest('[data-metric-histogram-card]');
+      const before = card.getBoundingClientRect();
+      window.openBoundPaint = new Promise(resolve => {
+        input.addEventListener('keydown', () => requestAnimationFrame(() => {
+          const after = card.getBoundingClientRect();
+          resolve({
+            min: input.value,
+            max: card.querySelector('[aria-label="quality_score maximum"]').value,
+            label: document.querySelector('button[aria-label^="Clear filter quality_score "]')?.ariaLabel,
+            shift: Math.max(Math.abs(after.top - before.top), Math.abs(after.height - before.height))
+          });
+        }), {once: true});
+      });
+    }""")
+    with page.expect_request("**/folders/query", timeout=timeout_ms) as submitted:
+        minimum.press("Enter")
+    first = page.evaluate("window.openBoundPaint")
+    clauses = submitted.value.post_data_json["filters"]["and"]
+    bounds = [clause["metricRange"] for clause in clauses if "metricRange" in clause]
+    if (
+        bounds != [{"key": "quality_score", "max": float(upper)}]
+        or first["min"] or first["max"] != upper or first["shift"] > 1
+        or first.get("label") != f"Clear filter quality_score <= {upper}"
+    ):
+        raise AssertionError(f"Clearing Min did not leave an upper-only filter: {first!r} {bounds!r}")
+    return {"first_paint": first, "submitted": bounds}
 
 
 def _select_operator(page: Any, dimension: str, value: str, timeout_ms: float) -> None:

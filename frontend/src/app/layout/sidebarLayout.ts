@@ -1,8 +1,15 @@
+import type { ViewState } from '../../lib/types'
 import { RESPONSIVE_LAYOUT_CONSTANTS } from './responsiveLayoutPolicy'
 
 export const LEFT_SIDEBAR_RAIL_WIDTH_PX = RESPONSIVE_LAYOUT_CONSTANTS.leftRailWidth
 
 export type LeftTool = 'folders' | 'metrics' | 'derived'
+
+// A shared tab remembers the editor to reopen. Only a temporary pane would
+// cover the results, so a docked tab can still open alongside the images.
+export function linksToResults({ query, viewState }: { query: string; viewState: ViewState }): boolean {
+  return !!query.trim() || viewState.filters.and.length > 0
+}
 
 export function toggleLeftPanelContent(open: boolean): boolean {
   return !open

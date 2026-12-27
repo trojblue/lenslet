@@ -7,37 +7,17 @@ vi.mock('../../Dropdown', () => ({
 }))
 
 const baseProps = {
+  open: true,
   viewMode: 'grid' as const,
-  currentSort: 'builtin:added',
-  sortOnlyOptions: [{ label: 'Sort by', options: [{ value: 'builtin:added', label: 'Date added' }] }],
-  sortDisabled: false,
-  sortControlsDisabled: false,
-  sortDir: 'desc' as const,
-  isRandom: false,
-  showSelectModeToggle: true,
-  multiSelectMode: false,
-  selectModeLabel: 'Select',
-  uploadBusy: false,
-  uploadDisabled: false,
-  themePreset: 'teal' as const,
-  autoloadImageMetadata: false,
-  proxyHttpOriginals: false,
-  compareOrderMode: 'gallery' as const,
+  sortControls: {},
+  settings: { value: 'teal' as const, onChange: () => {} },
   filtersOpen: false,
   filtersRef: { current: null },
   totalFilterCount: 0,
   starsInFilterList: [],
-  refreshEnabled: true,
   refreshBusy: false,
-  leftOpen: true,
-  rightOpen: true,
-  onToggleSortDir: () => {},
   onToggleFilters: () => {},
   onRefreshRoot: () => {},
-  onThemePresetChange: () => {},
-  onAutoloadImageMetadataChange: () => {},
-  onProxyHttpOriginalsChange: () => {},
-  onCompareOrderModeChange: () => {},
 }
 
 describe('ToolbarMobileDrawer theme mount', () => {
@@ -56,12 +36,15 @@ describe('ToolbarMobileDrawer theme mount', () => {
     const html = renderToStaticMarkup(
       <ToolbarMobileDrawer
         {...baseProps}
-        launchSession={{
-          kind: 'hf_dataset',
-          loaded_from_label: 'Hugging Face dataset',
-          target_label: 'owner/repo',
-          title_label: 'owner/repo',
-          copy_command: 'lenslet owner/repo',
+        settings={{
+          ...baseProps.settings,
+          launchSession: {
+            kind: 'hf_dataset',
+            loaded_from_label: 'Hugging Face dataset',
+            target_label: 'owner/repo',
+            title_label: 'owner/repo',
+            copy_command: 'lenslet owner/repo',
+          },
         }}
       />,
     )
@@ -70,17 +53,16 @@ describe('ToolbarMobileDrawer theme mount', () => {
     expect(html).toContain('Settings (Teal)')
   })
 
-  it('removes unavailable select/upload commands from the drawer grid', () => {
+  it('keeps inline actions out of the drawer', () => {
     const html = renderToStaticMarkup(
       <ToolbarMobileDrawer
         {...baseProps}
-        showSelectModeToggle={false}
-        onUploadClick={undefined}
+        drawerSort={false}
       />,
     )
 
-    expect(html).not.toContain('data-toolbar-control="drawer-select"')
-    expect(html).not.toContain('data-toolbar-control="drawer-upload"')
+    expect(html).not.toContain('data-toolbar-control="drawer-sort"')
+    expect(html).not.toContain('data-toolbar-control="drawer-filters"')
     expect(html).not.toContain('toolbar-control-hidden')
   })
 
@@ -88,8 +70,7 @@ describe('ToolbarMobileDrawer theme mount', () => {
     const html = renderToStaticMarkup(
       <ToolbarMobileDrawer
         {...baseProps}
-        onUploadClick={() => {}}
-        onToggleMultiSelectMode={() => {}}
+        sizeControl={<input type="range" aria-label="Thumbnail size" />}
       />,
     )
 
@@ -100,7 +81,6 @@ describe('ToolbarMobileDrawer theme mount', () => {
     expect(html).toContain('data-toolbar-control="drawer-sort"')
     expect(html).toContain('data-toolbar-control="drawer-filters"')
     expect(html).toContain('data-toolbar-control="drawer-refresh"')
-    expect(html).toContain('data-toolbar-control="drawer-select"')
-    expect(html).toContain('data-toolbar-control="drawer-upload"')
+    expect(html).toContain('aria-label="Thumbnail size"')
   })
 })

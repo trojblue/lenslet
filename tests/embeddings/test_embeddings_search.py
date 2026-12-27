@@ -1,9 +1,12 @@
-from pathlib import Path
+import asyncio
 import base64
 import os
+from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import Mock
 
+import httpx
 import pytest
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -16,7 +19,8 @@ from lenslet.embeddings.detect import columns_without_embeddings, detect_embeddi
 from lenslet.embeddings.embedder import EmbedConfig
 from lenslet.embeddings.index import EmbeddingMatch
 from lenslet.indexing_status import IndexingLifecycle
-from lenslet.web.context import AppContext, set_app_context
+from lenslet.web.browse import build_table_query_item_payload
+from lenslet.web.context import AppContext, get_app_context, set_app_context
 from lenslet.web.routes.embeddings import register_embedding_routes
 from lenslet.web.runtime import AppRuntime
 from lenslet.web.sync.events import EventBroker, IdempotencyCache
@@ -24,7 +28,7 @@ from lenslet.web.sync.presence import PresenceMetrics, PresenceTracker
 from lenslet.web.thumbs import ThumbnailScheduler
 from lenslet.storage.table import TableStorage, TableStorageOptions, load_parquet_table
 from lenslet.storage.table.query_coordinator import TableQueryCoordinator
-from lenslet.server import create_app
+from lenslet.server import EmbeddingAppOptions, TableAppOptions, create_app, create_app_from_table
 from lenslet.workspace import Workspace
 
 np = pytest.importorskip("numpy")
@@ -50,6 +54,13 @@ class _StubEmbeddingManager:
 
     def __init__(self) -> None:
         self.row_indices: list[int] = []
+        self.paths: dict[int, str] = {}
+
+    def for_source(
+        self, _generation: object, row_index_map: Callable[[], dict[int, str]],
+    ) -> "_StubEmbeddingManager":
+        self.paths = row_index_map()
+        return self
 
     @staticmethod
     def get_spec(name: str):
@@ -137,7 +148,9 @@ def test_embedding_search_uses_current_request_context_storage(tmp_path: Path) -
     app = FastAPI()
     manager = _StubEmbeddingManager()
     set_app_context(app, context)
-    register_embedding_routes(app, manager)
+    register_embedding_routes(
+        app, manager, lambda _storage, row: build_table_query_item_payload(row, show_source=False),
+    )
     set_app_context(app, replace(context, storage=updated_storage))
 
     try:
@@ -152,6 +165,7 @@ def test_embedding_search_uses_current_request_context_storage(tmp_path: Path) -
     assert response.status_code == 200
     assert response.json()["items"][0]["path"] == "/updated.jpg"
     assert manager.row_indices == [0]
+    assert manager.paths == {0: "updated.jpg"}
 
 
 def test_embedding_search_by_path_and_vector(tmp_path: Path):
@@ -267,9 +281,119 @@ def test_lazy_embedding_load_rejects_changed_table_source(tmp_path: Path) -> Non
     }
 
 
+def test_similarity_uses_current_paths_and_visible_rows_after_switch_and_restart(tmp_path: Path) -> None:
+    for image in ("a.jpg", "b.jpg", "c.jpg", "d.jpg"):
+        _make_image(tmp_path / image)
+    vectors = np.eye(3, dtype=np.float32).tolist()
+    table = pa.table({
+        "original": ["a.jpg", "b.jpg", None],
+        "alternate": [None, "c.jpg", "d.jpg"],
+        "clip": pa.array(vectors, type=pa.list_(pa.float32(), 3)),
+    })
+    source = tmp_path / "images.parquet"
+    _write_parquet(source, table)
+    workspace = Workspace.for_dataset(str(tmp_path), can_write=True)
+    workspace.ensure()
+    options = TableAppOptions(
+        base_dir=str(tmp_path),
+        embedding_table_path=str(source),
+        embedding=EmbeddingAppOptions(preload=True),
+        workspace=workspace,
+    )
+
+    async def check(initial: str, switched: str) -> None:
+        app = create_app_from_table(table, options=replace(options, source_column=initial))
+        transport = httpx.ASGITransport(app=app)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=transport, base_url="http://test",
+        ) as client:
+            headers = {"X-Lenslet-Image-Column": (await client.get("/table/source-columns")).json()["source_column_id"]}
+
+            async def verify(column: str) -> None:
+                visible = {i: f"/{name}" for i, name in enumerate(table[column].to_pylist()) if name}
+                for row, path in visible.items():
+                    for query in (
+                        {"kind": "path", "path": path},
+                        {"kind": "vector", "vector_b64": _encode_vec(vectors[row])},
+                    ):
+                        reply = await client.post(
+                            "/embeddings/search", json={"embedding": "clip", "query": query}, headers=headers,
+                        )
+                        assert reply.status_code == 200
+                        matches = reply.json()["items"]
+                        assert matches[0]["path"] == path
+                        assert {item["row_index"]: item["path"] for item in matches} == visible
+
+            await verify(initial)
+            change = await client.post("/table/source-column", json={"source_column": switched})
+            assert change.status_code == 200
+            for query in (
+                {"kind": "path", "path": "/a.jpg"},
+                {"kind": "vector", "vector_b64": _encode_vec(vectors[0])},
+            ):
+                stale = await client.post(
+                    "/embeddings/search", json={"embedding": "clip", "query": query}, headers=headers,
+                )
+                assert stale.status_code == 409
+                assert stale.json() == {"detail": "image_column_changed"}
+            headers["X-Lenslet-Image-Column"] = change.json()["source_column_id"]
+            await verify(switched)
+
+    asyncio.run(check("original", "alternate"))
+    asyncio.run(check("alternate", "original"))
+
+
+@pytest.mark.parametrize("show_source", [False, True])
+def test_similarity_projects_ranked_browse_items_across_folders(tmp_path: Path, show_source: bool) -> None:
+    for name in ("a.jpg", "b.jpg", "c.jpg"):
+        _make_image(tmp_path / "originals" / name)
+    table = pa.table({
+        "source": ["originals/a.jpg", "originals/b.jpg", "originals/c.jpg"],
+        "path": ["Coast/seed.jpg", "Forest/low.jpg", "Lake/high.jpg"],
+        "sharpness": [81.71, 6.0, 70.07],
+        "lighting": ["soft", "dark", "soft"],
+        "description": ["private caption"] * 3,
+        "clip": pa.array([[1, 0], [0, 1], [1, 0.1]], type=pa.list_(pa.float32(), 2)),
+    })
+    source = tmp_path / "similar.parquet"
+    _write_parquet(source, table)
+    app = create_app_from_table(table, options=TableAppOptions(
+        base_dir=str(tmp_path), source_column="source", path_column="path",
+        embedding_table_path=str(source), show_source=show_source,
+    ))
+
+    async def check() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=transport, base_url="http://test",
+        ) as client:
+            storage = get_app_context(app).storage
+            sidecar = storage.ensure_sidecar("/Lake/high.jpg")
+            sidecar.update(star=4, notes="Keep", tags=["blue"], metrics={"review": 7.5})
+            storage.set_sidecar("/Lake/high.jpg", sidecar)
+            reply = await client.post("/embeddings/search", json={
+                "embedding": "clip", "query": {"kind": "path", "path": "/Coast/seed.jpg"}, "top_k": 2,
+            })
+            assert reply.status_code == 200
+            seed, other = reply.json()["items"]
+            assert seed["path"] == "/Coast/seed.jpg"
+            assert other["path"] == "/Lake/high.jpg"
+            assert seed["score"] > other["score"]
+            assert (other["width"], other["height"]) == (8, 6)
+            assert other["metrics"] == {"sharpness": 70.07, "review": 7.5}
+            assert other["mutable_metric_keys"] == ["review"]
+            assert other["categoricals"] == {"lighting": "soft"}
+            assert (other["star"], other["notes"], other["tags"]) == (4, "Keep", ["blue"])
+            assert other.get("source") == ("originals/c.jpg" if show_source else None)
+            assert "private caption" not in reply.text
+            assert "table_fields" not in reply.text
+
+    asyncio.run(check())
+
+
 def test_embedding_search_requires_discriminated_query_payload() -> None:
     app = FastAPI()
-    register_embedding_routes(app, _StubEmbeddingManager())
+    register_embedding_routes(app, _StubEmbeddingManager(), Mock())
 
     with TestClient(app) as client:
         legacy_response = client.post(
@@ -287,7 +411,7 @@ def test_embedding_search_requires_discriminated_query_payload() -> None:
 
 def test_embedding_search_app_failures_use_error_response_envelope() -> None:
     app = FastAPI()
-    register_embedding_routes(app, None)
+    register_embedding_routes(app, None, Mock())
 
     schema = app.openapi()
     responses = schema["paths"]["/embeddings/search"]["post"]["responses"]

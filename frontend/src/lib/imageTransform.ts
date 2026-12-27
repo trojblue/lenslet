@@ -22,6 +22,14 @@ export type ImageTransformClampOptions = {
 export const MIN_IMAGE_SCALE = 0.05
 export const MAX_IMAGE_SCALE = 8
 
+export type ViewerZoom = { percent: number; min: number; max: number }
+
+// Scale limits are relative to fit. The toolbar displays actual pixel scale.
+export function viewerZoom(base: number, scale: number): ViewerZoom {
+  const percent = (factor: number) => Math.max(1, Math.round(base * factor * 100))
+  return { percent: percent(scale), min: percent(MIN_IMAGE_SCALE), max: percent(MAX_IMAGE_SCALE) }
+}
+
 function isPositiveFinite(value: number): boolean {
   return Number.isFinite(value) && value > 0
 }

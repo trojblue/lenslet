@@ -1,5 +1,6 @@
 import { normalizeFilterAst } from '../../browse/model/filters'
-import { finiteMetricValue } from '../../../lib/metrics'
+import { isBuiltinSortKey } from '../../../lib/builtinSort'
+import { createFieldRecord, finiteMetricValue } from '../../../lib/metrics'
 import type {
   BrowseItemPayload,
   DerivedMetricStatusPayload,
@@ -8,7 +9,6 @@ import type {
   DerivedMetricNumericTerm,
   DerivedMetricSpec,
   DerivedMetricViewSpec,
-  FilterAST,
   MetricDisplayNames,
   SortSpec,
   ViewState,
@@ -68,12 +68,8 @@ export type EvaluateBackendDerivedMetricParams = {
   totalItems?: number | null
 }
 
-export type DerivedMetricInputKeys = {
-  metricKeys: string[]
-  categoricalKeys: string[]
-}
-
-type ZStatsByKey = Map<string, { mean: number; std: number }>
+type ZStat = { count: number; scale: number; origin: number; offset: number; m2: number; deviation: number }
+type ZStatsByKey = Map<string, ZStat>
 
 export function isDerivedMetricKey(key: string | null | undefined): boolean {
   return typeof key === 'string'
@@ -116,25 +112,18 @@ export function normalizeDerivedMetricSpec(raw: unknown): DerivedMetricSpec | nu
   }
 }
 
-export function getDerivedMetricInputKeys(raw: unknown): DerivedMetricInputKeys {
-  const spec = normalizeDerivedMetricSpec(raw)
-  if (!spec) return { metricKeys: [], categoricalKeys: [] }
-  return {
-    metricKeys: uniqueSortedStrings(spec.numericTerms.map((term) => term.key)),
-    categoricalKeys: uniqueSortedStrings(spec.categoricalTerms.map((term) => term.key)),
-  }
-}
-
 export function normalizeViewState(raw: unknown, fallback: ViewState = DEFAULT_VIEW_STATE): ViewState {
   if (!raw || typeof raw !== 'object') return { ...fallback }
   const value = raw as {
     filters?: unknown
     sort?: unknown
     selectedMetric?: unknown
+    selectedCategorical?: unknown
     derivedMetric?: unknown
   }
   const filters = normalizeFilterAst(value.filters) ?? fallback.filters
   const sort = normalizeSortSpec(value.sort) ?? fallback.sort
+  const selectedCategorical = normalizeMetricKey(value.selectedCategorical) ?? fallback.selectedCategorical
   const selectedMetric = normalizeMetricKey(value.selectedMetric) ?? fallback.selectedMetric
   const derivedMetric = normalizeDerivedMetricViewSpec(value.derivedMetric)
 
@@ -142,6 +131,7 @@ export function normalizeViewState(raw: unknown, fallback: ViewState = DEFAULT_V
     filters,
     sort,
     ...(selectedMetric ? { selectedMetric } : {}),
+    ...(selectedCategorical ? { selectedCategorical } : {}),
     ...(derivedMetric ? { derivedMetric } : {}),
   }
 }
@@ -423,13 +413,8 @@ function normalizeMetricKey(value: unknown): string | null {
 function normalizeSortSpec(value: unknown): SortSpec | null {
   if (!value || typeof value !== 'object') return null
   const spec = value as Partial<SortSpec>
-  if (spec.kind === 'builtin') {
-    if (
-      (spec.key === 'name' || spec.key === 'added' || spec.key === 'random')
-      && isSortDir(spec.dir)
-    ) {
-      return { kind: 'builtin', key: spec.key, dir: spec.dir }
-    }
+  if (spec.kind === 'builtin' && isBuiltinSortKey(spec.key) && isSortDir(spec.dir)) {
+    return { kind: 'builtin', key: spec.key, dir: spec.dir }
   }
   if (spec.kind === 'metric') {
     const key = normalizeMetricKey(spec.key)
@@ -526,36 +511,51 @@ function appendMetricKey(metricKeys: readonly string[], key: string): string[] {
   return [...metricKeys, key]
 }
 
-function buildZStats(items: readonly BrowseItemPayload[], terms: readonly DerivedMetricNumericTerm[]): ZStatsByKey {
-  const zKeys = new Set(terms.filter((term) => term.zNormalize).map((term) => term.key))
-  if (!zKeys.size) return new Map()
-  const sums = new Map<string, number>()
-  const sumsSq = new Map<string, number>()
-  const counts = new Map<string, number>()
-  for (const key of zKeys) {
-    sums.set(key, 0)
-    sumsSq.set(key, 0)
-    counts.set(key, 0)
+// Match lenslet.metrics.ZScoreAccumulator. Shifting by the first value keeps
+// differences between large timestamps, while power-of-two scaling keeps
+// the squared deviations in range for very small and very large inputs.
+function addZValue(stats: ZStat, value: number) {
+  const magnitude = Math.abs(value)
+  if (magnitude && magnitude >= 2 * stats.scale) {
+    const scale = 2 ** Math.min(1023, Math.floor(Math.log2(magnitude)))
+    const ratio = stats.scale / scale
+    stats.origin *= ratio
+    stats.offset *= ratio
+    stats.m2 *= ratio * ratio
+    stats.scale = scale
   }
+  const scaled = stats.scale ? value / stats.scale : 0
+  if (!stats.count) stats.origin = scaled
+  const centered = scaled - stats.origin
+  stats.count += 1
+  const delta = centered - stats.offset
+  stats.offset += delta / stats.count
+  stats.m2 += delta * (centered - stats.offset)
+}
+
+function buildZStats(items: readonly BrowseItemPayload[], terms: readonly DerivedMetricNumericTerm[]): ZStatsByKey {
+  const stats: ZStatsByKey = new Map()
+  for (const term of terms) {
+    if (term.zNormalize) stats.set(term.key, { count: 0, scale: 0, origin: 0, offset: 0, m2: 0, deviation: 0 })
+  }
+  if (!stats.size) return stats
   for (const item of items) {
     const metrics = item.metrics
     if (!metrics) continue
-    for (const key of zKeys) {
+    for (const [key, accumulator] of stats) {
       const value = finiteMetricValue(metrics[key])
-      if (value == null) continue
-      sums.set(key, (sums.get(key) ?? 0) + value)
-      sumsSq.set(key, (sumsSq.get(key) ?? 0) + value * value)
-      counts.set(key, (counts.get(key) ?? 0) + 1)
+      if (value != null) addZValue(accumulator, value)
     }
   }
-
-  const stats: ZStatsByKey = new Map()
-  for (const key of zKeys) {
-    const count = counts.get(key) ?? 0
-    if (count <= 0) continue
-    const mean = (sums.get(key) ?? 0) / count
-    const variance = Math.max(0, ((sumsSq.get(key) ?? 0) / count) - (mean * mean))
-    stats.set(key, { mean, std: Math.sqrt(variance) })
+  for (const entry of stats.values()) {
+    if (!entry.count) continue
+    entry.deviation = Math.sqrt(Math.max(0, entry.m2) / entry.count)
+    // Split the mean into a center and rounding remainder before subtracting
+    // it from each score. A first-row outlier otherwise creates false ties.
+    const center = entry.origin + entry.offset
+    const shift = center - entry.origin
+    entry.offset = (entry.origin - (center - shift)) + (entry.offset - shift)
+    entry.origin = center
   }
   return stats
 }
@@ -570,7 +570,7 @@ function evaluateItemScore(item: BrowseItemPayload, spec: DerivedMetricSpec, zSt
     }
     if (term.zNormalize) {
       const stats = zStats.get(term.key)
-      value = !stats || stats.std <= 0 ? 0 : (value - stats.mean) / stats.std
+      value = stats?.deviation ? (value / stats.scale - stats.origin - stats.offset) / stats.deviation : 0
     }
     score += value * term.weight
   }
@@ -598,7 +598,7 @@ function withoutReservedDerivedMetricKeys(
 ): { metrics: BrowseItemPayload['metrics']; changed: boolean } {
   if (!metrics) return { metrics, changed: false }
   let changed = false
-  const nextMetrics: Record<string, number | null> = {}
+  const nextMetrics = createFieldRecord<number | null>()
   for (const [key, value] of Object.entries(metrics)) {
     if (isDerivedMetricKey(key)) {
       changed = true

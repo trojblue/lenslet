@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import sys
 from pathlib import Path
@@ -91,6 +92,9 @@ class _FakeOverallPage:
 
     def route(self, pattern: str, handler) -> None:
         self.routes.append((pattern, handler))
+
+    def unroute(self, pattern: str, handler: object) -> None:
+        self.routes.remove((pattern, handler))
 
     def set_viewport_size(self, size: dict[str, int]) -> None:
         self.viewport_sizes.append(size)
@@ -214,14 +218,30 @@ def _metrics_reset_frame(metric_state: str, metric_text: str, categorical_state:
         value["attrs"]["data"] = data
         return value
 
+    metric = surface(metric_text, {
+        "data-metric-card-host": "quality_score",
+        "data-facet-state": metric_state,
+    })
+    ready = metric_state == "ready"
+    metric["histogram"] = {
+        "plot": "quality_score distribution from 10 to 20" if ready else None,
+        "plotted": ready,
+        "fields": [
+            {
+                "label": f"quality_score {name}",
+                "placeholder": value if ready else "",
+                "value": "",
+                "disabled": not ready,
+                "visible": True,
+            }
+            for name, value in (("minimum", "10"), ("maximum", "20"))
+        ],
+    }
     return {
         "surfaces": {
             "metrics_panel": surface("panel", {"data-presentation-reset-key": "reset-b"}),
             "metric_selector": surface("quality_score", {}),
-            "metric_card": surface(metric_text, {
-                "data-metric-card-host": "quality_score",
-                "data-facet-state": metric_state,
-            }),
+            "metric_card": metric,
             "categorical_selector": surface("review_group", {}),
             "categorical_card": surface(categorical_text, {
                 "data-categorical-card": "review_group",
@@ -241,7 +261,7 @@ def test_metrics_single_field_reset_accepts_neutral_then_distinct_terminal_targe
         ),
         _metrics_reset_frame(
             "ready",
-            "Population: 1585 10.00 20.00",
+            "Population: 1585 Drag to filter",
             "empty",
             "Population: — No values found for this field.",
         ),
@@ -255,16 +275,32 @@ def test_metrics_single_field_reset_accepts_neutral_then_distinct_terminal_targe
     assert summary["violations"] == []
 
 
+def test_metrics_single_field_reset_rejects_a_stale_bound_on_the_first_ready_paint() -> None:
+    pending = _metrics_reset_frame(
+        "pending", "Loading values for this metric…", "pending", "Loading values for this field…",
+    )
+    ready = _metrics_reset_frame(
+        "ready", "Population: 1585 Drag to filter", "empty", "No values found for this field.",
+    )
+    mixed = copy.deepcopy(ready)
+    mixed["surfaces"]["metric_card"]["histogram"]["fields"][1]["placeholder"] = "1"
+    summary = jitter_metrics._single_field_reset_summary(
+        {"frames": [pending, mixed, ready]}, previous_reset_key="reset-a",
+    )
+    assert any("retained or mixed the metric snapshot" in violation for violation in summary["violations"])
+
+
 def test_metrics_single_field_reset_rejects_retained_previous_snapshot() -> None:
-    trace = {"frames": [_metrics_reset_frame(
+    frame = _metrics_reset_frame(
         "ready",
-        "Population: 1585 0.000 1.000",
+        "Population: 1585 Drag to filter",
         "ready",
         "Population: 1585 review-0 review-1",
-    )]}
+    )
+    frame["surfaces"]["metric_card"]["histogram"]["plot"] = "quality_score distribution from 0 to 1"
 
     summary = jitter_metrics._single_field_reset_summary(
-        trace,
+        {"frames": [frame]},
         previous_reset_key="reset-a",
     )
 
@@ -654,10 +690,11 @@ def test_viewer_navigation_acceptance_rejects_zero_visible_images() -> None:
 
 def test_hover_preview_oracle_rejects_visible_loading_or_undecoded_portal() -> None:
     frames = [
-        {"surfaceVisible": True, "path": "/a.jpg", "state": "loading", "image": None},
+        {"surfaceVisible": True, "path": "/a.jpg", "caption": "a.jpg", "state": "loading", "image": None},
         {
             "surfaceVisible": True,
             "path": "/a.jpg",
+            "caption": "a.jpg",
             "state": "ready",
             "image": {"complete": True, "naturalWidth": 0, "visible": True, "rgb": None},
         },
@@ -676,6 +713,7 @@ def test_hover_preview_oracle_accepts_first_visible_decoded_target() -> None:
         {
             "surfaceVisible": True,
             "path": "/a.jpg",
+            "caption": "a.jpg",
             "state": "ready",
             "image": {
                 "complete": True,
@@ -690,11 +728,17 @@ def test_hover_preview_oracle_accepts_first_visible_decoded_target() -> None:
         "proxy", frames, expected_path="/a.jpg", expected_rgb=[32, 72, 144],
     ) == []
 
+    frames[1]["caption"] = "b.jpg"
+    assert grid_hover_preview.hover_preview_case_violations(
+        "proxy", frames, expected_path="/a.jpg", expected_rgb=[32, 72, 144],
+    ) == ["hover proxy: visible filename did not match '/a.jpg'"]
+
 
 def test_hover_preview_oracle_rejects_mixed_pixels_and_visible_decode() -> None:
     mixed = [{
         "surfaceVisible": True,
         "path": "/scope_a/scope_01.jpg",
+        "caption": "scope_01.jpg",
         "state": "ready",
         "image": {
             "complete": True,
@@ -706,6 +750,7 @@ def test_hover_preview_oracle_rejects_mixed_pixels_and_visible_decode() -> None:
     corrupt = [{
         "surfaceVisible": True,
         "path": "/sample_011.jpg",
+        "caption": "sample_011.jpg",
         "state": "decoding",
         "image": None,
     }]
@@ -728,6 +773,7 @@ def test_hover_preview_error_oracle_rejects_stale_visible_pixels() -> None:
     frames = [{
         "surfaceVisible": True,
         "path": "/sample_011.jpg",
+        "caption": "sample_011.jpg",
         "state": "error",
         "image": {"visible": True, "rgb": [190, 64, 88]},
     }]
@@ -943,6 +989,7 @@ def _adaptive_snapshot(*, legacy_label: bool = False, row_height: float = 220.0)
         )
     return {
         "name": "adaptive",
+        "targetHeight": 220,
         "grid": {"left": 0, "right": 420},
         "rows": rows,
         "labels": {
@@ -1074,32 +1121,22 @@ def test_overall_cleanup_focus_and_alt_helpers_use_fake_page_objects() -> None:
         )
 
 
-def test_overall_cleanup_route_delay_helpers_count_matching_requests() -> None:
-    nth_page = _FakeOverallPage()
-    nth_state, nth_handler = cleanup_media_requests.delay_nth_file_request(nth_page, request_index=2, delay_ms=0)
+def test_overall_cleanup_holds_only_the_requested_original_until_released() -> None:
+    page = _FakeOverallPage()
+    held = cleanup_media_requests.HeldOriginal(page, "/b.jpg")
+    pattern, intercept = page.routes[0]
+    assert pattern == "**/file?*"
+    assert callable(intercept)
     first = _FakeRoute("http://lenslet.test/file?path=%2Fa.jpg")
     second = _FakeRoute("http://lenslet.test/file?path=%2Fb.jpg")
 
-    nth_handler(first)
-    nth_handler(second)
-
-    assert nth_page.routes[0][0] == "**/file?*"
-    assert nth_state == {"count": 2, "delayed": 1}
+    intercept(first)
+    intercept(second)
     assert first.continued == 1
+    assert second.continued == 0
+    assert held.release() == {"count": 2, "delayed": 1}
     assert second.continued == 1
-
-    path_page = _FakeOverallPage()
-    path_state, path_handler = cleanup_media_requests.delay_file_path_requests(
-        path_page,
-        target_path="/b.jpg",
-        delay_ms=0,
-    )
-    path_handler(_FakeRoute("http://lenslet.test/file?path=%2Fa.jpg"))
-    matched = _FakeRoute("http://lenslet.test/file?path=%2Fb.jpg")
-    path_handler(matched)
-
-    assert path_state == {"count": 2, "delayed": 1}
-    assert matched.continued == 1
+    assert not page.routes
 
 
 def test_overall_cleanup_pointer_and_motion_helpers_use_fake_pages() -> None:
@@ -1201,18 +1238,24 @@ def test_toolbar_cold_first_frame_contract_detects_responsive_and_persisted_mism
         "phone": [{
             **settings,
             "layoutMode": "phone",
+            "toolbarHeight": 96,
+            "displayedQuery": "sample",
             "desktopSearchVisible": False,
             "searchToggleVisible": True,
         }],
         "narrow": [{
             **settings,
             "layoutMode": "narrow",
-            "desktopSearchVisible": False,
-            "searchToggleVisible": True,
+            "toolbarHeight": 48,
+            "displayedQuery": "sample",
+            "desktopSearchVisible": True,
+            "searchToggleVisible": False,
         }],
         "desktop": [{
             **settings,
             "layoutMode": "desktop",
+            "toolbarHeight": 44,
+            "displayedQuery": "sample",
             "desktopSearchVisible": True,
             "searchToggleVisible": False,
         }],
@@ -1243,10 +1286,10 @@ def test_jitter_fixture_builder_creates_parquet_and_label_snapshot(tmp_path: Pat
 
 def test_jitter_grid_result_helpers_compare_named_snapshots() -> None:
     snapshots = jitter_grid.GridProbeSnapshots(
-        warmup_filters_active={},
+        warmup_filters_active={"topStackHeight": 10, "topRailHeight": 10},
         builtin_initial={
-            "topStackHeight": 10,
-            "topRailHeight": 10,
+            "topStackHeight": 0,
+            "topRailHeight": 0,
             "gridBodyTop": 20,
         },
         filters_active={
@@ -1255,8 +1298,8 @@ def test_jitter_grid_result_helpers_compare_named_snapshots() -> None:
             "gridBodyTop": 22,
         },
         filters_cleared={
-            "topStackHeight": 11,
-            "topRailHeight": 11,
+            "topStackHeight": 1,
+            "topRailHeight": 1,
             "gridBodyTop": 21,
         },
         metric_mode={"gridBodyWidth": 800, "firstCellLeft": 20, "firstCellWidth": 120, "metricRailWidth": 44},
@@ -1267,7 +1310,7 @@ def test_jitter_grid_result_helpers_compare_named_snapshots() -> None:
     top_stack = jitter_grid.grid_top_stack_deltas(snapshots)
     widths = jitter_grid.grid_width_deltas(snapshots)
 
-    assert top_stack["baseline_to_filters_top_stack_delta"] == 2
+    assert top_stack["warmup_to_filters_top_stack_delta"] == 2
     assert top_stack["baseline_to_restored_top_rail_delta"] == 1
     assert top_stack["baseline_to_filters_grid_body_top_delta"] == 2
     assert widths["metric_to_restored_body_width_delta"] == 10
@@ -1393,6 +1436,8 @@ def test_derived_numeric_trace_requires_retained_or_terminal_whole_rows() -> Non
                 disabled="true",
             ),
             "numeric_selector": surface(data={}, text="q1"),
+            "name": {"value": "original"},
+            "formula": {"value": "original = 0 + 1*q1", "attrs": {"data": {"data-formula-mode": "current"}}},
             "numeric_histogram": surface(data={"data-facet-presented-field": "q1"}),
             "numeric_histogram_content": surface(data={"data-facet-state": "ready"}),
         },
@@ -1406,6 +1451,8 @@ def test_derived_numeric_trace_requires_retained_or_terminal_whole_rows() -> Non
                 },
             ),
             "numeric_selector": surface(data={}, text="q2"),
+            "name": {"value": "updated"},
+            "formula": {"value": "updated = 0 + 1*q2", "attrs": {"data": {"data-formula-mode": "current"}}},
             "numeric_histogram": surface(data={"data-facet-presented-field": "q2"}),
             "numeric_histogram_content": surface(data={"data-facet-state": "ready"}),
         },
@@ -1414,6 +1461,19 @@ def test_derived_numeric_trace_requires_retained_or_terminal_whole_rows() -> Non
     trace = {"frames": [retained, terminal]}
     assert jitter_metrics_derived._identity_violations(trace, "q2", "ready") == []
 
+    editor = retained["surfaces"]["formula"]
+    editor["value"] = "updated = 0 + 1*q2"
+    assert jitter_metrics_derived._identity_violations(trace, "q2", "ready") == [
+        "q2 formula did not match the displayed score and metric",
+    ]
+    submission = (editor["value"], "original")
+    editor["attrs"]["data"]["data-formula-mode"] = "updating"
+    assert jitter_metrics_derived._identity_violations(trace, "q2", "ready", submission) == []
+    editor["value"] = "original = 0 + 1*q1"
+    assert jitter_metrics_derived._identity_violations(trace, "q2", "ready", submission) == [
+        "q2 lost the submitted formula or retained score",
+    ]
+    editor["attrs"]["data"]["data-formula-mode"] = "current"
     retained["surfaces"]["numeric_term"]["attrs"]["inert"] = False
     terminal["surfaces"]["numeric_histogram_content"]["attrs"]["data"][
         "data-facet-state"

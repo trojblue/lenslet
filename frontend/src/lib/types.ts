@@ -1,3 +1,5 @@
+import type { BuiltinSortKey } from './builtinSort'
+
 export type Mime = 'image/webp' | 'image/jpeg' | 'image/png'
 
 export type BrowseItemPayload = {
@@ -11,8 +13,10 @@ export type BrowseItemPayload = {
   has_metadata: boolean
   hash?: string | null
   added_at?: string | null
+  version?: number
   star?: StarRating | null
   notes?: string | null
+  tags?: string[]
   url?: string | null
   source?: string | null
   metrics?: Record<string, number | null>
@@ -38,7 +42,7 @@ export type OriginalMediaPolicy = {
 
 export type BrowseFolderEntryPayload = {
   name: string
-  kind: 'branch' | 'leaf-real' | 'leaf-pointer'
+  kind: 'branch' | 'leaf'
 }
 
 export type BrowseFolderPayload = {
@@ -68,6 +72,7 @@ export type BrowseQueryRequest = {
   projection: BrowseWindowProjection
   facet_fields?: BrowseFacetFields | null
   anchor_path?: string | null
+  window_paths?: string[]
 }
 
 export type BrowseWindowProjection = {
@@ -76,8 +81,10 @@ export type BrowseWindowProjection = {
 }
 
 export type BrowseFacetFields = {
+  include_ratings?: boolean
   metric_keys: string[]
   categorical_keys: string[]
+  histogram_domains?: Record<string, { min: number; max: number }>
 }
 
 export type QueryDependencyManifest = {
@@ -99,6 +106,7 @@ export type BrowseQueryResponse = {
   offset: number
   limit: number
   items: BrowseItemPayload[]
+  window_positions?: number[]
   folders: BrowseFolderEntryPayload[]
   metric_keys: string[]
   categorical_keys: string[]
@@ -109,6 +117,7 @@ export type BrowseQueryResponse = {
 
 export type BrowseQueryPage = Omit<BrowseQueryResponse, 'items'> & {
   item_paths: string[]
+  excludedRatingPath?: string
 }
 
 export type DerivedMetricZStatPayload = {
@@ -192,6 +201,7 @@ export type CategoricalFacet = {
 }
 
 export type BrowseFacetsPayload = {
+  rating_counts?: Record<string, number> | null
   version: 1
   path: string
   generated_at: string
@@ -227,6 +237,7 @@ export type TableSourceColumnOption = {
 export type TableSourceColumnsPayload = {
   enabled: boolean
   current?: string | null
+  source_column_id?: string | null
   columns: TableSourceColumnOption[]
   warning?: string | null
 }
@@ -239,6 +250,7 @@ export type TableSourceRefreshPayload = {
 
 export type TableLaunchStatusPayload = {
   source_column?: string | null
+  source_column_id?: string | null
   path_column?: string | null
   path_mode: string
   root_policy: string
@@ -369,6 +381,7 @@ export type HealthMode = 'memory' | 'table' | 'dataset' | 'storage' | 'ranking'
 export type HealthResponse = {
   ok: boolean
   mode?: HealthMode
+  storage_origin?: string | null
   workspace_id?: string
   can_write?: boolean
   refresh?: {
@@ -398,6 +411,8 @@ export type HealthResponse = {
     stale_pruned_total?: number
     invalid_lease_total?: number
     replay_miss_total?: number
+    replay_epoch?: string
+    replay_newest_event_id?: number | null
   }
   table_launch_status?: TableLaunchStatusPayload | null
   launch_session?: LaunchSessionPayload | null
@@ -433,9 +448,8 @@ export type EmbeddingSearchRequest = {
   min_score?: number | null
 }
 
-export type EmbeddingSearchItem = {
+export type EmbeddingSearchItem = BrowseItemPayload & {
   row_index: number
-  path: string
   score: number
 }
 
@@ -473,7 +487,7 @@ export type ViewMode = 'grid' | 'adaptive'
 export type CompareOrderMode = 'gallery' | 'selection'
 
 export type SortSpec =
-  | { kind: 'builtin'; key: 'added' | 'name' | 'random'; dir: 'asc' | 'desc' }
+  | { kind: 'builtin'; key: BuiltinSortKey; dir: 'asc' | 'desc' }
   | { kind: 'metric'; key: string; dir: 'asc' | 'desc' }
 
 export type DerivedMetricNumericMissingPolicy = 'zero' | 'invalid'
@@ -504,9 +518,14 @@ export type DerivedMetricViewSpec = DerivedMetricSpec | Record<string, unknown>
 
 export type MetricDisplayNames = Record<string, string>
 
-export type FilterClause =
+export type MetricBounds = { min: number; max?: number } | { min?: number; max: number }
+
+export type RatingClause =
   | { starsIn: { values: number[] } }
   | { starsNotIn: { values: number[] } }
+
+export type FilterClause =
+  | RatingClause
   | { nameContains: { value: string } }
   | { nameNotContains: { value: string } }
   | { notesContains: { value: string } }
@@ -516,7 +535,7 @@ export type FilterClause =
   | { dateRange: { from?: string; to?: string } }
   | { widthCompare: { op: '<' | '<=' | '>' | '>='; value: number } }
   | { heightCompare: { op: '<' | '<=' | '>' | '>='; value: number } }
-  | { metricRange: { key: string; min: number; max: number } }
+  | { metricRange: { key: string } & MetricBounds }
   | { categoricalIn: { key: string; values: string[] } }
 
 export type FilterAST = {
@@ -527,6 +546,7 @@ export type ViewState = {
   filters: FilterAST
   sort: SortSpec
   selectedMetric?: string
+  selectedCategorical?: string
   derivedMetric?: DerivedMetricViewSpec | null
 }
 
@@ -536,6 +556,8 @@ export type SavedView = {
   id: string
   name: string
   pool: ViewPool
+  query?: string
+  randomSeed?: number
   view: ViewState
 }
 
@@ -544,8 +566,10 @@ export type ViewsPayload = {
   views: SavedView[]
 }
 
+export type OpenFolderActions = (path: string, anchor: { x: number; y: number }, clippedLabel?: string) => void
+
 export type ContextMenuState =
-  | { kind: 'tree'; x: number; y: number; payload: { path: string } }
+  | { kind: 'tree'; x: number; y: number; payload: { path: string; clippedLabel?: string } }
   | { kind: 'grid'; x: number; y: number; payload: { paths: string[] } }
 
 export type StarRating = 0 | 1 | 2 | 3 | 4 | 5 | null

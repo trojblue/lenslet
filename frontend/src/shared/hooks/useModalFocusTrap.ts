@@ -12,6 +12,7 @@ const FOCUSABLE_SELECTOR = [
   'input',
   'select',
   'textarea',
+  'summary',
   '[tabindex]',
 ].join(',')
 
@@ -89,6 +90,14 @@ export function chooseRestoreFocusTarget<T extends RestorableFocusTarget>(
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
     .filter(isFocusableElementEnabled)
+}
+
+export function lastFocusableElement(container: HTMLElement): HTMLElement | null {
+  const controls = container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
+  for (let i = controls.length - 1; i >= 0; i--) {
+    if (isFocusableElementEnabled(controls[i]) && !controls[i].closest('[inert]')) return controls[i]
+  }
+  return null
 }
 
 function focusElement(element: HTMLElement | null): void {

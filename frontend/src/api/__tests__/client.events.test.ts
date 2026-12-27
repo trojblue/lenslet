@@ -133,11 +133,12 @@ describe('event stream reconnect lifecycle', () => {
     const client = await import('../client')
     client.__resetClientStateForTests()
 
-    client.connectEvents()
+    client.connectEvents(0)
     expect(client.getEventStatus()).toBe('connecting')
     expect(FakeEventSource.instances).toHaveLength(1)
 
     const first = FakeEventSource.latest()
+    expect(first.url).toContain('last_event_id=0')
     first.emitOpen()
     expect(client.getEventStatus()).toBe('live')
 
@@ -164,7 +165,7 @@ describe('event stream reconnect lifecycle', () => {
     const client = await import('../client')
     client.__resetClientStateForTests()
 
-    client.connectEvents()
+    client.connectEvents(0)
     expect(FakeEventSource.instances).toHaveLength(1)
 
     const delays = [1000, 2000, 4000, 8000]
@@ -182,25 +183,37 @@ describe('event stream reconnect lifecycle', () => {
     client.disconnectEvents()
   })
 
-  it('persists last event id and includes it in reconnect URL', async () => {
+  it('starts at the boot snapshot and resumes at the last event received by this page', async () => {
     vi.useFakeTimers()
     vi.resetModules()
-    const localStorage = new MemoryStorage()
-    setWindow(localStorage, new MemoryStorage())
+    setWindow(new MemoryStorage(), new MemoryStorage())
     setEventSource(FakeEventSource)
 
     const client = await import('../client')
     client.__resetClientStateForTests()
 
-    client.connectEvents()
+    client.connectEvents(39, 'first')
     const first = FakeEventSource.latest()
+    expect(first.url).toContain('last_event_id=39')
+    expect(first.url).toContain('epoch=first')
     first.emitOpen()
     first.emitEvent('item-updated', { path: '/a.jpg', version: 1 }, 42)
     first.emitError()
+    first.emitEvent('presence', { gallery_id: '/old' }, 52)
+    first.emitOpen()
+    expect(client.getEventStatus()).toBe('reconnecting')
 
     vi.advanceTimersByTime(1000)
     const second = FakeEventSource.latest()
     expect(second.url).toContain('last_event_id=42')
+    expect(second.url).toContain('epoch=first')
+    second.emitOpen()
+    second.emitEvent('sync-required', { epoch: 'restarted' }, 0)
+    second.emitError()
+    vi.advanceTimersByTime(1000)
+    const third = FakeEventSource.latest()
+    expect(third.url).toContain('last_event_id=0')
+    expect(third.url).toContain('epoch=restarted')
 
     client.disconnectEvents()
   })
@@ -214,7 +227,7 @@ describe('event stream reconnect lifecycle', () => {
     const listener = vi.fn()
     const unsubscribe = client.subscribeEvents(listener)
 
-    client.connectEvents()
+    client.connectEvents(0)
     FakeEventSource.latest().emitEvent('persistence', {
       enabled: true,
       boot_epoch: 'epoch-a',
@@ -237,7 +250,7 @@ describe('event stream reconnect lifecycle', () => {
     client.disconnectEvents()
   })
 
-  it('delivers table source events and notifies health refresh subscribers', async () => {
+  it('delivers table source and shared view updates and notifies health refresh subscribers', async () => {
     vi.resetModules()
     setWindow(new MemoryStorage(), new MemoryStorage())
     setEventSource(FakeEventSource)
@@ -248,14 +261,20 @@ describe('event stream reconnect lifecycle', () => {
     const unsubscribeEvent = client.subscribeEvents(eventListener)
     const unsubscribeHealth = client.subscribeHealthRefresh(healthListener)
 
-    client.connectEvents()
+    client.connectEvents(0)
     FakeEventSource.latest().emitEvent('table-source', {
       state: 'restart-required',
       generation: 'generation-a',
       message: 'restart required',
     }, 6)
+    FakeEventSource.latest().emitEvent('views-updated', { state: 'current' }, 7)
     client.requestHealthRefresh()
 
+    expect(eventListener).toHaveBeenCalledWith({
+      type: 'views-updated',
+      id: 7,
+      data: { state: 'current' },
+    })
     expect(eventListener).toHaveBeenCalledWith({
       type: 'table-source',
       id: 6,

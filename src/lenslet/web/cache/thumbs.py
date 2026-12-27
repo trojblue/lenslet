@@ -6,6 +6,7 @@ import tempfile
 import threading
 from pathlib import Path
 
+from ...storage.image_media import THUMBNAIL_RENDER_VERSION
 from .signals import BestEffortCacheMixin
 
 
@@ -47,9 +48,12 @@ class ThumbCache(BestEffortCacheMixin):
         if total <= self.max_disk_bytes:
             self._current_size_bytes = total
             return total
+        # Leave 5% free after an overflow so scrolling a full gallery doesn't
+        # scan the entire cache on every write. Keep a lone entry if it fits.
+        target = self.max_disk_bytes - self.max_disk_bytes // 20
         entries.sort(key=lambda entry: entry[0])
         for _mtime, size, path in entries:
-            if total <= self.max_disk_bytes:
+            if total <= target or (total == size and size <= self.max_disk_bytes):
                 break
             try:
                 path.unlink()
@@ -61,7 +65,7 @@ class ThumbCache(BestEffortCacheMixin):
         return total
 
     def _path_for(self, key: str) -> Path:
-        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(f"{THUMBNAIL_RENDER_VERSION}:{key}".encode("utf-8")).hexdigest()
         subdir = digest[:2]
         return self.root / subdir / f"{digest}.webp"
 

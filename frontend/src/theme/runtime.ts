@@ -1,91 +1,15 @@
 export type ThemePresetId = 'default' | 'teal' | 'charcoal'
 
-type ThemeTokenMap = Record<string, string>
-
 export type ThemePreset = {
   id: ThemePresetId
   label: string
-  tokens: ThemeTokenMap
-}
-
-const DEFAULT_THEME_TOKENS: ThemeTokenMap = {
-  '--bg': '#0e0d0b',
-  '--panel': '#181613',
-  '--hover': '#23211e',
-  '--border': '#2b2924',
-  '--surface': '#1c1a17',
-  '--surface-hover': '#25231f',
-  '--surface-active': '#2e2b26',
-  '--surface-overlay': '#131210',
-  '--surface-inset': '#0f0e0c',
-  '--text': '#e9e5df',
-  '--text-secondary': '#d3cec6',
-  '--muted': '#918b82',
-  '--accent': '#3b82f6',
-  '--accent-hover': '#5a9bff',
-  '--accent-muted': 'rgba(59, 130, 246, 0.18)',
-  '--accent-strong': 'rgba(59, 130, 246, 0.32)',
-  '--highlight': '#e6a23c',
-  '--sync-recent': '#b08bff',
-  '--danger': '#ff6b6b',
-  '--success': '#9ad4b5',
-  '--warning': '#f0b660',
-  '--info': '#55b8ff',
-  '--border-subtle': 'rgba(255, 255, 255, 0.06)',
-  '--border-strong': '#3a3833',
-  '--border-hover': '#4a463e',
-  '--bg-gradient': 'radial-gradient(1200px 600px at 10% -10%, rgba(255, 175, 110, 0.05), transparent 60%), radial-gradient(900px 500px at 100% -20%, rgba(59, 130, 246, 0.08), transparent 55%), var(--bg)',
-}
-
-const TEAL_THEME_TOKENS: ThemeTokenMap = {
-  ...DEFAULT_THEME_TOKENS,
-  '--accent': '#2dd4bf',
-  '--accent-hover': '#5eead4',
-  '--accent-muted': 'rgba(45, 212, 191, 0.18)',
-  '--accent-strong': 'rgba(45, 212, 191, 0.32)',
-  '--bg-gradient': 'radial-gradient(1200px 600px at 10% -10%, rgba(255, 175, 110, 0.05), transparent 60%), radial-gradient(900px 500px at 100% -20%, rgba(45, 212, 191, 0.08), transparent 55%), var(--bg)',
-}
-
-const CHARCOAL_THEME_TOKENS: ThemeTokenMap = {
-  ...DEFAULT_THEME_TOKENS,
-  '--bg': '#111215',
-  '--panel': '#181b20',
-  '--hover': '#20252d',
-  '--border': '#3a434f',
-  '--surface': '#20252d',
-  '--surface-hover': '#2a313c',
-  '--surface-active': '#323b47',
-  '--surface-overlay': 'rgba(24, 27, 32, 0.95)',
-  '--surface-inset': '#0e0f12',
-  '--text': '#f1f5f9',
-  '--text-secondary': '#cbd5e1',
-  '--muted': '#94a3b8',
-  '--accent': '#86b7ff',
-  '--accent-hover': '#a5cbff',
-  '--accent-muted': 'rgba(134, 183, 255, 0.18)',
-  '--accent-strong': 'rgba(134, 183, 255, 0.32)',
-  '--border-subtle': 'rgba(255, 255, 255, 0.06)',
-  '--border-strong': '#556275',
-  '--border-hover': '#67778c',
-  '--bg-gradient': 'radial-gradient(1200px 600px at 10% -10%, rgba(255, 175, 110, 0.04), transparent 60%), radial-gradient(900px 500px at 100% -20%, rgba(134, 183, 255, 0.06), transparent 55%), var(--bg)',
+  accent: string
 }
 
 export const THEME_PRESETS: Record<ThemePresetId, ThemePreset> = {
-  default: {
-    id: 'default',
-    label: 'Original',
-    tokens: DEFAULT_THEME_TOKENS,
-  },
-  teal: {
-    id: 'teal',
-    label: 'Teal',
-    tokens: TEAL_THEME_TOKENS,
-  },
-  charcoal: {
-    id: 'charcoal',
-    label: 'Charcoal',
-    tokens: CHARCOAL_THEME_TOKENS,
-  },
+  default: { id: 'default', label: 'Original', accent: '#3b82f6' },
+  teal: { id: 'teal', label: 'Teal', accent: '#2dd4bf' },
+  charcoal: { id: 'charcoal', label: 'Charcoal', accent: '#86b7ff' },
 }
 
 const DYNAMIC_FAVICON_ATTR = 'data-lenslet-dynamic-favicon'
@@ -105,26 +29,18 @@ export function resolveThemePresetId(value: string | null | undefined): ThemePre
   return isThemePresetId(value) ? value : 'default'
 }
 
-function normalizeColor(color: string): string {
-  const trimmed = color.trim()
-  return trimmed || DEFAULT_THEME_TOKENS['--accent']
-}
+export const APERTURE_BLADE = 'M1.2 7.75A11.6 11.6 0 0 1 10.28.53L14.45 7.75Z'
+export const BLADE_ANGLES = [0, 60, 120, 180, 240, 300]
 
-function buildFaviconSvg(fillColor: string): string {
-  return [
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">',
-    '<defs><clipPath id="a"><rect x="10" y="10" width="44" height="44" rx="12"/></clipPath></defs>',
-    '<rect width="64" height="64" fill="#111114"/>',
-    `<rect x="10" y="10" width="44" height="44" rx="12" fill="${fillColor}"/>`,
-    '<g clip-path="url(#a)">',
-    '<path d="M20 22h24v6H26v8h16v6H26v10h-6z" fill="#f7f8fa"/>',
-    '</g>',
-    '</svg>',
-  ].join('')
+function buildFaviconSvg(fill: string): string {
+  const blades = BLADE_ANGLES.map((angle) => (
+    `<path transform="rotate(${angle} 12 12)" d="${APERTURE_BLADE}"/>`
+  )).join('')
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 -1 26 26" fill="${fill}" stroke="#111" stroke-width="1">${blades}</svg>`
 }
 
 export function buildThemedFaviconHref(color: string): string {
-  const fill = normalizeColor(color)
+  const fill = color.trim() || THEME_PRESETS.default.accent
   const svg = buildFaviconSvg(fill)
   return `data:image/svg+xml,${encodeURIComponent(svg)}#accent=${encodeURIComponent(fill)}`
 }
@@ -155,10 +71,8 @@ export function applyThemePreset(themeId: string | null | undefined, doc?: Docum
   const activeDocument = getDocument(doc)
   if (!activeDocument) return resolvedThemeId
   const root = activeDocument.documentElement
-  for (const [token, value] of Object.entries(preset.tokens)) {
-    root.style.setProperty(token, value)
-  }
+  root.style.setProperty('--accent', preset.accent)
   root.setAttribute('data-lenslet-theme', resolvedThemeId)
-  upsertThemedFavicon(preset.tokens['--accent'], activeDocument)
+  upsertThemedFavicon(preset.accent, activeDocument)
   return resolvedThemeId
 }

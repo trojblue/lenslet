@@ -1,136 +1,60 @@
-import { useEffect, type MutableRefObject } from 'react'
-import { selectNeighborImage } from '../model/board'
-import {
-  getBoardKeyAction,
-  getFullscreenKeyAction,
-  shouldIgnoreRankingHotkey,
-} from '../model/keyboard'
-import type { InstanceSession } from '../model/session'
-import type { RankingInstance } from '../types'
-import type { MoveRankOptions } from './useRankingSession'
+import { useLayoutEffect, type FocusEvent } from 'react'
+import { selectNeighborImage, type RankingBoardState } from '../model/board'
+import { getBoardKeyAction, shouldIgnoreRankingHotkey } from '../model/keyboard'
 
-const INTERACTIVE_CONTROL_SELECTOR = 'button, a, [role="button"]'
-
-type UseRankingKeyboardParams = {
-  closeFullscreen: () => void
-  currentInstance: RankingInstance | null
-  currentSession: InstanceSession | null
-  focusCard: (imageId: string | null) => void
-  fullscreenImageId: string | null
+type BoardKeys = {
+  getBoard: () => RankingBoardState
+  blocked: boolean
+  assign: (rank: number) => void
+  undo: () => boolean
+  open: (id: string) => void
+  select: (id: string) => void
   goNext: () => void
   goPrev: () => void
-  moveCurrentImageToRank: (
-    imageId: string,
-    rankIndex: number | null,
-    options?: MoveRankOptions,
-  ) => void
-  navigateFullscreenImage: (direction: 'prev' | 'next') => void
-  openFullscreenForImage: (imageId: string) => void
-  selectCurrentImage: (imageId: string) => void
-  sessionsRef: MutableRefObject<Record<string, InstanceSession>>
 }
 
-export function useRankingKeyboard({
-  closeFullscreen,
-  currentInstance,
-  currentSession,
-  focusCard,
-  fullscreenImageId,
-  goNext,
-  goPrev,
-  moveCurrentImageToRank,
-  navigateFullscreenImage,
-  openFullscreenForImage,
-  selectCurrentImage,
-  sessionsRef,
-}: UseRankingKeyboardParams) {
-  useEffect(() => {
-    if (!currentSession || !currentInstance) return
-    const onKeyDown = (event: KeyboardEvent) => {
+// Browsers can leave a partly visible button clipped when tabbing into it.
+export function revealRankOnFocus({ currentTarget }: FocusEvent<HTMLButtonElement>) {
+  if (currentTarget.matches(':focus-visible')) {
+    currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
+}
+
+export function useRankingKeyboard({ getBoard, blocked, assign, undo, open, select, goNext, goPrev }: BoardKeys) {
+  useLayoutEffect(() => {
+    if (blocked) return
+    const handle = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey || event.isComposing) return
       const target = event.target instanceof HTMLElement ? event.target : null
-      if (
-        shouldIgnoreRankingHotkey(event.key, {
-          isContentEditable: Boolean(target?.isContentEditable),
-          tagName: target?.tagName ?? null,
-          insideInteractiveControl: Boolean(target?.closest(INTERACTIVE_CONTROL_SELECTOR)),
-        })
-      ) {
+      if (shouldIgnoreRankingHotkey(event.key, {
+        isContentEditable: Boolean(target?.isContentEditable),
+        tagName: target?.tagName ?? null,
+        insideInteractiveControl: Boolean(target?.closest('button, a, [role="button"]')),
+      })) return
+      if (event.ctrlKey || event.metaKey) {
+        if (!event.repeat && !event.shiftKey && event.key.toLowerCase() === 'z' && undo()) event.preventDefault()
         return
       }
-
-      if (fullscreenImageId) {
-        const fullscreenAction = getFullscreenKeyAction(event.key, currentInstance.max_ranks)
-        if (fullscreenAction.type === 'assign-rank') {
-          event.preventDefault()
-          moveCurrentImageToRank(fullscreenImageId, fullscreenAction.rankIndex)
-          selectCurrentImage(fullscreenImageId)
-          return
-        }
-        if (fullscreenAction.type === 'fullscreen-nav') {
-          event.preventDefault()
-          navigateFullscreenImage(fullscreenAction.direction)
-          return
-        }
-        if (fullscreenAction.type === 'fullscreen-close') {
-          event.preventDefault()
-          closeFullscreen()
-        }
+      const board = getBoard()
+      const action = getBoardKeyAction(event.key, board.rankColumns.length)
+      if (action.type === 'none') return
+      event.preventDefault()
+      if (action.type === 'select-neighbor') {
+        const id = selectNeighborImage(board, action.direction)
+        if (id) select(id)
         return
       }
-
-      const boardAction = getBoardKeyAction(event.key, currentInstance.max_ranks)
-      if (boardAction.type === 'assign-rank') {
-        const selected = currentSession.board.selectedImageId
-        if (!selected) return
-        event.preventDefault()
-        const instanceId = currentInstance.instance_id
-        moveCurrentImageToRank(selected, boardAction.rankIndex, { autoAdvance: true })
-        window.setTimeout(() => {
-          const nextSelected = sessionsRef.current[instanceId]?.board.selectedImageId ?? null
-          focusCard(nextSelected)
-        }, 0)
-        return
-      }
-      if (boardAction.type === 'select-neighbor') {
-        event.preventDefault()
-        const nextSelected = selectNeighborImage(currentSession.board, boardAction.direction)
-        if (nextSelected) {
-          selectCurrentImage(nextSelected)
-          focusCard(nextSelected)
-        }
-        return
-      }
-      if (boardAction.type === 'instance-nav') {
-        event.preventDefault()
-        if (boardAction.direction === 'prev') {
-          goPrev()
-        } else {
-          goNext()
-        }
-        return
-      }
-      if (boardAction.type === 'fullscreen-open') {
-        const selected = currentSession.board.selectedImageId
-        if (!selected) return
-        event.preventDefault()
-        openFullscreenForImage(selected)
+      if (event.repeat) return
+      if (action.type === 'instance-nav') {
+        if (action.direction === 'prev') goPrev()
+        else goNext()
+      } else if (action.type === 'assign-rank') {
+        assign(action.rankIndex)
+      } else if (action.type === 'fullscreen-open' && board.selectedImageId) {
+        open(board.selectedImageId)
       }
     }
-
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [
-    closeFullscreen,
-    currentInstance,
-    currentSession,
-    focusCard,
-    fullscreenImageId,
-    goNext,
-    goPrev,
-    moveCurrentImageToRank,
-    navigateFullscreenImage,
-    openFullscreenForImage,
-    selectCurrentImage,
-    sessionsRef,
-  ])
+    window.addEventListener('keydown', handle)
+    return () => window.removeEventListener('keydown', handle)
+  }, [assign, blocked, getBoard, goNext, goPrev, open, select, undo])
 }

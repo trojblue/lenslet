@@ -56,6 +56,7 @@ export class LabelPersistenceTracker {
       if (this.bootEpoch === null) this.bootEpoch = responseEpoch
       if (responseEpoch !== this.bootEpoch) {
         this.addRepair(path)
+        requestLabelPersistenceRefresh()
       } else if (response.persistence === 'pending') {
         this.uncertain.set(path, responseEpoch)
       } else {
@@ -65,6 +66,12 @@ export class LabelPersistenceTracker {
       return
     }
     this.observeAccepted(path, accepted, response.persistence, response.durable_watermark)
+  }
+
+  // Unchanged PATCHes have no event ID and share the workspace's pending
+  // status. One read after the queue drains covers every unresolved path.
+  confirmPendingNoops(): void {
+    if (this.uncertain.size) requestLabelPersistenceRefresh()
   }
 
   observeAccepted(

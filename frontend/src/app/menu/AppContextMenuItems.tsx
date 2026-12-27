@@ -1,330 +1,268 @@
-import React, { useMemo, useState } from 'react'
-import { mapItemsToRatings, toRatingsCsv, toRatingsJson } from '../../features/ratings/services/exportRatings'
-import { FIND_SIMILAR_SELECT_SINGLE_REASON } from '../../features/inspector/model/findSimilarAvailability'
-import { api } from '../../api/client'
+import { useLayoutEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
+import { pendingSidecarStatus, subscribeSyncStatus } from '../../api/items'
+import type { ExportFormat } from '../../features/ratings/services/exportRatings'
+import { FetchError, isImageColumnError } from '../../lib/fetcher'
 import type { ContextMenuState, BrowseItemPayload } from '../../lib/types'
+import { ClipboardFallback, useClipboardCopy } from '../../shared/ui/toolbar/clipboard'
+import { buildGalleryLink } from '../routing/viewStateUrl'
 import ContextMenu, { type MenuItem } from './ContextMenu'
-import { getPathName } from '../routing/hash'
-import { downloadBlob } from '../../lib/download'
+import {
+  downloadOriginals, exportFolderMetadata, exportSelectionMetadata, metadataScope, resolveMenuSelection,
+  type FolderOrder,
+} from './menuExports'
 
 interface AppContextMenuItemsProps {
   ctx: ContextMenuState
-  current: string
-  items: BrowseItemPayload[]
+  filteredView: boolean
+  viewLink: string | null
+  folderOrder: FolderOrder
+  galleryItems: BrowseItemPayload[]
+  imageHeading?: string
+  selectionOrder: string[]
+  selectedItems: BrowseItemPayload[]
+  itemDetailScope: string
+  targetBlocked: boolean
   setCtx: (ctx: ContextMenuState | null) => void
   refreshEnabled: boolean
-  refreshDisabledReason?: string | null
   onRefreshFolder: (path: string) => Promise<void>
-  canFindSimilar?: boolean
-  findSimilarDisabledReason?: string | null
   onFindSimilar?: (path: string) => void
   onActionStart?: () => void
   onActionError?: (action: string, error: unknown) => void
 }
 
-type ExportFormat = 'csv' | 'json'
+type CopyCommand = 'copy-link' | 'copy-view'
+type Command = 'refresh' | 'similar' | 'download' | CopyCommand | ExportFormat
+type PendingAction = { ctx: ContextMenuState; command: Command; controller: AbortController }
+const LINK_LABEL = { tree: 'Folder link', grid: 'Image link', view: 'View link' } as const
 
-export const REFRESH_UNAVAILABLE_LABEL = 'Refresh unavailable in current mode'
-export const FIND_SIMILAR_UNAVAILABLE_LABEL = 'Find similar unavailable'
-
-type RefreshMenuItemParams = {
-  refreshing: boolean
-  refreshEnabled: boolean
-  refreshDisabledReason?: string | null
-  onRefresh: () => void
+function linkKind(ctx: ContextMenuState, command?: CopyCommand) {
+  return ctx.kind === 'tree' && command === 'copy-view' ? 'view' : ctx.kind
 }
 
-export function buildRefreshMenuItem({
-  refreshing,
-  refreshEnabled,
-  refreshDisabledReason,
-  onRefresh,
-}: RefreshMenuItemParams): MenuItem {
-  const label = refreshEnabled
-    ? (refreshing ? 'Refreshing…' : 'Refresh')
-    : (refreshDisabledReason || REFRESH_UNAVAILABLE_LABEL)
-  return {
-    label,
-    disabled: !refreshEnabled || refreshing,
-    onClick: onRefresh,
+export function isDeviceOnlyLink(address: string): boolean {
+  // URL normalizes abbreviated IPv4, expanded IPv6 and IPv4-mapped IPv6.
+  const host = new URL(address).hostname.replace(/\.$/, '')
+  return host === 'localhost' || host.endsWith('.localhost')
+    || host === '0.0.0.0' || /^127(?:\.\d+){3}$/.test(host)
+    || host === '[::]' || host === '[::1]' || host === '[::ffff:0:0]'
+    || /^\[::ffff:7f[\da-f]{2}:[\da-f]{1,4}\]$/.test(host)
+}
+
+function confirmation(kind: keyof typeof LINK_LABEL, deviceOnly: boolean): string {
+  return deviceOnly ? 'Link copied for this device only' : `${LINK_LABEL[kind]} copied`
+}
+
+function exportsMetadata(command: Command): boolean {
+  return command === 'csv' || command === 'json'
+}
+
+function actionError(error: unknown): unknown {
+  if (!(error instanceof FetchError)) return error
+  if (error.imageColumnChanged) return error
+  if (error.status === 401 || error.status === 403) return 'You don’t have permission.'
+  if (error.status === 404) return 'The source is no longer available.'
+  return 'Try again.'
+}
+
+function downloadError(failure: unknown, count: number): unknown {
+  if (!(failure instanceof FetchError)) return 'Try again.'
+  if (count > 1 && (failure.status === 404 || failure.status === 413)) {
+    const detail = (failure.body as { detail?: { position?: number; limit_bytes?: number } } | null)?.detail
+    const position = detail?.position
+    if (position && Number.isInteger(position) && position > 0 && position <= count) {
+      if (failure.status === 404) return `Image ${position} is missing. Deselect it and try again.`
+      const limit = detail?.limit_bytes
+      if (limit && Number.isSafeInteger(limit) && limit > 0) {
+        return `Image ${position} exceeds ${limit / (1024 * 1024)} MiB. Deselect it and try again.`
+      }
+    }
+    if (failure.status === 413) return 'Select fewer images. ZIPs must be under 2 GiB with at most 65,535 images.'
   }
+  return actionError(failure)
 }
 
-type FindSimilarMenuItemParams = {
-  selectedPaths: string[]
+interface MenuOptions {
+  ctx: ContextMenuState
+  filteredView?: boolean
+  hasViewLink?: boolean
   canFindSimilar: boolean
-  findSimilarDisabledReason?: string | null
-  onFindSimilar?: (path: string) => void
+  refreshEnabled: boolean
+  selectionReady: boolean
+  metadataBlocked?: boolean
+  copied?: CopyCommand
+  deviceOnly?: boolean
+  pending?: Command
+  run: (command: Command) => void
 }
 
-export function buildFindSimilarMenuItem({
-  selectedPaths,
-  canFindSimilar,
-  findSimilarDisabledReason,
-  onFindSimilar,
-}: FindSimilarMenuItemParams): MenuItem | null {
-  if (!onFindSimilar) return null
-  const hasSingleSelection = selectedPaths.length === 1
-  const path = hasSingleSelection ? selectedPaths[0] : null
-  const disabledReason = hasSingleSelection
-    ? (findSimilarDisabledReason || FIND_SIMILAR_UNAVAILABLE_LABEL)
-    : (findSimilarDisabledReason || FIND_SIMILAR_SELECT_SINGLE_REASON)
-  const enabled = hasSingleSelection && canFindSimilar && !!path
-  return {
-    label: enabled ? 'Find similar' : disabledReason,
-    disabled: !enabled,
-    onClick: () => {
-      if (!enabled || !path) return
-      onFindSimilar(path)
-    },
+export function buildMenuItems({
+  ctx, filteredView, hasViewLink, canFindSimilar, refreshEnabled, selectionReady,
+  metadataBlocked = false, copied, deviceOnly = false, pending, run,
+}: MenuOptions): MenuItem[] {
+  const items: MenuItem[] = []
+  const disabled = !!pending || (ctx.kind === 'grid' && !selectionReady)
+  const add = (command: Command, label: string, progress = label) => {
+    items.push({
+      label: pending === command ? progress : label,
+      pending: pending === command,
+      disabled: disabled || (metadataBlocked && exportsMetadata(command)),
+      onClick: () => run(command),
+    })
   }
-}
-
-function getExportMime(format: ExportFormat): string {
-  return format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8'
-}
-
-function buildRatingsExportContent(items: BrowseItemPayload[], format: ExportFormat): string {
-  const ratings = mapItemsToRatings(items)
-  return format === 'csv' ? toRatingsCsv(ratings) : toRatingsJson(ratings)
-}
-
-function timestampLabel(): string {
-  return new Date().toISOString().replace(/[:.]/g, '-')
-}
-
-type SelectionExportHandlerParams = {
-  format: ExportFormat
-  selectedPaths: string[]
-  items: BrowseItemPayload[]
-  setExporting: (format: ExportFormat | null) => void
-  closeMenu: () => void
-  download: typeof downloadBlob
-  timestamp: () => string
-  onActionStart?: () => void
-  onActionError?: (action: string, error: unknown) => void
-}
-
-export function buildSelectionExportHandler({
-  format,
-  selectedPaths,
-  items,
-  setExporting,
-  closeMenu,
-  download,
-  timestamp,
-  onActionStart,
-  onActionError,
-}: SelectionExportHandlerParams): () => void {
-  return () => {
-    setExporting(format)
-    onActionStart?.()
-    try {
-      const selectedSet = new Set(selectedPaths)
-      const selectedItems = items.filter((item) => selectedSet.has(item.path))
-      const content = buildRatingsExportContent(selectedItems, format)
-      const mime = getExportMime(format)
-      download(new Blob([content], { type: mime }), `metadata_selection_${timestamp()}.${format}`)
-    } catch (error) {
-      onActionError?.('Export selection metadata failed', error)
-    } finally {
-      setExporting(null)
-      closeMenu()
+  const addCopy = (command: CopyCommand, prompt: string) => {
+    add(command, copied === command ? confirmation(linkKind(ctx, command), deviceOnly) : prompt, 'Copying…')
+  }
+  if (ctx.kind === 'tree') {
+    if (refreshEnabled) add('refresh', 'Refresh', 'Refreshing…')
+    if (hasViewLink) addCopy('copy-view', 'Copy view link')
+    // A sort-only view already links to the entire folder in the chosen order.
+    if (!hasViewLink || filteredView) {
+      addCopy('copy-link', filteredView ? 'Copy full folder link' : 'Copy folder link')
+    }
+  } else {
+    const count = ctx.payload.paths.length
+    if (!count) return []
+    if (count === 1 && canFindSimilar) add('similar', 'Find similar')
+    add('download', count > 1 ? `Download ZIP (${count})` : 'Download', 'Downloading…')
+    if (count === 1) {
+      if (hasViewLink) addCopy('copy-view', 'Copy image link in results')
+      addCopy('copy-link', filteredView ? 'Copy image link in full folder' : 'Copy image link')
     }
   }
-}
-
-async function fetchRecursiveFolderItems(path: string): Promise<BrowseItemPayload[]> {
-  const payload = await api.getFolder(path, { recursive: true })
-  return payload.items
+  const metadata = ctx.kind === 'tree' ? 'folder metadata'
+    : ctx.payload.paths.length > 1 ? 'selection metadata' : 'metadata'
+  add('csv', `Export ${metadata} (CSV)`, 'Exporting CSV…')
+  add('json', `Export ${metadata} (JSON)`, 'Exporting JSON…')
+  return items
 }
 
 export default function AppContextMenuItems({
-  ctx,
-  current,
-  items,
-  setCtx,
-  refreshEnabled,
-  refreshDisabledReason,
-  onRefreshFolder,
-  canFindSimilar = false,
-  findSimilarDisabledReason = null,
-  onFindSimilar,
-  onActionStart,
-  onActionError,
+  ctx, filteredView, viewLink, folderOrder, galleryItems, imageHeading, selectionOrder, selectedItems, itemDetailScope,
+  targetBlocked, setCtx, refreshEnabled, onRefreshFolder,
+  onFindSimilar, onActionStart, onActionError,
 }: AppContextMenuItemsProps): JSX.Element {
-  const [refreshing, setRefreshing] = useState(false)
-  const [exporting, setExporting] = useState<ExportFormat | null>(null)
+  const client = useQueryClient()
+  const targets = useMemo(() => {
+    if (ctx.kind !== 'grid' || targetBlocked) return null
+    const { paths } = ctx.payload
+    // A single photo can be outside the selection. Resolve its live row
+    // from the presented gallery and disable commands if it disappears.
+    if (paths.length === 1) {
+      const item = galleryItems.find(row => row.path === paths[0])
+      return item ? [item] : null
+    }
+    return resolveMenuSelection(paths, selectedItems, selectionOrder)
+  }, [ctx, targetBlocked, galleryItems, selectedItems, selectionOrder])
+  const getEditStatus = useMemo(() => {
+    const matches = metadataScope(ctx)
+    return () => pendingSidecarStatus(matches)
+  }, [ctx])
+  const edits = useSyncExternalStore(subscribeSyncStatus, getEditStatus, getEditStatus)
+  // Keep the menu anchored when edits finish and the export commands become available.
+  const [waitingOnOpen] = useState(() => edits ? ctx : null)
+  const status = edits === 'blocked' ? 'Review unsaved edits.'
+    : edits === 'saving' ? 'Saving edits…'
+    : waitingOnOpen === ctx ? 'Metadata ready.' : undefined
+  const [task, setTask] = useState<PendingAction | null>(null)
+  const active = task?.ctx === ctx ? task : null
+  useLayoutEffect(() => () => active?.controller.abort(), [active])
+  const clipboard = useClipboardCopy()
+  const link = useMemo(() => ctx.kind === 'tree'
+    ? buildGalleryLink(window.location.href, ctx.payload.path, 'folder')
+    : ctx.payload.paths.length === 1
+      ? buildGalleryLink(window.location.href, ctx.payload.paths[0], 'image')
+      : null, [ctx])
+  const copyAction = clipboard.state?.key === viewLink ? 'copy-view'
+    : clipboard.state?.key === link ? 'copy-link' : undefined
+  const copyKind = linkKind(ctx, copyAction)
+  const deviceOnly = !!clipboard.state && isDeviceOnlyLink(clipboard.state.key)
+  const fallback = copyAction && clipboard.state?.status === 'failed'
+    ? <ClipboardFallback
+        label={LINK_LABEL[copyKind]}
+        text={clipboard.state.key}
+        recovery={deviceOnly ? 'Copy the selected link for this device only. To share, use Lenslet’s network address.' : undefined}
+      />
+    : null
 
-  const selectedPaths = ctx.kind === 'grid' ? ctx.payload.paths : []
-
-  const selectedItemsByPath = useMemo(
-    () => new Map(items.map((item) => [item.path, item])),
-    [items],
-  )
-
-  const closeMenu = (): void => {
+  const closeMenu = () => {
+    active?.controller.abort()
     setCtx(null)
   }
 
-  const handleRefresh = async (): Promise<void> => {
-    const target = ctx.kind === 'tree' ? ctx.payload.path : '/'
-    setRefreshing(true)
-    onActionStart?.()
+  const runPending = async (command: Command, execute: (signal: AbortSignal) => Promise<void>) => {
+    const controller = new AbortController()
+    setTask({ ctx, command, controller })
     try {
-      await onRefreshFolder(target)
-    } catch (error) {
-      onActionError?.('Refresh folder failed', error)
+      await execute(controller.signal)
     } finally {
-      setRefreshing(false)
-      closeMenu()
+      if (!controller.signal.aborted) setCtx(null)
     }
   }
 
-  const handleFolderExport = (format: ExportFormat) => async (): Promise<void> => {
-    setExporting(format)
-    onActionStart?.()
-    const folderPath = ctx.kind === 'tree' ? ctx.payload.path : current
-    try {
-      const folderItems = await fetchRecursiveFolderItems(folderPath)
-      const content = buildRatingsExportContent(folderItems, format)
-      const mime = getExportMime(format)
-      const slug = folderPath === '/' ? 'root' : (folderPath.replace(/^\/+/, '') || 'root').replace(/\//g, '_')
-      downloadBlob(new Blob([content], { type: mime }), `metadata_${slug}_${timestampLabel()}.${format}`)
-    } catch (error) {
-      onActionError?.('Export folder metadata failed', error)
-    } finally {
-      setExporting(null)
-      closeMenu()
+  const downloadSelection = async (items: BrowseItemPayload[], signal: AbortSignal) => {
+    const error = await downloadOriginals(items, signal)
+    if (!error || (signal.aborted && !error.columnChanged)) return
+    const { failure } = error
+    if (error.columnChanged) {
+      return onActionError?.('Download stopped', isImageColumnError(failure) ? failure : 'The image column changed.')
     }
+    onActionError?.('Download failed', downloadError(failure, items.length))
   }
 
-  const handleSelectionExport = (format: ExportFormat): (() => void) => buildSelectionExportHandler({
-    format,
-    selectedPaths,
-    items,
-    setExporting,
-    closeMenu,
-    download: downloadBlob,
-    timestamp: timestampLabel,
-    onActionStart,
-    onActionError,
-  })
-
-  const handleDownloadSelection = async (): Promise<void> => {
-    if (!selectedPaths.length) return
-
-    closeMenu()
-    onActionStart?.()
-    const failures: unknown[] = []
-    for (const path of selectedPaths) {
+  const run = async (command: Command) => {
+    if (active || clipboard.copying || (exportsMetadata(command) && (targetBlocked || getEditStatus()))) return
+    if (command === 'copy-link' || command === 'copy-view') {
+      const address = command === 'copy-view' ? viewLink : link
+      if (address) await clipboard.copy(address)
+      return
+    }
+    if (ctx.kind === 'grid') {
+      if (!targets || command === 'refresh') return
+      onActionStart?.()
+      if (command === 'download') return runPending(command, signal => downloadSelection(targets, signal))
+      closeMenu()
+      if (command === 'similar') return onFindSimilar?.(targets[0].path)
       try {
-        const blob = await api.getFile(path)
-        const name = selectedItemsByPath.get(path)?.name || getPathName(path) || 'image'
-        downloadBlob(blob, name)
+        exportSelectionMetadata(targets, command, { client, scope: itemDetailScope })
       } catch (error) {
-        failures.push(error)
+        onActionError?.('Couldn’t export selection metadata', actionError(error))
       }
+      return
     }
-    if (failures.length) {
-      const action = failures.length === selectedPaths.length
-        ? 'Download failed'
-        : `${failures.length} download${failures.length === 1 ? '' : 's'} failed`
-      onActionError?.(action, failures[0])
-    }
-  }
 
-  const menuItems: MenuItem[] = ctx.kind === 'tree'
-    ? [
-        buildRefreshMenuItem({
-          refreshing,
-          refreshEnabled,
-          refreshDisabledReason,
-          onRefresh: handleRefresh,
-        }),
-        {
-          label: exporting === 'csv' ? 'Exporting CSV…' : 'Export metadata (CSV)',
-          disabled: Boolean(exporting) || refreshing,
-          onClick: handleFolderExport('csv'),
-        },
-        {
-          label: exporting === 'json' ? 'Exporting JSON…' : 'Export metadata (JSON)',
-          disabled: Boolean(exporting) || refreshing,
-          onClick: handleFolderExport('json'),
-        },
-      ]
-    : buildItemMenuItems({
-        selectedPaths,
-        exporting,
-        canFindSimilar,
-        findSimilarDisabledReason,
-        onFindSimilar: onFindSimilar
-          ? (path: string) => {
-              onFindSimilar(path)
-              closeMenu()
-            }
-          : undefined,
-        onDownloadSelection: handleDownloadSelection,
-        onExportCsv: handleSelectionExport('csv'),
-        onExportJson: handleSelectionExport('json'),
-      })
-
-  return <ContextMenu x={ctx.x} y={ctx.y} items={menuItems} />
-}
-
-interface BuildItemMenuItemsArgs {
-  selectedPaths: string[]
-  exporting: ExportFormat | null
-  canFindSimilar: boolean
-  findSimilarDisabledReason: string | null
-  onFindSimilar?: (path: string) => void
-  onDownloadSelection: () => Promise<void>
-  onExportCsv: () => void
-  onExportJson: () => void
-}
-
-function buildItemMenuItems({
-  selectedPaths,
-  exporting,
-  canFindSimilar,
-  findSimilarDisabledReason,
-  onFindSimilar,
-  onDownloadSelection,
-  onExportCsv,
-  onExportJson,
-}: BuildItemMenuItemsArgs): MenuItem[] {
-  const items: MenuItem[] = []
-  const findSimilarItem = buildFindSimilarMenuItem({
-    selectedPaths,
-    canFindSimilar,
-    findSimilarDisabledReason,
-    onFindSimilar,
-  })
-
-  if (findSimilarItem) {
-    items.push(findSimilarItem)
-  }
-
-  if (selectedPaths.length) {
-    items.push({
-      label: selectedPaths.length > 1 ? `Download (${selectedPaths.length})` : 'Download',
-      onClick: onDownloadSelection,
+    if (command === 'similar' || command === 'download') return
+    onActionStart?.()
+    return runPending(command, async (signal) => {
+      try {
+        if (command === 'refresh') await onRefreshFolder(ctx.payload.path)
+        else await exportFolderMetadata(ctx.payload.path, folderOrder, command, signal)
+      } catch (error) {
+        const action = command === 'refresh' ? 'Refresh folder failed' : 'Couldn’t export folder metadata'
+        if (!signal.aborted) onActionError?.(action, actionError(error))
+      }
     })
   }
 
-  if (selectedPaths.length) {
-    items.push({
-      label: exporting === 'csv' ? 'Exporting CSV…' : 'Export metadata (CSV)',
-      disabled: Boolean(exporting),
-      onClick: onExportCsv,
-    })
-
-    items.push({
-      label: exporting === 'json' ? 'Exporting JSON…' : 'Export metadata (JSON)',
-      disabled: Boolean(exporting),
-      onClick: onExportJson,
-    })
-  }
-
-  return items
+  const copied = clipboard.state?.status === 'copied' ? copyAction : undefined
+  return (
+    <>
+      <ContextMenu
+        x={ctx.x}
+        y={ctx.y}
+        label={fallback ? 'Copy link' : ctx.kind === 'tree' ? 'Folder actions' : 'Image actions'}
+        heading={ctx.kind === 'tree' ? ctx.payload.clippedLabel : imageHeading}
+        fallback={fallback}
+        items={buildMenuItems({
+          ctx, filteredView, hasViewLink: !!viewLink, canFindSimilar: !!onFindSimilar, refreshEnabled,
+          selectionReady: !!targets, metadataBlocked: targetBlocked || !!edits, copied, deviceOnly,
+          pending: clipboard.copying ? copyAction : active?.command, run,
+        })}
+        status={status}
+        busy={!!active || clipboard.copying}
+        onDismiss={closeMenu}
+      />
+      <span className="sr-only" role="status">{copied ? confirmation(copyKind, deviceOnly) : ''}</span>
+    </>
+  )
 }

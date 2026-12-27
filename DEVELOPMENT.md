@@ -74,7 +74,7 @@ The setup script installs `.[dev]`, runs `npm ci` in `frontend/`, and installs P
 
 ### Frontend Development
 
-The frontend is a React + Vite application:
+Start the [Lenslet backend](#running-the-backend) in a separate terminal, then run the React app with Vite.
 
 ```bash
 cd frontend
@@ -89,7 +89,9 @@ npm run dev
 npm run build
 ```
 
-The dev server runs at http://localhost:5173 and proxies API requests to http://localhost:7070.
+Open the URL Vite prints, usually `http://localhost:5173`. Leave `VITE_API_BASE` unset so Vite proxies API requests to `http://127.0.0.1:7070`. If Lenslet starts on a different port, match it when starting Vite, for example `LENSLET_DEV_BACKEND_PORT=7071 npm run dev`.
+
+The proxy preserves the browser’s origin. Lenslet’s default write policy treats the Vite port as read-only for workspace edits. To test saves, [build and mirror the frontend](#update-the-frontend) and open the URL printed by Lenslet.
 
 #### UI controls (current UX shortcuts)
 - View mode defaults to **Adaptive**; switch via the toolbar dropdown.
@@ -211,10 +213,18 @@ rsync -a --delete frontend/dist/ src/lenslet/frontend/
 
 # Smoke-check packaged shell response
 curl -fsS http://127.0.0.1:7070/index.html > /dev/null
+curl -fsS http://127.0.0.1:7070/manifest.json > /dev/null
 
 # Rebuild Python package
 python -m build
 ```
+
+Keep Vite's `manifest.json`, the HTML and the hashed assets from the same build.
+The browse route reads the manifest to preload the gallery. Ranking uses the
+generic shell. If a review tool fails to load, Retry checks the running shell
+against the manifest before requesting its stylesheet and script again. A
+different build requires a page reload. Keep the manifest in release packages
+and verify the gallery through the packaged server.
 
 ### Acceptance Matrix (S7 Baseline)
 
@@ -244,18 +254,13 @@ python -m scripts.browser.gui_smoke.acceptance
 python -m build
 ```
 
-## Hotpath Rollout Notes
+## Gallery reads and live updates
 
-- Export flows that need descendant items should call `api.getFolder(path, { recursive: true })`.
-- Count-only flows should call `api.getFolderPaths` or `api.getFolder(path, { recursive: true, countOnly: true })` instead of materializing every item.
-- Keep recursive folder cache keys scoped by path and recursive mode so stale descendant payloads are not mixed with direct folder payloads.
-- Keep full-file prefetch scoped to viewer/compare navigation only.
-
-### Deferred Backlog (Out of Sprint Scope)
-
-- Indexed search for large datasets (replace O(N) scan paths).
-- Folder tree virtualization for very large hierarchies.
-- Configurable/batched label persistence writes.
+- Page through `/folders/query` for ordered folder exports. Keep the sort and image column fixed through the last page. Use count-only reads for totals and `/folders/facets` for distributions.
+- Key recursive reads separately from direct folder reads. Limit full-file prefetch to Viewer and Compare. Thumbnails and visible file details can supply dimensions for the matching image column.
+- Read `/health` before the first gallery query. Start `/events` with the returned `presence.replay_epoch` as `epoch` and `presence.replay_newest_event_id` as `last_event_id` (zero for an empty stream). Keep that cursor in the page. Another tab can be ahead of this one.
+- A reconnect replays later events in order. If the server restarted or the cursor fell behind the buffer, `sync-required` supplies the new position. Refresh the visible queries, expire inactive results and keep local drafts. Check the [presentation contract](docs/DESIGN_SYSTEM.md) before changing this transition.
+- Use `web.serve.run_browse_server` for CLI and notebook galleries. It ends open event streams before Uvicorn waits for requests to finish so the label writer can flush on shutdown.
 
 
 ## Development Philosophy

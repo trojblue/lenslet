@@ -1,10 +1,17 @@
-import React from 'react'
+import { useCallback, useId, useLayoutEffect, useRef } from 'react'
+import { ChevronDown, ChevronUp, Star, X } from 'lucide-react'
+import type { PendingSidecarEdit } from '../../../api/items'
+import { getParentPath } from '../../../lib/paths'
 import { finiteMetricValue } from '../../../lib/metrics'
 import { getMetricDisplayName } from '../../../lib/metricDisplay'
-import { formatBytes, formatMetricNumber } from '../../../lib/util'
+import { formatBytes } from '../../../lib/util'
 import type { MetricDisplayNames, SortSpec, StarRating } from '../../../lib/types'
 import type { InspectorWidgetId } from '../model/inspectorWidgetOrder'
+import { formatCopyValue, metadataNameOrder } from '../model/metadataCompare'
+import { CopyRow } from './CopyRow'
 import { InspectorSection } from './InspectorSection'
+import { ReviewAction } from './ReviewAction'
+import { SkipMetadataValues } from './SkipMetadataValues'
 
 interface BasicsInspectorItem {
   path: string
@@ -24,14 +31,19 @@ interface BasicsSectionProps {
   multi: boolean
   onFindSimilar?: () => void
   canFindSimilar: boolean
-  findSimilarDisabledReason: string | null
+  canWrite: boolean
   star: StarRating | null
+  mixedRatings?: boolean
+  ratingUnavailable?: boolean
   onSelectStar: (value: StarRating) => void
-  hasStarConflict: boolean
+  ratingReview?: Pick<PendingSidecarEdit, 'conflict' | 'failed'>
+  onReviewEdits?: () => void
   onApplyConflict: () => void
   onKeepTheirs: () => void
   currentItem: BasicsInspectorItem | null
   sourceValue: string
+  imageColumn?: string | null
+  similarityScore?: number
   sortSpec?: SortSpec
   metricDisplayNames?: MetricDisplayNames | null
   copiedField: string | null
@@ -46,49 +58,27 @@ interface BasicsSectionProps {
   sortableEnabled?: boolean
 }
 
-interface CopyableInfoValueProps {
-  copied: boolean
-  value: string
-  className?: string
-  title?: string
+function ratingLabel(value: StarRating) {
+  return !value ? 'Unrated' : value === 1 ? '1 star' : `${value} stars`
 }
 
-function CopyableInfoValue({ copied, value, className = '', title }: CopyableInfoValueProps): JSX.Element {
-  return (
-    <span className={`ui-kv-value relative block min-w-0 flex-1 text-left ${className}`.trim()} title={title}>
-      <span className={copied ? 'invisible block' : 'block'}>{value}</span>
-      {copied && <span className="absolute inset-0 text-left">Copied</span>}
-    </span>
-  )
+function scoreText(value: number) {
+  const copyText = String(value)
+  // Preserve close scores and exact integer IDs. Keep long floating-point
+  // tails in the copy action and its description instead of wrapping a digit.
+  if (copyText.length <= 15 || Number.isSafeInteger(value)) return { value: copyText }
+  const short = Number(value.toPrecision(13))
+  return { value: Number.isFinite(short) ? String(short) : copyText, copyText }
 }
 
-function renderTableFieldValue(value: unknown): JSX.Element {
-  if (typeof value === 'string') {
-    if (value.includes('\n')) {
-      return (
-        <pre className="ui-code-block mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words text-[11px] leading-relaxed font-sans">
-          {value}
-        </pre>
-      )
-    }
-    return <span className="ui-kv-value flex-1 text-left break-words">{value}</span>
+function tableFieldText(raw: unknown) {
+  if (raw == null) return { value: '' }
+  if (typeof raw === 'string' && /^(?:[/\\]|[a-z]:[/\\]|(?:https?|s3):\/\/)[^\r\n]+$/i.test(raw)) {
+    return { value: raw, kind: 'path' as const }
   }
-
-  if (typeof value === 'number' || typeof value === 'boolean') {
-    return <span className="ui-kv-value flex-1 text-left break-words">{String(value)}</span>
-  }
-
-  let text = ''
-  try {
-    text = JSON.stringify(value, null, 2) ?? ''
-  } catch {
-    text = String(value)
-  }
-  return (
-    <pre className="ui-code-block mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words text-[11px] leading-relaxed font-sans">
-      {text}
-    </pre>
-  )
+  const copyText = formatCopyValue(raw)
+  const quoted = typeof raw === 'string' && (!raw.trim() || raw === '—' || raw === 'null')
+  return { value: quoted ? JSON.stringify(raw) : copyText, copyText }
 }
 
 export function BasicsSection({
@@ -97,14 +87,19 @@ export function BasicsSection({
   multi,
   onFindSimilar,
   canFindSimilar,
-  findSimilarDisabledReason,
+  canWrite,
   star,
+  mixedRatings = false,
+  ratingUnavailable = false,
   onSelectStar,
-  hasStarConflict,
+  ratingReview,
+  onReviewEdits,
   onApplyConflict,
   onKeepTheirs,
   currentItem,
   sourceValue,
+  imageColumn,
+  similarityScore,
   sortSpec,
   metricDisplayNames,
   copiedField,
@@ -118,6 +113,51 @@ export function BasicsSection({
   sortableId,
   sortableEnabled = false,
 }: BasicsSectionProps): JSX.Element {
+  const metricsId = useId()
+  const tableSummaryId = useId()
+  const MetricsChevron = metricsExpanded ? ChevronUp : ChevronDown
+  const singleItem = !multi && !statusMessage ? currentItem : null
+  const highlightKey = sortSpec?.kind === 'metric' ? sortSpec.key : null
+  const metrics = Object.entries(singleItem?.metrics ?? {})
+    .filter((entry): entry is [string, number] => finiteMetricValue(entry[1]) !== null)
+    .sort(([a], [b]) => a === highlightKey ? -1 : b === highlightKey ? 1 : metadataNameOrder.compare(a, b))
+  const visibleMetrics = metricsExpanded ? metrics : metrics.slice(0, metricsPreviewLimit)
+  const fields = singleItem && tableFields ? Object.entries(tableFields) : []
+  const ratingControls = useRef<HTMLDivElement | null>(null)
+  const returnToRating = useRef(false)
+  const focusedStar = useRef<{ button: HTMLButtonElement; path: string } | null>(null)
+  const reviewEdits = canWrite && onReviewEdits
+  // Sample focus as the old controls unmount. A delayed retry can fail
+  // after the user has already moved on to another field.
+  const bindRatingControls = useCallback((row: HTMLDivElement | null) => {
+    if (!row) returnToRating.current = !!ratingControls.current?.contains(document.activeElement)
+    ratingControls.current = row
+  }, [])
+  useLayoutEffect(() => {
+    // A paged reorder can temporarily disable the same button without
+    // unmounting it. Give it back only if the user hasn't moved elsewhere.
+    if (controlsDisabled && focusedStar.current) {
+      const cancel = () => { focusedStar.current = null }
+      const events = new AbortController()
+      const options = { capture: true, signal: events.signal }
+      document.addEventListener('pointerdown', cancel, options)
+      document.addEventListener('focusin', cancel, options)
+      return () => events.abort()
+    }
+    const previous = focusedStar.current
+    if (previous && (previous.path !== currentItem?.path || !open || !previous.button.isConnected)) {
+      focusedStar.current = null
+    } else if (previous && document.activeElement === document.body) {
+      previous.button.focus({ preventScroll: true })
+    }
+    if (!returnToRating.current) return
+    returnToRating.current = false
+    const row = ratingControls.current
+    if (!row || !open || controlsDisabled || document.activeElement !== document.body) return
+    const active = row.querySelector<HTMLButtonElement>('[aria-pressed="true"]') ?? row.querySelector('button')
+    active?.focus({ preventScroll: true })
+  }, [ratingReview, reviewEdits, open, controlsDisabled, currentItem?.path])
+
   return (
     <InspectorSection
       title="Basics"
@@ -125,193 +165,192 @@ export function BasicsSection({
       onToggle={onToggle}
       sortableId={sortableId}
       sortableEnabled={sortableEnabled}
-      actions={onFindSimilar && (
+      actions={onFindSimilar && canFindSimilar && (
         <button
           type="button"
           className="btn btn-sm"
           onClick={onFindSimilar}
-          disabled={controlsDisabled || !canFindSimilar}
-          title={findSimilarDisabledReason ?? 'Find similar'}
+          disabled={controlsDisabled}
+          title="Find similar"
         >
           Find similar
         </button>
       )}
     >
-      <div className="inspector-star-row flex items-center gap-2 text-xs mb-1" role="radiogroup" aria-label="Star rating">
-        <span className="ui-kv-label inspector-star-label w-16 shrink-0">{multi ? 'Rating (all)' : 'Rating'}</span>
-        <div className="inspector-star-controls flex items-center gap-1">
-          {[1, 2, 3, 4, 5].map((v) => {
-            const filled = (star ?? 0) >= v
-            return (
-              <button
-                key={v}
-                className={`inspector-star-button w-6 h-6 flex items-center justify-center rounded-lg border border-border/60 bg-transparent text-[13px] ${filled ? 'text-star-active' : 'text-star-inactive'} hover:border-border hover:text-star-hover transition-colors`}
-                onClick={() => {
-                  const value: StarRating = star === v && !multi ? null : (v as 1 | 2 | 3 | 4 | 5)
-                  onSelectStar(value)
-                }}
-                disabled={controlsDisabled}
-                title={`${v} star${v > 1 ? 's' : ''} (key ${v})`}
-                aria-label={`${v} star${v > 1 ? 's' : ''}`}
-                aria-pressed={star === v}
-              >
-                {filled ? '★' : '☆'}
-              </button>
-            )
-          })}
-        </div>
-      </div>
-      <div className="mb-2 h-12 min-w-0 overflow-hidden" data-inspector-conflict-slot="rating">
-        {hasStarConflict ? (
-          <div className="ui-banner ui-banner-danger h-full text-[11px] flex flex-wrap items-center justify-between gap-1">
-            <span>Rating conflict.</span>
-            <div className="flex items-center gap-1">
-              <button className="btn btn-sm" aria-label="Apply rating again" onClick={onApplyConflict}>
-                Retry
-              </button>
-              <button className="btn btn-sm btn-ghost" aria-label="Keep theirs" onClick={onKeepTheirs}>
-                Keep
-              </button>
-            </div>
+      <div className={canWrite || ratingReview ? 'rating-slot' : 'inspector-rows'} data-inspector-conflict-slot="rating">
+        {ratingReview ? (
+          <div ref={bindRatingControls} key="review" className="rating-conflict" role="alert">
+            <span>{ratingReview.conflict ? 'Rating conflict.' : 'Save failed.'}</span>
+            <ReviewAction onClick={onApplyConflict} disabled={!canWrite || controlsDisabled}>
+              {ratingReview.conflict ? 'Keep mine' : 'Retry save'}
+              <span>{ratingLabel(star)}</span>
+            </ReviewAction>
+            <ReviewAction quiet={!ratingReview.conflict} onClick={onKeepTheirs} disabled={controlsDisabled}>
+              {ratingReview.conflict ? 'Keep theirs' : 'Discard'}
+              {ratingReview.conflict && <span>{ratingLabel(ratingReview.conflict.star ?? null)}</span>}
+            </ReviewAction>
           </div>
+        ) : reviewEdits ? (
+          <div ref={bindRatingControls} key="blocked" className="inspector-star-row">
+            <span className="ui-kv-label inspector-star-label">
+              {ratingUnavailable ? 'Unavailable' : mixedRatings ? 'Mixed ratings' : ratingLabel(star)}
+            </span>
+            <ReviewAction onClick={reviewEdits} disabled={controlsDisabled}>Review edits to rate</ReviewAction>
+          </div>
+        ) : !canWrite ? (
+          <dl className="inspector-static-value select-text">
+            <dt className="ui-kv-label">Rating</dt>
+            <dd>
+              {ratingUnavailable ? 'Unavailable' : mixedRatings ? 'Mixed' : star ? (
+                <>
+                  {star}<Star size={13} fill="currentColor" aria-hidden />
+                  <span className="sr-only">{star === 1 ? ' star' : ' stars'}</span>
+                </>
+              ) : 'Unrated'}
+            </dd>
+          </dl>
         ) : (
-          <div
-            className={`min-w-0 truncate text-[11px] ${statusMessage ? 'text-danger' : 'text-muted'}`}
-            role="status"
-            title={statusMessage ?? findSimilarDisabledReason ?? undefined}
-          >
-            {statusMessage ?? findSimilarDisabledReason ?? ''}
+          <div ref={bindRatingControls} key="stars" className="inspector-star-row" role="group"
+            onFocusCapture={({ target }) => {
+              if (singleItem && target instanceof HTMLButtonElement) {
+                focusedStar.current = { button: target, path: singleItem.path }
+              }
+            }}
+            onBlurCapture={({ target }) => {
+              if (!target.matches(':disabled')) focusedStar.current = null
+            }}
+            aria-label={mixedRatings ? 'Mixed ratings. Rate all selected images' : 'Star rating'}>
+            <span className="ui-kv-label inspector-star-label">{mixedRatings ? 'Mixed' : multi ? 'Rate all' : 'Rating'}</span>
+            {([1, 2, 3, 4, 5] as const).map((value) => {
+              const label = ratingLabel(value)
+              return (
+                <ReviewAction
+                  key={value}
+                  className="inspector-star-button"
+                  onClick={() => onSelectStar(star === value && !multi ? null : value)}
+                  disabled={controlsDisabled}
+                  title={`${label} (key ${value})`}
+                  aria-label={label}
+                  aria-pressed={star === value}
+                >
+                  <Star size={19} fill={(star ?? 0) >= value ? 'currentColor' : 'none'} strokeWidth={1.6} aria-hidden />
+                </ReviewAction>
+              )
+            })}
+            <ReviewAction
+              className="inspector-clear"
+              disabled={controlsDisabled || (!multi && !star)}
+              aria-label="Clear rating"
+              title="Clear rating (0)"
+              onClick={(event) => {
+                // Clear disappears immediately on a single image, even if the save later fails.
+                if (!multi && event.currentTarget === document.activeElement) {
+                  ratingControls.current?.querySelector('button')?.focus({ preventScroll: true })
+                }
+                onSelectStar(null)
+              }}
+            >
+              <X size={15} aria-hidden />
+            </ReviewAction>
           </div>
         )}
       </div>
 
-      {!multi && currentItem && (
-        <div className="text-[12px] space-y-1.5 leading-relaxed">
-          <div className="ui-kv-row justify-start" data-inspector-row-id="basic:dimensions">
-            <span
-              className="ui-kv-label ui-kv-label-action w-24 shrink-0"
-              onClick={() => onCopyInfo('dimensions', `${currentItem.width}×${currentItem.height}`)}
-            >
-              Dimensions
-            </span>
-            <CopyableInfoValue copied={copiedField === 'dimensions'} value={`${currentItem.width}×${currentItem.height}`} />
-          </div>
-          <div className="ui-kv-row justify-start" data-inspector-row-id="basic:size">
-            <span
-              className="ui-kv-label ui-kv-label-action w-24 shrink-0"
-              onClick={() => onCopyInfo('size', formatBytes(currentItem.size))}
-            >
-              Size
-            </span>
-            <CopyableInfoValue copied={copiedField === 'size'} value={formatBytes(currentItem.size)} />
-          </div>
-          <div className="ui-kv-row justify-start" data-inspector-row-id="basic:type">
-            <span
-              className="ui-kv-label ui-kv-label-action w-24 shrink-0"
-              onClick={() => onCopyInfo('type', currentItem.mime)}
-            >
-              Type
-            </span>
-            <CopyableInfoValue copied={copiedField === 'type'} value={currentItem.mime} className="break-all" />
-          </div>
-          <div className="ui-kv-row justify-start" data-inspector-row-id="basic:source">
-            <span
-              className="ui-kv-label ui-kv-label-action w-24 shrink-0"
-              onClick={() => sourceValue && onCopyInfo('source', sourceValue)}
-            >
-              Source
-            </span>
-            <CopyableInfoValue
-              copied={copiedField === 'source'}
-              value={sourceValue}
-              className="inspector-value-clamp break-words"
-              title={sourceValue}
+      {statusMessage ? (
+        <div className="inspector-error" role="alert">{statusMessage}</div>
+      ) : singleItem && (
+        <div className="inspector-rows">
+          {similarityScore != null && (
+            <CopyRow
+              id="basic:similarity"
+              label="Similarity"
+              {...scoreText(similarityScore)}
+              highlighted
+              copied={copiedField === 'similarity'}
+              onCopy={(text) => onCopyInfo('similarity', text)}
             />
-          </div>
-          {(() => {
-            const metrics = currentItem.metrics || null
-            if (!metrics) return null
-            const metricLabels = currentItem.metric_labels || {}
-            const entries = Object.entries(metrics)
-              .map(([key, value]) => [key, finiteMetricValue(value)] as const)
-              .filter((entry): entry is readonly [string, number] => entry[1] != null)
-            if (!entries.length) return null
-            const highlightKey = sortSpec?.kind === 'metric' ? sortSpec.key : null
-            const sorted = [...entries].sort(([a], [b]) => a.localeCompare(b))
-            let ordered = sorted
-            if (highlightKey) {
-              const idx = sorted.findIndex(([key]) => key === highlightKey)
-              if (idx > 0) {
-                ordered = [sorted[idx], ...sorted.slice(0, idx), ...sorted.slice(idx + 1)]
-              }
-            }
-            const canToggle = ordered.length > metricsPreviewLimit
-            const showAll = metricsExpanded || !canToggle
-            const show = showAll ? ordered : ordered.slice(0, metricsPreviewLimit)
-            const remaining = ordered.length - metricsPreviewLimit
-            return (
-              <div className="mt-3">
-                <div className="ui-subsection-title mb-1">Metrics</div>
-                <div className="space-y-1">
-                  {show.map(([key, val]) => {
-                    const isHighlighted = highlightKey === key
-                    return (
-                      <div key={key} className="ui-kv-row justify-start" data-inspector-row-id={`metric:${key}`}>
-                        <span className={`w-24 shrink-0 ${isHighlighted ? 'text-accent font-medium' : 'ui-kv-label'}`}>
-                          {getMetricDisplayName(key, metricDisplayNames)}
-                        </span>
-                        <span className={`ui-kv-value flex-1 text-left ${isHighlighted ? 'text-accent font-medium' : ''}`}>
-                          {metricLabels[key] ?? formatMetricNumber(val)}
-                        </span>
-                      </div>
-                    )
-                  })}
-                  {canToggle && (
-                    <button
-                      type="button"
-                      className="text-[11px] text-muted underline underline-offset-2 hover:text-text"
-                      onClick={onToggleMetricsExpanded}
-                      aria-expanded={metricsExpanded}
-                    >
-                      {metricsExpanded ? 'Show less' : `+${remaining} more`}
-                    </button>
-                  )}
-                </div>
+          )}
+          {[
+            ...(similarityScore != null ? [['folder', 'Folder', getParentPath(singleItem.path)]] : []),
+            ['dimensions', 'Dimensions', singleItem.width && singleItem.height ? `${singleItem.width}×${singleItem.height}` : ''],
+            ['size', 'Size', singleItem.size > 0 ? formatBytes(singleItem.size) : ''],
+            ['type', 'Type', singleItem.mime],
+            ...(imageColumn ? [['imageColumn', 'Image column', imageColumn]] : []),
+            ['source', 'Source', sourceValue],
+          ].map(([id, label, value]) => (
+            <CopyRow
+              key={id}
+              id={`basic:${id}`}
+              label={label}
+              kind={id === 'source' || id === 'folder' ? 'path' : undefined}
+              value={value}
+              copied={copiedField === id}
+              onCopy={(text) => onCopyInfo(id, text)}
+            />
+          ))}
+          {metrics.length > 0 && (
+            <div className="mt-3" role="group" aria-labelledby={`${metricsId}-heading`}>
+              <div className="inspector-metrics-heading">
+                <span id={`${metricsId}-heading`} className="ui-subsection-title">Dataset metrics</span>
+                {metrics.length > metricsPreviewLimit && (
+                  <button
+                    type="button"
+                    className="inspector-subtoggle"
+                    onClick={onToggleMetricsExpanded}
+                    aria-expanded={metricsExpanded}
+                    aria-controls={metricsId}
+                  >
+                    {metricsExpanded ? 'Show less' : 'Show more'}
+                    <MetricsChevron size={15} aria-hidden />
+                  </button>
+                )}
               </div>
-            )
-          })()}
-          {(() => {
-            const entries = tableFields ? Object.entries(tableFields) : []
-            if (!entries.length) return null
-            return (
-              <details className="mt-3">
-                <summary className="cursor-pointer select-none text-[11px] text-muted hover:text-text">
-                  Other table fields ({entries.length})
-                </summary>
-                <div className="mt-2 space-y-2 rounded-lg border border-border/60 bg-surface/30 p-2">
-                  {entries.map(([key, value]) => {
-                    const inlineValue = typeof value === 'string'
-                      ? !value.includes('\n')
-                      : (typeof value === 'number' || typeof value === 'boolean')
-                    if (inlineValue) {
-                      return (
-                        <div key={key} className="ui-kv-row justify-start" data-inspector-row-id={`table:${key}`}>
-                          <span className="w-24 shrink-0 ui-kv-label">{key}</span>
-                          {renderTableFieldValue(value)}
-                        </div>
-                      )
-                    }
-                    return (
-                      <div key={key} className="space-y-1">
-                        <div className="ui-kv-label">{key}</div>
-                        {renderTableFieldValue(value)}
-                      </div>
-                    )
-                  })}
-                </div>
-              </details>
-            )
-          })()}
+              <div id={metricsId} className="inspector-field-list inspector-metrics">
+                {visibleMetrics.length >= 12 && (
+                  <SkipMetadataValues label="Skip dataset metrics" targetId={fields.length ? tableSummaryId : undefined} />
+                )}
+                {visibleMetrics.map(([key, value]) => {
+                  const id = `metric:${key}`
+                  const category = singleItem.metric_labels?.[key]
+                  const categoryLabel = typeof category === 'string' && category.trim() ? category : null
+                  return (
+                    <CopyRow
+                      key={key}
+                      id={id}
+                      label={getMetricDisplayName(key, metricDisplayNames)}
+                      {...categoryLabel ? { value: categoryLabel } : scoreText(value)}
+                      highlighted={highlightKey === key}
+                      copied={copiedField === id}
+                      onCopy={(text) => onCopyInfo(id, text)}
+                    />
+                  )
+                })}
+              </div>
+            </div>
+          )}
+          {fields.length > 0 && (
+            <details className="mt-3">
+              <summary id={tableSummaryId} className="inspector-table-toggle select-none text-xs text-muted hover:text-text">
+                Other table fields ({fields.length})
+              </summary>
+              <div className="inspector-field-list">
+                {fields.length >= 12 && <SkipMetadataValues label="Skip table fields" />}
+                {fields.map(([key, raw]) => {
+                  const id = `table:${key}`
+                  return (
+                    <CopyRow
+                      key={key}
+                      id={id}
+                      label={key}
+                      {...tableFieldText(raw)}
+                      copied={copiedField === id}
+                      onCopy={(text) => onCopyInfo(id, text)}
+                    />
+                  )
+                })}
+              </div>
+            </details>
+          )}
         </div>
       )}
     </InspectorSection>

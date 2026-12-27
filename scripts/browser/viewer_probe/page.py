@@ -5,6 +5,7 @@ import time
 from typing import Any
 from urllib.parse import unquote
 
+from scripts.browser.gui_jitter.shared import wait_for_selectable_cell
 from scripts.browser.viewer_probe.config import ViewerProbeFailure
 
 MS_PER_SECOND = 1000.0
@@ -83,7 +84,9 @@ def path_from_cell_id(cell_id: str) -> str:
 
 def open_first_viewer(page: Any, timeout_ms: float, *, wait_for_dialog: bool = True) -> tuple[str, str]:
     first_cell_id = wait_for_visible_grid_cell_ids(page, 1, timeout_ms)[0]
-    page.locator(f"[id='{first_cell_id}']").dblclick(timeout=timeout_ms)
+    cell = page.locator(f"[id='{first_cell_id}']")
+    wait_for_selectable_cell(cell)
+    cell.dblclick(timeout=timeout_ms)
     if wait_for_dialog:
         dialog = page.locator(VIEWER_DIALOG_SELECTOR)
         dialog.wait_for(

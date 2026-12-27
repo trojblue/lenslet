@@ -13,14 +13,22 @@ from scripts.browser.gui_jitter.metrics_controls import (
 )
 from scripts.browser.gui_jitter.metrics_controller import (
     configure_facets as _configure_facets,
+    hold_facet,
     install_facet_controller as _install_controlled_facets,
+    release_facet,
 )
+from scripts.browser.gui_jitter.metrics_counts import exercise_filtered_counts
 from scripts.browser.gui_jitter.metrics_derived import (
     categorical_term_identity_violations,
     exercise_derived_numeric_presentations,
     wait_for_retained_categorical_term,
 )
-from scripts.browser.gui_jitter.metrics_schema import exercise_metric_schema_transitions
+from scripts.browser.gui_jitter.metrics_focus import exercise_field_focus
+from scripts.browser.gui_jitter.metrics_schema import (
+    exercise_cold_filters,
+    exercise_metric_schema_transitions,
+    exercise_projection_retry,
+)
 from scripts.browser.gui_jitter.metrics_trace import (
     requested_field_ownership_violations as _requested_field_ownership_violations,
     single_field_reset_summary as _single_field_reset_summary,
@@ -34,7 +42,7 @@ from scripts.browser.gui_jitter.painted_frames import (
     start_painted_frame_trace,
     stop_painted_frame_trace,
 )
-from scripts.browser.gui_jitter.shared import ProbeResult, wait_for_grid
+from scripts.browser.gui_jitter.shared import ProbeResult, wait_for_grid, wait_for_selectable_cell
 from scripts.smoke_harness import SmokeFailure, import_playwright
 
 CATEGORICAL_SELECTORS = {
@@ -46,6 +54,8 @@ HISTOGRAM_SELECTORS = {
     "histogram_card": '[data-metric-histogram-card="quality_score"]',
     "histogram_clear": '[data-metric-histogram-card="quality_score"] [data-card-action="clear"]',
     "histogram_footer": '[data-metric-histogram-card="quality_score"] [data-histogram-footer]',
+    "histogram_min": '[data-metric-histogram-card="quality_score"] input[aria-label$=" minimum"]',
+    "histogram_max": '[data-metric-histogram-card="quality_score"] input[aria-label$=" maximum"]',
     "next_control": "[data-categorical-selector]",
 }
 FACET_SELECTORS = {
@@ -67,8 +77,8 @@ METRIC_FACET_SELECTORS = {
     "metric_selector": "[data-metric-selector]",
     "metric_status": "[data-metric-card-host] [role='status']",
     "metric_clear": "[data-metric-card-host] [data-card-action='clear']",
-    "metric_min": "[data-metric-card-host] input[type='number']:nth-of-type(1)",
-    "metric_max": "[data-metric-card-host] input[type='number']:nth-of-type(2)",
+    "metric_min": "[data-metric-card-host] input[aria-label$=' minimum']",
+    "metric_max": "[data-metric-card-host] input[aria-label$=' maximum']",
     "next_control": "[data-categorical-selector]",
 }
 METRIC_FACET_REQUIRED_SELECTORS = (
@@ -129,7 +139,14 @@ def _footer_structure(page: Any) -> dict[str, Any]:
           const footer = document.querySelector('[data-histogram-footer]');
           if (!(footer instanceof HTMLElement)) return null;
           const style = getComputedStyle(footer);
+          const cursor = footer.querySelector('[data-histogram-cursor]');
+          const inputs = footer.closest('[data-metric-histogram-card]').querySelectorAll('input');
           return {
+            cursor: cursor?.querySelector('[aria-hidden=true]')?.textContent,
+            clipped: footer.scrollWidth > footer.clientWidth + 1
+              || (cursor && cursor.offsetWidth > footer.clientWidth + 1),
+            domain: Array.from(inputs, field => Number(field.placeholder)),
+            scale: Array.from(footer.querySelectorAll('span[title]'), el => Number(el.title)),
             clientHeight: footer.clientHeight,
             scrollHeight: footer.scrollHeight,
             whiteSpace: style.whiteSpace,
@@ -292,8 +309,9 @@ def _target_metric_trace_summary(
         required_names=METRIC_FACET_REQUIRED_SELECTORS,
         selector_surface="metric_selector",
         terminal_state="ready",
-        forbidden_texts=("0.000", "1.000"),
-        expected_text="20.00",
+        forbidden_texts=(),
+        expected_text=f"Population: {METRICS_FIXTURE_ROW_COUNT}",
+        metric_domains={previous_field: ("0", "1"), field: ("10", "20")},
         max_delta_px=max_delta_px,
     )
 
@@ -396,6 +414,8 @@ def _exercise_histogram(page: Any, max_delta_px: float, timeout_ms: float) -> di
     start_x = float(box["x"]) + (float(box["width"]) * 0.25)
     end_x = float(box["x"]) + (float(box["width"]) * 0.75)
     page.mouse.move(start_x, y)
+    card.locator('[data-histogram-cursor]').wait_for(state="visible", timeout=timeout_ms)
+    start_footer = _footer_structure(page)
     page.mouse.down()
     page.mouse.move(end_x, y, steps=8)
     page.mouse.up()
@@ -404,8 +424,10 @@ def _exercise_histogram(page: Any, max_delta_px: float, timeout_ms: float) -> di
         timeout=timeout_ms,
     )
     page.wait_for_timeout(80)
+    end_footer = _footer_structure(page)
     page.mouse.move(1_000, 80)
     page.wait_for_timeout(80)
+    applied_footer = _footer_structure(page)
     clear = card.locator('[data-card-action="clear"]')
     clear.click()
     page.wait_for_function(
@@ -416,12 +438,26 @@ def _exercise_histogram(page: Any, max_delta_px: float, timeout_ms: float) -> di
     trace = stop_painted_frame_trace(page)
     summary = _summarize_trace(
         trace,
-        anchor_names=("histogram_card", "next_control"),
+        anchor_names=("histogram_card", "histogram_footer", "histogram_min", "histogram_max", "next_control"),
         required_names=tuple(HISTOGRAM_SELECTORS),
         max_delta_px=max_delta_px,
     )
     footer = _footer_structure(page)
     summary["footer_structure"] = footer
+    cursors = [start_footer.get("cursor"), end_footer.get("cursor")]
+    summary["cursor_values"] = cursors
+    if not all(cursors) or cursors[0] == cursors[1]:
+        summary["violations"].append("histogram cursor did not show distinct values across the plot")
+    if any(state["clipped"] for state in (start_footer, end_footer, applied_footer, footer)):
+        summary["violations"].append("histogram footer clipped its labels")
+    if applied_footer["scale"] != start_footer["domain"] or footer["scale"]:
+        summary["violations"].append("histogram did not preserve its domain across drag and clear")
+    for frame in trace.get("frames", []):
+        surfaces = frame["surfaces"]
+        active = bool((surfaces.get("histogram_clear") or {}).get("visible"))
+        if any(bool((surfaces.get(key) or {}).get("value")) != active for key in ("histogram_min", "histogram_max")):
+            summary["violations"].append("histogram filter and displayed bounds changed on different frames")
+            break
     if footer.get("whiteSpace") != "nowrap":
         summary["violations"].append("histogram footer is not no-wrap")
     if float(footer.get("scrollHeight") or 0) > float(footer.get("clientHeight") or 0) + 1:
@@ -476,9 +512,12 @@ def _exercise_facet_transitions(page: Any, max_delta_px: float, timeout_ms: floa
             max_delta_px=max_delta_px,
         )
         previous_field = field
+    # The superseded response must arrive after its replacement even on
+    # machines where opening the second picker takes several frames.
+    hold_facet(page, "late_group")
     _configure_facets(
         page,
-        delays={"late_group": 450, "derived_group": 100},
+        delays={"derived_group": 100},
         emptyFields=[],
         errorFields=[],
     )
@@ -505,6 +544,7 @@ def _exercise_facet_transitions(page: Any, max_delta_px: float, timeout_ms: floa
     )
     _wait_for_categorical_request(page, "derived_group", timeout_ms)
     _wait_for_categorical_state(page, "derived_group", "ready", timeout_ms)
+    release_facet(page)
     _wait_for_categorical_network_completion(page, "late_group", timeout_ms)
     _wait_for_categorical_state(page, "derived_group", "ready", timeout_ms)
     network_supersession = page.evaluate(
@@ -580,10 +620,19 @@ def _exercise_selection_and_virtualization(
         phase="metric_selection",
         selectors=SELECTION_SELECTORS,
     )
-    cells = page.locator('[role="gridcell"][id^="cell-"]')
-    cells.nth(0).click()
+    # Scrolling an overscan row into view changes which cell is mounted first.
+    ids = page.locator('[role="gridcell"][id^="cell-"]').evaluate_all(
+        """cells => cells.filter(cell => {
+          const {x, y, width, height} = cell.getBoundingClientRect();
+          return cell.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+        }).slice(0, 2).map(cell => cell.id)"""
+    )
+    first, second = (page.locator(f'[id="{key}"]') for key in ids)
+    wait_for_selectable_cell(first)
+    first.click()
     _wait_for_selection_count(page, 1, timeout_ms)
-    cells.nth(1).click(modifiers=["Control"])
+    wait_for_selectable_cell(second)
+    second.click(modifiers=["Control"])
     _wait_for_selection_count(page, 2, timeout_ms)
     page.wait_for_function(
         """() => (document.querySelector('[data-metric-histogram-card]')?.textContent || '').includes('Selected: 2')""",
@@ -599,7 +648,18 @@ def _exercise_selection_and_virtualization(
     )
     if page.get_by_text("Selected metrics", exact=True).count() != 0:
         selection["violations"].append("selection inserted the removed Selected metrics card")
-    selection["selected_overlay_count"] = metric_card.locator('rect[fill="#f59e0b"]').count()
+    selection["selected_overlay_count"] = metric_card.locator(
+        'svg [data-histogram-series="selection"] rect'
+    ).evaluate_all(
+        """bars => bars.filter(bar => {
+          const style = getComputedStyle(bar);
+          const box = bar.getBoundingClientRect();
+          const base = bar.ownerSVGElement.querySelector('rect');
+          return box.width > 0 && box.height > 0 && style.visibility === 'visible'
+            && Number(style.opacity) > 0 && style.fill !== 'none'
+            && style.fill !== getComputedStyle(base).fill;
+        }).length"""
+    )
     if selection["selected_overlay_count"] == 0:
         selection["violations"].append("multi-selection did not stay in the histogram SVG overlay")
 
@@ -836,7 +896,7 @@ def _exercise_selection_and_virtualization(
 
     settings_button = page.get_by_label("Settings").first
     settings_button.click()
-    source_trigger = page.get_by_label("Image column").first
+    source_trigger = page.get_by_role("dialog", name="Settings").get_by_label("Image column")
     source_trigger.wait_for(state="visible", timeout=timeout_ms)
     current_source = page.evaluate(
         """async () => {
@@ -848,7 +908,7 @@ def _exercise_selection_and_virtualization(
     mark_painted_frame_action(page, action_id="metric-source-reset", expected_path="metrics")
     source_trigger.click()
     source_panel = page.locator(
-        '.dropdown-panel[role="listbox"][aria-label="Image column"]'
+        '.dropdown-panel[aria-label="Image column"]'
     ).first
     source_panel.wait_for(state="visible", timeout=timeout_ms)
     source_panel.get_by_role("option", name=next_source, exact=True).click()
@@ -941,7 +1001,7 @@ def _exercise_selection_and_virtualization(
         selectors=reset_selectors,
     )
     settings_button.click()
-    source_trigger = page.get_by_label("Image column").first
+    source_trigger = page.get_by_role("dialog", name="Settings").get_by_label("Image column")
     source_trigger.wait_for(state="visible", timeout=timeout_ms)
     current_source = page.evaluate(
         """async () => {
@@ -974,8 +1034,10 @@ def _exercise_selection_and_virtualization(
     _wait_for_categorical_state(page, "review_group", "empty", timeout_ms)
     page.wait_for_function(
         """() => {
-          const text = document.querySelector('[data-metric-card-host="quality_score"]')?.textContent || '';
-          return text.includes('10.00') && text.includes('20.00');
+          const card = document.querySelector('[data-metric-card-host="quality_score"]');
+          return card?.querySelector('svg[role=img]')?.getAttribute('aria-label') === 'quality_score distribution from 10 to 20'
+            && card.querySelector('input[aria-label$=" minimum"]')?.placeholder === '10'
+            && card.querySelector('input[aria-label$=" maximum"]')?.placeholder === '20';
         }""",
         timeout=timeout_ms,
     )
@@ -1056,8 +1118,8 @@ def _exercise_selection_and_virtualization(
         *geometry.get("before", []),
         *geometry.get("after", []),
     ]
-    if not heights or any(abs(float(height) - 384.0) > max_delta_px for height in heights):
-        virtual["violations"].append(f"virtual metric cards lost their 384px frame: {heights!r}")
+    if not heights or any(abs(float(height) - 244.0) > max_delta_px for height in heights):
+        virtual["violations"].append(f"virtual metric cards lost their 244px frame: {heights!r}")
     if bottom_before_toggle != bottom_after_toggle:
         virtual["violations"].append(
             "Show-one/Show-all remount did not retain the virtual range and facet ownership"
@@ -1093,7 +1155,7 @@ def _exercise_derived(
     max_delta_px: float,
     timeout_ms: float,
 ) -> dict[str, Any]:
-    page.get_by_role("button", name="Derived Score").click()
+    page.get_by_role("button", name="Derived Score", exact=True).click()
     card = page.locator("[data-derived-score-card]").first
     card.wait_for(state="visible", timeout=timeout_ms)
     name = card.locator("[data-derived-score-name]")
@@ -1101,6 +1163,7 @@ def _exercise_derived(
     formula = card.locator("[data-derived-formula-code]")
     name.fill("draft-survives")
     weight.fill("7")
+    generated_formula = formula.input_value()
     formula.fill("draft_formula = 0 + 7*quality_score")
 
     missing_trigger = card.locator(
@@ -1156,6 +1219,11 @@ def _exercise_derived(
     if retained != expected:
         continuity["violations"].append(
             f"equal-schema response reset unsaved Derived values: {retained!r}"
+        )
+    card.locator("[data-derived-formula-use-current]").click()
+    if formula.input_value() != generated_formula or "draft-survives" not in generated_formula:
+        continuity["violations"].append(
+            f"Revert did not restore the generated formula: {generated_formula!r} -> {formula.input_value()!r}"
         )
 
     numeric_histograms = exercise_derived_numeric_presentations(
@@ -1320,13 +1388,20 @@ def _exercise_derived(
     page.keyboard.press("Enter")
     if value_input.input_value() != "freeform-value":
         value_control_summary["violations"].append("freeform categorical value was not retained")
+    _select_dropdown_option(
+        page,
+        '[data-derived-categorical-key="0"] button[aria-haspopup="listbox"]',
+        "Categorical field 1",
+        "derived_group",
+    )
+    if value_input.input_value() != "freeform-value":
+        value_control_summary["violations"].append("choosing the same field discarded the custom bonus value")
 
     layout_selectors = {
         "card": "[data-derived-score-card]",
-        "formula_preview": "[data-derived-formula-preview]",
+        "formula": "[data-derived-formula-code]",
         "score_status": "[data-derived-score-status]",
         "score_preview": "[data-derived-score-preview-histogram]",
-        "diagnostics": "[data-derived-formula-diagnostics]",
     }
     formula.scroll_into_view_if_needed()
     start_painted_frame_trace(
@@ -1355,7 +1430,7 @@ def _exercise_derived(
     )
     card.locator("[data-derived-formula-apply]").evaluate("button => button.click()")
     page.wait_for_function(
-        """() => (document.querySelector('[data-derived-formula-diagnostics]')?.textContent || '').includes('missing_metric_19')""",
+        """() => document.querySelector('[data-derived-score-status]')?.textContent.includes('missing_metric_19')""",
         timeout=timeout_ms,
     )
     page.wait_for_timeout(80)
@@ -1368,7 +1443,7 @@ def _exercise_derived(
     )
     bounded = page.evaluate(
         """() => {
-          const selectors = ['[data-derived-formula-preview]', '[data-derived-score-status]', '[data-derived-formula-diagnostics]'];
+          const selectors = ['[data-derived-formula-code]', '[data-derived-score-status]'];
           return selectors.map(selector => {
             const element = document.querySelector(selector);
             const style = element instanceof HTMLElement ? getComputedStyle(element) : null;
@@ -1377,7 +1452,7 @@ def _exercise_derived(
               clientHeight: element?.clientHeight || 0,
               scrollHeight: element?.scrollHeight || 0,
               overflowY: style?.overflowY || null,
-              text: (element?.textContent || '').trim(),
+              text: (element?.value || element?.textContent || '').trim(),
             };
           });
         }"""
@@ -1385,8 +1460,8 @@ def _exercise_derived(
     layout["bounded_regions"] = bounded
     if any(region.get("overflowY") not in {"auto", "scroll"} for region in bounded):
         layout["violations"].append(f"Derived bounded regions lost internal scrolling: {bounded!r}")
-    if "missing_metric_19" not in bounded[-1].get("text", ""):
-        layout["violations"].append("long diagnostics lost accessible full text")
+    if any("missing_metric_19" not in region.get("text", "") for region in bounded):
+        layout["violations"].append("long formula or diagnostics lost accessible full text")
 
     card.locator("[data-derived-formula-use-current]").click()
     card.locator("[data-derived-score-apply]").click()
@@ -1465,7 +1540,7 @@ def _exercise_left_tool_continuity(
         }"""
     )
 
-    page.get_by_role("button", name="Metrics and Filters").click()
+    page.get_by_role("button", name="Metrics and Filters", exact=True).click()
     _wait_for_left_tool(page, "metrics", timeout_ms)
     show_all_button = page.locator("[data-metric-show-all]").first
     if show_all_button.inner_text().strip() == "Show all":
@@ -1497,14 +1572,14 @@ def _exercise_left_tool_continuity(
         }"""
     )
 
-    page.get_by_role("button", name="Derived Score").click()
+    page.get_by_role("button", name="Derived Score", exact=True).click()
     _wait_for_left_tool(page, "derived", timeout_ms)
     if _derived_draft_values(page) != draft_before:
         violations.append("Metrics -> Derived reset the unsaved Derived draft")
-    page.get_by_role("button", name="Metrics and Filters").click()
+    page.get_by_role("button", name="Metrics and Filters", exact=True).click()
     _wait_for_left_tool(page, "metrics", timeout_ms)
 
-    page.get_by_role("button", name="Folders").click()
+    page.get_by_role("button", name="Folders", exact=True).click()
     _wait_for_left_tool(page, "folders", timeout_ms)
     hidden_facet_count_before = page.evaluate(
         "() => window.__lensletFacetController?.requests?.length || 0"
@@ -1536,7 +1611,7 @@ def _exercise_left_tool_continuity(
         action_id="folders-to-metrics",
         expected_path="metrics",
     )
-    page.get_by_role("button", name="Metrics and Filters").click()
+    page.get_by_role("button", name="Metrics and Filters", exact=True).click()
     _wait_for_left_tool(page, "metrics", timeout_ms)
     page.wait_for_timeout(100)
     trace = stop_painted_frame_trace(page)
@@ -1599,7 +1674,7 @@ def _exercise_left_tool_continuity(
             f"collapsed left tools started background requests: "
             f"{collapsed_counts_before!r} -> {collapsed_counts_after!r}"
         )
-    page.get_by_role("button", name="Metrics and Filters").click()
+    page.get_by_role("button", name="Metrics and Filters", exact=True).click()
     _wait_for_left_tool(page, "metrics", timeout_ms)
 
     categorical_trigger = page.locator(
@@ -1740,7 +1815,7 @@ def _exercise_left_tool_continuity(
             f"metric selection changed behind Show-all across visibility: {selected_metric_after!r}"
         )
 
-    page.get_by_role("button", name="Derived Score").click()
+    page.get_by_role("button", name="Derived Score", exact=True).click()
     _wait_for_left_tool(page, "derived", timeout_ms)
     draft_after = _derived_draft_values(page)
     if draft_after != draft_before:
@@ -1801,12 +1876,18 @@ def _narrow_app_structure(browser: Any, base_url: str, timeout_ms: float) -> dic
         context.close()
 
 
-def run_metrics_probe(base_url: str, max_delta_px: float, browser_timeout_ms: float) -> ProbeResult:
+def run_metrics_probe(
+    base_url: str, max_delta_px: float, browser_timeout_ms: float, *, generated_fixture: bool = False,
+) -> ProbeResult:
     _, _, sync_playwright = import_playwright()
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         context = browser.new_context(viewport={"width": 1_440, "height": 920})
         try:
+            cold_filters = exercise_cold_filters(browser, base_url, max_delta_px, browser_timeout_ms)
+            projection_retry = exercise_projection_retry(browser, base_url, max_delta_px, browser_timeout_ms)
+            filtered_counts = exercise_filtered_counts(browser, base_url, browser_timeout_ms, generated_fixture)
+            field_focus = exercise_field_focus(browser, base_url, browser_timeout_ms)
             page = context.new_page()
             page.set_default_timeout(browser_timeout_ms)
             page.goto(base_url, wait_until="domcontentloaded")
@@ -1838,35 +1919,27 @@ def run_metrics_probe(base_url: str, max_delta_px: float, browser_timeout_ms: fl
             context.close()
             browser.close()
 
+    individual_checks = {
+        "cold_filters": cold_filters,
+        "projection_retry": projection_retry,
+        "filtered_counts": filtered_counts,
+        "field_focus": field_focus,
+        "categorical_selection": categorical,
+        "metric_field_transition": metric_field_transition,
+        "histogram_drag": histogram,
+        "operator_dropdowns": operator_dropdowns,
+        "left_tool_continuity": left_tool_continuity,
+    }
     violations = [
         f"{phase}: {violation}"
-        for phase, summary in (("categorical", categorical), ("histogram", histogram))
+        for phase, summary in (
+            *individual_checks.items(),
+            *selection_virtualization.items(),
+            *((f"facet {field}", result) for field, result in facet_transitions.items()),
+            *((f"derived {name}", result) for name, result in derived.items()),
+        )
         for violation in summary["violations"]
     ]
-    violations.extend(
-        f"metric field: {violation}"
-        for violation in metric_field_transition["violations"]
-    )
-    violations.extend(
-        f"facet {field}: {violation}"
-        for field, summary in facet_transitions.items()
-        for violation in summary["violations"]
-    )
-    violations.extend(
-        f"left tool: {violation}"
-        for violation in left_tool_continuity["violations"]
-    )
-    violations.extend(
-        f"{phase}: {violation}"
-        for phase, summary in selection_virtualization.items()
-        for violation in summary["violations"]
-    )
-    violations.extend(f"operators: {violation}" for violation in operator_dropdowns["violations"])
-    violations.extend(
-        f"derived {phase}: {violation}"
-        for phase, summary in derived.items()
-        for violation in summary["violations"]
-    )
     if float(narrow.get("documentOverflowPx") or 0) > max_delta_px:
         violations.append("narrow: document overflow exceeded the structural threshold")
     if not narrow.get("mobileDrawerPresent"):
@@ -1878,20 +1951,17 @@ def run_metrics_probe(base_url: str, max_delta_px: float, browser_timeout_ms: fl
         violations.append("narrow: mobile drawer trigger lost its accessible name")
     checks = {
         "fixture": {"rows": METRICS_FIXTURE_ROW_COUNT, "categorical_values": 2},
-        "categorical_selection": categorical,
-        "metric_field_transition": metric_field_transition,
-        "histogram_drag": histogram,
+        **individual_checks,
         "facet_transitions": facet_transitions,
         "selection_and_virtualization": selection_virtualization,
-        "operator_dropdowns": operator_dropdowns,
         "derived": derived,
-        "left_tool_continuity": left_tool_continuity,
         "narrow_390x844_structure": narrow,
         "violations": violations,
     }
     if violations:
         raise MetricsProbeFailure("; ".join(violations), checks)
     maximum_delta = max(
+        *cold_filters["rectangle_deltas_px"].values(),
         *categorical["rectangle_deltas_px"].values(),
         *histogram["rectangle_deltas_px"].values(),
         *metric_field_transition["rectangle_deltas_px"].values(),

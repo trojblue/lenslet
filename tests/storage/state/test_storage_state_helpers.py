@@ -7,8 +7,9 @@ from PIL import Image
 
 from lenslet.storage.memory.cache import MemoryCacheInvalidationMixin
 from lenslet.storage.memory.media import MemoryMediaMixin
-from lenslet.storage.sidecar_state import SidecarStateMixin
 from lenslet.storage.progress_state import StorageProgressMixin
+from lenslet.storage.sidecar_state import SidecarStateMixin
+from lenslet.storage.thumbnail_cache import ThumbnailMemoryCache
 
 
 class _ProgressBar:
@@ -56,7 +57,10 @@ class _CacheHost(MemoryCacheInvalidationMixin):
         self._leaf_batch = _LeafBatch()
         self._indexes = {"": object(), "folder": object(), "folder/sub": object()}
         self._recursive_indexes = {"folder": object(), "other": object()}
-        self._thumbnails = {"/folder/a.jpg": b"a", "/other/b.jpg": b"b"}
+        self._thumbnails = ThumbnailMemoryCache()
+        self._thumbnails.put("/folder/a.jpg", "v1", b"a")
+        self._thumbnails.put("/folder/sub/c.jpg", "v1", b"c")
+        self._thumbnails.put("/other/b.jpg", "v1", b"b")
         self._sidecars = {"/folder/a.jpg": {"tags": []}, "/other/b.jpg": {"tags": []}}
         self._dimensions = {"/folder/a.jpg": (1, 2), "/other/b.jpg": (3, 4)}
 
@@ -79,18 +83,13 @@ class _MediaHost(MemoryMediaMixin):
         self.thumb_size = 16
         self.thumb_quality = 70
         self._dimensions: dict[str, tuple[int, int]] = {}
-        self._thumbnails: dict[str, bytes] = {}
+        self._thumbnails = ThumbnailMemoryCache()
 
     def _abs_path(self, path: str) -> str:
-        _ = path
-        return str(self.source_path)
+        return str(self.source_path.parent / path.lstrip("/"))
 
     def _cache_item_key(self, path: str) -> str:
         return "/" + path.strip("/")
-
-    def etag(self, path: str) -> str | None:
-        _ = path
-        return "etag"
 
     def get_source_path(self, logical_path: str) -> str:
         if logical_path == "missing.jpg":
@@ -125,13 +124,36 @@ def test_sidecar_state_mixin_snapshots_and_replaces_with_backend_keys() -> None:
     assert host.sidecar_items() == [("/new.jpg", {"star": True})]
 
 
+def test_thumbnail_memory_cache_bounds_bytes_and_entries_by_recency() -> None:
+    cache = ThumbnailMemoryCache(max_entries=2, max_bytes=6)
+    versions = {"a": "v1", "b": "v1", "c": "v1", "d": "v1"}
+    assert cache.get("missing", versions.__getitem__) is None
+    cache.put("a", "v1", b"aa")
+    cache.put("b", "v1", b"bb")
+    assert cache.get("a", versions.get) == b"aa"
+    cache.put("c", "v1", b"cc")
+    assert cache.paths() == ("a", "c")
+
+    cache.put("c", "v2", b"cccc")
+    assert cache.get("c", versions.get) is None
+    assert cache.paths() == ("a", "c")
+    cache.put("a", "v2", b"aaa")
+    assert cache.paths() == ("a",)
+
+    cache.put("a", "v3", b"oversized")
+    assert cache.get("a", versions.get) is None
+    assert cache.paths() == ()
+    cache.put("d", "v1", b"123456")
+    assert cache.get("d", versions.get) == b"123456"
+
+
 def test_memory_cache_invalidation_mixin_clears_exact_and_subtree_state() -> None:
     host = _CacheHost()
 
     host.invalidate_cache("folder/a.jpg")
 
     assert host.bumped == 1
-    assert "/folder/a.jpg" not in host._thumbnails
+    assert host._thumbnails.paths() == ("/folder/sub/c.jpg", "/other/b.jpg")
     assert "/folder/a.jpg" not in host._sidecars
     assert "/folder/a.jpg" not in host._dimensions
     assert "folder" in host._indexes
@@ -142,7 +164,7 @@ def test_memory_cache_invalidation_mixin_clears_exact_and_subtree_state() -> Non
     assert host._leaf_batch.cleared == 1
     assert "folder/sub" not in host._indexes
     assert "folder" not in host._recursive_indexes
-    assert "/folder/a.jpg" not in host._thumbnails
+    assert host._thumbnails.paths() == ("/other/b.jpg",)
     assert "/other/b.jpg" in host._sidecars
 
     host.invalidate_cache()
@@ -151,6 +173,7 @@ def test_memory_cache_invalidation_mixin_clears_exact_and_subtree_state() -> Non
     assert host._indexes == {}
     assert host._recursive_indexes == {}
     assert host._sidecars == {}
+    assert host._thumbnails.paths() == ()
 
 
 def test_memory_media_mixin_caches_dimensions_thumbnails_and_keys(tmp_path: Path) -> None:
@@ -165,6 +188,10 @@ def test_memory_media_mixin_caches_dimensions_thumbnails_and_keys(tmp_path: Path
 
     assert thumbnail.startswith(b"RIFF")
     assert host.get_cached_thumbnail("cat.jpg") == thumbnail
-    assert host.thumbnail_cache_key("cat.jpg").endswith("|16|70|etag")
+    key = host.thumbnail_cache_key("cat.jpg")
+    assert key is not None
+    host.thumb_quality = 80
+    assert host.thumbnail_cache_key("cat.jpg") != key
+    assert host.thumbnail_cache_key("missing.jpg") is None
     assert host.resolve_local_file_path("missing.jpg") is None
     assert host.guess_mime("cat.png") == "image/png"

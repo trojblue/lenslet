@@ -1,15 +1,61 @@
 from __future__ import annotations
 
 import hashlib
+import os
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Any, Iterable
 
 from ...atomic_write import atomic_write_json
+from ..image_media import local_image_identity, read_dimensions_fast
 from .index_types import TableCachedRowDimensions
+from .source_detection import normalized_source_text
 
 
-_CACHE_VERSION = 1
+_CACHE_VERSION = 3  # Display dimensions belong to a specific local file generation.
+
+
+def local_dimension_key(path: str, stat: os.stat_result) -> str:
+    # A table without a base directory can use ./photo.jpg while the
+    # original-file response has already made that path absolute.
+    identity = local_image_identity(os.path.abspath(path), stat)
+    return hashlib.blake2b(identity.encode(), digest_size=16).hexdigest()
+
+
+class InspectedDimensions:
+    """Reuse measured local photos across aliases and image columns in one table."""
+
+    def __init__(self, capacity: int = 8192) -> None:
+        self._capacity = capacity
+        self._entries: OrderedDict[str, tuple[int, int]] = OrderedDict()
+        self._lock = Lock()
+
+    def snapshot(self) -> dict[str, tuple[int, int]]:
+        with self._lock:
+            return dict(self._entries)
+
+    def remember(self, key: str, dimensions: tuple[int, int]) -> None:
+        with self._lock:
+            self._entries[key] = dimensions
+            self._entries.move_to_end(key)
+            if len(self._entries) > self._capacity:
+                self._entries.popitem(last=False)
+
+    def inspect(self, path: str, stat: os.stat_result) -> tuple[int, int] | None:
+        key = local_dimension_key(path, stat)
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached:
+                self._entries.move_to_end(key)
+                return cached
+        # Never hold the table-wide lock over filesystem I/O.
+        dimensions = read_dimensions_fast(path)
+        if not dimensions or min(dimensions) <= 0:
+            return None
+        self.remember(key, dimensions)
+        return dimensions
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,8 +134,8 @@ def load_dimension_cache(
             height = int(row["height"])
         except (KeyError, TypeError, ValueError):
             continue
-        source = str(row.get("source") or "").strip()
-        logical_path = str(row.get("path") or "").strip()
+        source = normalized_source_text(row.get("source"))
+        logical_path = normalized_source_text(row.get("path"))
         if row_idx < 0 or width <= 0 or height <= 0 or not source or not logical_path:
             continue
         loaded[row_idx] = TableCachedRowDimensions(
@@ -97,6 +143,7 @@ def load_dimension_cache(
             logical_path=logical_path,
             width=width,
             height=height,
+            local_key=row.get("local_key"),
         )
     return loaded
 
@@ -108,17 +155,21 @@ def write_dimension_cache(
 ) -> int:
     if cache_dir is None or identity is None:
         return 0
-    payload_rows = [
-        {
+    payload_rows = []
+    for row in rows:
+        dims = row.dimensions
+        if dims.width <= 0 or dims.height <= 0:
+            continue
+        payload = {
             "row": row.row_idx,
-            "source": row.dimensions.source,
-            "path": row.dimensions.logical_path,
-            "width": row.dimensions.width,
-            "height": row.dimensions.height,
+            "source": dims.source,
+            "path": dims.logical_path,
+            "width": dims.width,
+            "height": dims.height,
         }
-        for row in rows
-        if row.dimensions.width > 0 and row.dimensions.height > 0
-    ]
+        if dims.local_key is not None:
+            payload["local_key"] = dims.local_key
+        payload_rows.append(payload)
     if not payload_rows:
         return 0
     path = dimension_cache_path(cache_dir, identity)

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+from threading import Lock
+
 from fastapi import FastAPI, HTTPException, Request
 
+from ...media_errors import RemoteMediaReadError
 from ...storage.table.storage import TableSourceColumnState, TableStorage
 from ..context import get_request_context
+from ..media import media_failure_to_http_error
 from ..models import (
     TableSourceColumnOptionPayload,
     TableSourceColumnSwitchRequest,
@@ -15,6 +19,7 @@ def _payload_from_state(state: TableSourceColumnState) -> TableSourceColumnsPayl
     return TableSourceColumnsPayload(
         enabled=state.enabled,
         current=state.current,
+        source_column_id=state.source_column_id,
         warning=state.warning,
         columns=[
             TableSourceColumnOptionPayload(
@@ -36,12 +41,16 @@ def _table_storage_from_request(request: Request) -> TableStorage | None:
 
 
 def register_table_settings_routes(app: FastAPI) -> None:
+    # Serialize competing changes and their resulting picker state.
+    column_lock = Lock()
+
     @app.get("/table/source-columns", response_model=TableSourceColumnsPayload)
     def get_table_source_columns(request: Request) -> TableSourceColumnsPayload:
         storage = _table_storage_from_request(request)
         if storage is None:
             return TableSourceColumnsPayload(enabled=False)
-        return _payload_from_state(storage.table_source_column_state())
+        with column_lock:
+            return _payload_from_state(storage.table_source_column_state())
 
     @app.post("/table/source-column", response_model=TableSourceColumnsPayload)
     def switch_table_source_column(
@@ -52,10 +61,18 @@ def register_table_settings_routes(app: FastAPI) -> None:
         storage = context.storage
         if not isinstance(storage, TableStorage):
             raise HTTPException(404, "table source switching is only available in table mode")
-        try:
-            state = storage.switch_source_column(payload.source_column)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        if context.recursive_browse_cache is not None:
-            context.recursive_browse_cache.invalidate_path("/")
+        with column_lock:
+            previous = storage.browse_cache_signature()
+            try:
+                state = storage.switch_source_column(payload.source_column)
+            except RemoteMediaReadError as exc:
+                if exc.category == "permission":
+                    raise HTTPException(403, "Access denied. Check permissions or choose another column.") from exc
+                raise media_failure_to_http_error(exc) from exc
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            if storage.browse_cache_signature() != previous:
+                if context.recursive_browse_cache is not None:
+                    context.recursive_browse_cache.invalidate_path("/")
+                context.runtime.broker.publish("table-source", {"state": "current"})
         return _payload_from_state(state)

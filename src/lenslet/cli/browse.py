@@ -4,12 +4,15 @@ from __future__ import annotations
 import os
 import re
 import sys
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from socket import socket
 from urllib.parse import urlparse
 
 from .browse_args import BrowseCliArgs, _normalize_browse_args, _parse_browse_args_or_exit
-from .common import _find_available_port
+from .common import CliError, _find_available_port, _listen, _run_with_reload
 from .hf_table import RemoteTableLoadResult, is_hf_table_uri, load_hf_parquet_table
 from .share import ShareTunnelOptions, _start_share_tunnel
 from .. import server as server_api
@@ -18,19 +21,18 @@ from ..embeddings.config import EmbeddingConfig, parse_embedding_columns, parse_
 from ..indexing_status import CliIndexingReporter
 from ..storage.table.input import TableInput
 from ..storage.table.launch import TableLaunchRequest, TableLaunchResult, detect_source_column, prepare_table_launch
-from ..terminal_banner import banner_row
+from ..terminal_banner import banner_row, server_banner
 from ..web.auth import trusted_write_origins_for_host
 from ..web.app.launch_session import (
     LaunchSessionFlag,
     build_launch_session_payload,
-    filesystem_detail_label,
-    table_detail_label,
+    workspace_detail_label,
 )
 from ..web.models import LaunchSessionPayload
 from ..workspace import Workspace
 
 
-class BrowseCliError(RuntimeError):
+class BrowseCliError(CliError):
     """Raised for browse command failures that should become CLI exit code 1."""
 
 
@@ -216,10 +218,7 @@ def _remote_launch_session(
         kind=kind,
         raw_target=target_info.raw_target,
         loaded_from_label=loaded_from_label,
-        detail_label=table_detail_label(
-            table_kind="Remote table",
-            workspace_mode="read-only",
-        ),
+        detail_label=workspace_detail_label("read-only"),
         command_flags=_launch_session_flags(args, source_column=source_column),
     )
 
@@ -234,9 +233,7 @@ def _local_table_launch_session(
         kind=kind,
         raw_target=raw_target,
         loaded_from_label="Local Parquet",
-        detail_label=table_detail_label(
-            workspace_mode=_workspace_mode_label(workspace),
-        ),
+        detail_label=workspace_detail_label(_workspace_mode_label(workspace)),
     )
 
 
@@ -245,7 +242,7 @@ def _local_folder_launch_session(target: Path, workspace: Workspace | None) -> L
         kind="local_folder",
         raw_target=str(target),
         loaded_from_label="Local folder",
-        detail_label=filesystem_detail_label(workspace_mode=_workspace_mode_label(workspace)),
+        detail_label=workspace_detail_label(_workspace_mode_label(workspace)),
     )
 
 
@@ -301,7 +298,7 @@ def _maybe_embed_browse_target_or_exit(args: BrowseCliArgs, target_info: BrowseT
     try:
         # Embedding generation pulls optional model/image dependencies; import it only for --embed.
         from ..embeddings.embedder import EmbedConfig, embed_parquet
-        from ..storage.table.storage import load_parquet_schema
+        from ..storage.table import load_parquet_schema
     except ImportError as exc:
         raise BrowseCliError(str(exc)) from exc
 
@@ -393,14 +390,15 @@ def _print_browse_banner(args: BrowseCliArgs, target_info: BrowseTarget, port: i
     display_target = _display_target_for_banner(target_info)
     storage_label = _storage_label_for_banner(target_info)
     workspace_label = _workspace_label_for_banner(args, target_info)
-    server_url = f"http://{args.host}:{port}"
+    remote_writes = workspace_label == "publicly writable"
+    server_row, footer = server_banner(args.host, port, remote_writes=remote_writes)
     banner_lines = [
         "┌─────────────────────────────────────────────────┐",
         "│                   🔍 Lenslet                    │",
         "│         Lightweight Image Gallery Server        │",
         "├─────────────────────────────────────────────────┤",
         banner_row("Target:", display_target),
-        banner_row("Server:", server_url),
+        server_row,
     ]
     if args.share:
         banner_lines.append(banner_row("Share:", "starting..."))
@@ -409,14 +407,15 @@ def _print_browse_banner(args: BrowseCliArgs, target_info: BrowseTarget, port: i
             banner_row("Storage:", storage_label),
             banner_row("Workspace:", workspace_label),
             "└─────────────────────────────────────────────────┘",
-            "",
+            footer,
         ]
     )
-    print("\n".join(banner_lines))
-    if workspace_label == "publicly writable":
+    print("\n".join(banner_lines), flush=True)
+    if remote_writes:
         print(
             "WARNING: Remote writes enabled. "
-            "Anyone with the server URL can modify workspace data.\n"
+            "Anyone with the server URL can modify workspace data.\n",
+            flush=True,
         )
 
 
@@ -667,39 +666,41 @@ def _create_browse_app_or_exit(plan: BrowseLaunchPlan) -> object:
         raise BrowseCliError(f"failed to initialize browse mode: {exc}") from exc
 
 
-def _launch_browse_server(app: object, args: BrowseCliArgs, port: int) -> None:
-    import uvicorn
-
-    share_tunnel = None
+def _warm_shared_gallery(app: object) -> None:
     try:
+        # Cache warmup imports metadata/media helpers, so keep it out of CLI help/import startup.
+        from ..web.browse import warm_recursive_cache
+        from ..web.context import get_app_context
+
+        context = get_app_context(app)
+        if context.storage is not None:
+            print("[lenslet] Warming recursive browse cache...")
+            warmed = warm_recursive_cache(
+                context.storage,
+                "/",
+                context.recursive_browse_cache,
+                hotpath_metrics=context.runtime.hotpath_metrics,
+            )
+            if warmed:
+                print(f"[lenslet] Recursive browse cache ready: {warmed} items.")
+    except (AttributeError, OSError, RuntimeError, ValueError) as exc:
+        report_degraded_feature(
+            "recursive browse cache warmup",
+            exc,
+            detail=f"failed to warm cache: {exc}",
+        )
+
+
+@contextmanager
+def _browse_listener(plan: BrowseLaunchPlan) -> Iterator[socket]:
+    args = plan.args
+    with _listen(args.host, plan.port) as listener:
+        share_tunnel = None
         if args.share:
             try:
-                # Cache warmup imports metadata/media helpers, so keep it out of CLI help/import startup.
-                from ..web.browse import warm_recursive_cache
-                from ..web.context import get_app_context
-
-                context = get_app_context(app)
-                storage = context.storage
-                browse_cache = context.recursive_browse_cache
-                if storage is not None:
-                    print("[lenslet] Warming recursive browse cache...")
-                    warmed = warm_recursive_cache(
-                        storage,
-                        "/",
-                        browse_cache,
-                        hotpath_metrics=context.runtime.hotpath_metrics,
-                    )
-                    if warmed:
-                        print(f"[lenslet] Recursive browse cache ready: {warmed} items.")
-            except (AttributeError, OSError, RuntimeError, ValueError) as exc:
-                report_degraded_feature(
-                    "recursive browse cache warmup",
-                    exc,
-                    detail=f"failed to warm cache: {exc}",
-                )
-            try:
+                bound_host, bound_port = listener.getsockname()[:2]
                 share_tunnel = _start_share_tunnel(
-                    ShareTunnelOptions(port=port, bind_host=args.host, verbose=args.verbose)
+                    ShareTunnelOptions(port=bound_port, bind_host=bound_host, verbose=args.verbose)
                 )
             except (OSError, RuntimeError, ValueError) as exc:
                 report_degraded_feature(
@@ -708,16 +709,33 @@ def _launch_browse_server(app: object, args: BrowseCliArgs, port: int) -> None:
                     detail=f"failed to start: {exc}",
                     stream=sys.stderr,
                 )
-        uvicorn.run(
+        try:
+            yield listener
+        finally:
+            if share_tunnel is not None:
+                share_tunnel.stop()
+
+
+def _launch_browse_server(plan: BrowseLaunchPlan, listener: socket | None = None) -> None:
+    from ..web.serve import run_browse_server
+
+    args = plan.args
+    app = _create_browse_app_or_exit(plan)
+    with ExitStack() as stack:
+        if args.share:
+            _warm_shared_gallery(app)
+            if listener is None:
+                # Uvicorn closes its socket during shutdown. Retain the original
+                # until the tunnel has stopped, just as the reloader does.
+                shared = stack.enter_context(_browse_listener(plan))
+                listener = stack.enter_context(shared.dup())
+        run_browse_server(
             app,
             host=args.host,
-            port=port,
-            reload=args.reload,
+            port=plan.port,
             log_level="info" if args.verbose else "warning",
+            sockets=[listener] if listener is not None else None,
         )
-    finally:
-        if share_tunnel is not None:
-            share_tunnel.stop()
 
 
 def _plan_browse_launch_or_exit(args: BrowseCliArgs) -> BrowseLaunchPlan:
@@ -747,13 +765,16 @@ def _run_browse(args: BrowseCliArgs) -> None:
     _print_browse_banner(plan.args, plan.target_info, plan.port)
     _warn_multi_worker_mode()
 
-    app = _create_browse_app_or_exit(plan)
-    _launch_browse_server(app, plan.args, plan.port)
+    if plan.args.reload:
+        with _browse_listener(plan) as listener:
+            _run_with_reload(_launch_browse_server, plan, listener)
+    else:
+        _launch_browse_server(plan)
 
 
 def _main_browse(argv: list[str] | None = None) -> None:
     try:
         _run_browse(_parse_browse_args_or_exit(argv))
-    except BrowseCliError as exc:
+    except CliError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc

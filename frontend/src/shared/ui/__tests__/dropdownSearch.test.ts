@@ -3,6 +3,7 @@ import {
   filterDropdownOptions,
   findNextEnabledOption,
   flattenDropdownOptions,
+  getDropdownHighlight,
 } from '../dropdownSearch'
 
 describe('dropdownSearch', () => {
@@ -57,5 +58,27 @@ describe('dropdownSearch', () => {
     expect(findNextEnabledOption(options, 'a', 1)?.value).toBe('c')
     expect(findNextEnabledOption(options, 'c', 1)?.value).toBe('a')
     expect(findNextEnabledOption(options, 'a', -1)?.value).toBe('c')
+  })
+
+  it('keeps an empty-value choice active and skips filtered or disabled choices', () => {
+    const options = [
+      { value: 'disabled', label: 'Unavailable', disabled: true },
+      { value: '', label: 'Choose metric' },
+      { value: 'quality', label: 'Quality' },
+    ]
+
+    expect(getDropdownHighlight(options, null, '', false)).toBe('')
+    expect(getDropdownHighlight(options, '', 'quality', false)).toBe('')
+    expect(getDropdownHighlight(options, 'disabled', 'quality', false)).toBe('quality')
+    const matches = filterDropdownOptions(options, 'qual')
+    expect(getDropdownHighlight(flattenDropdownOptions(matches.options), '', null, false)).toBe('quality')
+    expect(getDropdownHighlight(options.slice(0, 1), '', null, false)).toBeNull()
+  })
+
+  it('does not replace freeform input before the user navigates to a suggestion', () => {
+    const options = [{ value: 'known', label: 'Known' }]
+    expect(getDropdownHighlight(options, null, 'known', true)).toBeNull()
+    expect(getDropdownHighlight(options, 'known', 'k', true)).toBe('known')
+    expect(getDropdownHighlight([], 'known', 'custom', true)).toBeNull()
   })
 })

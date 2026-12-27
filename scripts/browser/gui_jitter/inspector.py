@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
+from scripts.browser.gui_jitter.fixtures import inspector_storage_payload, register_embedding_fixture
 from scripts.browser.gui_jitter.painted_frames import (
     mark_painted_frame_action,
     start_painted_frame_trace,
@@ -19,13 +20,18 @@ from scripts.browser.gui_jitter.inspector_frames import (
     inspector_input_values,
     inspector_status_geometry,
     quick_view_delta,
+    reopen_comparison,
     set_dirty_inspector_drafts,
     snapshot_quick_view_section,
     summarize_first_visible_inspector_frame,
     summarize_inspector_identity_trace,
+    toggle_hidden_comparison_image,
 )
+from scripts.browser.gui_jitter.lazy_surfaces import exercise_lazy_surfaces
 from scripts.browser.gui_jitter.inspector_requests import (
-    RequestEvidence, exercise_inspector_conflict_regions,
+    RequestEvidence,
+    exercise_focused_note_navigation,
+    exercise_inspector_conflict_regions,
     exercise_remote_inspector_cache_sync,
     request_attribution_violations,
     summarize_requests,
@@ -35,6 +41,7 @@ from scripts.browser.gui_jitter.shared import (
     ProbeResult,
     set_local_storage,
     wait_for_grid,
+    wait_for_selectable_cell,
 )
 from scripts.smoke_harness import SmokeFailure, import_playwright
 
@@ -44,9 +51,10 @@ PLAIN_PATH = "/quick_02_plain.png"
 QUICK_THREE_PATH = "/quick_03_meta.png"
 INSPECTOR_TRACE_SELECTORS = {
     "panel": "[data-inspector-panel]",
+    "progress": ".inspector-progress",
     "preview_shell": ".inspector-preview-shell",
     "preview_card": ".inspector-preview-card",
-    "filename": ".inspector-preview-block [title]",
+    "filename": ".inspector-preview-title [title]",
     "quick_view": '[data-inspector-section-id="quickView"]',
     "basics": '[data-inspector-section-id="basics"]',
     "metadata": '[data-inspector-section-id="metadata"]',
@@ -81,29 +89,6 @@ INSPECTOR_RGB = {
     QUICK_THREE_PATH: (38, 96, 154),
 }
 
-LAZY_SURFACE_FRAME_INIT_SCRIPT = r"""
-(() => {
-  window.__lensletLazySurfaceFrames = [];
-  window.__lensletLazySurfaceTraceRunning = true;
-  const sample = () => {
-    if (!window.__lensletLazySurfaceTraceRunning) return;
-    const inspector = document.querySelector('[data-lazy-surface="inspector"]');
-    const overlay = document.querySelector('[data-lazy-surface="overlay"]');
-    window.__lensletLazySurfaceFrames.push({
-      now: performance.now(),
-      inspectorFallback: Boolean(inspector),
-      inspectorCopy: inspector?.getAttribute('data-loading-copy-visible') === 'true',
-      overlayFallback: Boolean(overlay),
-      overlayCopy: overlay?.getAttribute('data-loading-copy-visible') === 'true',
-      text: document.body?.innerText || '',
-    });
-    requestAnimationFrame(sample);
-  };
-  requestAnimationFrame(sample);
-})();
-"""
-
-
 class InspectorProbeFailure(SmokeFailure):
     """Inspector failure carrying bounded frame/request evidence for JSON output."""
 
@@ -129,6 +114,7 @@ def select_grid_path(page: Any, path: str, browser_timeout_ms: float) -> None:
             "nodes => nodes.map((node) => node.id)"
         )
         raise SmokeFailure(f"Grid cell for {path} not found; mounted IDs={visible_ids!r}.")
+    wait_for_selectable_cell(cell)
     cell.click()
     page.wait_for_function(
         """(targetPath) => {
@@ -142,29 +128,8 @@ def select_grid_path(page: Any, path: str, browser_timeout_ms: float) -> None:
     )
 
 
-def inspector_storage_payload() -> dict[str, str | None]:
-    return {
-        "autoloadImageMetadata": "true",
-        "sortSpec": json.dumps({"kind": "builtin", "key": "name", "dir": "asc"}),
-        "sortKey": "name",
-        "sortDir": "asc",
-        "selectedMetric": None,
-        "filterAst": json.dumps({"and": []}),
-        "starFilters": json.dumps([]),
-        "lenslet.inspector.sections": json.dumps(
-            {
-                "quickView": True,
-                "overview": True,
-                "compare": True,
-                "metadata": True,
-                "basics": True,
-                "notes": True,
-            }
-        ),
-    }
-
-
 def prepare_inspector_page(page: Any, base_url: str, browser_timeout_ms: float) -> None:
+    register_embedding_fixture(page)
     payload = json.dumps(inspector_storage_payload())
     page.add_init_script(
         script=f"""(() => {{
@@ -194,8 +159,8 @@ def summarize_inspector_trace(
         fallback_texts=(
             "Loading inspector...",
             "Inspector could not load.",
-            "PNG metadata not loaded yet.",
-            "Load meta",
+            "Metadata not loaded yet.",
+            "Load metadata",
         ),
         allow_retained_complete=True,
     )
@@ -235,6 +200,7 @@ def summarize_metadata_loading_timing(
         return {"violations": [f"metadata timing marker {action_id!r} is absent"]}
     started_at = float(marker.get("startedAt") or 0)
     loading_offsets: list[float] = []
+    misplaced = 0
     forbidden_frames = 0
     matching_frames = 0
     settled: bool | None = None if settled_text is None else False
@@ -247,19 +213,31 @@ def summarize_metadata_loading_timing(
         matching_frames += 1
         surfaces = frame.get("surfaces")
         metadata = surfaces.get("metadata") if isinstance(surfaces, dict) else None
+        progress = surfaces.get("progress") if isinstance(surfaces, dict) else None
         text = str(metadata.get("text") or "") if isinstance(metadata, dict) else ""
         offset_ms = float(frame.get("timestamp") or 0) - started_at
         if not text_samples or text_samples[-1]["text"] != text:
             text_samples.append({"offset_ms": offset_ms, "text": text})
-        if "PNG metadata not loaded yet." in text or "Load meta" in text:
+        if "Metadata not loaded yet." in text or "Load metadata" in text:
             forbidden_frames += 1
-        if "Loading metadata" in text or "Loading…" in text:
+        if progress and progress["text"]:
+            # A collapsed or scrolled section cannot own panel progress.
+            box = progress["rect"]
+            panel = surfaces["panel"]["rect"]
+            if not progress["visible"] or progress["attrs"]["role"] != "status" or any(
+                box[start] < panel[start] or box[start] + box[size] > panel[start] + panel[size]
+                for start, size in (("top", "height"), ("left", "width"))
+            ):
+                misplaced += 1
+        if progress and progress["text"] or "Loading metadata" in text or "Loading…" in text:
             loading_offsets.append(offset_ms)
-        if settled_text is not None and settled_text in text and "Copy" in text:
+        if settled_text is not None and settled_text in text and "Copy all" in text:
             settled = True
     violations: list[str] = []
     if not matching_frames:
         violations.append(f"metadata timing action {action_id!r} has no painted frames")
+    if misplaced:
+        violations.append(f"Inspector progress escaped its panel or lost status semantics in {misplaced} frames")
     if forbidden_frames:
         violations.append(
             f"autoload-on metadata painted idle fallback in {forbidden_frames} frames"
@@ -691,6 +669,19 @@ def exercise_selection_continuity(
         prepare_inspector_page(page, base_url, browser_timeout_ms)
         select_grid_path(page, QUICK_ONE_PATH, browser_timeout_ms)
         wait_for_inspector_hydrated(page, QUICK_ONE_PATH, browser_timeout_ms)
+        # Exercise the text itself. Clicking the adjacent key alone would
+        # miss an inert scalar. The clipboard must contain the raw value.
+        page.evaluate("navigator.clipboard.writeText('previous')")
+        title = page.get_by_role("heading", name="quick_01_meta.png", exact=True)
+        title.click()
+        if page.evaluate("navigator.clipboard.readText()") != QUICK_ONE_PATH:
+            raise SmokeFailure("The Inspector heading did not copy the selected image path")
+        code = page.get_by_role("region", name="Image metadata")
+        prompt = code.get_by_role("button", name='Copy value of "prompt": "beta prompt"', exact=True).first
+        prompt.get_by_text('"beta prompt"', exact=True).click()
+        if page.evaluate("navigator.clipboard.readText()") != "beta prompt":
+            raise SmokeFailure("The Metadata scalar did not copy its literal value")
+        code.evaluate("block => { block.scrollTop = 0; block.closest('[data-inspector-panel]').scrollTop = 0 }")
         requests.set_phase("selection")
         start_painted_frame_trace(
             page,
@@ -728,6 +719,22 @@ def exercise_selection_continuity(
         )
         wait_for_inspector_hydrated(page, QUICK_ONE_PATH, browser_timeout_ms)
         page.wait_for_timeout(1_150)
+        copy_prompt = page.get_by_role("button", name="Copy Prompt beta prompt", exact=True)
+        page.evaluate("""() => {
+          Object.defineProperty(navigator.clipboard, 'writeText', {
+            configurable: true, value: () => Promise.reject(new Error("Clipboard denied")),
+          });
+        }""")
+        copy_prompt.press("Enter")
+        manual = page.get_by_role("textbox", name="Inspector value")
+        manual.wait_for()
+        if not manual.evaluate("""field => field === document.activeElement && field.readOnly
+          && field.value === 'beta prompt' && field.selectionStart === 0
+          && field.selectionEnd === field.value.length"""):
+            raise SmokeFailure("A denied copy did not select the entire Inspector value.")
+        manual.press("Escape")
+        if not copy_prompt.evaluate("button => document.activeElement === button"):
+            raise SmokeFailure("Closing manual copy did not restore the original button.")
         page.evaluate(
             """() => {
               window.__lensletResolveClipboardWrite = null;
@@ -741,7 +748,6 @@ def exercise_selection_continuity(
               });
             }"""
         )
-        copy_prompt = page.get_by_role("button", name="Copy Prompt")
         copy_prompt.click()
         page.wait_for_function(
             "() => window.__lensletClipboardWritePending === true",
@@ -787,7 +793,7 @@ def exercise_selection_continuity(
                 page.wait_for_function(
                     """(targetPath) => {
                       const filename = targetPath.split('/').filter(Boolean).pop() || targetPath;
-                      const node = document.querySelector('.inspector-preview-block [title]');
+                      const node = document.querySelector('.inspector-preview-title [title]');
                       return node instanceof HTMLElement && (node.textContent || '').includes(filename);
                     }""",
                     arg=path,
@@ -915,7 +921,7 @@ def exercise_delayed_response_switch(
 
         page.locator(f'[id="cell-{quote(QUICK_ZERO_PATH, safe="")}"]').click()
         page.wait_for_function(
-            """() => (document.querySelector('.inspector-preview-block [title]')?.textContent || '').includes('quick_00_meta.png')""",
+            """() => (document.querySelector('.inspector-preview-title [title]')?.textContent || '').includes('quick_00_meta.png')""",
             timeout=browser_timeout_ms,
         )
         wait_for_request_count(
@@ -1037,6 +1043,8 @@ def exercise_inspector_lifecycle(
         page.reload(wait_until="domcontentloaded")
         wait_for_grid(page, browser_timeout_ms)
         stage = "select"
+        initial_selector = f'[id="cell-{quote(QUICK_ONE_PATH, safe="")}"]'
+        wait_for_selectable_cell(page.locator(initial_selector))
         start_painted_frame_trace(
             page,
             page_id="lifecycle-cold",
@@ -1047,7 +1055,7 @@ def exercise_inspector_lifecycle(
             page,
             action_id="lifecycle-cold-select",
             expected_path=QUICK_ONE_PATH,
-            selector=f'[id="cell-{quote(QUICK_ONE_PATH, safe="")}"]',
+            selector=initial_selector,
         )
         wait_for_inspector_hydrated(page, QUICK_ONE_PATH, browser_timeout_ms)
         page.wait_for_timeout(34)
@@ -1069,8 +1077,17 @@ def exercise_inspector_lifecycle(
         notes.fill("unsaved lifecycle notes")
         notes.focus()
         stage = "visibility cycles"
-        toggle = page.get_by_label("Toggle right panel").first
+        toggle = page.locator('button[aria-controls="sidebar-right"]').first
         reopen_frames: list[dict[str, Any]] = []
+        panel = page.locator("[data-inspector-panel]")
+        scroll_top = panel.evaluate(
+            """node => {
+              node.scrollTop = 96;
+              return new Promise(resolve => requestAnimationFrame(() => resolve(node.scrollTop)));
+            }"""
+        )
+        if not scroll_top:
+            violations.append("Inspector fixture did not scroll before visibility cycles")
 
         for cycle in range(20):
             toggle.click()
@@ -1093,7 +1110,7 @@ def exercise_inspector_lifecycle(
                 page,
                 action_id=f"lifecycle-reopen-{cycle + 1}",
                 expected_path=QUICK_ONE_PATH,
-                selector='button[aria-label="Toggle right panel"]',
+                selector='button[aria-controls="sidebar-right"]',
             )
             page.wait_for_function(
                 """() => !document.querySelector('[data-inspector-panel]')?.hasAttribute('hidden')""",
@@ -1109,6 +1126,7 @@ def exercise_inspector_lifecycle(
                     "Quick View custom JSON paths": "unsaved.lifecycle.path",
                 },
                 expected_token=str(root_token),
+                expected_scroll_top=scroll_top,
             )
             reopen_frames.append(reopen)
             violations.extend(
@@ -1126,7 +1144,7 @@ def exercise_inspector_lifecycle(
             action_id="lifecycle-narrow",
             expected_path=QUICK_ONE_PATH,
         )
-        page.set_viewport_size({"width": 900, "height": 900})
+        page.set_viewport_size({"width": 901, "height": 900})
         page.wait_for_function(
             """() => !document.querySelector('[data-inspector-panel]')?.hasAttribute('hidden')""",
             timeout=browser_timeout_ms,
@@ -1211,9 +1229,22 @@ def exercise_inspector_lifecycle(
             violations.append(
                 f"Inspector lifecycle overwrote persisted state: {persisted!r}"
             )
-        page.locator('textarea[aria-label="Notes"]').fill("notes-01_meta")
-        page.locator('textarea[aria-label="Notes"]').blur()
-        page.wait_for_timeout(500)
+        stage = "undo after switching photos"
+        page.locator(f'[id="cell-{quote(QUICK_ZERO_PATH, safe="")}"]').click()
+        wait_for_inspector_hydrated(page, QUICK_ZERO_PATH, browser_timeout_ms)
+        notes.press("ControlOrMeta+z")
+        if notes.input_value() != "notes-00_meta":
+            raise SmokeFailure("Undo applied the previous photo’s edit to the selected photo.")
+        page.locator(f'[id="cell-{quote(QUICK_ONE_PATH, safe="")}"]').click()
+        page.wait_for_function(
+            """() => document.querySelector('textarea[aria-label="Notes"]')?.value === 'unsaved lifecycle notes'"""
+        )
+        stage = "leave the folder with a focused edit"
+        exercise_focused_note_navigation(
+            page, path=QUICK_ONE_PATH, note="notes-01_meta", browser_timeout_ms=browser_timeout_ms,
+        )
+        wait_for_inspector_hydrated(page, QUICK_ONE_PATH, browser_timeout_ms)
+        stage = "hard reset"
         hard_reset = exercise_inspector_hard_reset(
             page,
             trace_selectors=INSPECTOR_TRACE_SELECTORS,
@@ -1250,100 +1281,80 @@ def exercise_hidden_inspector_compare(
         page = context.new_page()
         page.set_default_timeout(browser_timeout_ms)
         requests = RequestEvidence(page, "hidden-compare")
+        violations: list[str] = []
+
+        def record_phase(*, read_partner: bool = False) -> dict[str, Any]:
+            evidence = summarize_requests(requests, requests.phase)
+            expected = {("GET", "/metadata", QUICK_ZERO_PATH): 1} if read_partner else {}
+            violations.extend(
+                request_attribution_violations(
+                    evidence["records"], page_id="hidden-compare", phase=requests.phase,
+                    allowed=set(expected), exact_counts=expected,
+                )
+            )
+            return evidence
+
+        def close_panel() -> None:
+            page.locator('button[aria-controls="sidebar-right"]').click()
+            page.locator("[data-inspector-panel][hidden][inert]").wait_for(state="attached")
+
+        paths = [QUICK_ONE_PATH, QUICK_ZERO_PATH]
         prepare_inspector_page(page, base_url, browser_timeout_ms)
         select_grid_path(page, QUICK_ONE_PATH, browser_timeout_ms)
         wait_for_inspector_hydrated(page, QUICK_ONE_PATH, browser_timeout_ms)
-        page.get_by_role("button", name="Toggle right panel").click()
-        page.wait_for_function(
-            """() => {
-              const panel = document.querySelector('[data-inspector-panel]');
-              return panel instanceof HTMLElement && panel.hidden && panel.hasAttribute('inert');
-            }""",
-            timeout=browser_timeout_ms,
-        )
-        requests.set_phase("hidden-compare")
-        page.locator(f'[id="cell-{quote(QUICK_ZERO_PATH, safe="")}"]').click(
-            modifiers=["Control"]
-        )
-        page.wait_for_function(
-            """() => {
-              const raw = document.querySelector('[data-inspector-panel]')
-                ?.getAttribute('data-inspector-requested-identity');
-              if (!raw) return false;
-              const identity = JSON.parse(raw);
-              return Array.isArray(identity?.[2]) && identity[2].length === 2;
-            }""",
-            timeout=browser_timeout_ms,
-        )
-        page.wait_for_timeout(350)
-        hidden_requests = summarize_requests(requests, "hidden-compare")
-        violations = request_attribution_violations(
-            hidden_requests["records"],
-            page_id="hidden-compare",
-            phase="hidden-compare",
-            allowed=set(),
-        )
+        close_panel()
+        if requests.count("setup", method="GET", pathname="/metadata", path=QUICK_ONE_PATH) != 1:
+            violations.append("initial selection did not load its metadata exactly once")
 
-        requests.set_phase("hidden-compare-reopen")
-        page.get_by_role("button", name="Toggle right panel").click()
-        page.wait_for_function(
-            """() => {
-              const panel = document.querySelector('[data-inspector-panel]');
-              return panel instanceof HTMLElement && !panel.hidden && !panel.hasAttribute('inert');
-            }""",
-            timeout=browser_timeout_ms,
-        )
-        wait_for_request_count(
-            page,
-            requests,
-            "hidden-compare-reopen",
-            method="GET",
-            pathname="/metadata",
-            expected=2,
-            browser_timeout_ms=browser_timeout_ms,
-        )
-        page.get_by_role("button", name="Reload").wait_for(state="visible")
-        reopen_requests = summarize_requests(requests, "hidden-compare-reopen")
-        violations.extend(
-            request_attribution_violations(
-                reopen_requests["records"],
-                page_id="hidden-compare",
-                phase="hidden-compare-reopen",
-                allowed={
-                    ("GET", "/metadata", QUICK_ONE_PATH),
-                    ("GET", "/metadata", QUICK_ZERO_PATH),
-                },
-                exact_counts={
-                    ("GET", "/metadata", QUICK_ONE_PATH): 1,
-                    ("GET", "/metadata", QUICK_ZERO_PATH): 1,
-                },
-            )
-        )
-        requests.set_phase("hidden-compare-unchanged")
-        page.get_by_role("button", name="Toggle right panel").click()
-        page.wait_for_function(
-            """() => document.querySelector('[data-inspector-panel]')?.hasAttribute('inert')""",
-            timeout=browser_timeout_ms,
-        )
-        page.get_by_role("button", name="Toggle right panel").click()
-        page.wait_for_function(
-            """() => !document.querySelector('[data-inspector-panel]')?.hasAttribute('inert')""",
-            timeout=browser_timeout_ms,
-        )
+        requests.set_phase("hidden-compare")
+        toggle_hidden_comparison_image(page, QUICK_ZERO_PATH, paths)
         page.wait_for_timeout(350)
-        unchanged_requests = summarize_requests(requests, "hidden-compare-unchanged")
-        violations.extend(
-            request_attribution_violations(
-                unchanged_requests["records"],
-                page_id="hidden-compare",
-                phase="hidden-compare-unchanged",
-                allowed=set(),
-            )
-        )
+        hidden_requests = record_phase()
+
+        # The first image stays selected. Only its new partner needs a read.
+        requests.set_phase("hidden-compare-reopen")
+        reopened = reopen_comparison(page, browser_timeout_ms)
+        reopen_requests = record_phase(read_partner=True)
+
+        requests.set_phase("hidden-compare-unchanged")
+        close_panel()
+        unchanged = reopen_comparison(page, browser_timeout_ms)
+        page.wait_for_timeout(350)
+        unchanged_requests = record_phase()
+
+        # Removing an image while hidden must still release its old metadata.
+        requests.set_phase("hidden-compare-remove")
+        close_panel()
+        toggle_hidden_comparison_image(page, QUICK_ZERO_PATH, [QUICK_ONE_PATH])
+        toggle_hidden_comparison_image(page, QUICK_ZERO_PATH, paths)
+        page.wait_for_timeout(350)
+        removed_requests = record_phase()
+
+        requests.set_phase("hidden-compare-reselect")
+        reselected = reopen_comparison(page, browser_timeout_ms)
+        section = page.locator('[data-inspector-section-id="compareMetadata"]')
+        section.locator('button[aria-label="Reload metadata"]:not([aria-busy="true"])').wait_for()
+        section.locator("table").wait_for(state="visible")
+        reselected_requests = record_phase(read_partner=True)
+
+        expected = [
+            [path, f"#{i} {INSPECTOR_SENTINELS[path][0]}", INSPECTOR_SENTINELS[path][1]]
+            for i, path in enumerate(paths, start=1)
+        ]
+        for phase, frame in (("new", reopened), ("unchanged", unchanged), ("reselected", reselected)):
+            if frame["columns"] != expected or (phase != "reselected" and not frame["reload"]):
+                violations.append(f"{phase} comparison opened with incorrect labels, values or actions: {frame}")
+        if unchanged["visibleFrames"] != 1:
+            violations.append("unchanged comparison was missing on the first visible frame")
         return {
             "hidden_requests": hidden_requests,
+            "reopen_frame": reopened,
+            "unchanged_reopen_frame": unchanged,
+            "reselected_frame": reselected,
             "reopen_requests": reopen_requests,
             "unchanged_reopen_requests": unchanged_requests,
+            "removed_requests": removed_requests,
+            "reselected_requests": reselected_requests,
             "violations": violations,
         }
     finally:
@@ -1383,9 +1394,9 @@ def exercise_dirty_selection_routing(
             set_dirty_inspector_drafts(page, f"dirty notes {mode}", f"dirty-tag-{mode}")
             page.locator('textarea[aria-label="Notes"]').focus()
             requests.set_phase(mode)
-            page.locator(f'[id="cell-{quote(target_path, safe="")}"]').click(
-                modifiers=modifiers
-            )
+            target = page.locator(f'[id="cell-{quote(target_path, safe="")}"]')
+            wait_for_selectable_cell(target)
+            target.click(modifiers=modifiers)
             if modifiers:
                 page.wait_for_function(
                     """() => {
@@ -1455,7 +1466,8 @@ def exercise_inspector_autoload_off(
     try:
         payload = inspector_storage_payload()
         payload["autoloadImageMetadata"] = "0"
-        context.add_init_script(
+        page = context.new_page()
+        page.add_init_script(
             script=f"""
             (() => {{
               const payload = {json.dumps(payload)};
@@ -1466,7 +1478,6 @@ def exercise_inspector_autoload_off(
             }})();
             """
         )
-        page = context.new_page()
         page.set_default_timeout(browser_timeout_ms)
         metadata_requests: list[str] = []
         page.on(
@@ -1491,7 +1502,7 @@ def exercise_inspector_autoload_off(
         )
         panel_text = page.locator("[data-inspector-panel]").inner_text()
         violations: list[str] = []
-        if "PNG metadata not loaded yet." not in panel_text or "Load meta" not in panel_text:
+        if "Metadata not loaded yet." not in panel_text or "Load metadata" not in panel_text:
             violations.append("autoload-off Inspector did not settle in explicit idle metadata state")
         if metadata_requests:
             violations.append("autoload-off Inspector issued a metadata request")
@@ -1559,7 +1570,7 @@ def exercise_inspector_dependency_failures(
                 selector=f'[id="cell-{quote(QUICK_ZERO_PATH, safe="")}"]',
                 dispatch_on_target=name == "preview",
             )
-            page.set_viewport_size({"width": 900, "height": 900})
+            page.set_viewport_size({"width": 901, "height": 900})
             page.wait_for_function(
                 """() => document.querySelector('[data-inspector-panel]')
                   ?.getAttribute('data-inspector-presented-path') === '/quick_00_meta.png'""",
@@ -1576,7 +1587,18 @@ def exercise_inspector_dependency_failures(
             panel_text = page.locator("[data-inspector-panel]").inner_text()
             violations = list(identity["violations"])
             status_geometry = inspector_status_geometry(page)
-            if name != "preview" and f"forced {name} failure" not in panel_text:
+            if name == "sidecar":
+                slot = page.locator('[data-inspector-conflict-slot="notes"]')
+                if not slot.get_by_role("alert").is_visible() or "forced sidecar failure" in panel_text:
+                    violations.append("sidecar failure did not show a user-facing alert in Notes & Tags")
+                page.unroute(f"**{failed_endpoint}?*", fail_target)
+                slot.get_by_role("button", name="Retry loading", exact=True).click()
+                wait_for_inspector_hydrated(page, QUICK_ZERO_PATH, browser_timeout_ms)
+                for label, expected in INSPECTOR_EXPECTED_CONTENT[QUICK_ZERO_PATH]["inputs"].items():
+                    field = slot.get_by_role("textbox", name=label, exact=True)
+                    if not field.is_enabled() or field.input_value() != expected:
+                        violations.append(f"{label} did not recover on retry")
+            elif name != "preview" and f"forced {name} failure" not in panel_text:
                 violations.append(f"{name} failure did not expose a bounded target-owned error")
             if not status_geometry.get("boundedStatuses"):
                 violations.append(f"{name} failure status escaped the narrow Inspector")
@@ -1778,150 +1800,6 @@ def inspector_violations(
     return violations
 
 
-def stop_lazy_surface_trace(page: Any) -> list[dict[str, Any]]:
-    return page.evaluate(
-        """() => {
-          window.__lensletLazySurfaceTraceRunning = false;
-          return window.__lensletLazySurfaceFrames || [];
-        }"""
-    )
-
-
-def lazy_surface_timing(
-    frames: list[dict[str, Any]],
-    *,
-    fallback_key: str,
-    copy_key: str,
-) -> dict[str, Any]:
-    fallback_frames = [frame for frame in frames if frame.get(fallback_key)]
-    copy_frames = [frame for frame in fallback_frames if frame.get(copy_key)]
-    first_fallback = min((float(frame["now"]) for frame in fallback_frames), default=0.0)
-    first_copy = min((float(frame["now"]) for frame in copy_frames), default=0.0)
-    return {
-        "fallback_frame_count": len(fallback_frames),
-        "loading_copy_frame_count": len(copy_frames),
-        "first_loading_copy_offset_ms": first_copy - first_fallback if copy_frames else None,
-    }
-
-
-def exercise_sprint6_lazy_surfaces(
-    browser: Any,
-    base_url: str,
-    browser_timeout_ms: float,
-) -> dict[str, Any]:
-    def delayed_chunk(chunk_name: str):
-        def handle(route: Any) -> None:
-            if chunk_name in route.request.url:
-                time.sleep(1.2)
-            route.continue_()
-
-        return handle
-
-    inspector_context = browser.new_context(viewport={"width": 1280, "height": 900})
-    inspector_context.add_init_script(LAZY_SURFACE_FRAME_INIT_SCRIPT)
-    def handle_inspector_chunk(route: Any) -> None:
-        if "CompareViewer-" in route.request.url:
-            route.abort()
-            return
-        delayed_chunk("Inspector-")(route)
-
-    inspector_context.route("**/*.js", handle_inspector_chunk)
-    inspector_page_errors: list[str] = []
-    try:
-        inspector_page = inspector_context.new_page()
-        inspector_page.on("pageerror", lambda error: inspector_page_errors.append(str(error)))
-        inspector_page.set_default_timeout(browser_timeout_ms)
-        inspector_page.goto(base_url, wait_until="domcontentloaded")
-        wait_for_grid(inspector_page, browser_timeout_ms)
-        select_grid_path(inspector_page, QUICK_ZERO_PATH, browser_timeout_ms)
-        inspector_page.locator(".inspector-preview-shell").wait_for(
-            state="visible",
-            timeout=browser_timeout_ms,
-        )
-        inspector_page.wait_for_timeout(80)
-        inspector_frames = stop_lazy_surface_trace(inspector_page)
-    finally:
-        inspector_context.close()
-
-    compare_browser = browser.browser_type.launch(headless=True)
-    compare_context = compare_browser.new_context(viewport={"width": 1280, "height": 900})
-    compare_context.add_init_script(LAZY_SURFACE_FRAME_INIT_SCRIPT)
-    compare_context.add_init_script(
-        """(() => {
-          window.requestIdleCallback = callback => {
-            window.__lensletDeferredIdleCallback = callback;
-            return 1;
-          };
-          window.cancelIdleCallback = () => {};
-        })();"""
-    )
-    compare_context.route("**/*.js", delayed_chunk("CompareViewer-"))
-    compare_page_errors: list[str] = []
-    try:
-        compare_page = compare_context.new_page()
-        compare_page.on("pageerror", lambda error: compare_page_errors.append(str(error)))
-        compare_page.set_default_timeout(browser_timeout_ms)
-        compare_page.goto(base_url, wait_until="domcontentloaded")
-        wait_for_grid(compare_page, browser_timeout_ms)
-        for path in (QUICK_ZERO_PATH, QUICK_ONE_PATH):
-            compare_page.locator(f'[id="cell-{quote(path, safe="")}"]').click(
-                modifiers=["Control"]
-            )
-        compare_page.get_by_label("Compare selected images").first.click()
-        compare_page.wait_for_function(
-            """() => Boolean(document.querySelector('[aria-label="Compare images"]')?.getAttribute('data-compare-presented-pair'))""",
-            timeout=browser_timeout_ms,
-        )
-        compare_page.wait_for_timeout(80)
-        compare_frames = stop_lazy_surface_trace(compare_page)
-    finally:
-        compare_context.close()
-        compare_browser.close()
-
-    inspector_timing = lazy_surface_timing(
-        inspector_frames,
-        fallback_key="inspectorFallback",
-        copy_key="inspectorCopy",
-    )
-    compare_timing = lazy_surface_timing(
-        compare_frames,
-        fallback_key="overlayFallback",
-        copy_key="overlayCopy",
-    )
-    violations: list[str] = []
-    for name, timing in (("Inspector", inspector_timing), ("Compare", compare_timing)):
-        if timing["fallback_frame_count"] == 0:
-            violations.append(f"{name} cold chunk did not reproduce a lazy fallback")
-        if timing["loading_copy_frame_count"] == 0:
-            violations.append(f"{name} slow chunk never painted delayed loading copy")
-        offset = timing["first_loading_copy_offset_ms"]
-        if offset is not None and float(offset) < 780.0:
-            violations.append(f"{name} lazy loading copy painted before 800ms")
-    if any(
-        "Loading inspector" in str(frame.get("text", "")) and not frame.get("inspectorCopy")
-        for frame in inspector_frames
-    ):
-        violations.append("Inspector painted loading copy before its delayed slot enabled")
-    if any(
-        "Loading compare" in str(frame.get("text", "")) and not frame.get("overlayCopy")
-        for frame in compare_frames
-    ):
-        violations.append("Compare painted loading copy before its delayed slot enabled")
-    if inspector_page_errors:
-        violations.append(f"Inspector cold chunk raised page errors: {inspector_page_errors}")
-    if compare_page_errors:
-        violations.append(f"Compare cold chunk raised page errors: {compare_page_errors}")
-    return {
-        "inspector": inspector_timing,
-        "compare": compare_timing,
-        "page_errors": {
-            "inspector": inspector_page_errors,
-            "compare": compare_page_errors,
-        },
-        "violations": violations,
-    }
-
-
 def inspector_result(
     snapshots: InspectorSnapshots,
     continuity: dict[str, Any],
@@ -1984,10 +1862,8 @@ def run_inspector_probe(base_url: str, max_delta_px: float, browser_timeout_ms: 
                 max_delta_px,
                 browser_timeout_ms,
             )
-            lazy_surfaces = exercise_sprint6_lazy_surfaces(
-                browser,
-                base_url,
-                browser_timeout_ms,
+            lazy_surfaces = exercise_lazy_surfaces(
+                browser, base_url, browser_timeout_ms, QUICK_ZERO_PATH, QUICK_ONE_PATH,
             )
             continuity["lazy_surfaces"] = lazy_surfaces
             if isinstance(continuity.get("violations"), list):

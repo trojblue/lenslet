@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import Toolbar from '../../Toolbar'
+import GalleryScope from '../GalleryScope'
 
-const mediaQueryMock = vi.fn((query: string) => false)
+const mediaQueryMock = vi.fn<(query: string) => boolean>(() => false)
 
 vi.mock('../../Dropdown', () => ({
   default: ({
@@ -47,17 +48,11 @@ describe('Toolbar refresh trigger', () => {
   it('renders the root refresh icon button when refresh action is provided', () => {
     const html = renderToStaticMarkup(
       <Toolbar
+        filtersOpen={false}
+        setFiltersOpen={() => {}}
         onSearch={() => {}}
         onRefreshRoot={() => {}}
-        refreshEnabled
-        themePreset="teal"
-        onThemePresetChange={() => {}}
-        autoloadImageMetadata={false}
-        onAutoloadImageMetadataChange={() => {}}
-        proxyHttpOriginals={false}
-        onProxyHttpOriginalsChange={() => {}}
-        compareOrderMode="gallery"
-        onCompareOrderModeChange={() => {}}
+        settings={{ value: 'teal', onChange: () => {} }}
       />,
     )
 
@@ -65,90 +60,103 @@ describe('Toolbar refresh trigger', () => {
     expect(html).toContain('title="Refresh root folder"')
   })
 
-  it('shows disabled reason in the refresh button tooltip', () => {
+  it.each([false, true])('omits Refresh for static datasets on phone=%s', (phone) => {
+    mediaQueryMock.mockImplementation(() => phone)
     const html = renderToStaticMarkup(
       <Toolbar
+        filtersOpen={false}
+        setFiltersOpen={() => {}}
         onSearch={() => {}}
-        onRefreshRoot={() => {}}
-        refreshEnabled={false}
-        refreshDisabledReason="Refresh unavailable in static mode"
-        themePreset="teal"
-        onThemePresetChange={() => {}}
-        autoloadImageMetadata={false}
-        onAutoloadImageMetadataChange={() => {}}
-        proxyHttpOriginals={false}
-        onProxyHttpOriginalsChange={() => {}}
-        compareOrderMode="gallery"
-        onCompareOrderModeChange={() => {}}
+        settings={{ value: 'teal', onChange: () => {} }}
       />,
     )
-
-    expect(html).toContain('title="Refresh unavailable in static mode"')
-    expect(html).toContain('aria-label="Refresh root folder"')
-    expect(html).toContain('disabled=""')
+    expect(html).not.toContain('aria-label="Refresh root folder"')
   })
 
-  it('keeps action slots mounted and non-focusable when hidden in viewer mode', () => {
+  it.each([
+    { phone: false, viewer: false, tool: 'folders', label: 'folders' },
+    { phone: true, viewer: false, tool: 'metrics', label: 'Metrics and Filters' },
+    { phone: true, viewer: true, tool: 'derived', label: 'Derived Score' },
+  ] as const)('names both panel actions with $tool selected', ({ phone, viewer, tool, label }) => {
+    mediaQueryMock.mockImplementation(() => phone)
     const html = renderToStaticMarkup(
       <Toolbar
+        viewerActive={viewer}
+        leftTool={tool}
+        onToggleLeft={() => {}}
+        rightOpen
+        filtersOpen={false}
+        setFiltersOpen={() => {}}
+        onSearch={() => {}}
+        settings={{ value: 'teal', onChange: () => {} }}
+      />,
+    )
+    expect(html).toContain(`aria-controls="sidebar-left" aria-expanded="false" aria-label="Open ${label}"`)
+    expect(html).toContain('aria-controls="sidebar-right" aria-expanded="true" aria-label="Hide inspector"')
+  })
+
+  it.each([false, true])('keeps viewer endpoints focusable and hidden slots out of the tab order on phone=%s', (phone) => {
+    mediaQueryMock.mockImplementation(() => phone)
+    const html = renderToStaticMarkup(
+      <Toolbar
+        filtersOpen={false}
+        setFiltersOpen={() => {}}
         onSearch={() => {}}
         viewerActive
         onBack={() => {}}
+        canNextImage
+        onNextImage={() => {}}
         onRefreshRoot={() => {}}
-        onUploadClick={() => {}}
-        themePreset="teal"
-        onThemePresetChange={() => {}}
-        autoloadImageMetadata={false}
-        onAutoloadImageMetadataChange={() => {}}
-        proxyHttpOriginals={false}
-        onProxyHttpOriginalsChange={() => {}}
-        compareOrderMode="gallery"
-        onCompareOrderModeChange={() => {}}
+        settings={{ value: 'teal', onChange: () => {} }}
       />,
     )
 
     expect(html).toContain('data-toolbar-slot="back"')
+    expect(html).toMatch(/<div[^>]*data-toolbar-slot="nav"[^>]*data-image-navigation/)
+    expect(html).toMatch(/aria-label="Next image"[^>]*aria-disabled="false"[^>]*tabindex="0"/)
+    expect(html).toMatch(/aria-label="Previous image"[^>]*aria-disabled="true"[^>]*tabindex="0"/)
+    expect(html).toMatch(/<button(?=[^>]*aria-label="Fit image to window")[^>]*aria-disabled="true"/)
+    expect(html).not.toMatch(/<button(?=[^>]*aria-label="(?:(?:Previous|Next) image|Fit image to window)")[^>]*\sdisabled=/)
     expect(html).toMatch(/data-toolbar-control="back"[^>]*aria-hidden="false"/)
     expect(html).toMatch(/data-toolbar-control="refresh"(?=[^>]*aria-hidden="true")(?=[^>]*disabled="")(?=[^>]*tabindex="-1")/)
-    expect(html).toMatch(/data-toolbar-control="upload"(?=[^>]*aria-hidden="true")(?=[^>]*disabled="")(?=[^>]*tabindex="-1")/)
-    expect(html).toMatch(/data-toolbar-control="search-desktop"(?=[^>]*aria-hidden="true")(?=[^>]*disabled="")(?=[^>]*tabindex="-1")/)
+    const searchControl = phone ? 'search-toggle' : 'search-desktop'
+    expect(html).toMatch(new RegExp(`data-toolbar-control="${searchControl}"(?=[^>]*aria-hidden="true")(?=[^>]*disabled="")(?=[^>]*tabindex="-1")`))
+    expect(html).not.toContain('aria-keyshortcuts="/"')
   })
 
-  it('keeps mobile search row mounted but disabled when closed on narrow layouts', () => {
-    mediaQueryMock.mockImplementation((query: string) => query.includes('900px'))
+  it.each([false, true])('keeps only one search field with phone=%s', (phone) => {
+    mediaQueryMock.mockImplementation((query: string) => phone || query.includes('900px'))
 
     const html = renderToStaticMarkup(
       <Toolbar
+        filtersOpen={false}
+        setFiltersOpen={() => {}}
         onSearch={() => {}}
         onRefreshRoot={() => {}}
-        themePreset="teal"
-        onThemePresetChange={() => {}}
-        autoloadImageMetadata={false}
-        onAutoloadImageMetadataChange={() => {}}
-        proxyHttpOriginals={false}
-        onProxyHttpOriginalsChange={() => {}}
-        compareOrderMode="gallery"
-        onCompareOrderModeChange={() => {}}
+        settings={{ value: 'teal', onChange: () => {} }}
       />,
     )
 
+    expect(html.match(/aria-label="Search filename, tags, notes"/g)).toHaveLength(1)
+    if (!phone) {
+      expect(html).not.toContain('data-toolbar-slot="search-row"')
+      expect(html).not.toContain('data-toolbar-control="search-toggle"')
+      expect(html).toMatch(/data-toolbar-control="search-desktop"[^>]*aria-keyshortcuts="\/"/)
+      return
+    }
     expect(html).toContain('data-toolbar-slot="search-row"')
+    expect(html).toMatch(/data-toolbar-control="search-toggle"[^>]*aria-keyshortcuts="\/"/)
     expect(html).toMatch(/data-toolbar-control="search-mobile"[^>]*disabled=""[^>]*tabindex="-1"/)
   })
 
   it('renders metric sort options from folder payload metric keys', () => {
     const html = renderToStaticMarkup(
       <Toolbar
+        filtersOpen={false}
+        setFiltersOpen={() => {}}
         onSearch={() => {}}
         metricKeys={['quality_score']}
-        themePreset="teal"
-        onThemePresetChange={() => {}}
-        autoloadImageMetadata={false}
-        onAutoloadImageMetadataChange={() => {}}
-        proxyHttpOriginals={false}
-        onProxyHttpOriginalsChange={() => {}}
-        compareOrderMode="gallery"
-        onCompareOrderModeChange={() => {}}
+        settings={{ value: 'teal', onChange: () => {} }}
       />,
     )
 
@@ -159,15 +167,10 @@ describe('Toolbar refresh trigger', () => {
   it('keeps the item-count slot mounted while totals are pending', () => {
     const html = renderToStaticMarkup(
       <Toolbar
+        filtersOpen={false}
+        setFiltersOpen={() => {}}
         onSearch={() => {}}
-        themePreset="teal"
-        onThemePresetChange={() => {}}
-        autoloadImageMetadata={false}
-        onAutoloadImageMetadataChange={() => {}}
-        proxyHttpOriginals={false}
-        onProxyHttpOriginalsChange={() => {}}
-        compareOrderMode="gallery"
-        onCompareOrderModeChange={() => {}}
+        settings={{ value: 'teal', onChange: () => {} }}
       />,
     )
 
@@ -178,17 +181,12 @@ describe('Toolbar refresh trigger', () => {
   it('uses metric display names for derived sort options', () => {
     const html = renderToStaticMarkup(
       <Toolbar
+        filtersOpen={false}
+        setFiltersOpen={() => {}}
         onSearch={() => {}}
         metricKeys={['@derived/rubric_1']}
         metricDisplayNames={{ '@derived/rubric_1': 'Rubric score' }}
-        themePreset="teal"
-        onThemePresetChange={() => {}}
-        autoloadImageMetadata={false}
-        onAutoloadImageMetadataChange={() => {}}
-        proxyHttpOriginals={false}
-        onProxyHttpOriginalsChange={() => {}}
-        compareOrderMode="gallery"
-        onCompareOrderModeChange={() => {}}
+        settings={{ value: 'teal', onChange: () => {} }}
       />,
     )
 
@@ -196,24 +194,44 @@ describe('Toolbar refresh trigger', () => {
     expect(html).not.toContain('>@derived/rubric_1</span>')
   })
 
-  it('labels adaptive layout as justified rows with an adaptive option value', () => {
+  it('keeps layout controls separate from the sort menu', () => {
     const html = renderToStaticMarkup(
       <Toolbar
+        filtersOpen={false}
+        setFiltersOpen={() => {}}
         onSearch={() => {}}
         viewMode="adaptive"
-        themePreset="teal"
-        onThemePresetChange={() => {}}
-        autoloadImageMetadata={false}
-        onAutoloadImageMetadataChange={() => {}}
-        proxyHttpOriginals={false}
-        onProxyHttpOriginalsChange={() => {}}
-        compareOrderMode="gallery"
-        onCompareOrderModeChange={() => {}}
+        onGridItemSize={() => {}}
+        settings={{ value: 'teal', onChange: () => {} }}
       />,
     )
 
-    expect(html).toContain('data-dropdown-option="layout:adaptive"')
+    expect(html).not.toContain('data-dropdown-option="layout:')
+    expect(html).toContain('aria-pressed="true" aria-label="Justified rows"')
     expect(html).toContain('Justified rows')
     expect(html).not.toContain('Masonry')
+  })
+})
+
+describe('Gallery scope', () => {
+  const navigation = { onClearSelection: vi.fn(), onCompare: vi.fn(), compareDisabled: false }
+
+  it('keeps the full count and describes a partial selection against the matching items', () => {
+    const html = renderToStaticMarkup(
+      <GalleryScope navigation={navigation} count={12} total={80} selectedCount={10} />,
+    )
+    expect(html).toContain('title="12 / 80 items"')
+    expect(html).toContain('aria-label="Clear selection, 10 selected"')
+    expect(html).toContain('aria-description="12 matches"')
+    expect(html).toContain('10 of 12 matches selected')
+  })
+
+  it.each([undefined, 1])('keeps the clear action without suggesting an invalid total of %s', (count) => {
+    const html = renderToStaticMarkup(
+      <GalleryScope navigation={navigation} count={count} total={count} selectedCount={2} />,
+    )
+    expect(html).toContain('aria-label="Clear selection, 2 selected"')
+    expect(html).not.toContain('2 of')
+    expect(html).not.toContain('aria-description=')
   })
 })

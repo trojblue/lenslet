@@ -1,5 +1,6 @@
 export const GRID_ITEM_SIZE_CONTRACT = {
   min: 80,
+  default: 260,
   max: 500,
   step: 10,
 } as const

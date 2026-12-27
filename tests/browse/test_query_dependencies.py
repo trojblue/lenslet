@@ -33,8 +33,8 @@ from lenslet.browse.query import (
     [
         (StarsInFilter((0,)), {"star"}, set(), set()),
         (StarsNotInFilter((5,)), {"star"}, set(), set()),
-        (NameContainsFilter("cat"), {"name"}, set(), set()),
-        (NameNotContainsFilter("cat"), {"name"}, set(), set()),
+        (NameContainsFilter("cat"), {"path"}, set(), set()),
+        (NameNotContainsFilter("cat"), {"path"}, set(), set()),
         (NotesContainsFilter("review"), {"notes"}, set(), set()),
         (NotesNotContainsFilter("review"), {"notes"}, set(), set()),
         (UrlContainsFilter("bucket"), {"source", "url"}, set(), set()),
@@ -102,7 +102,9 @@ def test_query_dependency_manifest_covers_text_sort_derived_and_facets() -> None
     ("sort", "expected"),
     [
         (BuiltinSortSpec(key="added"), {"added_at"}),
-        (BuiltinSortSpec(key="name"), {"name"}),
+        (BuiltinSortSpec(key="name"), {"path"}),
+        (BuiltinSortSpec(key="rating"), {"star", "path"}),
+        (BuiltinSortSpec(key="row"), set()),
         (BuiltinSortSpec(key="random"), set()),
     ],
 )
@@ -115,6 +117,7 @@ def test_query_dependency_manifest_covers_builtin_sort(
     )
 
     assert manifest.fields == expected
+    assert not manifest.unknown
 
 
 def test_query_dependency_manifest_marks_unknown_intent_conservatively() -> None:

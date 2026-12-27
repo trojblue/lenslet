@@ -1,23 +1,22 @@
-import { useCallback, useState, type Dispatch, type SetStateAction } from 'react'
-import type { QueryClient } from '@tanstack/react-query'
+import { useCallback, useState } from 'react'
+import { isCancelledError, type QueryClient } from '@tanstack/react-query'
 import { api } from '../../api/client'
 import { fileCache, thumbCache } from '../../lib/blobCache'
-import { sanitizePath } from '../../lib/paths'
+import { getParentPath, sanitizePath } from '../../lib/paths'
 import { thumbnailObjectUrlCache } from '../../features/browse/model/thumbnailObjectUrlCache'
+import { useLatestRef } from '../../shared/hooks/useLatestRef'
 
 type UseFolderRefreshActionsParams = {
   current: string
   refreshEnabled: boolean
   queryClient: QueryClient
-  refetch: () => Promise<unknown>
-  invalidateFolderSessionSubtree: (path: string) => void
-  setScopeSessionResetToken: Dispatch<SetStateAction<number>>
+  invalidateFolderSessionSubtree: (path: string, preserve: string) => void
+  resetScope: () => void
   onActionStart?: () => void
   onActionError?: (action: string, error: unknown) => void
 }
 
 type UseFolderRefreshActionsResult = {
-  folderCountsVersion: number
   headerRefreshBusy: boolean
   refreshFolderPath: (path: string) => Promise<void>
   handlePullRefreshFolders: () => Promise<void>
@@ -29,70 +28,64 @@ function normalizeRefreshPath(path: string): string {
   return safe === '' ? '/' : safe
 }
 
-function isCurrentInsideTarget(current: string, target: string): boolean {
-  if (target === '/') return current.startsWith('/')
-  return current === target || current.startsWith(`${target}/`)
+function containsFolder(parent: string, path: string): boolean {
+  return parent === '/' || path === parent || path.startsWith(`${parent}/`)
+}
+
+function overlapsFolder(path: string, target: string): boolean {
+  return containsFolder(target, path) || containsFolder(path, target)
+}
+
+export function shouldRefreshFolderQuery(queryKey: readonly unknown[], target: string): boolean {
+  const [kind, path, scope] = queryKey
+  if (typeof path !== 'string') return false
+  if (kind === 'folder-count' || (kind === 'folder' && scope === 'recursive')) {
+    return overlapsFolder(path, target)
+  }
+  // An unopened folder's disclosure comes from its parent's child list.
+  if (kind === 'folder' && scope === 'count' && path === getParentPath(target)) return true
+  return kind === 'folder' && containsFolder(target, path)
 }
 
 export function useFolderRefreshActions({
   current,
   refreshEnabled,
   queryClient,
-  refetch,
   invalidateFolderSessionSubtree,
-  setScopeSessionResetToken,
+  resetScope,
   onActionStart,
   onActionError,
 }: UseFolderRefreshActionsParams): UseFolderRefreshActionsResult {
-  const [folderCountsVersion, setFolderCountsVersion] = useState(0)
   const [headerRefreshBusy, setHeaderRefreshBusy] = useState(false)
-
-  const invalidateDerivedCounts = useCallback(() => {
-    setFolderCountsVersion((prev) => prev + 1)
-  }, [])
-
-  const invalidateFolderSubtree = useCallback((target: string) => {
-    const matches = (candidate: string) => {
-      if (target === '/') return true
-      return candidate === target || candidate.startsWith(`${target}/`)
-    }
-
-    queryClient.invalidateQueries({
-      predicate: ({ queryKey }) => {
-        if (!Array.isArray(queryKey)) return false
-        if (queryKey[0] !== 'folder' && queryKey[0] !== 'folder-query' && queryKey[0] !== 'folder-facets') {
-          return false
-        }
-        const keyPath = typeof queryKey[1] === 'string' ? queryKey[1] : ''
-        return matches(keyPath)
-      },
-    })
-  }, [queryClient])
+  const currentRef = useLatestRef(current)
 
   const refreshFolderPath = useCallback(async (path: string) => {
     if (!refreshEnabled) return
     const target = normalizeRefreshPath(path)
     await api.refreshFolder(target)
-    invalidateFolderSubtree(target)
-    invalidateDerivedCounts()
-    invalidateFolderSessionSubtree(target)
-
-    if (isCurrentInsideTarget(current, target)) {
-      setScopeSessionResetToken((token) => token + 1)
-      await refetch()
-    }
-
+    invalidateFolderSessionSubtree(target, currentRef.current)
     thumbCache.evictPrefix(target)
     thumbnailObjectUrlCache.evictPrefix(target)
     fileCache.evictPrefix(target)
+
+    // The gallery includes descendants. A single new generation refreshes its
+    // pages, facet queries and off-page selection together.
+    if (overlapsFolder(currentRef.current, target)) {
+      resetScope()
+    }
+    try {
+      await queryClient.invalidateQueries({
+        predicate: ({ queryKey }) => shouldRefreshFolderQuery(queryKey, target),
+      }, { throwOnError: true })
+    } catch (error) {
+      if (!isCancelledError(error)) throw error
+    }
   }, [
-    current,
-    invalidateDerivedCounts,
+    currentRef,
     invalidateFolderSessionSubtree,
-    invalidateFolderSubtree,
-    refetch,
+    queryClient,
     refreshEnabled,
-    setScopeSessionResetToken,
+    resetScope,
   ])
 
   const handlePullRefreshFolders = useCallback(async () => {
@@ -119,7 +112,6 @@ export function useFolderRefreshActions({
   }, [headerRefreshBusy, onActionError, onActionStart, refreshEnabled, refreshFolderPath])
 
   return {
-    folderCountsVersion,
     headerRefreshBusy,
     refreshFolderPath,
     handlePullRefreshFolders,

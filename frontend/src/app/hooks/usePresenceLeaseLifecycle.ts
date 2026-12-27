@@ -1,215 +1,161 @@
-import { useCallback, useEffect, useRef } from 'react'
-import {
-  api,
-  dispatchPresenceLeave,
-  type ConnectionStatus,
-} from '../../api/client'
+import { useEffect, useRef } from 'react'
+import { api, dispatchPresenceLeave, type ConnectionStatus } from '../../api/client'
 import type { PresenceEvent } from '../../lib/types'
 import { FetchError } from '../../lib/fetcher'
-import {
-  PRESENCE_HEARTBEAT_MS,
-  PRESENCE_MOVE_COALESCE_MS,
-} from '../../lib/constants'
+import { PRESENCE_HEARTBEAT_MS, PRESENCE_MOVE_COALESCE_MS } from '../../lib/constants'
+import { useLatestRef } from '../../shared/hooks/useLatestRef'
 
-type PresenceScopeResponse = PresenceEvent & { lease_id: string }
+type Lease = { galleryId: string; id: string }
 
 type UsePresenceLeaseLifecycleParams = {
+  enabled: boolean
   currentGalleryId: string
   connectionStatus: ConnectionStatus
   applyPresenceCounts: (counts: PresenceEvent[]) => void
   clearPresenceScope: (galleryId: string | null) => void
 }
 
-function getPresenceErrorCode(error: unknown): string | null {
+function presenceErrorCode(error: unknown): string | null {
   if (!(error instanceof FetchError)) return null
   const body = error.body
-  if (!body || typeof body !== 'object') return null
-  const code = (body as Record<string, unknown>).error
-  return typeof code === 'string' ? code : null
+  if (!body || typeof body !== 'object' || !('error' in body)) return null
+  return typeof body.error === 'string' ? body.error : null
+}
+
+async function syncLease(galleryId: string, lease: Lease | null, isCurrent: () => boolean) {
+  const join = async (id?: string) => {
+    const joined = await api.joinPresence(galleryId, id)
+    return { lease: { galleryId: joined.gallery_id, id: joined.lease_id }, counts: [joined] }
+  }
+  if (!lease) return join()
+
+  try {
+    if (lease.galleryId === galleryId) return await join(lease.id)
+    const result = await api.movePresence(lease.galleryId, galleryId, lease.id)
+    return {
+      lease: { galleryId: result.to_scope.gallery_id, id: result.lease_id },
+      counts: [result.from_scope, result.to_scope],
+    }
+  } catch (error) {
+    if (!isCurrent()) throw error
+    const code = presenceErrorCode(error)
+    if (code === 'invalid_lease') return join()
+    if (code === 'scope_mismatch') return join(lease.id)
+    throw error
+  }
+}
+
+type PresenceSession = {
+  move: () => void
+  refresh: () => void
+  disconnect: () => void
 }
 
 export function usePresenceLeaseLifecycle({
-  currentGalleryId,
-  connectionStatus,
-  applyPresenceCounts,
-  clearPresenceScope,
+  enabled, currentGalleryId, connectionStatus, applyPresenceCounts, clearPresenceScope,
 }: UsePresenceLeaseLifecycleParams): void {
-  const presenceLeaseIdRef = useRef<string | null>(null)
-  const activePresenceGalleryRef = useRef<string | null>(null)
-  const pendingPresenceGalleryRef = useRef<string | null>(null)
-  const presenceTransitionInFlightRef = useRef(false)
-  const presenceMoveTimerRef = useRef<number | null>(null)
-  const prevConnectionStatusRef = useRef<ConnectionStatus>('idle')
+  const gallery = useLatestRef(currentGalleryId)
+  const session = useRef<PresenceSession | null>(null)
 
-  const clearPresenceMoveTimer = useCallback(() => {
-    if (presenceMoveTimerRef.current == null) return
-    window.clearTimeout(presenceMoveTimerRef.current)
-    presenceMoveTimerRef.current = null
-  }, [])
-
-  const applyJoinedPresence = useCallback((response: PresenceScopeResponse) => {
-    presenceLeaseIdRef.current = response.lease_id
-    activePresenceGalleryRef.current = response.gallery_id
-    applyPresenceCounts([response])
-  }, [applyPresenceCounts])
-
-  const joinPresenceScope = useCallback(async (galleryId: string, forceNewLease = false) => {
-    const preferredLease = forceNewLease ? undefined : (presenceLeaseIdRef.current ?? undefined)
-    const join = (leaseId?: string) => api.joinPresence(galleryId, leaseId)
-    try {
-      applyJoinedPresence(await join(preferredLease))
-      return
-    } catch (error) {
-      if (!forceNewLease && getPresenceErrorCode(error) === 'invalid_lease') {
-        applyJoinedPresence(await join(undefined))
-        return
-      }
-      throw error
-    }
-  }, [applyJoinedPresence])
-
-  const movePresenceScope = useCallback(async (fromGalleryId: string, toGalleryId: string) => {
-    if (fromGalleryId === toGalleryId) {
-      await joinPresenceScope(toGalleryId)
-      return
-    }
-
-    const leaseId = presenceLeaseIdRef.current
-    if (!leaseId) {
-      await joinPresenceScope(toGalleryId, true)
-      return
-    }
-
-    try {
-      const response = await api.movePresence(
-        fromGalleryId,
-        toGalleryId,
-        leaseId,
-      )
-      activePresenceGalleryRef.current = response.to_scope.gallery_id
-      applyPresenceCounts([response.from_scope, response.to_scope])
-      return
-    } catch (error) {
-      const code = getPresenceErrorCode(error)
-      if (code === 'invalid_lease') {
-        await joinPresenceScope(toGalleryId, true)
-        return
-      }
-      if (code === 'scope_mismatch') {
-        await joinPresenceScope(toGalleryId)
-        return
-      }
-      throw error
-    }
-  }, [applyPresenceCounts, joinPresenceScope])
-
-  const syncPresenceScope = useCallback(async (targetGalleryId: string) => {
-    const activeGalleryId = activePresenceGalleryRef.current
-    if (!activeGalleryId) {
-      await joinPresenceScope(targetGalleryId, true)
-      return
-    }
-    if (activeGalleryId === targetGalleryId) {
-      await joinPresenceScope(targetGalleryId)
-      return
-    }
-    await movePresenceScope(activeGalleryId, targetGalleryId)
-  }, [joinPresenceScope, movePresenceScope])
-
-  const flushPendingPresenceTransition = useCallback(async () => {
-    if (presenceTransitionInFlightRef.current) return
-    const targetGalleryId = pendingPresenceGalleryRef.current
-    if (!targetGalleryId) return
-    pendingPresenceGalleryRef.current = null
-    presenceTransitionInFlightRef.current = true
-
-    try {
-      await syncPresenceScope(targetGalleryId)
-    } catch {
-      // Presence lifecycle calls are best-effort; keep UI responsive on failures.
-    } finally {
-      presenceTransitionInFlightRef.current = false
-      const pending = pendingPresenceGalleryRef.current
-      if (pending && pending !== activePresenceGalleryRef.current) {
-        void flushPendingPresenceTransition()
-      }
-    }
-  }, [syncPresenceScope])
-
-  const schedulePresenceTransition = useCallback((targetGalleryId: string, immediate = false) => {
-    pendingPresenceGalleryRef.current = targetGalleryId
-    clearPresenceMoveTimer()
-    if (immediate || activePresenceGalleryRef.current == null) {
-      void flushPendingPresenceTransition()
-      return
-    }
-    presenceMoveTimerRef.current = window.setTimeout(() => {
-      presenceMoveTimerRef.current = null
-      void flushPendingPresenceTransition()
-    }, PRESENCE_MOVE_COALESCE_MS)
-  }, [clearPresenceMoveTimer, flushPendingPresenceTransition])
-
-  const clearPresenceSessionRefs = useCallback(() => {
-    activePresenceGalleryRef.current = null
-    presenceLeaseIdRef.current = null
-    pendingPresenceGalleryRef.current = null
-    clearPresenceMoveTimer()
-  }, [clearPresenceMoveTimer])
-
-  const signalPresenceLeave = useCallback((clearLocal: boolean) => {
-    const galleryId = activePresenceGalleryRef.current
-    const leaseId = presenceLeaseIdRef.current
-    if (!galleryId || !leaseId) return
-    dispatchPresenceLeave(galleryId, leaseId)
-    if (clearLocal) {
-      clearPresenceScope(galleryId)
-    }
-    clearPresenceSessionRefs()
-  }, [clearPresenceScope, clearPresenceSessionRefs])
-
+  // The lease belongs to the page. Folder changes move the current lease and
+  // share a single in-flight request with reconnects and heartbeat renewals.
   useEffect(() => {
-    const activeGalleryId = activePresenceGalleryRef.current
-    if (activeGalleryId === currentGalleryId) return
-    schedulePresenceTransition(currentGalleryId, activeGalleryId == null)
-  }, [currentGalleryId, schedulePresenceTransition])
+    if (!enabled) return
+    let lease: Lease | null = null
+    let timer: number | undefined
+    let target = gallery.current
+    let generation = 0
+    let active = true
+    let inFlight: string | null = null
+    let queued = false
 
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      const activeGalleryId = activePresenceGalleryRef.current
-      if (!activeGalleryId) return
-      void joinPresenceScope(activeGalleryId)
-    }, PRESENCE_HEARTBEAT_MS)
+    async function refresh() {
+      if (!active) return
+      if (inFlight) {
+        queued = true
+        return
+      }
+      const started = generation
+      const isCurrent = () => started === generation
+      const previous = lease
+      inFlight = target
+      try {
+        const next = await syncLease(target, previous, isCurrent)
+        if (!isCurrent()) {
+          // A join can finish after pagehide, before the page knows the ID
+          // to release. A restored page will replace it with its own join.
+          if (!active && previous?.id !== next.lease.id) {
+            dispatchPresenceLeave(next.lease.galleryId, next.lease.id)
+          }
+          return
+        }
+        lease = next.lease
+        applyPresenceCounts(next.counts)
+      } catch {
+        // A reconnect or heartbeat will retry this best-effort update.
+      } finally {
+        inFlight = null
+        if (queued) {
+          queued = false
+          if (lease?.galleryId !== target) void refresh()
+        }
+      }
+    }
+
+    function move() {
+      if (target === gallery.current) return
+      target = gallery.current
+      window.clearTimeout(timer)
+      if (!active) return
+      timer = window.setTimeout(() => {
+        if (inFlight || lease?.galleryId !== target) void refresh()
+      }, PRESENCE_MOVE_COALESCE_MS)
+    }
+
+    function leave() {
+      active = false
+      generation++
+      queued = false
+      window.clearTimeout(timer)
+      if (lease) {
+        dispatchPresenceLeave(lease.galleryId, lease.id, inFlight)
+        clearPresenceScope(lease.galleryId)
+        lease = null
+      }
+    }
+
+    function restore() {
+      if (active) return
+      active = true
+      void refresh()
+    }
+
+    session.current = { move, refresh, disconnect: () => clearPresenceScope(lease?.galleryId ?? null) }
+    const heartbeat = window.setInterval(refresh, PRESENCE_HEARTBEAT_MS)
+    // A user can cancel beforeunload to finish editing. In that case the
+    // browser never fires pageshow to replace a prematurely released lease.
+    window.addEventListener('pagehide', leave)
+    window.addEventListener('pageshow', restore)
+    void refresh()
     return () => {
-      window.clearInterval(id)
+      session.current = null
+      window.clearInterval(heartbeat)
+      window.removeEventListener('pagehide', leave)
+      window.removeEventListener('pageshow', restore)
+      leave()
     }
-  }, [joinPresenceScope])
+  }, [enabled, gallery, applyPresenceCounts, clearPresenceScope])
 
-  useEffect(() => {
-    const previous = prevConnectionStatusRef.current
-    prevConnectionStatusRef.current = connectionStatus
-    if (connectionStatus === 'live' && previous !== 'live') {
-      schedulePresenceTransition(currentGalleryId, true)
-      return
-    }
-    if (connectionStatus === 'reconnecting' || connectionStatus === 'offline') {
-      clearPresenceScope(activePresenceGalleryRef.current)
-    }
-  }, [clearPresenceScope, connectionStatus, currentGalleryId, schedulePresenceTransition])
+  useEffect(() => session.current?.move(), [currentGalleryId])
 
+  const disconnected = useRef(false)
   useEffect(() => {
-    const onPageHide = () => signalPresenceLeave(true)
-    const onBeforeUnload = () => signalPresenceLeave(true)
-    const onPageShow = () => {
-      schedulePresenceTransition(currentGalleryId, true)
+    if (connectionStatus === 'live' && disconnected.current) {
+      disconnected.current = false
+      session.current?.refresh()
+    } else if (connectionStatus === 'reconnecting' || connectionStatus === 'offline') {
+      disconnected.current = true
+      session.current?.disconnect()
     }
-    window.addEventListener('pagehide', onPageHide)
-    window.addEventListener('beforeunload', onBeforeUnload)
-    window.addEventListener('pageshow', onPageShow)
-    return () => {
-      window.removeEventListener('pagehide', onPageHide)
-      window.removeEventListener('beforeunload', onBeforeUnload)
-      window.removeEventListener('pageshow', onPageShow)
-      signalPresenceLeave(false)
-    }
-  }, [currentGalleryId, schedulePresenceTransition, signalPresenceLeave])
+  }, [connectionStatus])
 }

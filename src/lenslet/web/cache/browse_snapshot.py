@@ -7,16 +7,7 @@ from typing import Any, TypedDict
 
 from ...metrics import normalize_metric_mapping
 from ...storage.image_media import ImageMime, normalize_image_mime
-
-
-def canonical_scope(path: str) -> str:
-    value = (path or "").replace("\\", "/").strip()
-    if not value:
-        return "/"
-    value = "/" + value.lstrip("/")
-    if value != "/":
-        value = value.rstrip("/")
-    return value
+from ..paths import canonical_item_path
 
 
 def _coerce_int(value: Any) -> int:
@@ -104,7 +95,7 @@ class RecursiveCachedItemSnapshot:
     @classmethod
     def from_cached_item(cls, cached: Any) -> "RecursiveCachedItemSnapshot":
         return cls(
-            path=canonical_scope(str(getattr(cached, "path", ""))),
+            path=canonical_item_path(str(getattr(cached, "path", ""))),
             name=str(getattr(cached, "name", "")),
             mime=normalize_image_mime(getattr(cached, "mime", None), str(getattr(cached, "name", ""))),
             width=_coerce_int(getattr(cached, "width", 0)),
@@ -123,7 +114,7 @@ class RecursiveCachedItemSnapshot:
         if not isinstance(payload, dict):
             raise ValueError("invalid cached item payload")
         return cls(
-            path=canonical_scope(str(payload.get("path", ""))),
+            path=canonical_item_path(str(payload.get("path", ""))),
             name=str(payload.get("name", "")),
             mime=normalize_image_mime(payload.get("mime"), str(payload.get("name", ""))),
             width=_coerce_int(payload.get("width", 0)),

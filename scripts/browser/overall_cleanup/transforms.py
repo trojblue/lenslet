@@ -4,15 +4,16 @@ from typing import Any
 
 from scripts.browser.overall_cleanup.support import OverallCleanupBrowserFailure
 
-def wait_for_image_ready(page: Any, selector: str, timeout_ms: float) -> None:
+def wait_for_image_ready(page: Any, selector: str, timeout_ms: float, *, expected_path: str | None = None) -> None:
     page.wait_for_function(
-        """(selector) => {
+        """({selector, path}) => {
           const img = document.querySelector(selector)
           if (!(img instanceof HTMLImageElement)) return false
-          const opacity = Number(window.getComputedStyle(img).opacity || '0')
-          return img.complete && img.naturalWidth > 0 && img.naturalHeight > 0 && opacity > 0.5
+          return (!path || img.dataset.currentPath === path) && img.currentSrc && img.complete
+            && img.naturalWidth > 0 && img.naturalHeight > 0 && getComputedStyle(img).opacity === '1'
+            && img.checkVisibility({opacityProperty: true, visibilityProperty: true})
         }""",
-        arg=selector,
+        arg={"selector": selector, "path": expected_path},
         timeout=timeout_ms,
     )
 
@@ -212,7 +213,8 @@ def set_range_value(page: Any, selector: str, value: int) -> None:
     page.locator(selector).first.evaluate(
         """(element, value) => {
           if (!(element instanceof HTMLInputElement)) throw new Error('Range target is not an input')
-          element.value = String(value)
+          const { set } = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')
+          set.call(element, String(value))
           element.dispatchEvent(new Event('input', { bubbles: true }))
           element.dispatchEvent(new Event('change', { bubbles: true }))
         }""",

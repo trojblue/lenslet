@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -12,6 +14,7 @@ from fastapi import HTTPException
 from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
 
 from ..time import now_iso
+from .annotation_fonts import annotation_font
 
 
 @dataclass(frozen=True)
@@ -36,7 +39,8 @@ def comparison_export_filename(reverse_order: bool, *, output_format: Literal["p
 
 
 def build_gif(
-    images: list[Image.Image],
+    images: Iterator[Image.Image],
+    sizes: list[tuple[int, int]],
     labels: list[str],
     *,
     embed_metadata: bool,
@@ -46,26 +50,11 @@ def build_gif(
     reversed_order: bool,
     runtime: ComparisonExportRuntime,
 ) -> bytes:
-    annotated: list[Image.Image] = []
-    prepared: list[Image.Image] = []
     base_frames: list[Image.Image] = []
-    scaled_frames: list[Image.Image] = []
     max_long_side = runtime.max_gif_long_side_high_quality if high_quality else runtime.max_gif_long_side
     duration_ms = runtime.gif_frame_duration_ms_high_quality if high_quality else runtime.gif_frame_duration_ms
     try:
-        for image, label in zip(images, labels):
-            annotated_frame = _annotate_for_export(image, label)
-            annotated.append(annotated_frame)
-            resized = _resize_image_max_long_side(annotated_frame, max_long_side)
-            try:
-                prepared.append(resized.convert("RGB"))
-            finally:
-                resized.close()
-        if len(prepared) != len(images):
-            raise HTTPException(500, "failed to prepare all gif frames")
-        base_frames = _pad_frames(prepared)
-        if len(base_frames) != len(images):
-            raise HTTPException(500, "failed to normalize gif frame dimensions")
+        base_frames.extend(_gif_frames(images, sizes, labels, max_long_side))
         metadata_comment: bytes | None = None
         if embed_metadata:
             metadata_comment = _build_metadata_text(
@@ -80,7 +69,7 @@ def build_gif(
                 gif_frame_duration_ms=duration_ms,
             ).encode("utf-8")
         for scale in (1.0, 0.94, 0.88, 0.82, 0.76, 0.7, 0.64, 0.58, 0.52, 0.46, 0.4, 0.34):
-            scaled_frames = _scale_frames(base_frames, scale)
+            scaled_frames = base_frames if scale == 1.0 else _scale_frames(base_frames, scale)
             try:
                 for color_count in (256, 224, 192, 160, 128, 112, 96, 80, 64, 48, 32):
                     for dither in (Image.Dither.FLOYDSTEINBERG, Image.Dither.NONE):
@@ -94,21 +83,22 @@ def build_gif(
                         if len(encoded) <= runtime.max_gif_bytes:
                             return encoded
             finally:
-                for frame in scaled_frames:
-                    frame.close()
-                scaled_frames = []
+                if scaled_frames is not base_frames:
+                    for frame in scaled_frames:
+                        frame.close()
         raise HTTPException(400, "gif export exceeds configured size limit")
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(500, f"failed to build comparison gif: {exc}") from exc
     finally:
-        for frame in (*annotated, *prepared, *base_frames, *scaled_frames):
+        for frame in base_frames:
             frame.close()
 
 
 def build_png(
-    images: list[Image.Image],
+    images: Iterator[Image.Image],
+    sizes: list[tuple[int, int]],
     labels: list[str],
     *,
     embed_metadata: bool,
@@ -117,16 +107,9 @@ def build_png(
     reversed_order: bool,
     runtime: ComparisonExportRuntime,
 ) -> bytes:
-    annotated: list[Image.Image] = []
     stitched: Image.Image | None = None
     try:
-        for image, label in zip(images, labels):
-            annotated.append(_annotate_for_export(image, label))
-        if len(annotated) != len(images):
-            raise HTTPException(500, "failed to annotate all images")
-        stitched = _stitch_images_horizontally(annotated)
-        if stitched.width * stitched.height > runtime.max_stitched_pixels:
-            raise HTTPException(400, "stitched output exceeds configured pixel limit")
+        stitched = _stitch_images_horizontally(images, sizes, labels, runtime.max_stitched_pixels)
         pnginfo: PngImagePlugin.PngInfo | None = None
         if embed_metadata:
             metadata_text = _build_metadata_text(
@@ -152,8 +135,6 @@ def build_png(
     finally:
         if stitched is not None:
             stitched.close()
-        for image in annotated:
-            image.close()
 
 
 def _build_metadata_text(
@@ -190,35 +171,30 @@ def _build_metadata_text(
     return metadata_text
 
 
-def _resize_image_max_long_side(image: Image.Image, max_long_side: int) -> Image.Image:
-    if max_long_side <= 0:
-        raise ValueError("max_long_side must be > 0")
-    width, height = image.size
-    long_side = max(width, height)
-    if long_side <= max_long_side:
-        return image.copy()
-    scale = max_long_side / long_side
-    resized_width = max(1, int(round(width * scale)))
-    resized_height = max(1, int(round(height * scale)))
-    return image.resize((resized_width, resized_height), resample=Image.Resampling.LANCZOS)
-
-
-def _pad_frames(frames: list[Image.Image]) -> list[Image.Image]:
-    if not frames:
-        return []
-    canvas_width = max(frame.width for frame in frames)
-    canvas_height = max(frame.height for frame in frames)
-    padded: list[Image.Image] = []
-    for frame in frames:
-        canvas = Image.new("RGB", (canvas_width, canvas_height), (255, 255, 255))
-        canvas.paste(frame, ((canvas_width - frame.width) // 2, (canvas_height - frame.height) // 2))
-        padded.append(canvas)
-    return padded
+def _gif_frames(
+    images: Iterator[Image.Image], sizes: list[tuple[int, int]], labels: list[str], max_long_side: int,
+) -> Iterator[Image.Image]:
+    # Measure labels at output size. Scaling a title with a large original can leave just a few pixels.
+    width = max(1, max(round(w * min(1, max_long_side / max(w, h))) for w, h in sizes))
+    titles = [_measure_title(label, width) for label in labels]
+    title_height = max(title.height for title in titles)
+    if title_height >= max_long_side:
+        raise HTTPException(400, "gif export exceeds configured size limit")
+    with ExitStack() as stack:
+        photos: list[Image.Image] = []
+        for image in images:
+            photo = stack.enter_context(closing(_flatten_to_rgb(image)))
+            photo.thumbnail((width, max_long_side - title_height), Image.Resampling.LANCZOS)
+            photos.append(photo)
+        height = max(photo.height for photo in photos)
+        for photo, title in zip(photos, titles, strict=True):
+            canvas = Image.new("RGB", (width, height + title_height), "white")
+            canvas.paste(photo, ((width - photo.width) // 2, title_height + (height - photo.height) // 2))
+            _draw_title(canvas, title, title_height)
+            yield canvas
 
 
 def _scale_frames(frames: list[Image.Image], scale: float) -> list[Image.Image]:
-    if scale >= 0.999:
-        return [frame.copy() for frame in frames]
     scaled_frames: list[Image.Image] = []
     for frame in frames:
         width = max(1, int(round(frame.width * scale)))
@@ -265,49 +241,36 @@ def _encode_gif_candidate(
 
 
 def _flatten_to_rgb(image: Image.Image) -> Image.Image:
-    if image.mode == "RGB" and "transparency" not in image.info:
-        return image.copy()
-    if "A" in image.getbands() or "transparency" in image.info:
-        rgba = image.convert("RGBA")
-        try:
-            background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-            try:
-                flattened = Image.alpha_composite(background, rgba)
-                try:
-                    return flattened.convert("RGB")
-                finally:
-                    flattened.close()
-            finally:
-                background.close()
-        finally:
-            rgba.close()
-    return image.convert("RGB")
+    """Take ownership of one detached photo and return its opaque pixels."""
+    if image.mode == "RGB" and not image.has_transparency_data:
+        return image
+    with closing(image):
+        if not image.has_transparency_data:
+            return image.convert("RGB")
+        rgba = image if image.mode == "RGBA" else image.convert("RGBA")
+        canvas = Image.new("RGB", rgba.size, "white")
+        canvas.paste(rgba, mask=rgba)
+        return canvas
 
 
-def _load_annotation_font(size: int) -> Any:
-    try:
-        return ImageFont.load_default(size=size)
-    except TypeError:  # pragma: no cover - Pillow 12 supports sized defaults.
-        return ImageFont.load_default()
-
-
-def _text_size(draw: ImageDraw.ImageDraw, text: str, font: Any) -> tuple[int, int]:
-    left, top, right, bottom = draw.textbbox((0, 0), text or " ", font=font)
-    return max(1, right - left), max(1, bottom - top)
+def _text_width(text: str, font: ImageFont.FreeTypeFont) -> int:
+    left, _, right, _ = font.getbbox(text)
+    return max(1, right - left)
 
 
 def _split_token_to_width(
     token: str,
     *,
-    draw: ImageDraw.ImageDraw,
-    font: Any,
+    font: ImageFont.FreeTypeFont,
     max_width: int,
 ) -> list[str]:
+    if _text_width(token, font) <= max_width:
+        return [token]
     chunks: list[str] = []
     current = ""
     for char in token:
         candidate = f"{current}{char}"
-        if current and _text_size(draw, candidate, font)[0] > max_width:
+        if current and _text_width(candidate, font) > max_width:
             chunks.append(current)
             current = char
         else:
@@ -320,19 +283,18 @@ def _split_token_to_width(
 def _wrap_annotation_lines(
     label: str,
     *,
-    draw: ImageDraw.ImageDraw,
-    font: Any,
+    font: ImageFont.FreeTypeFont,
     max_width: int,
 ) -> list[str]:
     lines: list[str] = []
     current = ""
     for word in label.split():
         for chunk_index, chunk in enumerate(
-            _split_token_to_width(word, draw=draw, font=font, max_width=max_width),
+            _split_token_to_width(word, font=font, max_width=max_width),
         ):
             separator = " " if current and chunk_index == 0 else ""
             candidate = f"{current}{separator}{chunk}" if current else chunk
-            if current and _text_size(draw, candidate, font)[0] > max_width:
+            if current and _text_width(candidate, font) > max_width:
                 lines.append(current)
                 current = chunk
             else:
@@ -342,52 +304,71 @@ def _wrap_annotation_lines(
     return lines or [label]
 
 
-def _annotation_text_layout(label: str, image_width: int) -> tuple[Any, list[str], int]:
+def _annotation_text_layout(
+    label: str, image_width: int,
+) -> tuple[ImageFont.FreeTypeFont, list[str], int]:
+    # A filename can contain line breaks. Only draw the lines we explicitly measured.
+    label = " ".join(label.splitlines())
     padding = min(10, max(1, image_width // 12))
     max_text_width = max(1, image_width - (padding * 2))
-    probe = Image.new("RGB", (1, 1), (255, 255, 255))
-    try:
-        draw = ImageDraw.Draw(probe)
-        for size in range(14, 0, -1):
-            font = _load_annotation_font(size)
-            if size >= 6 and _text_size(draw, label, font)[0] <= max_text_width:
-                return font, [label], padding
-            lines = _wrap_annotation_lines(label, draw=draw, font=font, max_width=max_text_width)
-            if len(lines) <= 6 and all(_text_size(draw, line, font)[0] <= max_text_width for line in lines):
-                return font, lines, padding
-        font = _load_annotation_font(1)
-        return font, _wrap_annotation_lines(label, draw=draw, font=font, max_width=max_text_width), padding
-    finally:
-        probe.close()
+    font = annotation_font(label, size=14)
+    while True:
+        if _text_width(label, font) <= max_text_width:
+            return font, [label], padding
+        lines = _wrap_annotation_lines(label, font=font, max_width=max_text_width)
+        if font.size <= 1 or (len(lines) <= 6 and all(_text_width(line, font) <= max_text_width for line in lines)):
+            return font, lines, padding
+        font = font.font_variant(size=font.size - 1)
 
 
-def _annotate_for_export(image: Image.Image, label: str) -> Image.Image:
-    base = _flatten_to_rgb(image)
-    try:
-        font, lines, padding = _annotation_text_layout(label, base.width)
-        probe = ImageDraw.Draw(base)
-        line_sizes = [_text_size(probe, line, font) for line in lines]
-        line_spacing = max(1, line_sizes[0][1] // 4)
-        text_height = sum(height for _, height in line_sizes) + (line_spacing * max(0, len(lines) - 1))
-        title_height = text_height + (padding * 2)
-        canvas = Image.new("RGB", (base.width, base.height + title_height), (255, 255, 255))
-        canvas.paste(base, (0, title_height))
-        draw = ImageDraw.Draw(canvas)
-        y = max(0, (title_height - text_height) // 2)
-        for line, (text_width, line_height) in zip(lines, line_sizes):
-            draw.text((max(0, (canvas.width - text_width) // 2), y), line, fill=(0, 0, 0), font=font)
-            y += line_height + line_spacing
-        return canvas
-    finally:
-        base.close()
+@dataclass(frozen=True)
+class _Title:
+    font: ImageFont.FreeTypeFont
+    lines: list[tuple[str, int, int]]
+    height: int
 
 
-def _stitch_images_horizontally(images: list[Image.Image]) -> Image.Image:
-    total_width = sum(image.width for image in images)
-    canvas_height = max(image.height for image in images)
-    stitched = Image.new("RGB", (total_width, canvas_height), (255, 255, 255))
+def _measure_title(label: str, width: int) -> _Title:
+    font, lines, padding = _annotation_text_layout(label, width)
+    positions: list[tuple[str, int, int]] = []
+    y = padding
+    for line in lines:
+        if positions:
+            y += max(1, font.size // 5)
+        # A glyph's visible bounds can start above, below or left of its drawing origin.
+        left, top, right, bottom = font.getbbox(line)
+        x = (width - (right - left)) // 2
+        positions.append((line, x - left, y - top))
+        y += max(1, bottom - top)
+    return _Title(font, positions, y + padding)
+
+
+def _draw_title(canvas: Image.Image, title: _Title, height: int, x_offset: int = 0) -> None:
+    draw = ImageDraw.Draw(canvas)
+    y_offset = (height - title.height) // 2
+    for text, x, y in title.lines:
+        draw.text((x + x_offset, y + y_offset), text, fill="black", font=title.font)
+
+
+def _stitch_images_horizontally(
+    images: Iterator[Image.Image], sizes: list[tuple[int, int]], labels: list[str], max_pixels: int,
+) -> Image.Image:
+    titles = [_measure_title(label, width) for (width, _), label in zip(sizes, labels, strict=True)]
+    title_height = max(title.height for title in titles)
+    total_width = sum(width for width, _ in sizes)
+    canvas_height = title_height + max(height for _, height in sizes)
+    if total_width * canvas_height > max_pixels:
+        raise HTTPException(400, "stitched output exceeds configured pixel limit")
+    photos: Iterable[Image.Image] = map(_flatten_to_rgb, images)
+    if len(sizes) == 2:
+        # For a pair, finish both decoders (especially WebP) before allocating
+        # the canvas. Larger sets are cheaper to paste one photo at a time.
+        photos = tuple(photos)
+    stitched = Image.new("RGB", (total_width, canvas_height), "white")
     x_offset = 0
-    for image in images:
-        stitched.paste(image, (x_offset, 0))
-        x_offset += image.width
+    for photo, title in zip(photos, titles, strict=True):
+        with closing(photo):
+            stitched.paste(photo, (x_offset, title_height))
+            _draw_title(stitched, title, title_height, x_offset)
+            x_offset += photo.width
     return stitched

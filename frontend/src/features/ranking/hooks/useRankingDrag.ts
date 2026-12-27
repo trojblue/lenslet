@@ -1,15 +1,18 @@
-import { useCallback, useMemo, useRef, useState, type MutableRefObject } from 'react'
+import { useCallback, useState, type MutableRefObject } from 'react'
 import {
-  PointerSensor,
+  MouseSensor,
+  TouchSensor,
   useSensor,
   useSensors,
+  type DndContextProps,
   type DragEndEvent,
   type DragOverEvent,
   type DragStartEvent,
-  type Modifier,
 } from '@dnd-kit/core'
+import { getEventCoordinates } from '@dnd-kit/utilities'
 import type { RankingBoardState } from '../model/board'
 import {
+  UNRANKED_CONTAINER_ID,
   findContainerForImage,
   itemsForContainer,
   parseContainerId,
@@ -20,23 +23,28 @@ import type { InstanceSession } from '../model/session'
 import type { RankingInstance } from '../types'
 import type { MoveRankOptions } from './useRankingSession'
 
-function pointerClientPosition(event: Event | null): { x: number; y: number } | null {
-  if (!event) return null
-  if (typeof MouseEvent !== 'undefined' && event instanceof MouseEvent) {
-    return {
-      x: event.clientX,
-      y: event.clientY,
-    }
-  }
-  if (typeof TouchEvent !== 'undefined' && event instanceof TouchEvent) {
-    const touch = event.touches[0] ?? event.changedTouches[0]
-    if (!touch) return null
-    return {
-      x: touch.clientX,
-      y: touch.clientY,
-    }
-  }
-  return null
+function destinationName(over: DragOverEvent['over']) {
+  const id = over?.data.current?.containerId as RankingContainerId | undefined
+  if (!id) return null
+  const index = rankIndexForContainerId(id)
+  return index == null ? 'unassigned images' : `rank ${index + 1}`
+}
+
+// dnd-kit defaults announce internal, zero-based column IDs.
+export const rankingDragAccessibility: DndContextProps['accessibility'] = {
+  screenReaderInstructions: { draggable: 'Select an image, then choose a rank.' },
+  announcements: {
+    onDragStart: ({ active }) => `Moving ${active.data.current?.label}.`,
+    onDragOver: ({ over }) => {
+      const name = destinationName(over)
+      return name ? `Over ${name}.` : undefined
+    },
+    onDragEnd: ({ active, over }) => {
+      const name = destinationName(over)
+      return name ? `Dropped ${active.data.current?.label} in ${name}.` : 'Move canceled.'
+    },
+    onDragCancel: () => 'Move canceled.',
+  },
 }
 
 type UseRankingDragParams = {
@@ -60,33 +68,14 @@ export function useRankingDrag({
 }: UseRankingDragParams) {
   const [activeDragImageId, setActiveDragImageId] = useState<string | null>(null)
   const [dragOverContainerId, setDragOverContainerId] = useState<RankingContainerId | null>(null)
-  const dragPointerOffsetRef = useRef<{ x: number; y: number } | null>(null)
-
   const clearDragState = useCallback(() => {
     setDragOverContainerId(null)
     setActiveDragImageId(null)
-    dragPointerOffsetRef.current = null
   }, [])
 
   const sensors = useSensors(
-    useSensor(PointerSensor, {
-      activationConstraint: { distance: 4 },
-    }),
-  )
-
-  const dragOverlayModifiers = useMemo<Modifier[]>(
-    () => [
-      ({ transform }) => {
-        const pointerOffset = dragPointerOffsetRef.current
-        if (!pointerOffset) return transform
-        return {
-          ...transform,
-          x: transform.x - pointerOffset.x,
-          y: transform.y - pointerOffset.y,
-        }
-      },
-    ],
-    [],
+    useSensor(MouseSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 240, tolerance: 6 } }),
   )
 
   const resolveContainerId = useCallback(
@@ -104,16 +93,6 @@ export function useRankingDrag({
       if (!currentSession) return
       const activeId = String(event.active.id)
       if (!findContainerForImage(currentSession.board, activeId)) return
-      const pointerPosition = pointerClientPosition(event.activatorEvent)
-      const initialRect = event.active.rect.current.initial
-      if (pointerPosition && initialRect) {
-        dragPointerOffsetRef.current = {
-          x: Math.max(0, pointerPosition.x - initialRect.left),
-          y: Math.max(0, pointerPosition.y - initialRect.top),
-        }
-      } else {
-        dragPointerOffsetRef.current = null
-      }
       setActiveDragImageId(activeId)
       selectCurrentImage(activeId)
     },
@@ -170,10 +149,14 @@ export function useRankingDrag({
           if (activeIndex === overIndex) return
           targetInsertIndex = overIndex
         } else {
-          const activeTop = event.active.rect.current.translated?.top
-          const isBelowOverItem = activeTop != null &&
-            activeTop > event.over.rect.top + event.over.rect.height
-          targetInsertIndex = overIndex + (isBelowOverItem ? 1 : 0)
+          // The dragged thumbnail can be much larger than its destination.
+          // Decide before/after from the pointer, independent of the grab offset.
+          const start = getEventCoordinates(event.activatorEvent)
+          const rect = event.over.rect
+          const after = start && (overContainerId === UNRANKED_CONTAINER_ID
+            ? start.x + event.delta.x > rect.left + rect.width / 2
+            : start.y + event.delta.y > rect.top + rect.height / 2)
+          targetInsertIndex = overIndex + (after ? 1 : 0)
         }
       }
 
@@ -187,7 +170,6 @@ export function useRankingDrag({
   return {
     activeDragImageId,
     clearDragState,
-    dragOverlayModifiers,
     dragOverContainerId,
     handleDragEnd,
     handleDragOver,

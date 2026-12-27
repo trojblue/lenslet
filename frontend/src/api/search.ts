@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { api } from './client'
+import { retryImageRead } from '../lib/fetcher'
 import { usePollingEnabled } from './polling'
 import type { BrowseSearchResultsPayload } from '../lib/types'
 
@@ -17,9 +18,9 @@ export function normalizeSearchQuery(query: string): string {
 }
 
 export function normalizeSearchScopePath(path: string): string {
-  const trimmed = path.trim()
-  if (!trimmed || trimmed === ROOT_SCOPE_PATH) return ROOT_SCOPE_PATH
-  return trimmed.startsWith(ROOT_SCOPE_PATH) ? trimmed : `${ROOT_SCOPE_PATH}${trimmed}`
+  // Rooted paths come from the gallery. Spaces can be part of the folder name.
+  const scope = path.startsWith(ROOT_SCOPE_PATH) ? path : path.trim()
+  return scope.startsWith(ROOT_SCOPE_PATH) ? scope : `${ROOT_SCOPE_PATH}${scope}`
 }
 
 export function buildCanonicalSearchRequest(query: string, path: string): CanonicalSearchRequest | null {
@@ -67,7 +68,7 @@ export function useSearch(q: string, path: string) {
       if (!shouldKeepSearchPlaceholderData(previousQuery?.queryKey, request)) return undefined
       return prev
     },
-    retry: 1,
+    retry: retryImageRead(1),
     refetchInterval: pollingEnabled ? FALLBACK_REFETCH_INTERVAL : false,
     refetchIntervalInBackground: pollingEnabled,
   })

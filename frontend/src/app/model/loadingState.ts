@@ -1,24 +1,16 @@
-export type GridLoadingState = {
+export type GridStatusInput = {
   similarityActive: boolean
   searching: boolean
+  filtersActive?: boolean
   itemCount: number
   isLoading: boolean
-}
-
-export type GridStatusInput = GridLoadingState & {
   isFetching?: boolean
   isError?: boolean
   unavailableReason?: string | null
   filteredCount?: number
 }
 
-export type GridStatusKind =
-  | 'ready'
-  | 'loading'
-  | 'updating'
-  | 'empty'
-  | 'failed'
-  | 'unsupported'
+export type GridStatusKind = 'ready' | 'loading' | 'updating' | 'empty' | 'failed' | 'unsupported'
 
 export type GridStatus = {
   kind: GridStatusKind
@@ -27,68 +19,26 @@ export type GridStatus = {
   showCentered: boolean
 }
 
-export function shouldShowGridLoading(state: GridLoadingState): boolean {
-  return (
-    !state.similarityActive
-    && !state.searching
-    && state.itemCount === 0
-    && state.isLoading
-  )
-}
-
 export function resolveGridStatus(state: GridStatusInput): GridStatus {
+  const showCentered = state.itemCount === 0
+  const status = (kind: GridStatusKind, title: string, message = ''): GridStatus =>
+    ({ kind, title, message, showCentered })
+
   if (state.unavailableReason) {
-    return {
-      kind: 'unsupported',
-      title: 'Query unavailable',
-      message: state.unavailableReason,
-      showCentered: state.itemCount === 0,
-    }
+    return status('unsupported', 'This view is unavailable', state.unavailableReason)
   }
+  if (state.isError) return status('failed', 'Couldn’t load images')
+  if (state.isLoading || state.isFetching) {
+    // The gallery overlay owns delayed progress. A temporary last row
+    // would move the photos when a background refill finishes at the bottom.
+    return showCentered ? status('loading', 'Loading images…') : status('updating', '')
+  }
+  if (!showCentered) return status('ready', '')
 
-  if (state.isError) {
-    return {
-      kind: 'failed',
-      title: 'Query failed',
-      message: 'Retry the current query.',
-      showCentered: state.itemCount === 0,
-    }
-  }
-
-  if (!state.similarityActive && state.itemCount === 0 && state.isLoading) {
-    return {
-      kind: 'loading',
-      title: 'Loading gallery...',
-      message: 'Preparing gallery...',
-      showCentered: true,
-    }
-  }
-
-  if (state.itemCount > 0 && state.isFetching) {
-    return {
-      kind: 'updating',
-      title: 'Updating results...',
-      message: 'Showing the previous window until the backend response arrives.',
-      showCentered: false,
-    }
-  }
-
-  if (state.itemCount === 0) {
-    const filteredCount = state.filteredCount ?? 0
-    return {
-      kind: 'empty',
-      title: filteredCount === 0 ? 'No matching items' : 'No items loaded',
-      message: state.searching
-        ? 'No filenames, tags, or notes match this search.'
-        : 'No images match the current filters.',
-      showCentered: true,
-    }
-  }
-
-  return {
-    kind: 'ready',
-    title: 'Ready',
-    message: '',
-    showCentered: false,
-  }
+  if (state.filteredCount) return status('failed', 'Couldn’t load images')
+  if (state.searching && state.filtersActive) return status('empty', 'No images match this search and filters')
+  if (state.searching) return status('empty', 'No search results', 'Try a different filename, tag or note.')
+  if (state.filtersActive) return status('empty', 'No images match these filters')
+  if (state.similarityActive) return status('empty', 'No similar images found')
+  return status('empty', 'No images in this folder')
 }

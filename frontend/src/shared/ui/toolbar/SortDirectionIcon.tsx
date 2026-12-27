@@ -1,5 +1,3 @@
-import React from 'react'
-
 export interface SortDirectionIconProps {
   isRandom: boolean
   dir: 'asc' | 'desc'

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from scripts.browser.overall_cleanup.grid import wait_for_visible_grid_cell_ids
+from scripts.browser.overall_cleanup.grid import path_from_grid_cell_id, wait_for_visible_grid_cell_ids
 from scripts.browser.overall_cleanup.support import OverallCleanupBrowserFailure
 from scripts.browser.overall_cleanup.transforms import wait_for_image_ready
 
@@ -84,17 +84,33 @@ def verify_browse_presentation_grace(page: Any, timeout_ms: float) -> dict[str, 
     )
 
     def run_transition(term: str, delay_ms: int) -> dict[str, Any]:
+        page.wait_for_function(
+            """() => {
+              const image = document.querySelector('[role="gridcell"] img')
+              return image && image.complete && image.naturalWidth && getComputedStyle(image).opacity === '1'
+            }""",
+            timeout=timeout_ms,
+        )
         page.evaluate(
             """delayMs => {
               window.__lensletDelayNextQueryMs = delayMs
               const frames = []
+              const gallery = () => document.querySelector('[role="grid"][aria-label="Gallery"]')
+              const cells = grid => Array.from(grid?.querySelectorAll('[role="gridcell"]') ?? [])
+              const ids = grid => JSON.stringify(cells(grid).map(cell => cell.id))
+              const previous = ids(gallery())
+              const source = gallery()?.querySelector('[role="gridcell"] img')?.currentSrc
               let active = true
               const sample = now => {
-                const grid = document.querySelector('[role="grid"][aria-label="Gallery"]')
+                const grid = gallery()
+                const image = grid?.querySelector('[role="gridcell"] img')
                 frames.push({
                   now,
                   phase: grid?.getAttribute('data-grid-presentation-phase') ?? null,
-                  cells: grid?.querySelectorAll('[role="gridcell"]').length ?? 0,
+                  cells: cells(grid).length,
+                  retained: ids(grid) === previous && image?.currentSrc === source
+                    && image.complete && image.naturalWidth > 0 && getComputedStyle(image).opacity === '1',
+                  inert: grid?.inert && grid?.getAttribute('aria-busy') === 'true',
                 })
                 if (active) requestAnimationFrame(sample)
               }
@@ -142,7 +158,7 @@ def verify_browse_presentation_grace(page: Any, timeout_ms: float) -> dict[str, 
 
     sub_grace_frames = sub_grace["frames"]
     sub_grace_grace = [frame for frame in sub_grace_frames if frame["phase"] == "grace"]
-    if not sub_grace_grace or any(frame["cells"] < 1 for frame in sub_grace_grace):
+    if not sub_grace_grace or any(not frame["retained"] or not frame["inert"] for frame in sub_grace_grace):
         raise OverallCleanupBrowserFailure(
             f"Sub-grace browse transition did not retain populated cells: {sub_grace!r}."
         )
@@ -154,10 +170,11 @@ def verify_browse_presentation_grace(page: Any, timeout_ms: float) -> dict[str, 
     slow_frames = slow["frames"]
     slow_grace = [frame for frame in slow_frames if frame["phase"] == "grace"]
     slow_loading = [frame for frame in slow_frames if frame["phase"] == "loading"]
-    if not slow_grace or any(frame["cells"] < 1 for frame in slow_grace):
-        raise OverallCleanupBrowserFailure(f"Slow browse transition missed inert populated grace: {slow!r}.")
-    if not slow_loading or any(frame["cells"] != 0 for frame in slow_loading):
-        raise OverallCleanupBrowserFailure(f"Slow browse transition missed explicit empty loading: {slow!r}.")
+    if not slow_grace or not slow_loading:
+        raise OverallCleanupBrowserFailure("Slow search missed grace or delayed loading status.")
+    for frame in slow_grace + slow_loading:
+        if not frame["retained"] or not frame["inert"]:
+            raise OverallCleanupBrowserFailure(f"Slow search dropped its settled, inert photos: {frame!r}.")
     grace_duration_ms = float(slow_loading[0]["now"]) - float(slow_grace[0]["now"])
     if grace_duration_ms < 750:
         raise OverallCleanupBrowserFailure(
@@ -338,44 +355,119 @@ def verify_browse_ctrl_wheel_and_slider(page: Any, timeout_ms: float) -> dict[st
         "thumbnail_frame_probe": frame_probe,
     }
 
-def verify_mobile_viewer_navigation(page: Any, timeout_ms: float) -> dict[str, Any]:
-    page.goto(page.url or "about:blank")
-    page.set_viewport_size({"width": 390, "height": 844})
-    page.get_by_role("grid", name="Gallery").wait_for(state="visible", timeout=timeout_ms)
-    first_cell_id = wait_for_visible_grid_cell_ids(page, minimum_count=2, timeout_ms=timeout_ms)[0]
-    first_cell_selector = f"[id='{first_cell_id}']"
-    page.locator(first_cell_selector).first.evaluate("(element) => element.focus()")
+def _assert_mobile_return(page: Any, cell_id: str, scroll_top: float, timeout_ms: float) -> None:
+    page.wait_for_function(
+        """({id, top}) => {
+          const grid = document.querySelector('[role="grid"][aria-label="Gallery"]')
+          const selected = grid?.querySelectorAll('[role="gridcell"][aria-selected="true"]')
+          return selected?.length === 1 && selected[0].id === id && selected[0] === document.activeElement
+            && Math.abs(grid.scrollTop - top) <= 1 && !document.querySelector('.sidebar-pane[data-temporary="true"]')
+        }""",
+        arg={"id": cell_id, "top": scroll_top},
+        timeout=timeout_ms,
+    )
+
+
+def _verify_mobile_dismissals(page: Any, cell_id: str, scroll_top: float, timeout_ms: float) -> None:
+    # The second press lands on Folders or a thumbnail after the first
+    # removes its target. It must leave both focus and selection intact.
+    cell = page.locator(f'[id="{cell_id}"]')
+    cell.dblclick()
+    page.get_by_role("button", name="Back to grid", exact=True).dblclick(delay=65)
+    _assert_mobile_return(page, cell_id, scroll_top, timeout_ms)
+
+    opener = page.get_by_role("button", name="Open inspector", exact=True)
+    opener.focus()
     page.keyboard.press("Enter")
+    close = page.get_by_role("button", name="Close inspector", exact=True)
+    box = close.bounding_box(timeout=timeout_ms)
+    if not box:
+        raise OverallCleanupBrowserFailure("The Inspector close button is missing.")
+    for _ in range(2):
+        page.touchscreen.tap(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    close.wait_for(state="hidden", timeout=timeout_ms)
+    if not opener.evaluate("button => button === document.activeElement") or cell.get_attribute("aria-selected") != "true":
+        raise OverallCleanupBrowserFailure("Double-tapping Close inspector activated a gallery item underneath.")
+
+
+def verify_mobile_viewer_navigation(page: Any, timeout_ms: float) -> dict[str, Any]:
+    page.set_viewport_size({"width": 390, "height": 844})
+    grid = page.get_by_role("grid", name="Gallery")
+    first, second = wait_for_visible_grid_cell_ids(page, minimum_count=2, timeout_ms=timeout_ms)[:2]
+    first_path, second_path = path_from_grid_cell_id(first), path_from_grid_cell_id(second)
+    scroll_top = grid.evaluate("grid => grid.scrollTop")
+    page.locator(f'[id="{first}"]').press("Enter")
     dialog_selector = '[role="dialog"][aria-label="Image viewer"]'
     image_selector = f"{dialog_selector} img[data-viewer-image='full']"
     page.locator(dialog_selector).first.wait_for(state="visible", timeout=timeout_ms)
-    wait_for_image_ready(page, image_selector, timeout_ms)
-    nav_display = page.locator(".viewer-mobile-nav").first.evaluate(
+    wait_for_image_ready(page, image_selector, timeout_ms, expected_path=first_path)
+    nav_display = page.locator('[data-toolbar-slot="nav"][data-image-navigation]').evaluate(
         "(element) => window.getComputedStyle(element).display"
     )
     if nav_display == "none":
         raise OverallCleanupBrowserFailure("Mobile viewer navigation is not visible at 390x844.")
     before_path = page.locator(dialog_selector).first.get_attribute("data-current-path")
-    next_button = page.get_by_role("button", name="Next image").first
+    next_button = page.get_by_role("button", name="Next image", exact=True)
     if next_button.is_disabled():
         raise OverallCleanupBrowserFailure("Mobile viewer Next button is unexpectedly disabled.")
-    next_button.click()
-    page.wait_for_function(
-        """({ selector, beforePath }) => {
-          const dialog = document.querySelector(selector)
-          return dialog && dialog.getAttribute('data-current-path') !== beforePath
-        }""",
-        arg={"selector": dialog_selector, "beforePath": before_path},
-        timeout=timeout_ms,
-    )
+    next_button.tap()
+    wait_for_image_ready(page, image_selector, timeout_ms, expected_path=second_path)
     after_path = page.locator(dialog_selector).first.get_attribute("data-current-path")
+    if (before_path, after_path) != (first_path, second_path):
+        raise OverallCleanupBrowserFailure(f"Mobile viewer order changed: {before_path!r} → {after_path!r}.")
     page.keyboard.press("Escape")
     page.locator(dialog_selector).first.wait_for(state="hidden", timeout=timeout_ms)
-    return {"display": nav_display, "before_path": before_path, "after_path": after_path}
+    _assert_mobile_return(page, second, scroll_top, timeout_ms)
+    _verify_mobile_dismissals(page, first, scroll_top, timeout_ms)
+    return {"display": nav_display, "before_path": before_path, "after_path": after_path, "focus_restored": True}
+
+def exercise_touch_menus(page: Any, timeout_ms: float) -> dict[str, Any]:
+    grid = page.get_by_role("grid", name="Gallery")
+    first = wait_for_visible_grid_cell_ids(page, minimum_count=1, timeout_ms=timeout_ms)[0]
+    cell = page.locator(f'[id="{first}"]')
+    top = grid.evaluate("grid => grid.scrollTop")
+
+    def open_and_dismiss(button: Any, name: str) -> None:
+        button.tap()
+        menu = page.get_by_role("menu", name=name, exact=True)
+        menu.get_by_role("menuitem").first.wait_for(state="visible", timeout=timeout_ms)
+        page.keyboard.press("Escape")
+        menu.wait_for(state="hidden", timeout=timeout_ms)
+        button.and_(page.locator(":focus")).wait_for(state="visible", timeout=timeout_ms)
+        selected = grid.locator('[aria-selected="true"]').evaluate_all("cells => cells.map(c => c.id)")
+        if selected != [first] or abs(grid.evaluate("grid => grid.scrollTop") - top) > 1:
+            raise OverallCleanupBrowserFailure(f"{name} moved the gallery or changed the selection: {selected!r}.")
+
+    open_and_dismiss(cell.get_by_role("button", name="Open actions for"), "Image actions")
+    # Releasing a hold must not click through to a command under the finger.
+    point = cell.locator(".gallery-media").evaluate("""element => {
+      const rect = element.getBoundingClientRect()
+      return {x: rect.left + rect.width / 2, y: rect.top + rect.height / 2}
+    }""")
+    session = page.context.new_cdp_session(page)
+    try:
+        session.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [point]})
+        page.get_by_role("menuitem").first.wait_for(timeout=timeout_ms)
+        session.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        if not page.evaluate("document.activeElement === document.querySelector('[role=menuitem]')"):
+            raise OverallCleanupBrowserFailure("Releasing a long press moved focus or dismissed the image menu.")
+        page.keyboard.press("Escape")
+    finally:
+        session.detach()
+
+    # At 900px the folder pane starts closed. Check both targets in the
+    # actual layout where the reader can reach them.
+    page.get_by_role("button", name="Open folders", exact=True).tap()
+    folder = page.get_by_role("button", name="Open actions for All images", exact=True)
+    folder.wait_for(state="visible", timeout=timeout_ms)
+    snapshot = verify_coarse_pointer_actions(page, timeout_ms)
+    open_and_dismiss(folder, "Folder actions")
+    return snapshot
+
 
 def verify_coarse_pointer_actions(page: Any, timeout_ms: float) -> dict[str, Any]:
     page.set_viewport_size({"width": 900, "height": 700})
-    page.goto(page.url or "about:blank")
     page.get_by_role("grid", name="Gallery").wait_for(state="visible", timeout=timeout_ms)
     snapshot = page.evaluate(
         """() => {

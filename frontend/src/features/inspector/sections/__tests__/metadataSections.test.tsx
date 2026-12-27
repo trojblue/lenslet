@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { buildJsonRenderNode, type CompareMetadataMatrixResult } from '../../model/metadataCompare'
 import { BasicsSection } from '../BasicsSection'
+import { CompareMatrixTable } from '../CompareMatrixTable'
 import { CompareMetadataSection } from '../CompareMetadataSection'
 import { MetadataSection } from '../MetadataSection'
 import { OverviewSection } from '../OverviewSection'
@@ -30,12 +31,12 @@ function buildCompareMatrix(): CompareMetadataMatrixResult {
     rows: [
       {
         key: 'prompt.steps',
-        values: ['24', '30', '24'],
+        values: ['24', '30', '24'].map((text) => ({ text, copyText: text })),
         missingCount: 0,
       },
       {
         key: 'model',
-        values: ['—', 'flux-dev', 'flux-dev'],
+        values: [null, { text: 'flux-dev', copyText: 'flux-dev' }, { text: 'flux-dev', copyText: 'flux-dev' }],
         missingCount: 1,
       },
     ],
@@ -44,59 +45,17 @@ function buildCompareMatrix(): CompareMetadataMatrixResult {
       missingValues: 1,
       totalRows: 2,
     },
-    truncatedRowCount: 0,
   }
 }
 
 describe('inspector metadata section rendering', () => {
-  it('keeps compare mode focused on side-by-side actions only', () => {
-    const html = renderToStaticMarkup(
+  function renderSelection(count: number) {
+    return renderToStaticMarkup(
       <OverviewSection
         open
         onToggle={noop}
-        selectedCount={2}
-        totalSize={2048}
-        viewerCompareActive
-        metadataCompareActive={false}
-        metadataCompareAvailable
-        onOpenCompare={noop}
-        onToggleMetadataCompare={noop}
-        compareExportLabelsText={'Prompt A\nPrompt B'}
-        onCompareExportLabelsTextChange={noop}
-        compareExportEmbedMetadata
-        onCompareExportEmbedMetadataChange={noop}
-        compareExportReverseOrder={false}
-        onCompareExportReverseOrderChange={noop}
-        compareExportHighQualityGif={false}
-        onCompareExportHighQualityGifChange={noop}
-        compareExportBusy={false}
-        compareExportMode={null}
-        onComparisonExport={noop}
-        compareExportError={null}
-      />,
-    )
-
-    expect(html).toContain('Selection Actions')
-    expect(html).not.toContain('Selection Export')
-    expect(html).toContain('Side by side view')
-    expect(html).toContain('Compare metadata')
-    expect(html).not.toContain('Export comparison')
-    expect(html).toContain('Side-by-side viewer is already open.')
-    expect((html.match(/disabled=\"\"/g) ?? [])).toHaveLength(1)
-  })
-
-  it('keeps selection export enabled when compare is closed and pair paths are ready', () => {
-    const html = renderToStaticMarkup(
-      <OverviewSection
-        open
-        onToggle={noop}
-        selectedCount={2}
+        selectedCount={count}
         totalSize={4096}
-        viewerCompareActive={false}
-        metadataCompareActive={false}
-        metadataCompareAvailable
-        onOpenCompare={noop}
-        onToggleMetadataCompare={noop}
         compareExportLabelsText=""
         onCompareExportLabelsTextChange={noop}
         compareExportEmbedMetadata
@@ -111,76 +70,36 @@ describe('inspector metadata section rendering', () => {
         compareExportError={null}
       />,
     )
+  }
 
-    expect(html).toContain('Selection Export')
-    expect(html).not.toContain('Open side-by-side view to enable comparison export.')
-    expect((html.match(/disabled=\"\"/g) ?? [])).toHaveLength(0)
+  it.each([2, 3, 12])('keeps both export formats available for %i selected images', count => {
+    const html = renderSelection(count)
+    expect(html).toContain('Export labels')
+    expect(html).toContain('One label per image')
+    expect(html).toContain('Export PNG')
+    expect(html).toContain('Export GIF')
+    expect(html).not.toContain('Compare')
+    expect(html).not.toContain('disabled=')
   })
 
-  it('shows minimum-selection guidance when fewer than two items are selected', () => {
-    const html = renderToStaticMarkup(
-      <OverviewSection
-        open
-        onToggle={noop}
-        selectedCount={1}
-        totalSize={4096}
-        viewerCompareActive={false}
-        metadataCompareActive={false}
-        metadataCompareAvailable={false}
-        onOpenCompare={noop}
-        onToggleMetadataCompare={noop}
-        compareExportLabelsText=""
-        onCompareExportLabelsTextChange={noop}
-        compareExportEmbedMetadata
-        onCompareExportEmbedMetadataChange={noop}
-        compareExportReverseOrder={false}
-        onCompareExportReverseOrderChange={noop}
-        compareExportHighQualityGif={false}
-        onCompareExportHighQualityGifChange={noop}
-        compareExportBusy={false}
-        compareExportMode={null}
-        onComparisonExport={noop}
-        compareExportError={null}
-      />,
-    )
-
-    expect(html).toContain('Comparison export requires at least 2 selected images.')
-    expect(html).toContain('Select at least 2 images to compare metadata in the inspector.')
-    expect((html.match(/disabled=\"\"/g) ?? []).length).toBeGreaterThanOrEqual(4)
+  it.each([13, 24])('keeps GIF controls usable at %i images while explaining the PNG limit', count => {
+    const html = renderSelection(count)
+    expect(html).toContain('PNG supports up to 12 images.')
+    expect(html).not.toContain('Export PNG')
+    expect(html).toContain('Export GIF')
+    expect(html).not.toContain('disabled=')
   })
 
-  it('keeps side-by-side guidance while leaving export enabled for selections above two', () => {
-    const html = renderToStaticMarkup(
-      <OverviewSection
-        open
-        onToggle={noop}
-        selectedCount={3}
-        totalSize={4096}
-        viewerCompareActive={false}
-        metadataCompareActive={false}
-        metadataCompareAvailable
-        onOpenCompare={noop}
-        onToggleMetadataCompare={noop}
-        compareExportLabelsText=""
-        onCompareExportLabelsTextChange={noop}
-        compareExportEmbedMetadata
-        onCompareExportEmbedMetadataChange={noop}
-        compareExportReverseOrder={false}
-        onCompareExportReverseOrderChange={noop}
-        compareExportHighQualityGif={false}
-        onCompareExportHighQualityGifChange={noop}
-        compareExportBusy={false}
-        compareExportMode={null}
-        onComparisonExport={noop}
-        compareExportError={null}
-      />,
-    )
-
-    expect(html).toContain('Side-by-side view supports exactly 2 selections (selected 3).')
-    expect(html).toContain('Open metadata compare in the inspector.')
-    expect(html).not.toContain('Comparison export for more than 2 selections is unavailable on this server.')
-    expect(html).toContain('Label for image 1')
-    expect((html.match(/disabled=\"\"/g) ?? [])).toHaveLength(1)
+  it.each([
+    [1, 'Comparison export requires at least 2 selected images.'],
+    [25, 'Export up to 12 images as PNG or 24 as GIF.'],
+  ] as const)('replaces unusable export controls with the limits at %i images', (count, message) => {
+    const html = renderSelection(count)
+    expect(html).toContain(message)
+    expect(html).not.toContain('Export PNG')
+    expect(html).not.toContain('Export GIF')
+    expect(html).not.toContain('<textarea')
+    expect(html).not.toContain('<input')
   })
 
   it('renders metadata copy status with typed metadata output', () => {
@@ -189,8 +108,8 @@ describe('inspector metadata section rendering', () => {
         open
         onToggle={noop}
         metadataLoading={false}
-        metadataActionLabel="Copy"
-        metadataActionAriaLabel="Copy metadata"
+        metadataActionLabel="Copy all"
+        metadataActionAriaLabel="Copy all metadata"
         onMetadataAction={noop}
         metadataActionDisabled={false}
         hasPilInfo
@@ -206,15 +125,14 @@ describe('inspector metadata section rendering', () => {
       />,
     )
 
-    expect(html).toContain('Show PIL info')
-    expect(html).toContain('Copied value:')
-    expect(html).toContain('prompt.values[0].score')
-    expect(html).toContain('&quot;prompt&quot;')
-    expect(html).toContain('&quot;score&quot;')
-    expect(html).toContain('Copy')
+    expect(html).toContain('Show file info')
+    expect(html).toContain('Copied ')
+    expect(html).toContain('aria-description="prompt.values[0].score"')
+    expect(html).toContain('aria-label="Copy value of &quot;prompt&quot;"')
+    expect(html).toContain('aria-label="Copy value of &quot;score&quot;: 0.72"')
   })
 
-  it('renders extra table fields behind a closed disclosure in basics', () => {
+  it('keeps dataset values copyable at full precision and extra fields behind a closed disclosure', () => {
     const html = renderToStaticMarkup(
       <BasicsSection
         open
@@ -222,10 +140,9 @@ describe('inspector metadata section rendering', () => {
         multi={false}
         onFindSimilar={noop}
         canFindSimilar
-        findSimilarDisabledReason={null}
+        canWrite
         star={null}
         onSelectStar={noop}
-        hasStarConflict={false}
         onApplyConflict={noop}
         onKeepTheirs={noop}
         currentItem={{
@@ -235,8 +152,13 @@ describe('inspector metadata section rendering', () => {
           height: 512,
           mime: 'image/jpeg',
           source: '/images/a.jpg',
-          metrics: { quality_score: 0.82 },
+          metrics: {
+            rating: 0.82156977, rating_model_10: 4.2, rating_model_2: 7.6, style: 5, missing: null, constructor: 0,
+            loss: 0.018080000000000002, mean_error: 0.1019919011993, seed: 9007199254740991,
+          },
+          metric_labels: { style: 'Low key' },
         }}
+        metricDisplayNames={{}}
         sourceValue="/images/a.jpg"
         copiedField={null}
         onCopyInfo={noop}
@@ -245,15 +167,78 @@ describe('inspector metadata section rendering', () => {
         metricsPreviewLimit={12}
         tableFields={{
           image_id: 123,
+          reviewed: false,
+          flags: ['urgent', 0],
+          blank: null,
           score_reasoning: 'strong detail retention across the frame',
         }}
       />,
     )
 
-    expect(html).toContain('Other table fields (2)')
+    expect(html).toContain('Dataset metrics')
+    expect(html).toContain('aria-label="Copy rating"')
+    expect(html).toContain('title="0.82156977"')
+    expect(html).toContain('>0.82156977</span>')
+    expect(html).toContain('>0.1019919011993</span>')
+    expect(html).toContain('>9007199254740991</span>')
+    expect(html).toContain('>0.01808</span>')
+    expect(html).toContain('aria-description="0.018080000000000002"')
+    expect(html).toContain('title="Low key"')
+    expect(html).toContain('aria-label="Copy constructor"')
+    expect(html).toContain('>0</span>')
+    expect(html).not.toContain('metric:missing')
+    expect(html).toContain('Other table fields (5)')
+    expect(html).toContain('aria-label="Copy image_id"')
+    expect(html).toContain('aria-label="Copy reviewed"')
+    expect(html).toContain('title="false"')
+    expect(html).toContain('aria-label="Copy flags"')
+    expect(html).toContain('disabled="" aria-label="Copy blank"')
+    expect(html).toContain('aria-label="Copy Dimensions"')
+    expect(html).toContain('aria-label="Copy Source"')
+    expect(html).not.toContain('lucide-copy')
+    expect(html.indexOf('metric:rating_model_2')).toBeLessThan(html.indexOf('metric:rating_model_10'))
     expect(html).not.toContain('<details open')
     expect(html).toContain('score_reasoning')
     expect(html).toContain('strong detail retention across the frame')
+  })
+
+  it('keeps file-only images compact and distinguishes a genuinely empty record', () => {
+    const render = (hasPilInfo: boolean, showPilInfo = false, open = true) => renderToStaticMarkup(
+      <MetadataSection
+        open={open}
+        onToggle={noop}
+        metadataLoading={false}
+        metadataActionLabel="Copy all"
+        metadataActionAriaLabel="Copy all metadata"
+        onMetadataAction={noop}
+        metadataActionDisabled={false}
+        hasPilInfo={hasPilInfo}
+        showPilInfo={showPilInfo}
+        onToggleShowPilInfo={noop}
+        metaValueCopiedPath={null}
+        metaHeightClass="h-32"
+        metaLoaded
+        metaDisplayNode={hasPilInfo ? buildJsonRenderNode({ pil_info: { mode: 'RGB' } }) : null}
+        metaContent="No embedded metadata."
+        metaError={null}
+        onMetaPathCopy={noopPath}
+      />,
+    )
+
+    const compact = render(true)
+    expect(compact).toContain('aria-expanded="false"')
+    expect(compact).toContain('Show file info')
+    expect(compact).toContain('Copy all metadata')
+    expect(compact).not.toContain('No embedded metadata')
+    expect(compact).toContain('hidden=""')
+    const revealed = render(true, true, false)
+    expect(revealed).toContain('aria-expanded="true"')
+    expect(revealed).toContain('Hide file info')
+    expect(revealed).toContain('RGB')
+    const empty = render(false)
+    expect(empty).toContain('No embedded metadata.')
+    expect(empty).not.toContain('Copy all metadata')
+    expect(empty).not.toContain('Show file info')
   })
 
   it('renders quick view rows with copy feedback and collapsed custom path controls', () => {
@@ -267,6 +252,12 @@ describe('inspector metadata section rendering', () => {
             label: 'Prompt',
             value: 'character portrait',
             sourcePath: 'quick_view_defaults.prompt',
+          },
+          {
+            id: 'default:model',
+            label: 'Model',
+            value: '',
+            sourcePath: 'quick_view_defaults.model',
           },
           {
             id: 'custom:quick_fields.parameters',
@@ -292,6 +283,8 @@ describe('inspector metadata section rendering', () => {
     expect(html).toContain('title="character portrait"')
     expect(html).toContain('Prompt copied')
     expect(html).toContain('aria-label="Copy Prompt"')
+    expect(html).toContain('disabled="" aria-label="Copy Model"')
+    expect(html).not.toContain('lucide-copy')
     expect(html).toContain('Custom JSON paths')
     expect(html).not.toContain('Save fields')
     expect(html).not.toContain('Supported syntax: dot paths and [index].')
@@ -312,8 +305,31 @@ describe('inspector metadata section rendering', () => {
       />,
     )
 
-    expect(html).toContain('Auto-loaded PNG metadata fields.')
+    expect(html).toContain('Toggle custom JSON paths')
     expect(html).not.toContain('quick-view-placeholder')
+  })
+
+  it('offers a single disclosure to request metadata when automatic loading is off', () => {
+    const html = renderToStaticMarkup(
+      <CompareMetadataSection
+        open={false}
+        onToggle={noop}
+        compareMetaState="idle"
+        compareMetaError={null}
+        compareColumns={[]}
+        hasPilInfo={false}
+        compareIncludePilInfo={false}
+        onToggleCompareIncludePilInfo={noop}
+        onReload={noop}
+        compareCopiedPath={null}
+        onCopyCompareValue={noop}
+        compareMatrix={null}
+        compareSelectionTruncatedCount={0}
+      />,
+    )
+    expect(html).toContain('Metadata differences')
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).not.toContain('Reload metadata')
   })
 
   it('renders table-oriented compare metadata with summary and over-cap messaging', () => {
@@ -328,6 +344,7 @@ describe('inspector metadata section rendering', () => {
           { path: '/images/b.png', label: 'b.png' },
           { path: '/images/c.png', label: 'c.png' },
         ]}
+        hasPilInfo
         compareIncludePilInfo={false}
         onToggleCompareIncludePilInfo={noop}
         onReload={noop}
@@ -338,14 +355,53 @@ describe('inspector metadata section rendering', () => {
       />,
     )
 
-    expect(html).toContain('Compare Metadata')
-    expect(html).toContain('Comparing 3 images.')
-    expect(html).toContain('+1 not shown.')
+    expect(html).toContain('Metadata differences')
+    expect(html).toContain('Reload metadata')
+    expect(html).toContain('First 3 of 4 images')
     expect(html).toContain('Path')
-    expect(html).toContain('prompt.steps')
-    expect(html).toContain('2 differing rows')
-    expect(html).toContain('1 missing values')
+    expect(html.replaceAll('<wbr/>', '')).toContain('prompt.steps')
+    expect(html).toContain('2 rows')
+    expect(html).toContain('1 missing value')
     expect(html).toContain('flux-dev')
+    expect(html).toContain('scope="row"')
+    expect(html).toContain('scope="col"')
+    expect(html).toContain('Missing value')
+    expect(html).not.toContain('Copy model from a.png')
+    expect(html).toContain('Copy model from b.png')
+  })
+
+  it('keeps the first page bounded with a way to reach every remaining field', () => {
+    const matrix = buildCompareMatrix()
+    matrix.rows = Array.from({ length: 121 }, (_, index) => ({
+      ...matrix.rows[0],
+      key: `field${index}`,
+    }))
+    const render = () => renderToStaticMarkup(
+      <CompareMatrixTable matrix={matrix} onCopyCompareValue={noop} />,
+    )
+    const first = render()
+    expect(first).toContain('Copy path field119')
+    expect(first).not.toContain('Copy path field120')
+    expect(first).toContain('Show more')
+    matrix.rows.push({ ...matrix.rows[0], key: 'pil_info.format' })
+    expect(render()).toContain('Copy path pil_info.format')
+    matrix.rows = matrix.rows.slice(0, 120)
+    expect(render()).not.toContain('Show more')
+  })
+
+  it('keeps distinct chunk paths and nested text fields distinguishable', () => {
+    const matrix = buildCompareMatrix()
+    matrix.rows = [
+      'found_text_chunks[0].text.steps',
+      'found_text_chunks[1].text.steps',
+      'found_text_chunks[1].text.nested.text.steps',
+    ].map((key) => ({ ...matrix.rows[0], key }))
+    const html = renderToStaticMarkup(
+      <CompareMatrixTable matrix={matrix} onCopyCompareValue={noop} />,
+    )
+    expect(html).toContain('Copy found_text_chunks[0].text.steps from a.png')
+    expect(html).toContain('Copy found_text_chunks[1].text.steps from a.png')
+    expect(html).toContain('Copy nested.text.steps from a.png')
   })
 
   it('renders compare metadata errors when compare loading fails', () => {
@@ -359,6 +415,7 @@ describe('inspector metadata section rendering', () => {
           { path: '/images/a.png', label: 'a.png' },
           { path: '/images/b.png', label: 'b.png' },
         ]}
+        hasPilInfo
         compareIncludePilInfo={false}
         onToggleCompareIncludePilInfo={noop}
         onReload={noop}
@@ -372,7 +429,7 @@ describe('inspector metadata section rendering', () => {
     expect(html).toContain('metadata failed')
   })
 
-  it('moves GIF mode guidance into Export GIF tooltip text', () => {
+  it('describes both GIF quality and Export GIF with one shared hint', () => {
     const html = renderToStaticMarkup(
       <SelectionExportSection
         selectedCount={2}
@@ -391,15 +448,20 @@ describe('inspector metadata section rendering', () => {
       />,
     )
 
-    expect(html).toContain('Export GIF slideshow')
+    expect(html).toContain('Export PNG')
+    expect(html).toContain('Export GIF')
     expect(html).toContain(buildGifExportTooltip(false))
+    const hintId = html.match(/<span id="([^"]+)" class="export-gif-hint"/)?.[1]
+    expect(hintId).toBeTruthy()
+    const descriptions = Array.from(html.matchAll(/aria-describedby="([^"]+)"/g), ([, id]) => id)
+    expect(descriptions).toEqual([hintId, hintId])
     expect(html).not.toContain('>GIF mode:')
   })
 
-  it('keeps GIF tooltip guidance available when export is disabled and high quality is enabled', () => {
+  it('keeps GIF guidance available while a PNG is exporting at the high quality GIF setting', () => {
     const html = renderToStaticMarkup(
       <SelectionExportSection
-        selectedCount={1}
+        selectedCount={2}
         compareExportLabelsText=""
         onCompareExportLabelsTextChange={noop}
         compareExportEmbedMetadata
@@ -408,14 +470,15 @@ describe('inspector metadata section rendering', () => {
         onCompareExportReverseOrderChange={noop}
         compareExportHighQualityGif
         onCompareExportHighQualityGifChange={noop}
-        compareExportBusy={false}
-        compareExportMode={null}
+        compareExportBusy
+        compareExportMode="png"
         onComparisonExport={noop}
         compareExportError={null}
       />,
     )
 
-    expect(html).toContain('Export GIF slideshow')
+    expect(html).toContain('Export GIF')
+    expect(html).toContain('Exporting…')
     expect(html).toContain('disabled=""')
     expect(html).toContain(buildGifExportTooltip(true))
   })

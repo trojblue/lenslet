@@ -1,62 +1,33 @@
 import { apiUrl } from '../../api/base'
-import { fetchJSON } from '../../lib/fetcher'
+import { FetchError, fetchJSON } from '../../lib/fetcher'
 import type { HealthMode, HealthResponse } from '../../lib/types'
 import { deriveAppModeFromHealth, type AppMode } from '../model/appMode'
 
 export type BootHealthState = {
+  health: HealthResponse
   mode: AppMode
   healthMode: HealthMode | null
-  workspaceId: string | null
-  error: string | null
+  workspaceId: string
 }
 
-type AbortableRequest<T> = {
-  promise: Promise<T>
-  abort: () => void
-}
-
-function normalizeWorkspaceId(workspaceId: unknown): string | null {
-  if (typeof workspaceId !== 'string') return null
-  const trimmed = workspaceId.trim()
-  return trimmed.length > 0 ? trimmed : null
-}
-
-function normalizeErrorMessage(error: unknown): string {
-  if (error instanceof Error && error.message.trim()) {
-    return error.message
-  }
-  if (typeof error === 'string' && error.trim()) {
-    return error
-  }
-  return 'health check failed'
-}
-
-export function parseBootHealth(health: HealthResponse | null | undefined): Omit<BootHealthState, 'error'> {
+export function parseBootHealth(health: HealthResponse): BootHealthState {
+  const workspaceId = health?.workspace_id?.trim()
+  if (health?.ok !== true || !workspaceId) throw new Error('Workspace unavailable')
   return {
+    health,
     mode: deriveAppModeFromHealth(health),
-    healthMode: health?.mode ?? null,
-    workspaceId: normalizeWorkspaceId(health?.workspace_id),
+    healthMode: health.mode ?? null,
+    workspaceId,
   }
 }
 
-export function buildBootHealthFailure(error: unknown): BootHealthState {
-  return {
-    mode: 'browse',
-    healthMode: null,
-    workspaceId: null,
-    error: normalizeErrorMessage(error),
-  }
-}
-
-export function requestBootHealth(): AbortableRequest<BootHealthState> {
-  const request = fetchJSON<HealthResponse>(apiUrl('/health'))
-  return {
-    abort: request.abort,
-    promise: request.promise
-      .then((health) => ({
-        ...parseBootHealth(health),
-        error: null,
-      }))
-      .catch((error) => buildBootHealthFailure(error)),
-  }
+export async function requestBootHealth(signal: AbortSignal): Promise<BootHealthState> {
+  const read = () => fetchJSON<HealthResponse>(apiUrl('/health'), { signal, timeoutMs: 15_000 }).promise
+  // Recover a transient failure before choosing a mode or starting any gallery requests.
+  const health = await read().catch((error) => {
+    if (signal.aborted || error?.name === 'AbortError') throw error
+    if (error instanceof FetchError && error.status < 500) throw error
+    return read()
+  })
+  return parseBootHealth(health)
 }

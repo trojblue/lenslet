@@ -103,6 +103,7 @@ def build_original_media_policy(
     direct_browser_allowed: bool = False,
     direct_browser_preferred: bool = False,
     local_streaming_available: bool = False,
+    show_source: bool = True,
     warnings: tuple[str, ...] = (),
 ) -> OriginalMediaPolicy:
     source_kind = classify_media_source(source)
@@ -124,7 +125,7 @@ def build_original_media_policy(
             redacted_origin=redacted_media_origin(source),
             warnings=warnings,
         )
-    if direct_browser_allowed:
+    if direct_browser_allowed and show_source:
         mode: OriginalMediaPolicyMode = (
             "browser_direct_preferred_with_proxy_fallback"
             if direct_browser_preferred and proxy_available
@@ -144,7 +145,7 @@ def build_original_media_policy(
             source_kind=source_kind,
             proxy_available=True,
             direct_allowed_reason="browser direct handoff is not allowed",
-            redacted_origin=redacted_media_origin(source),
+            redacted_origin=redacted_media_origin(source) if show_source else None,
             warnings=warnings,
         )
     return OriginalMediaPolicy(

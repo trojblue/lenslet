@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { Star } from 'lucide-react'
 import type { FilterAST } from '../../../lib/types'
 import {
   getDateRangeFilter,
@@ -18,320 +19,126 @@ import {
   setNameNotContainsFilter,
   setNotesContainsFilter,
   setNotesNotContainsFilter,
-  setStarsInFilter,
-  setStarsNotInFilter,
+  toggleRating,
   setUrlContainsFilter,
   setUrlNotContainsFilter,
   setWidthCompareFilter,
 } from '../../browse/model/filters'
 import Dropdown from '../../../shared/ui/Dropdown'
+import { useFilterDraft } from '../hooks/useFilterDraft'
+import { usePrepaintEffect } from '../model/facetPresentation'
 
 type CompareOp = '<' | '<=' | '>' | '>='
+type Comparison = { op: CompareOp; value: number }
 
 interface AttributesPanelProps {
+  hidden?: boolean
   filters: FilterAST
   onChangeFilters: (filters: FilterAST) => void
 }
 
-const STAR_VALUES = [5, 4, 3, 2, 1]
+const STAR_VALUES = [5, 4, 3, 2, 1, 0]
 const COMPARE_OPS: CompareOp[] = ['<', '<=', '>', '>=']
 const COMPARE_OPTIONS = COMPARE_OPS.map((op) => ({ value: op, label: op }))
 const TEXT_COMMIT_DELAY_MS = 250
 
-export default function AttributesPanel({ filters, onChangeFilters }: AttributesPanelProps) {
-  const starsIn = useMemo(() => getStarsInFilter(filters), [filters])
-  const starsNotIn = useMemo(() => getStarsNotInFilter(filters), [filters])
-  const nameContains = useMemo(() => getNameContainsFilter(filters) ?? '', [filters])
-  const nameNotContains = useMemo(() => getNameNotContainsFilter(filters) ?? '', [filters])
-  const notesContains = useMemo(() => getNotesContainsFilter(filters) ?? '', [filters])
-  const notesNotContains = useMemo(() => getNotesNotContainsFilter(filters) ?? '', [filters])
-  const urlContains = useMemo(() => getUrlContainsFilter(filters) ?? '', [filters])
-  const urlNotContains = useMemo(() => getUrlNotContainsFilter(filters) ?? '', [filters])
-  const dateRange = useMemo(() => getDateRangeFilter(filters) ?? {}, [filters])
-  const dateFromValue = useMemo(() => toDateInputValue(dateRange.from), [dateRange.from])
-  const dateToValue = useMemo(() => toDateInputValue(dateRange.to), [dateRange.to])
-  const widthCompare = useMemo(() => getWidthCompareFilter(filters), [filters])
-  const heightCompare = useMemo(() => getHeightCompareFilter(filters), [filters])
+const TEXT_FILTERS = [
+  {
+    group: 'Filename',
+    fields: [
+      { label: 'Contains', placeholder: 'e.g. draft', read: getNameContainsFilter, write: setNameContainsFilter },
+      { label: 'Does not contain', placeholder: 'e.g. v1', read: getNameNotContainsFilter, write: setNameNotContainsFilter },
+    ],
+  },
+  {
+    group: 'Notes',
+    fields: [
+      { label: 'Contain', placeholder: 'e.g. hero', read: getNotesContainsFilter, write: setNotesContainsFilter },
+      { label: 'Do not contain', placeholder: 'e.g. todo', read: getNotesNotContainsFilter, write: setNotesNotContainsFilter },
+    ],
+  },
+  {
+    group: 'URL',
+    fields: [
+      { label: 'Contains', placeholder: 'e.g. s3://bucket', read: getUrlContainsFilter, write: setUrlContainsFilter },
+      { label: 'Does not contain', placeholder: 'e.g. http://', read: getUrlNotContainsFilter, write: setUrlNotContainsFilter },
+    ],
+  },
+]
 
-  const widthIdentity = compareIdentity(widthCompare)
-  const heightIdentity = compareIdentity(heightCompare)
-  const [widthOpDraft, setWidthOpDraft] = useState<CompareOperatorDraft | null>(null)
-  const [heightOpDraft, setHeightOpDraft] = useState<CompareOperatorDraft | null>(null)
-  const widthOp = projectCompareOperator(widthCompare?.op, widthIdentity, widthOpDraft)
-  const heightOp = projectCompareOperator(heightCompare?.op, heightIdentity, heightOpDraft)
-
-  const toggleStar = (kind: 'include' | 'exclude', value: number) => {
-    const includeSet = new Set(starsIn)
-    const excludeSet = new Set(starsNotIn)
-    if (kind === 'include') {
-      if (includeSet.has(value)) {
-        includeSet.delete(value)
-      } else {
-        includeSet.add(value)
-        excludeSet.delete(value)
-      }
-    } else {
-      if (excludeSet.has(value)) {
-        excludeSet.delete(value)
-      } else {
-        excludeSet.add(value)
-        includeSet.delete(value)
-      }
-    }
-    let next = setStarsInFilter(filters, Array.from(includeSet))
-    next = setStarsNotInFilter(next, Array.from(excludeSet))
-    onChangeFilters(next)
-  }
-
+export default function AttributesPanel({ hidden, filters, onChangeFilters }: AttributesPanelProps) {
   return (
-    <div className="ui-card" data-attributes-card>
-      <div className="ui-section-title mb-3">Attributes</div>
-      <div className="space-y-3">
+    <div className="ui-card" data-attributes-card hidden={hidden}>
+      <h2 className="ui-section-title mb-2">Attributes</h2>
+      <div className="space-y-2">
         <div>
-          <div className="ui-subsection-title mb-2">Rating</div>
-          <div className="space-y-2">
-            <div>
-              <div className="ui-label">Include</div>
-              <div className="flex flex-wrap gap-1">
-                {STAR_VALUES.map((v) => {
-                  const active = starsIn.includes(v)
-                  return (
-                    <button
-                      key={`stars-in-${v}`}
-                      className={`h-7 min-w-[32px] px-2 rounded-lg border text-[11px] flex items-center justify-center transition-colors ${
-                        active
-                          ? 'bg-accent-muted text-star-active border-border'
-                          : 'bg-surface text-text border-border/70 hover:bg-surface-hover'
-                      }`}
-                      onClick={() => toggleStar('include', v)}
-                      aria-pressed={active}
-                      title={`Include ${v} star${v > 1 ? 's' : ''}`}
-                    >
-                      {v}★
-                    </button>
-                  )
-                })}
-                <button
-                  className={`h-7 min-w-[48px] px-2 rounded-lg border text-[11px] flex items-center justify-center transition-colors ${
-                    starsIn.includes(0)
-                      ? 'bg-accent-muted text-star-active border-border'
-                      : 'bg-surface text-text border-border/70 hover:bg-surface-hover'
-                  }`}
-                  onClick={() => toggleStar('include', 0)}
-                  aria-pressed={starsIn.includes(0)}
-                  title="Include unrated"
-                >
-                  None
-                </button>
-              </div>
-            </div>
-            <div>
-              <div className="ui-label">Exclude</div>
-              <div className="flex flex-wrap gap-1">
-                {STAR_VALUES.map((v) => {
-                  const active = starsNotIn.includes(v)
-                  return (
-                    <button
-                      key={`stars-out-${v}`}
-                      className={`h-7 min-w-[32px] px-2 rounded-lg border text-[11px] flex items-center justify-center transition-colors ${
-                        active
-                          ? 'bg-accent-muted text-star-active border-border'
-                          : 'bg-surface text-text border-border/70 hover:bg-surface-hover'
-                      }`}
-                      onClick={() => toggleStar('exclude', v)}
-                      aria-pressed={active}
-                      title={`Exclude ${v} star${v > 1 ? 's' : ''}`}
-                    >
-                      {v}★
-                    </button>
-                  )
-                })}
-                <button
-                  className={`h-7 min-w-[48px] px-2 rounded-lg border text-[11px] flex items-center justify-center transition-colors ${
-                    starsNotIn.includes(0)
-                      ? 'bg-accent-muted text-star-active border-border'
-                      : 'bg-surface text-text border-border/70 hover:bg-surface-hover'
-                  }`}
-                  onClick={() => toggleStar('exclude', 0)}
-                  aria-pressed={starsNotIn.includes(0)}
-                  title="Exclude unrated"
-                >
-                  None
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div>
-          <div className="ui-subsection-title mb-2">Filename</div>
-          <div className="grid grid-cols-1 gap-2">
-            <div>
-              <CommittedTextInput
-                label="Filename contains"
-                value={nameContains}
-                placeholder="e.g. draft"
-                onCommit={(value) => onChangeFilters(setNameContainsFilter(filters, value))}
-              />
-            </div>
-            <div>
-              <CommittedTextInput
-                label="Filename does not contain"
-                value={nameNotContains}
-                placeholder="e.g. v1"
-                onCommit={(value) => onChangeFilters(setNameNotContainsFilter(filters, value))}
-              />
-            </div>
-          </div>
-        </div>
-
-        <div>
-          <div className="ui-subsection-title mb-2">Notes</div>
-          <div className="grid grid-cols-1 gap-2">
-            <div>
-              <CommittedTextInput
-                label="Notes contain"
-                value={notesContains}
-                placeholder="e.g. hero"
-                onCommit={(value) => onChangeFilters(setNotesContainsFilter(filters, value))}
-              />
-            </div>
-            <div>
-              <CommittedTextInput
-                label="Notes do not contain"
-                value={notesNotContains}
-                placeholder="e.g. todo"
-                onCommit={(value) => onChangeFilters(setNotesNotContainsFilter(filters, value))}
-              />
-            </div>
-          </div>
-        </div>
-
-        <div>
-          <div className="ui-subsection-title mb-2">URL</div>
-          <div className="grid grid-cols-1 gap-2">
-            <div>
-              <CommittedTextInput
-                label="URL contains"
-                value={urlContains}
-                placeholder="e.g. s3://bucket"
-                onCommit={(value) => onChangeFilters(setUrlContainsFilter(filters, value))}
-              />
-            </div>
-            <div>
-              <CommittedTextInput
-                label="URL does not contain"
-                value={urlNotContains}
-                placeholder="e.g. http://"
-                onCommit={(value) => onChangeFilters(setUrlNotContainsFilter(filters, value))}
-              />
-            </div>
-          </div>
-        </div>
-
-        <div>
-          <div className="ui-subsection-title mb-2">Date Added</div>
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="ui-label">From</label>
-              <input
-                type="date"
-                className="ui-input w-full"
-                value={dateFromValue}
-                onChange={(e) => onChangeFilters(setDateRangeFilter(filters, { from: e.target.value || null, to: dateRange.to ?? null }))}
-              />
-            </div>
-            <div>
-              <label className="ui-label">To</label>
-              <input
-                type="date"
-                className="ui-input w-full"
-                value={dateToValue}
-                onChange={(e) => onChangeFilters(setDateRangeFilter(filters, { from: dateRange.from ?? null, to: e.target.value || null }))}
-              />
-            </div>
-          </div>
-        </div>
-
-        <div>
-          <div className="ui-subsection-title mb-2">Dimensions</div>
-          <div className="grid grid-cols-1 gap-2">
-            <div>
-              <label className="ui-label">Width</label>
-              <div className="flex gap-2">
-                <div className="w-16 shrink-0" data-dimension-operator="width">
-                  <Dropdown
-                    value={widthOp}
-                    onChange={(value) => {
-                      const nextOp = value as CompareOp
-                      if (widthCompare) {
-                        onChangeFilters(setWidthCompareFilter(filters, { op: nextOp, value: widthCompare.value }))
-                        setWidthOpDraft(null)
-                      } else {
-                        setWidthOpDraft({ filterIdentity: widthIdentity, value: nextOp })
-                      }
-                    }}
-                    options={COMPARE_OPTIONS}
-                    aria-label="Width operator"
-                    title={`Width ${widthOp}`}
-                    triggerClassName="w-16 justify-between px-2"
-                    width="trigger"
-                  />
+          <div className="ui-subsection-title mb-1">Rating</div>
+          {(['include', 'exclude'] as const).map((mode) => {
+            const group = mode === 'include' ? 'Include' : 'Exclude'
+            const ratings = mode === 'include' ? getStarsInFilter(filters) : getStarsNotInFilter(filters)
+            return (
+              <fieldset className="mb-1" key={mode}>
+                <legend className="ui-label">{group}</legend>
+                <div className="rating-filter-options">
+                  {STAR_VALUES.map((value) => {
+                    const selected = ratings.includes(value)
+                    const name = value === 0 ? 'unrated' : `${value} star${value === 1 ? '' : 's'}`
+                    return (
+                      <button
+                        key={value}
+                        type="button"
+                        onClick={() => onChangeFilters(toggleRating(filters, mode, value))}
+                        aria-pressed={selected}
+                        aria-label={`${group} ${name}`}
+                        title={`${group} ${name}`}
+                      >
+                        {value ? (
+                          <>{value}<Star size={12} fill={selected ? 'currentColor' : 'none'} aria-hidden /></>
+                        ) : 'Unrated'}
+                      </button>
+                    )
+                  })}
                 </div>
-                <CommittedNumberInput
-                  label="Width pixels"
-                  value={widthCompare ? String(widthCompare.value) : ''}
-                  placeholder="px"
-                  onCommit={(raw) => {
-                    const value = parseDimensionDraft(raw)
-                    if (value === undefined) return
-                    setWidthOpDraft(null)
-                    onChangeFilters(setWidthCompareFilter(
-                      filters,
-                      value === null ? null : { op: widthOp, value },
-                    ))
-                  }}
+              </fieldset>
+            )
+          })}
+        </div>
+
+        {TEXT_FILTERS.map(({ group, fields }) => (
+          <fieldset key={group}>
+            <legend className="ui-subsection-title mb-1">{group}</legend>
+            <div className="grid grid-cols-1 gap-1">
+              {fields.map(({ label, placeholder, read, write }) => (
+                <CommittedTextInput
+                  key={label}
+                  group={group}
+                  label={label}
+                  placeholder={placeholder}
+                  value={read(filters) ?? ''}
+                  onCommit={(value) => onChangeFilters(write(filters, value))}
                 />
-              </div>
+              ))}
             </div>
-            <div>
-              <label className="ui-label">Height</label>
-              <div className="flex gap-2">
-                <div className="w-16 shrink-0" data-dimension-operator="height">
-                  <Dropdown
-                    value={heightOp}
-                    onChange={(value) => {
-                      const nextOp = value as CompareOp
-                      if (heightCompare) {
-                        onChangeFilters(setHeightCompareFilter(filters, { op: nextOp, value: heightCompare.value }))
-                        setHeightOpDraft(null)
-                      } else {
-                        setHeightOpDraft({ filterIdentity: heightIdentity, value: nextOp })
-                      }
-                    }}
-                    options={COMPARE_OPTIONS}
-                    aria-label="Height operator"
-                    title={`Height ${heightOp}`}
-                    triggerClassName="w-16 justify-between px-2"
-                    width="trigger"
-                  />
-                </div>
-                <CommittedNumberInput
-                  label="Height pixels"
-                  value={heightCompare ? String(heightCompare.value) : ''}
-                  placeholder="px"
-                  onCommit={(raw) => {
-                    const value = parseDimensionDraft(raw)
-                    if (value === undefined) return
-                    setHeightOpDraft(null)
-                    onChangeFilters(setHeightCompareFilter(
-                      filters,
-                      value === null ? null : { op: heightOp, value },
-                    ))
-                  }}
-                />
-              </div>
-            </div>
+          </fieldset>
+        ))}
+
+        <DateFilter
+          range={getDateRangeFilter(filters)}
+          onChange={(range) => onChangeFilters(setDateRangeFilter(filters, range))}
+        />
+        <div>
+          <div className="ui-subsection-title mb-1">Dimensions</div>
+          <div className="grid grid-cols-1 gap-1">
+            <DimensionFilter
+              label="Width"
+              compare={getWidthCompareFilter(filters)}
+              onChange={(compare) => onChangeFilters(setWidthCompareFilter(filters, compare))}
+            />
+            <DimensionFilter
+              label="Height"
+              compare={getHeightCompareFilter(filters)}
+              onChange={(compare) => onChangeFilters(setHeightCompareFilter(filters, compare))}
+            />
           </div>
         </div>
       </div>
@@ -339,36 +146,101 @@ export default function AttributesPanel({ filters, onChangeFilters }: Attributes
   )
 }
 
-function toDateInputValue(value?: string): string {
-  if (!value) return ''
-  if (value.length >= 10) return value.slice(0, 10)
-  return value
+type DateRange = { from?: string; to?: string }
+type DateDraft = { values: DateRange; incomplete?: keyof DateRange; showError?: boolean }
+
+function incompleteDate(input: HTMLInputElement | null) {
+  return !!input && (input.validity.badInput || input.value.length > 10)
+}
+
+function DateFilter({
+  range,
+  onChange,
+}: {
+  range: DateRange | null
+  onChange: (range: DateRange) => void
+}) {
+  const [draft, setDraft] = useFilterDraft<DateDraft | null>(JSON.stringify(range), null)
+  const fromRef = useRef<HTMLInputElement>(null)
+  const toRef = useRef<HTMLInputElement>(null)
+  const from = draft?.values.from ?? range?.from?.slice(0, 10) ?? ''
+  const to = draft?.values.to ?? range?.to?.slice(0, 10) ?? ''
+  const reversed = !draft?.incomplete && Boolean(from && to && from > to)
+  const invalid = draft?.showError ? draft.incomplete : undefined
+  const errorId = useId()
+  const update = (bound: keyof DateRange, value: string, showError = false) => {
+    const next = { ...draft?.values, [bound]: value }
+    const start = next.from ?? from
+    const end = next.to ?? to
+    // Native dates expose both partial edits and deliberate clears as "".
+    const incomplete = incompleteDate(fromRef.current) ? 'from' : incompleteDate(toRef.current) ? 'to' : null
+    if (incomplete) {
+      setDraft({ values: next, incomplete, showError }, !showError)
+    } else if (start && end && start > end) {
+      setDraft({ values: next })
+    } else {
+      setDraft(null)
+      onChange({ ...range, ...next })
+    }
+  }
+  usePrepaintEffect(() => {
+    if (draft) return
+    if (fromRef.current?.validity.badInput) fromRef.current.value = from
+    if (toRef.current?.validity.badInput) toRef.current.value = to
+  }, [draft, from, to])
+
+  return (
+    <div>
+      <div className="mb-1 flex items-center justify-between gap-1">
+        <div className="ui-subsection-title">Date added</div>
+        {(reversed || invalid) && (
+          <span className="text-xs text-danger" id={errorId} role="alert">
+            {reversed ? 'End precedes start.' : 'Check the date.'}
+          </span>
+        )}
+      </div>
+      <div className="date-filters">
+        {(['from', 'to'] as const).map((bound) => (
+          <label key={bound}>
+            <span className="ui-label">{bound === 'from' ? 'From' : 'To'}</span>
+            <input
+              id={`filter-${bound}`}
+              ref={bound === 'from' ? fromRef : toRef}
+              type="date"
+              className="ui-input w-full"
+              value={bound === 'from' ? from : to}
+              min={bound === 'to' && from ? from : undefined}
+              max={bound === 'from' && to ? to : undefined}
+              aria-invalid={reversed || invalid === bound || undefined}
+              aria-describedby={reversed || invalid === bound ? errorId : undefined}
+              onInput={(event) => update(bound, event.currentTarget.value)}
+              onBlur={({ currentTarget }) => {
+                if (incompleteDate(currentTarget)) update(bound, currentTarget.value, true)
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && incompleteDate(event.currentTarget)) {
+                  event.preventDefault()
+                  update(bound, event.currentTarget.value, true)
+                } else if (event.key === 'Escape' && (draft || incompleteDate(event.currentTarget))) {
+                  event.preventDefault()
+                  event.currentTarget.value = range?.[bound]?.slice(0, 10) ?? ''
+                  setDraft(null)
+                }
+              }}
+            />
+          </label>
+        ))}
+      </div>
+    </div>
+  )
 }
 
 interface CommittedTextInputProps {
+  group: string
   label: string
   value: string
   placeholder: string
   onCommit: (value: string) => void
-}
-
-type CommittedNumberInputProps = CommittedTextInputProps
-
-type CompareOperatorDraft = {
-  filterIdentity: string
-  value: CompareOp
-}
-
-function compareIdentity(compare: { op: CompareOp; value: number } | null): string {
-  return compare ? `${compare.op}:${compare.value}` : 'none'
-}
-
-export function projectCompareOperator(
-  committed: CompareOp | undefined,
-  filterIdentity: string,
-  draft: CompareOperatorDraft | null,
-): CompareOp {
-  return draft?.filterIdentity === filterIdentity ? draft.value : committed ?? '>='
 }
 
 export function commitTextDraft(
@@ -387,15 +259,21 @@ export function parseDimensionDraft(raw: string): number | null | undefined {
 }
 
 function CommittedTextInput({
+  group,
   label,
   value,
   placeholder,
   onCommit,
 }: CommittedTextInputProps): JSX.Element {
+  const inputId = useId()
   const [activeDraft, setActiveDraft] = useState<string | null>(null)
+  const [composing, setComposing] = useState(false)
   const onCommitRef = useRef(onCommit)
-  onCommitRef.current = onCommit
+  usePrepaintEffect(() => {
+    onCommitRef.current = onCommit
+  }, [onCommit])
   const displayedValue = activeDraft ?? value
+  const name = `${group} ${label.toLowerCase()}`
 
   const commit = useCallback(() => {
     const nextDraft = commitTextDraft(activeDraft, value, onCommitRef.current)
@@ -403,81 +281,138 @@ function CommittedTextInput({
   }, [activeDraft, value])
 
   useEffect(() => {
-    if (activeDraft === null || activeDraft === value) return
+    if (composing || activeDraft === null || activeDraft === value) return
     return scheduleCommittedText(commit, TEXT_COMMIT_DELAY_MS)
-  }, [activeDraft, commit, value])
+  }, [activeDraft, commit, composing, value])
 
   return (
-    <label className="block">
-      <span className="ui-label">{label.replace(/^(Filename|Notes|URL) /, '')}</span>
+    <div className="block">
+      <label className="ui-label" htmlFor={inputId}>{label}</label>
       <div className="flex gap-1">
         <input
+          id={inputId}
           className="ui-input min-w-0 flex-1"
-          aria-label={label}
+          aria-label={name}
           value={displayedValue}
           placeholder={placeholder}
+          onCompositionStart={() => setComposing(true)}
+          onCompositionEnd={() => setComposing(false)}
           onChange={(event) => setActiveDraft(event.currentTarget.value)}
-          onBlur={() => {
-            commit()
-            setActiveDraft(null)
-          }}
+          onBlur={commit}
           onKeyDown={(event) => {
-            if (event.key !== 'Enter') return
-            event.preventDefault()
-            commit()
+            if (event.nativeEvent.isComposing) return
+            // Commit before Tab chooses its target. Otherwise blur disables
+            // the Apply button as it receives focus and strands focus on body.
+            if (event.key === 'Enter' || event.key === 'Tab') {
+              if (event.key === 'Enter') event.preventDefault()
+              commit()
+            } else if (event.key === 'Escape' && activeDraft !== null) {
+              event.preventDefault()
+              setActiveDraft(null)
+            }
           }}
         />
         <button
           type="button"
-          className="btn btn-sm btn-ghost px-2 text-[11px]"
-          disabled={activeDraft === null || activeDraft === value}
+          className="btn btn-sm btn-ghost"
+          disabled={composing || activeDraft === null || activeDraft === value}
+          onPointerDown={(event) => {
+            // Keep focus in the input until the click commits the draft.
+            if (event.button === 0) event.preventDefault()
+          }}
           onClick={commit}
-          aria-label={`Apply ${label}`}
+          aria-label={`Apply ${name}`}
         >
           Apply
         </button>
       </div>
-    </label>
+    </div>
   )
 }
 
-function CommittedNumberInput({
+function DimensionFilter({
   label,
-  value,
-  placeholder,
-  onCommit,
-}: CommittedNumberInputProps): JSX.Element {
-  const [activeDraft, setActiveDraft] = useState<string | null>(null)
-  const onCommitRef = useRef(onCommit)
-  onCommitRef.current = onCommit
-  const displayedValue = activeDraft ?? value
+  compare,
+  onChange,
+}: {
+  label: 'Width' | 'Height'
+  compare: Comparison | null
+  onChange: (compare: Comparison | null) => void
+}) {
+  const inputId = useId()
+  const errorId = useId()
+  const inputRef = useRef<HTMLInputElement>(null)
+  const filterIdentity = compare ? `${compare.op}:${compare.value}` : 'none'
+  const [op, setOperator] = useFilterDraft<CompareOp>(filterIdentity, compare?.op ?? '>=')
+  const [draft, setDraft] = useFilterDraft<{ value: string; invalid: boolean } | null>(filterIdentity, null)
+  const invalid = draft?.invalid
+  const committed = compare ? String(compare.value) : ''
 
-  const commit = useCallback(() => {
-    if (activeDraft !== null && activeDraft !== value) onCommitRef.current(activeDraft)
-    setActiveDraft(null)
-  }, [activeDraft, value])
+  usePrepaintEffect(() => {
+    const input = inputRef.current
+    if (!draft && input?.validity.badInput) input.value = committed
+  }, [committed, draft])
+
+  const commit = (input: HTMLInputElement) => {
+    const value = parseDimensionDraft(input.value)
+    if (input.validity.badInput || value === undefined) {
+      setDraft({ value: input.value, invalid: true })
+      return
+    }
+    if (draft && draft.value !== committed) {
+      setOperator(null)
+      onChange(value === null ? null : { op, value })
+    }
+    setDraft(null)
+  }
 
   return (
-    <div className="flex min-w-0 flex-1">
-      <input
-        type="number"
-        aria-label={label}
-        className="ui-input ui-number w-full"
-        value={displayedValue}
-        min={0}
-        placeholder={placeholder}
-        onChange={(event) => setActiveDraft(event.currentTarget.value)}
-        onBlur={commit}
-        onKeyDown={(event) => {
-          if (event.key === 'Enter') {
-            event.preventDefault()
-            commit()
-          } else if (event.key === 'Escape') {
-            event.preventDefault()
-            setActiveDraft(null)
-          }
-        }}
-      />
+    <div>
+      <div className="flex items-baseline justify-between gap-1">
+        <label className="ui-label" htmlFor={inputId}>{label}</label>
+        {invalid && <span className="text-xs text-danger" id={errorId} role="alert">Enter 0 or more.</span>}
+      </div>
+      <div className="flex gap-2">
+        <div className="w-16 shrink-0" data-dimension-operator={label.toLowerCase()}>
+          <Dropdown
+            value={op}
+            onChange={(next) => {
+              const nextOp = next as CompareOp
+              if (compare) onChange({ op: nextOp, value: compare.value })
+              else setOperator(nextOp)
+            }}
+            options={COMPARE_OPTIONS}
+            aria-label={`${label} operator`}
+            title={`${label} ${op}`}
+            triggerClassName="w-16 justify-between px-2"
+            width="trigger"
+          />
+        </div>
+        <input
+          id={inputId}
+          ref={inputRef}
+          type="number"
+          aria-label={`${label} pixels`}
+          aria-invalid={invalid || undefined}
+          aria-describedby={invalid ? errorId : undefined}
+          className="ui-input ui-number flex-1"
+          min={0}
+          step="any"
+          value={draft?.value ?? committed}
+          placeholder="px"
+          onInput={(event) => setDraft({ value: event.currentTarget.value, invalid: false }, true)}
+          onBlur={(event) => commit(event.currentTarget)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              commit(event.currentTarget)
+            } else if (event.key === 'Escape' && draft) {
+              event.preventDefault()
+              setDraft(null)
+            }
+          }}
+        />
+      </div>
     </div>
   )
 }

@@ -2,10 +2,12 @@ import { usePopoverDismiss } from '../../shared/hooks/usePopoverDismiss'
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import {
   clampMenuPosition,
+  getDropdownPanelPosition,
   getVisibleViewportBounds,
   MENU_VIEWPORT_MARGIN_PX,
   subscribeVisibleViewportChanges,
 } from '../../lib/menuPosition'
+import type { ContextMenuAnchor } from '../../lib/types'
 
 export interface MenuItem {
   label: string
@@ -17,8 +19,7 @@ export interface MenuItem {
 }
 
 interface ContextMenuProps {
-  x: number
-  y: number
+  anchor: ContextMenuAnchor
   items: MenuItem[]
   label: string
   heading?: string
@@ -28,14 +29,14 @@ interface ContextMenuProps {
   onDismiss: () => void
 }
 
-export default function ContextMenu({ x, y, items, label, heading, status, busy, fallback, onDismiss }: ContextMenuProps) {
+export default function ContextMenu({ anchor, items, label, heading, status, busy, fallback, onDismiss }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null)
   const headingId = useId()
   const statusId = useId()
   const hasFocusableItems = items.some((item) => !item.disabled || item.pending)
   const showFallback = Boolean(fallback)
-  const [position, setPosition] = useState<{ x: number; y: number; width?: number; maxHeight?: number }>({ x, y })
-  const [ready, setReady] = useState(false)
+  const [position, setPosition] = useState<{ x: number; y: number; width: number; maxHeight: number }>()
+  const ready = !!position
   const handleItemClick = useCallback((item: MenuItem, event: React.MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation()
     if (item.disabled) return
@@ -45,40 +46,43 @@ export default function ContextMenu({ x, y, items, label, heading, status, busy,
 
   const updatePosition = useCallback(() => {
     const menuEl = menuRef.current
+    if (!menuEl) return
     const viewport = getVisibleViewportBounds()
-    const rect = menuEl?.getBoundingClientRect()
     const menuWidth = Math.min(
       showFallback || heading ? 296 : 240,
       Math.max(0, viewport.width - (2 * MENU_VIEWPORT_MARGIN_PX)),
     )
-    const maxHeight = Math.max(0, viewport.height - 2 * MENU_VIEWPORT_MARGIN_PX)
-    const menuHeight = Math.min(rect?.height ?? Math.max(40, items.length * 36), maxHeight)
-    const next = clampMenuPosition({
-      x,
-      y,
-      menuWidth,
-      menuHeight,
-      viewport,
-    })
+    const menuHeight = menuEl.scrollHeight + menuEl.offsetHeight - menuEl.clientHeight
+    // Context clicks stay at the pointer. A button can move with the pane
+    // and needs space above or below it for the commands.
+    const { x, y, availableHeight: maxHeight } = 'trigger' in anchor
+      ? getDropdownPanelPosition({
+          anchorRect: anchor.trigger.getBoundingClientRect(),
+          menuSize: { width: menuWidth, height: menuHeight },
+          viewport,
+        })
+      : {
+          ...clampMenuPosition({ ...anchor, menuWidth, menuHeight, viewport }),
+          availableHeight: Math.max(0, viewport.height - 2 * MENU_VIEWPORT_MARGIN_PX),
+        }
     setPosition((prev) => (
-      prev.x === next.x && prev.y === next.y && prev.width === menuWidth && prev.maxHeight === maxHeight
+      prev?.x === x && prev.y === y && prev.width === menuWidth && prev.maxHeight === maxHeight
         ? prev
-        : { ...next, width: menuWidth, maxHeight }
+        : { x, y, width: menuWidth, maxHeight }
     ))
-    setReady(true)
-  }, [items.length, x, y, showFallback, heading])
+  }, [anchor, showFallback, heading])
 
   usePopoverDismiss(true, menuRef, onDismiss)
 
-  // A wrapped heading changes height at the clamped width. Measure it again
-  // before paint so a menu near the bottom never appears beyond the viewport.
+  // A pane can move the opener without resizing it. Measure after layout
+  // and again when a heading wraps at the clamped width.
+  useLayoutEffect(updatePosition, [updatePosition, items, position?.width])
   useLayoutEffect(() => {
-    updatePosition()
     if (!menuRef.current) return
     const observer = new ResizeObserver(updatePosition)
     observer.observe(menuRef.current)
     return () => observer.disconnect()
-  }, [updatePosition, position.width])
+  }, [updatePosition])
 
   useLayoutEffect(() => {
     if (!ready || !menuRef.current) return
@@ -137,10 +141,10 @@ export default function ContextMenu({ x, y, items, label, heading, status, busy,
       role={showFallback ? 'dialog' : 'menu'}
       style={{
         position: 'fixed',
-        maxHeight: position.maxHeight,
-        left: position.x,
-        top: position.y,
-        width: position.width,
+        maxHeight: position?.maxHeight,
+        left: position?.x,
+        top: position?.y,
+        width: position?.width,
         visibility: ready ? 'visible' : 'hidden',
       }}
       onClick={(e) => e.stopPropagation()}

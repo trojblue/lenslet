@@ -136,8 +136,8 @@ _FILTER_RATING_COUNTS = """() => {
   const counts = {};
   for (const button of dialog.querySelectorAll('button.toolbar-rating')) {
     const [label, total] = button.querySelectorAll(':scope > span');
-    const count = Number.parseInt(total?.textContent, 10);
-    if (!Number.isFinite(count)) continue;
+    const count = Number.parseInt(total?.textContent.replace(/[^0-9]/g, ''), 10);
+    if (!Number.isFinite(count) || count.toLocaleString() !== total.textContent) continue;
     if (label.textContent === 'Unrated') {
       counts['0'] = count;
       continue;

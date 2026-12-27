@@ -688,6 +688,7 @@
   border-radius: 5px;
 }
 .tree-row button:hover:enabled { background: rgb(255 255 255 / 8%); color: var(--text); }
+.tree-row-action-btn[aria-expanded="true"] { background: var(--hover); color: var(--text); }
 .tree-expand-btn:disabled { pointer-events: none; }
 .tree-row[aria-current] .tree-expand-btn { color: inherit; }
 .tree-row[aria-current] .tree-expand-btn:enabled svg { fill: currentColor; }
@@ -708,8 +709,12 @@
 .tree-child-state { gap: 8px; line-height: 16px; }
 .tree-child-state span { overflow-wrap: anywhere; }
 .tree-child-state .btn { flex-shrink: 0; }
-@media (hover: hover) {
-  .tree-row:not(:hover, :focus-within, [aria-selected="true"]) .tree-row-action-btn { opacity: 0.7; }
+/* The current folder keeps its menu visible. Reserve the same space on
+   other rows so counts and labels stay put when the pointer moves. */
+@media (hover: hover) and (not (any-pointer: coarse)) {
+  .tree-row:not(:hover, :focus-within, [aria-current]) .tree-row-action-btn[aria-expanded="false"] {
+    opacity: 0;
+  }
 }
 @media (pointer: coarse) {
   .rail-button { height: 42px; width: 42px; }

@@ -393,7 +393,7 @@ export default function Inspector({
   const hasPilInfo = hasPilInfoMetadata(metaRaw)
   let metaContent = 'Metadata not loaded yet.'
   if (metaState === 'loaded') {
-    metaContent = 'No embedded metadata.'
+    metaContent = 'No embedded metadata'
   }
   if (metaState === 'loading' || (metaState === 'idle' && metadataPending && !transitioning)) {
     metaContent = ''

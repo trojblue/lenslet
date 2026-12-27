@@ -521,6 +521,45 @@ def exercise_inspector_hard_reset(
     return summary
 
 
+def summarize_empty_metadata_trace(
+    trace: dict[str, Any],
+    *,
+    sentinels_by_path: dict[str, tuple[str, ...]],
+    rgb_by_path: dict[str, tuple[int, int, int]],
+) -> dict[str, Any]:
+    summary = summarize_inspector_identity_trace(
+        trace, sentinels_by_path=sentinels_by_path, rgb_by_path=rgb_by_path
+    )
+    violations = summary["violations"]
+    pending = empty = 0
+    for frame in trace.get("frames", []):
+        if not frame["marker"]:
+            continue
+        surfaces = frame["surfaces"]
+        panel = _surface(surfaces, "panel")
+        section = _surface(surfaces, "metadata")
+        header = _surface(surfaces, "header")
+        if not section.get("visible") or not header.get("visible"):
+            violations.append("metadata section disappeared during manual load")
+            continue
+        actions = {a["label"] for a in panel.get("inspectorActions", []) if a["visible"]}
+        if _data_attribute(panel, "data-inspector-metadata-state") != "loaded":
+            pending += 1
+            if empty or "Load metadata" not in actions or "No embedded metadata" in section["text"]:
+                violations.append("manual load lost its action or reported an empty result while pending")
+            continue
+        empty += 1
+        if section["text"] != "No embedded metadata" or not _surface(surfaces, "status").get("visible"):
+            violations.append("empty metadata did not replace the focused header in place")
+        if "Reorder Metadata" not in actions or {"Load metadata", "Metadata", "Copy all metadata"} & actions:
+            violations.append("empty metadata exposed incorrect controls")
+        if section["rect"]["height"] > header["rect"]["height"] + 1:
+            violations.append("empty metadata reserved an unused body")
+    if not pending or not empty or pending + empty != summary.get("decoded_pixel_frames"):
+        violations.append("missing pending or settled empty-metadata frames with decoded pixels")
+    return {**summary, "pending_frames": pending, "empty_frames": empty}
+
+
 def summarize_inspector_identity_trace(
     trace: dict[str, Any],
     *,

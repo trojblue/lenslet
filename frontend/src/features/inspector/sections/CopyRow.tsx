@@ -12,7 +12,7 @@ interface CopyRowProps {
   copied: boolean
   onCopy: (text: string) => void
   source?: string
-  kind?: 'quick' | 'path' | 'annotation'
+  kind?: 'quick' | 'path' | 'annotation' | 'score'
   highlighted?: boolean
 }
 
@@ -36,7 +36,7 @@ export function CopyRow({
   const content = (
     <>
       <span className={`ui-kv-label ${quick ? 'quick-view-label' : 'inspector-value-clamp'}`} title={source} data-clamp>
-        {quick && !expanded ? label : <bdi>{label}</bdi>}
+        {quick && !expanded ? label : <bdi><PathText text={label} kind="field" /></bdi>}
       </span>
       {' '}
       <span

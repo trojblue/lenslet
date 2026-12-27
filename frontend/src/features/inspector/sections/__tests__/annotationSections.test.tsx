@@ -71,9 +71,11 @@ describe('Inspector annotation permissions', () => {
   })
 
   it('separates absent, mixed and shared annotations from literal text', () => {
-    const empty = renderToStaticMarkup(<><BasicsSection {...basics} /><NotesSection {...annotations} /></>)
-    expect(empty).toContain('Unrated')
+    const empty = renderToStaticMarkup(<NotesSection {...annotations} sortableEnabled />)
+    expect(renderToStaticMarkup(<BasicsSection {...basics} />)).toContain('Unrated')
     expect(empty).toContain('No notes or tags')
+    expect(empty).toContain('Reorder Notes &amp; Tags')
+    expect(empty).not.toMatch(/aria-expanded|inspector-section-body/)
     const mixed = renderToStaticMarkup(<>
       <BasicsSection {...basics} multi mixedRatings />
       <NotesSection {...annotations} multi mixedNotes mixedTags tags="sunset" />

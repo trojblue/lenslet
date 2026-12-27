@@ -102,6 +102,7 @@ export default function ToolbarFilterMenu({
             {[5, 4, 3, 2, 1, 0].map((value) => {
               const active = starsInFilterList.includes(value)
               const count = starCounts?.[String(value)]
+              const amount = count?.toLocaleString()
               return (
                 <button
                   key={value}
@@ -109,7 +110,7 @@ export default function ToolbarFilterMenu({
                   aria-pressed={active}
                   aria-label={[
                     value ? `${value} ${value === 1 ? 'star' : 'stars'}` : 'Unrated',
-                    count == null ? '' : `${count} ${count === 1 ? 'image' : 'images'}`,
+                    count == null ? '' : `${amount} ${count === 1 ? 'image' : 'images'}`,
                   ].filter(Boolean).join(', ')}
                   onClick={() => onToggleStarsIn?.(value)}
                   className="dropdown-item toolbar-rating"
@@ -119,7 +120,7 @@ export default function ToolbarFilterMenu({
                       <Star key={star} size={14} fill={star <= value ? 'currentColor' : 'none'} aria-hidden />
                     )) : 'Unrated'}
                   </span>{' '}
-                  <span className="ml-auto text-xs tabular-nums text-muted">{count}</span>
+                  <span className="ml-auto text-xs tabular-nums text-muted">{amount}</span>
                   <Check size={14} strokeWidth={2.5} aria-hidden />
                 </button>
               )

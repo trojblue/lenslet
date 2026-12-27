@@ -1440,7 +1440,12 @@ export default function AppShell({
           folder: folder.path !== '/' && !presentedSimilarity ? {
             name: getPathName(folder.path),
             path: folder.path,
-            openParent: () => openFolder(getParentPath(folder.path)),
+            openParent: () => {
+              const parent = getParentPath(folder.path)
+              closePanel()
+              openFolder(parent)
+              if (parent === '/') focusGridCell(null)
+            },
           } : undefined,
           onClearSelection: () => {
             setSelectedPaths([])
@@ -1486,6 +1491,7 @@ export default function AppShell({
               ? initialHealth.indexing.total : undefined}
             onOpenFolder={(p) => { closePanel(); smartFolders.clearActiveView(); openFolder(p) }}
             onOpenFolderActions={openFolderActions}
+            folderMenuPath={ctx?.kind === 'tree' ? ctx.payload.path : undefined}
             onPullRefreshFolders={refreshEnabled ? handlePullRefreshFolders : undefined}
             items={metricsBaseItems}
             {...analysis}

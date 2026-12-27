@@ -4,6 +4,7 @@ import { buildJsonRenderNode, type CompareMetadataMatrixResult } from '../../mod
 import { BasicsSection } from '../BasicsSection'
 import { CompareMatrixTable } from '../CompareMatrixTable'
 import { CompareMetadataSection } from '../CompareMetadataSection'
+import { InspectorFilename } from '../InspectorFilename'
 import { MetadataSection } from '../MetadataSection'
 import { OverviewSection } from '../OverviewSection'
 import { QuickViewSection } from '../QuickViewSection'
@@ -102,6 +103,15 @@ describe('inspector metadata section rendering', () => {
     expect(html).not.toContain('<input')
   })
 
+  it('keeps a wrap opportunity after the folder when the filename is a numbered suffix', () => {
+    const name = 'Valley picks/meadow_008945.jpg'
+    const html = renderToStaticMarkup(
+      <InspectorFilename filename={name} path={`/${name}`} copied={false} onCopy={noop} />,
+    )
+    expect(html).toContain('Valley picks/<wbr/>')
+    expect(html).toContain(`aria-label="Copy image path /${name}"`)
+  })
+
   it('renders metadata copy status with typed metadata output', () => {
     const html = renderToStaticMarkup(
       <MetadataSection
@@ -155,6 +165,7 @@ describe('inspector metadata section rendering', () => {
           metrics: {
             rating: 0.82156977, rating_model_10: 4.2, rating_model_2: 7.6, style: 5, missing: null, constructor: 0,
             loss: 0.018080000000000002, mean_error: 0.1019919011993, seed: 9007199254740991,
+            near_threshold: 0.9999999999999999,
           },
           metric_labels: { style: 'Low key' },
         }}
@@ -181,8 +192,9 @@ describe('inspector metadata section rendering', () => {
     expect(html).toContain('>0.82156977</span>')
     expect(html).toContain('>0.1019919011993</span>')
     expect(html).toContain('>9007199254740991</span>')
-    expect(html).toContain('>0.01808</span>')
-    expect(html).toContain('aria-description="0.018080000000000002"')
+    expect(html).toContain('>0.018080000000000002</span>')
+    expect(html).toContain('title="0.018080000000000002"')
+    expect(html).toContain('>0.9999999999999999</span>')
     expect(html).toContain('title="Low key"')
     expect(html).toContain('aria-label="Copy constructor"')
     expect(html).toContain('>0</span>')
@@ -219,9 +231,10 @@ describe('inspector metadata section rendering', () => {
         metaHeightClass="h-32"
         metaLoaded
         metaDisplayNode={hasPilInfo ? buildJsonRenderNode({ pil_info: { mode: 'RGB' } }) : null}
-        metaContent="No embedded metadata."
+        metaContent="No embedded metadata"
         metaError={null}
         onMetaPathCopy={noopPath}
+        sortableEnabled
       />,
     )
 
@@ -236,7 +249,9 @@ describe('inspector metadata section rendering', () => {
     expect(revealed).toContain('Hide file info')
     expect(revealed).toContain('RGB')
     const empty = render(false)
-    expect(empty).toContain('No embedded metadata.')
+    expect(empty).toContain('No embedded metadata')
+    expect(empty).toContain('Reorder Metadata')
+    expect(empty).not.toMatch(/aria-expanded|inspector-section-body/)
     expect(empty).not.toContain('Copy all metadata')
     expect(empty).not.toContain('Show file info')
   })

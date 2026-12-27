@@ -67,11 +67,14 @@ export default function SortControls({
   }
 
   const sortLabel = sort.kind === 'builtin' ? BUILTIN_SORTS[sort.key] : metricLabel
+  // Above the drawer breakpoint this is the only label for the scores on
+  // the photos. Keep as much of a long field name as the window allows.
+  const compactLabel = sort.kind === 'metric' && !drawer ? undefined : 'Sort'
   const dropdown = (
     <Dropdown
       value={waitingForMetric ? '' : sortValue}
       placeholder={metricLabel}
-      compactLabel="Sort"
+      compactLabel={compactLabel}
       onChange={select}
       options={metrics.options.length ? [sortBy, metrics] : [sortBy]}
       title={sortLabel ? `Sort by ${sortLabel}` : 'Sort by'}

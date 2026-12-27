@@ -509,11 +509,11 @@ def verify_viewer_resize_focus(page: Any, timeout_ms: float) -> dict[str, Any]:
     toolbar = ".toolbar-shell"
     assert_focus_inside(page, toolbar, "viewer toolbar after open")
     focus_sequence = [collect_active_element_snapshot(page)]
-    for key in ("Tab", "Tab", "Shift+Tab"):
+    for key in ("Tab", "Tab", "Tab", "Tab", "Shift+Tab"):
         page.keyboard.press(key)
         assert_focus_inside(page, toolbar, "viewer toolbar controls")
         focus_sequence.append(collect_active_element_snapshot(page))
-    expected = ["Back to grid", "Zoom level", "Fit image to window", "Zoom level"]
+    expected = ["Back to grid", "Previous image", "Next image", "Zoom level", "Fit image to window", "Zoom level"]
     if [(entry or {}).get("label") for entry in focus_sequence] != expected:
         raise OverallCleanupBrowserFailure(f"Unexpected viewer focus order: {focus_sequence!r}.")
     if not page.locator(first_cell_selector).first.evaluate("cell => Boolean(cell.closest('[inert]'))"):

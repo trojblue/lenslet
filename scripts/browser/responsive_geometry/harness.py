@@ -241,7 +241,7 @@ def assert_toolbar_focus_after_resize(page: Any, timeout_ms: float) -> None:
 
     page.set_viewport_size({"width": 800, "height": 540})
     size.focus(timeout=timeout_ms)
-    page.set_viewport_size({"width": 740, "height": 540})
+    page.set_viewport_size({"width": 799, "height": 540})
     drawer.locator('[data-toolbar-control="thumbnail-size"]').wait_for(state="attached", timeout=timeout_ms)
     page.keyboard.press("ArrowRight")
     wait_for_ui_settled(page, timeout_ms)
@@ -253,10 +253,62 @@ def assert_toolbar_focus_after_resize(page: Any, timeout_ms: float) -> None:
 
     page.keyboard.press("Enter")
     size.focus(timeout=timeout_ms)
+    page.keyboard.press("ArrowRight")
+    drawer_value = size.input_value()
+    if drawer.locator(".thumbnail-target").inner_text() != f"{drawer_value} px":
+        raise ResponsiveGeometryFailure("The drawer did not show the adjusted thumbnail size.")
     page.set_viewport_size({"width": 1440, "height": 900})
     drawer.wait_for(state="detached", timeout=timeout_ms)
+    if size.input_value() != drawer_value or not size.evaluate("slider => slider === document.activeElement"):
+        raise ResponsiveGeometryFailure("Thumbnail size lost its value or focus on returning to the full toolbar.")
+    # A single tick can leave the same number of photos in each row. Show
+    # the requested size immediately, without changing the gallery origin.
+    previous = int(size.input_value())
+    before = page.locator(".gallery-grid").evaluate("grid => grid.getBoundingClientRect().top")
+    page.keyboard.press("ArrowRight")
+    target = page.locator(".toolbar-size .thumbnail-target")
+    target.wait_for(timeout=timeout_ms)
+    value = int(size.input_value())
+    if (
+        value <= previous or target.inner_text() != f"Target size {value} px"
+        or size.get_attribute("aria-valuetext") != f"Target size {value} pixels"
+        or page.locator(".gallery-grid").evaluate("grid => grid.getBoundingClientRect().top") != before
+    ):
+        raise ResponsiveGeometryFailure("The thumbnail target did not update in place.")
+    page.keyboard.press("Escape")
+    target.wait_for(state="hidden", timeout=timeout_ms)
     if not size.evaluate("slider => slider === document.activeElement"):
-        raise ResponsiveGeometryFailure("Thumbnail size lost focus when returning to the full toolbar.")
+        raise ResponsiveGeometryFailure("Dismissing the size readout moved keyboard focus.")
+
+
+def assert_folder_focus_after_resize(page: Any, timeout_ms: float) -> None:
+    """A folder menu belongs to its pane even while focus is outside the pane."""
+    row = page.locator('[role="treeitem"][aria-level="2"]').last
+    row.press("Shift+F10", timeout=timeout_ms)
+    menu_item = page.locator('.context-menu-panel [role="menuitem"]:focus')
+    menu_item.wait_for(timeout=timeout_ms)
+    for height in (700, 220):
+        page.set_viewport_size({"width": 320, "height": height})
+        wait_for_ui_settled(page, timeout_ms)
+        if not row.is_visible() or not menu_item.is_visible():
+            raise ResponsiveGeometryFailure("Switching to a temporary pane lost the folder menu or its opener.")
+        if not row.evaluate("""row => {
+            const bounds = row.getBoundingClientRect()
+            const menu = document.querySelector('.context-menu-panel').getBoundingClientRect()
+            return bounds.bottom <= innerHeight && (menu.top >= bounds.bottom || menu.bottom <= bounds.top)
+        }"""):
+            raise ResponsiveGeometryFailure("Resizing hid the active folder offscreen or under its own menu.")
+    page.keyboard.press("Escape")
+    if not row.evaluate("row => row === document.activeElement"):
+        raise ResponsiveGeometryFailure("Dismissing the folder menu lost the focused folder.")
+
+    page.keyboard.press("Enter")
+    parent = page.locator(".toolbar-folder")
+    parent.press("Enter", timeout=timeout_ms)
+    parent.wait_for(state="detached", timeout=timeout_ms)
+    wait_for_ui_settled(page, timeout_ms)
+    if not page.locator('[role="gridcell"]:focus').is_visible():
+        raise ResponsiveGeometryFailure("Returning to the root folder did not restore keyboard focus to the gallery.")
 
 
 def run_scenario(page: Any, base_url: str, scenario: Scenario, timeout_ms: float) -> dict[str, Any]:
@@ -327,6 +379,7 @@ def run_resize_persistence_scenario(page: Any, base_url: str, timeout_ms: float)
         raise ResponsiveGeometryFailure("Right sidebar did not restore after resize-up.")
 
     assert_toolbar_focus_after_resize(page, timeout_ms)
+    assert_folder_focus_after_resize(page, timeout_ms)
     return {
         "name": "resize-persistence",
         "steps": [desktop_before, phone, desktop_after],

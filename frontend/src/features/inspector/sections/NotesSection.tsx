@@ -44,10 +44,6 @@ interface NotesSectionProps {
 function AnnotationValues({
   notes, tags, mixedNotes, mixedTags, copiedField, onCopyInfo,
 }: Pick<NotesSectionProps, 'notes' | 'tags' | 'mixedNotes' | 'mixedTags' | 'copiedField' | 'onCopyInfo'>) {
-  if (!notes && !tags && !mixedNotes && !mixedTags) {
-    return <p className="py-1 text-muted select-text">No notes or tags</p>
-  }
-
   function value(id: string, label: string, text: string, empty: string) {
     if (!text) return (
       <dl className="inspector-static-value text-muted select-text">
@@ -348,8 +344,9 @@ export function NotesSection({
     'data-inspector-conflict-slot': 'notes',
   }
   if (readOnly && !showConflictBanner) {
+    const empty = !loadError && !notes && !tags && !mixedNotes && !mixedTags
     return (
-      <InspectorSection {...section}>
+      <InspectorSection {...section} empty={empty ? { id: notesId, text: 'No notes or tags' } : undefined}>
         <div {...slot} id={notesId} tabIndex={-1} role="group" aria-label={section.title}
           className="notes-slot inspector-rows inspector-annotations"
           onBlurCapture={() => { editorFocus.current = null }}

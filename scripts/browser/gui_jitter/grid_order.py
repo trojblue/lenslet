@@ -104,17 +104,20 @@ def _wait_for_photos(page: Any, first: str) -> None:
           c.querySelector('img[data-thumbnail-reveal="decoded"]')?.naturalWidth)""", arg=first)
 
 
-def _change_metric(context: Any, base_url: str) -> dict[str, Any]:
+def _change_metric(context: Any, base_url: str, *, touch: bool = False) -> dict[str, Any]:
     """In a split window the sort trigger is the only visible score label."""
-    page = context.new_page()
+    page = context.browser.new_page(has_touch=True, is_mobile=True) if touch else context.new_page()
     try:
-        page.set_viewport_size({"width": 810, "height": 610})
+        page.set_viewport_size({"width": 640 if touch else 810, "height": 610})
         page.goto(f"{base_url}?sort=metric%3Adesc%3Aquality_score#/metrics", wait_until="domcontentloaded")
         _wait_for_photos(page, "item_1584.jpg")
         before = page.evaluate(_SAMPLE)
         if before["label"] != "quality_score" or before["images"][0]["score"] != "quality_score 1":
             raise SmokeFailure(f"Missing initial metric label or score: {before!r}")
-        page.get_by_role("button", name="Sort by quality_score", exact=True).click()
+        sort = page.get_by_role("button", name="Sort by quality_score", exact=True)
+        if not sort.locator(".truncate").evaluate("el => el.clientWidth && el.scrollWidth <= el.clientWidth + 1"):
+            raise SmokeFailure("The toolbar hid or clipped the metric name above the scores.")
+        sort.click()
         option = page.get_by_role("option", name="contrast_score", exact=True)
         return _transition(page, option, first="item_0000.jpg", metric="contrast_score")
     finally:
@@ -415,6 +418,7 @@ def exercise_grid_order(page: Any, base_url: str) -> dict[str, Any]:
         "first": first,
         "selected": selected,
         "change_metric": _change_metric(page.context, base_url),
+        "change_touch_metric": _change_metric(page.context, base_url, touch=True),
         "restore_random": _restore_random(page, base_url),
         "filter_clear": _clear_filter(page, base_url),
         "recovery": _recover(page, base_url),

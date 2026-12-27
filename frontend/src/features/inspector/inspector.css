@@ -42,14 +42,12 @@
 .inspector-filename-row {
   --row-height: 36px;
   --disclosure-width: 0px;
-  margin-bottom: -10px;
 }
 
-/* Align the check with the title unless it sits beside a disclosure. */
-.inspector-filename-row:not([data-clipped]) .inspector-copied { top: 2px; }
-
 .inspector-filename-copy {
-  display: block;
+  display: grid;
+  align-items: center;
+  min-height: var(--row-height);
   line-height: calc(18 / 14);
   width: calc(100% - var(--disclosure-width));
   padding-inline-end: 18px;
@@ -64,8 +62,13 @@
 }
 
 .inspector-filename {
-  height: 2lh;
   white-space: pre-wrap;
+}
+
+/* Avoid pushing just the extension onto the second line. Clipped names
+   already have a dedicated line for the identifying end of the filename. */
+.inspector-filename-row:not([data-clipped], [data-expanded]) .inspector-filename {
+  text-wrap: balance;
 }
 
 .inspector-filename-row[data-clipped]:not([data-expanded]) .inspector-filename > span {
@@ -85,6 +88,7 @@
 }
 
 .inspector-filename-row[data-expanded] .inspector-filename-copy {
+  display: block;
   max-height: 7lh;
   overflow: auto;
   scrollbar-width: thin;
@@ -180,8 +184,8 @@
 .inspector-preview-shell:not([hidden]) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 8px;
-  padding: 12px;
+  gap: 3px;
+  padding: 12px 12px 4px;
 }
 
 .inspector-preview-title { min-width: 0; }
@@ -204,11 +208,8 @@
     .inspector-preview-card [role="status"] { line-height: 14px; }
     .inspector-preview-card[data-preview-state="error"] > div { padding: 2px; gap: 4px; }
     .inspector-preview-card .btn { max-width: 100%; padding-inline: 2px; }
-    .inspector-filename-row { margin: 0; }
     .inspector-filename-copy { min-height: var(--row-action); }
     .inspector-filename-row:not([data-expanded]) .inspector-filename {
-      height: auto;
-      text-wrap: balance;
       -webkit-line-clamp: 3;
     }
     .inspector-filename-row:not([data-expanded]) .inspector-filename-toggle { height: 100%; }
@@ -219,17 +220,12 @@
 .app-shell[data-overlay-mode="viewer"] .sidebar-pane[data-temporary="false"] .inspector-panel,
 .sidebar-pane[data-temporary="true"] .inspector-panel:has(.inspector-preview-shell:not([hidden])) {
   scroll-padding-top: 54px;
-  .inspector-filename-row { margin: 0; }
   .inspector-filename-row:not([data-expanded]) .inspector-filename-copy {
-    display: grid;
-    align-items: center;
     min-height: var(--row-height);
   }
   .inspector-filename-row:not([data-expanded]) .inspector-filename {
-    height: auto;
     -webkit-line-clamp: 2;
   }
-  .inspector-filename-row .inspector-copied { top: calc((var(--row-height) - 14px) / 2); }
 }
 
 /* The viewer supplies the photo beside a docked panel. Keep the preview
@@ -318,11 +314,22 @@
 }
 
 .inspector-section-header {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   min-height: 36px;
-  padding: 2px 10px 2px 4px;
+  padding: 2px 10px;
+}
+
+/* Keep the grip on the first line even when secondary actions wrap. */
+.inspector-section-header:has(.inspector-grip) { padding-inline-end: 32px; }
+
+.inspector-section-message {
+  margin-left: 2px;
+  color: var(--muted);
+  font-size: 12px;
+  user-select: text;
 }
 
 .inspector-section-title,
@@ -340,9 +347,18 @@
 }
 
 .inspector-grip {
+  position: absolute;
+  right: 4px;
+  top: 2px;
   width: 25px;
   touch-action: none;
   cursor: grab;
+}
+
+@media (hover: hover) and (pointer: fine) and (forced-colors: none) {
+  .inspector-section[data-dragging="false"] .inspector-section-header:not(:hover, :focus-within) .inspector-grip {
+    color: color-mix(in srgb, var(--muted) 70%, var(--panel));
+  }
 }
 
 .inspector-grip:active { cursor: grabbing; }
@@ -362,7 +378,7 @@
 .inspector-section-actions {
   margin-left: auto;
   max-width: 100%;
-  padding-left: 6px;
+  padding-left: 4px;
 }
 
 .inspector-subtoggle,
@@ -531,34 +547,10 @@
 
 .inspector-field-list {
   position: relative;
-  --label-width: 42%;
 }
 
 .inspector-metrics {
-  --label-width: clamp(32%, 100% - 23ch, 54%);
   font-variant-numeric: tabular-nums;
-}
-
-/* Size the value column to the longest score in this group. Reserve room
-   for a typical decimal and the copy check, even with a long field name. */
-@supports (grid-template-columns: subgrid) {
-  .inspector-metrics {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(clamp(41%, 15ch, 54%), max-content) 14px;
-    column-gap: 4px;
-  }
-
-  .inspector-metrics .inspector-copy-row,
-  .inspector-panel .inspector-metrics .inspector-copy-value {
-    display: grid;
-    grid-column: 1 / -1;
-    grid-template-columns: subgrid;
-  }
-
-  .inspector-metrics .inspector-copy-row:not([data-expanded]) .ui-kv-value {
-    max-inline-size: 50cqw;
-    padding-inline-end: var(--disclosure-width);
-  }
 }
 
 .inspector-copy-row[data-highlighted] :is(.ui-kv-label, .ui-kv-value) { color: var(--accent-hover); }
@@ -578,12 +570,13 @@
 .inspector-static-value,
 .inspector-panel .inspector-copy-value {
   display: grid;
-  /* Grow labels with the text while leaving space for 4096×4096 and the copy indicator. */
-  --label-fit: min(9ch, 100% - 11ch);
-  grid-template-columns: var(--label-width, max(80px, 29%, var(--label-fit))) minmax(0, 1fr) calc(14px + var(--disclosure-width, 0px));
+  /* Keep one value column across fields and photos, independent of score
+     precision. The last track and gap reserve 16px for the copy check. */
+  --label-fit: min(10ch, 100% - 12ch);
+  grid-template-columns: max(82px, 33%, var(--label-fit)) minmax(0, 1fr) calc(10px + var(--disclosure-width, 0px));
   width: 100%;
   text-align: left;
-  gap: 4px;
+  gap: 6px;
   align-items: center;
   min-height: var(--row-height, 26px);
   padding: 4px 0;
@@ -738,10 +731,22 @@
   max-height: 1lh;
 }
 
-.inspector-copy-row:not([data-expanded]) .ui-kv-value[data-kind="path"] {
+/* A score is an exact filter bound. Use the full-value disclosure for
+   overflow instead of rounding it or wrapping a lone digit. */
+.inspector-copy-row:not([data-expanded]) .ui-kv-value:is([data-kind="path"], [data-kind="score"]) {
   display: block;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+/* With large text in a narrow panel, give each score the full line instead
+   of requiring a separate disclosure for almost every value. */
+@container (width < 32ch) {
+  .inspector-panel .inspector-copy-row:not([data-expanded]) .inspector-copy-value:has([data-kind="score"]) {
+    grid-template-columns: minmax(0, 1fr);
+    padding-inline-end: calc(16px + var(--disclosure-width));
+    row-gap: 0;
+  }
 }
 
 /* The filename and the last part of a nested field identify the value. */
@@ -981,6 +986,7 @@
 }
 
 @media (pointer: coarse) {
+  .inspector-section-header { min-height: 44px; }
   .metadata-actions .btn-icon, .metadata-column-nav .btn { width: 40px; }
   .inspector-filename-row, .inspector-panel .inspector-copy-row { --row-action: 40px; --row-height: 40px; }
   .inspector-table-toggle { padding-block: 12px; }
@@ -997,5 +1003,6 @@
   }
   .inspector-star-row, .rating-slot, .rating-conflict { height: 46px; }
   .inspector-grip { width: 32px; }
+  .inspector-section-header:has(.inspector-grip) { padding-inline-end: 40px; }
   .inspector-panel .inspector-input { font-size: 16px; }
 }

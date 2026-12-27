@@ -2,7 +2,7 @@ import { Fragment } from 'react'
 
 const separators = {
   path: /(?<=[/\\])|(?=\.[^./\\]+$)/,
-  filename: /(?<=[_/-])|(?=\.[^./\\]+$)/,
+  filename: /(?<=[_/\\-])|(?=\.[^./\\]+$)/,
   field: /(?<=[_./-])|(?=\[)|(?<=[a-z])(?=[A-Z])/,
 }
 

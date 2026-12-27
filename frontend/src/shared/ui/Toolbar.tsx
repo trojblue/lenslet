@@ -2,7 +2,7 @@ import FitImageButton from './FitImageButton'
 import type { ViewerZoom } from '../../lib/imageTransform'
 import { usePopoverDismiss } from '../hooks/usePopoverDismiss'
 import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef } from 'react'
-import { ArrowLeft, Calculator, ChartColumn, Check, ChevronLeft, ChevronRight, FolderTree, GalleryHorizontal, LayoutGrid, ListChecks, Menu, PanelLeft, PanelRight, RefreshCw, Search, SearchCheck, X } from 'lucide-react'
+import { ArrowLeft, Calculator, ChartColumn, Check, ChevronLeft, ChevronRight, FolderTree, LayoutGrid, ListChecks, Menu, PanelLeft, PanelRight, RefreshCw, Search, SearchCheck, X } from 'lucide-react'
 import GalleryScope, { type GalleryNavigation } from './toolbar/GalleryScope'
 import SearchField, { useSearchFocus } from './toolbar/SearchField'
 import SyncIndicator, { type SyncIndicatorData } from './SyncIndicator'
@@ -14,7 +14,7 @@ import ToolbarFilterMenu from './toolbar/ToolbarFilterMenu'
 import ToolbarMobileDrawer from './toolbar/ToolbarMobileDrawer'
 import { useToolbarFocus } from './toolbar/useToolbarFocus'
 import type { GallerySettings } from './ThemeSettingsMenu'
-import { GRID_ITEM_SIZE_CONTRACT } from '../../lib/gridItemSize'
+import ThumbnailSize from './toolbar/ThumbnailSize'
 
 const panels = {
   folders: { name: 'folders', icon: FolderTree },
@@ -31,7 +31,7 @@ function PanelButton({ tool, open = false, onToggle, compact = false }: {
 }) {
   const left = tool !== 'inspector'
   const label = `${open ? 'Hide' : 'Open'} ${panels[tool].name}`
-  const Icon = tool === 'folders' && !compact ? PanelLeft : panels[tool].icon
+  const Icon = left && !compact ? PanelLeft : panels[tool].icon
   return (
     <button
       type="button"
@@ -43,7 +43,11 @@ function PanelButton({ tool, open = false, onToggle, compact = false }: {
       title={compact ? label : `${label} (${left ? 'Ctrl+B' : 'Ctrl+Alt+B'})`}
       onClick={onToggle}
     >
-      <Icon size={18} aria-hidden />
+      <Icon size={18} aria-hidden>
+        {open && !compact && (
+          <rect x={left ? 3 : 15} y="3" width="6" height="18" rx="2" fill="currentColor" stroke="none" />
+        )}
+      </Icon>
     </button>
   )
 }
@@ -160,8 +164,8 @@ export default function Toolbar({
   const collapseSort = useMediaQuery(LAYOUT_MEDIA_QUERIES.compactSort)
   const collapseSize = useMediaQuery(LAYOUT_MEDIA_QUERIES.compactSize)
   const isPhone = useMediaQuery(LAYOUT_MEDIA_QUERIES.phone)
-  const toolbarFocus = useToolbarFocus({ isNarrow, collapseSort, collapseSize, isPhone, showSelect: !!onToggleMultiSelectMode })
   const isToolbarCompact = useMediaQuery(LAYOUT_MEDIA_QUERIES.toolbarCompact)
+  const toolbarFocus = useToolbarFocus({ isNarrow, collapseSort, collapseSize, isPhone, showSelect: !!onToggleMultiSelectMode })
   const showMobileDrawer = isNarrow && !viewerActive
   const selectionAction = multiSelectMode ? 'Done' : 'Select'
   const SelectionIcon = multiSelectMode ? Check : ListChecks
@@ -226,18 +230,7 @@ export default function Toolbar({
   const starsInFilterList = starsInFilter ?? []
   const totalFilterCount = getTotalFilterCount(filterCount, starsInFilterList.length)
   const sizeControl = onGridItemSize && (
-    <input
-      type="range"
-      data-toolbar-control="thumbnail-size"
-      min={GRID_ITEM_SIZE_CONTRACT.min}
-      max={GRID_ITEM_SIZE_CONTRACT.max}
-      step={GRID_ITEM_SIZE_CONTRACT.step}
-      value={gridItemSize ?? GRID_ITEM_SIZE_CONTRACT.default}
-      onChange={(event) => onGridItemSize(Number(event.target.value))}
-      className="zoom-slider"
-      aria-label="Thumbnail size"
-      title="Thumbnail size"
-    />
+    <ThumbnailSize size={gridItemSize} onChange={onGridItemSize} />
   )
 
   return (
@@ -324,6 +317,34 @@ export default function Toolbar({
             </button>
           </div>
         )}
+        <div className="toolbar-slot toolbar-slot-nav" hidden={!showToolbarNav} data-toolbar-slot="nav" data-image-navigation>
+          <div className={`toolbar-nav flex items-center gap-1 ${showToolbarNav ? '' : 'toolbar-control-hidden'}`} aria-hidden={!showToolbarNav}>
+            <button
+              className="btn btn-icon"
+              data-toolbar-control="previous-image"
+              title="Previous image (Left arrow or A)"
+              onClick={() => showToolbarNav && canPrevImage && onPrevImage?.()}
+              aria-label="Previous image"
+              aria-disabled={!showToolbarNav || !canPrevImage}
+              disabled={!showToolbarNav}
+              tabIndex={showToolbarNav ? 0 : -1}
+            >
+              <ChevronLeft size={18} aria-hidden />
+            </button>
+            <button
+              className="btn btn-icon"
+              data-toolbar-control="next-image"
+              title="Next image (Right arrow or D)"
+              onClick={() => showToolbarNav && canNextImage && onNextImage?.()}
+              aria-label="Next image"
+              aria-disabled={!showToolbarNav || !canNextImage}
+              disabled={!showToolbarNav}
+              tabIndex={showToolbarNav ? 0 : -1}
+            >
+              <ChevronRight size={18} aria-hidden />
+            </button>
+          </div>
+        </div>
       </div>
 
       <div className="toolbar-center">
@@ -356,7 +377,12 @@ export default function Toolbar({
                 </button>
                 <button type="button" className="btn btn-icon" data-toolbar-control="layout-adaptive" aria-pressed={viewMode === 'adaptive'} aria-label="Justified rows"
                   title="Justified rows" onClick={() => onViewMode?.('adaptive')}>
-                  <GalleryHorizontal size={16} aria-hidden />
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
+                    <rect x="2" y="3" width="12" height="7" rx="1.5" />
+                    <rect x="18" y="3" width="4" height="7" rx="1.5" />
+                    <rect x="2" y="14" width="6" height="7" rx="1.5" />
+                    <rect x="12" y="14" width="10" height="7" rx="1.5" />
+                  </svg>
                 </button>
               </div>}
               {sizeControl}
@@ -366,35 +392,6 @@ export default function Toolbar({
       </div>
 
       <div className="toolbar-right">
-        <div className="toolbar-slot toolbar-slot-nav" hidden={!showToolbarNav} data-toolbar-slot="nav" data-image-navigation>
-          <div className={`toolbar-nav flex items-center gap-1 ${showToolbarNav ? '' : 'toolbar-control-hidden'}`} aria-hidden={!showToolbarNav}>
-            <button
-              className="btn btn-icon"
-              data-toolbar-control="previous-image"
-              title="Previous image (Left arrow or A)"
-              onClick={() => showToolbarNav && canPrevImage && onPrevImage?.()}
-              aria-label="Previous image"
-              aria-disabled={!showToolbarNav || !canPrevImage}
-              disabled={!showToolbarNav}
-              tabIndex={showToolbarNav ? 0 : -1}
-            >
-              <ChevronLeft size={18} aria-hidden />
-            </button>
-            <button
-              className="btn btn-icon"
-              data-toolbar-control="next-image"
-              title="Next image (Right arrow or D)"
-              onClick={() => showToolbarNav && canNextImage && onNextImage?.()}
-              aria-label="Next image"
-              aria-disabled={!showToolbarNav || !canNextImage}
-              disabled={!showToolbarNav}
-              tabIndex={showToolbarNav ? 0 : -1}
-            >
-              <ChevronRight size={18} aria-hidden />
-            </button>
-          </div>
-        </div>
-
         {!isPhone ? (
           <div className="toolbar-slot toolbar-slot-search-desktop" hidden={!showDesktopSearch} data-toolbar-slot="search-desktop">
             <SearchField {...searchField} visible={showDesktopSearch} />

@@ -3,31 +3,31 @@
     "file": "assets/fetcher-CKjLXYZM.js",
     "name": "fetcher"
   },
-  "_mediaResourceState-BOytu3Dh.js": {
-    "file": "assets/mediaResourceState-BOytu3Dh.js",
+  "_mediaResourceState-DLpq3sNm.js": {
+    "file": "assets/mediaResourceState-DLpq3sNm.js",
     "name": "mediaResourceState",
     "imports": [
       "_fetcher-CKjLXYZM.js",
       "index.html"
     ]
   },
-  "_minus-CgUspIZn.js": {
-    "file": "assets/minus-CgUspIZn.js",
+  "_minus-CRDOnDaC.js": {
+    "file": "assets/minus-CRDOnDaC.js",
     "name": "minus",
     "imports": [
-      "_useZoomPan-DxPnylbq.js"
+      "_useZoomPan-ymRy8fcR.js"
     ]
   },
-  "_sortable.esm-C4wrh4gd.js": {
-    "file": "assets/sortable.esm-C4wrh4gd.js",
+  "_sortable.esm-D-XIU9_W.js": {
+    "file": "assets/sortable.esm-D-XIU9_W.js",
     "name": "sortable.esm",
     "imports": [
       "_fetcher-CKjLXYZM.js",
       "index.html"
     ]
   },
-  "_useZoomPan-DxPnylbq.js": {
-    "file": "assets/useZoomPan-DxPnylbq.js",
+  "_useZoomPan-ymRy8fcR.js": {
+    "file": "assets/useZoomPan-ymRy8fcR.js",
     "name": "useZoomPan",
     "imports": [
       "_fetcher-CKjLXYZM.js",
@@ -35,7 +35,7 @@
     ]
   },
   "index.html": {
-    "file": "assets/index-Gd1_JIcm.js",
+    "file": "assets/index-B_jo3iqi.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
@@ -48,11 +48,11 @@
       "src/api/items.ts"
     ],
     "css": [
-      "assets/index-1PPKxGA2.css"
+      "assets/index-d4Ei46ik.css"
     ]
   },
   "src/api/items.ts": {
-    "file": "assets/items-DBmd1zWb.js",
+    "file": "assets/items-LUyDW180.js",
     "name": "items",
     "src": "src/api/items.ts",
     "isDynamicEntry": true,
@@ -62,7 +62,7 @@
     ]
   },
   "src/app/AppShell.tsx": {
-    "file": "assets/AppShell-JceWATbl.js",
+    "file": "assets/AppShell-DeEXh7nz.js",
     "name": "AppShell",
     "src": "src/app/AppShell.tsx",
     "isDynamicEntry": true,
@@ -70,8 +70,8 @@
       "_fetcher-CKjLXYZM.js",
       "index.html",
       "src/api/items.ts",
-      "_mediaResourceState-BOytu3Dh.js",
-      "_useZoomPan-DxPnylbq.js"
+      "_mediaResourceState-DLpq3sNm.js",
+      "_useZoomPan-ymRy8fcR.js"
     ],
     "dynamicImports": [
       "src/features/inspector/Inspector.tsx",
@@ -82,7 +82,7 @@
     ]
   },
   "src/features/compare/CompareViewer.tsx": {
-    "file": "assets/CompareViewer-m5bn7TiU.js",
+    "file": "assets/CompareViewer-Nt4_i1Oi.js",
     "name": "CompareViewer",
     "src": "src/features/compare/CompareViewer.tsx",
     "isDynamicEntry": true,
@@ -90,9 +90,9 @@
       "_fetcher-CKjLXYZM.js",
       "index.html",
       "src/api/items.ts",
-      "_mediaResourceState-BOytu3Dh.js",
-      "_useZoomPan-DxPnylbq.js",
-      "_minus-CgUspIZn.js",
+      "_mediaResourceState-DLpq3sNm.js",
+      "_useZoomPan-ymRy8fcR.js",
+      "_minus-CRDOnDaC.js",
       "src/app/AppShell.tsx"
     ],
     "css": [
@@ -100,7 +100,7 @@
     ]
   },
   "src/features/inspector/Inspector.tsx": {
-    "file": "assets/Inspector-CIdlwkkP.js",
+    "file": "assets/Inspector-By4UTcWs.js",
     "name": "Inspector",
     "src": "src/features/inspector/Inspector.tsx",
     "isDynamicEntry": true,
@@ -108,26 +108,26 @@
       "_fetcher-CKjLXYZM.js",
       "index.html",
       "src/api/items.ts",
-      "_mediaResourceState-BOytu3Dh.js",
-      "_useZoomPan-DxPnylbq.js",
+      "_mediaResourceState-DLpq3sNm.js",
+      "_useZoomPan-ymRy8fcR.js",
       "src/app/AppShell.tsx",
-      "_sortable.esm-C4wrh4gd.js"
+      "_sortable.esm-D-XIU9_W.js"
     ],
     "css": [
-      "assets/Inspector--Q1oLKzF.css"
+      "assets/Inspector-DE73aH3V.css"
     ]
   },
   "src/features/ranking/RankingApp.tsx": {
-    "file": "assets/RankingApp-Isjwc3a6.js",
+    "file": "assets/RankingApp-1ciEdpiG.js",
     "name": "RankingApp",
     "src": "src/features/ranking/RankingApp.tsx",
     "isDynamicEntry": true,
     "imports": [
       "_fetcher-CKjLXYZM.js",
       "index.html",
-      "_useZoomPan-DxPnylbq.js",
-      "_minus-CgUspIZn.js",
-      "_sortable.esm-C4wrh4gd.js"
+      "_useZoomPan-ymRy8fcR.js",
+      "_minus-CRDOnDaC.js",
+      "_sortable.esm-D-XIU9_W.js"
     ],
     "css": [
       "assets/RankingApp-rd0aIEBh.css"

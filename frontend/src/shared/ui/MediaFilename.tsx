@@ -10,6 +10,20 @@ type Props = {
   className?: string
 }
 
+// A deep directory can otherwise leave every photo looking like the same
+// "Trip/Unedited originals…_12.jpg". Shorten folders before the filename.
+function ClippedFilename({ label }: { label: string }) {
+  const split = Math.max(label.lastIndexOf('/'), label.lastIndexOf('\\'))
+  if (split <= 0) return <FilenameText name={label} />
+  return (
+    <span className="media-path">
+      <span className="filename-start">{label.slice(0, split)}</span>
+      {label[split]}
+      <span className="media-basename"><FilenameText name={label.slice(split + 1)} /></span>
+    </span>
+  )
+}
+
 // Keep short names as selectable text. Only a clipped name needs a control.
 export default function MediaFilename({ path, label, side, className = '' }: Props) {
   const root = useRef<HTMLDivElement | null>(null)
@@ -28,7 +42,7 @@ export default function MediaFilename({ path, label, side, className = '' }: Pro
       // Include the room the disclosure itself occupies when testing fit.
       const button = node.nextElementSibling
       const free = button ? button.getBoundingClientRect().right - node.getBoundingClientRect().right : 0
-      const parts = node.querySelectorAll('.filename-start, .filename-ending')
+      const parts = node.querySelectorAll('.filename-start, .filename-ending, .media-basename')
       let overflow = node.scrollWidth - node.clientWidth
       for (const part of parts) overflow += part.scrollWidth - part.clientWidth
       setClipped(overflow > free + 1)
@@ -74,7 +88,7 @@ export default function MediaFilename({ path, label, side, className = '' }: Pro
       {side && <strong>{side}</strong>}
       <span id={id} ref={text} className={expanded ? undefined : 'truncate'} title={path}
         aria-live={side ? undefined : 'polite'}>
-        {clipped && !expanded ? <FilenameText name={label} /> : label}
+        {clipped && !expanded ? <ClippedFilename label={label} /> : label}
       </span>
       {clipped && (
         <button

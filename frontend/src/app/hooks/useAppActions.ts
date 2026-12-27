@@ -35,11 +35,11 @@ export function useAppActions({
     // As with viewer previews, a menu outside the picks must leave their
     // order, range anchor and Inspector drafts intact.
     if (!multiSelectMode && selectedPaths.length <= 1 && paths !== selectedPaths) setSelectedPaths(paths)
-    setCtx({ x: anchor.x, y: anchor.y, kind: 'grid', payload: { paths } })
+    setCtx({ anchor, kind: 'grid', payload: { paths } })
   }, [multiSelectMode, selectedPaths, setSelectedPaths])
 
-  const openFolderActions = useCallback<OpenFolderActions>((path, { x, y }, clippedLabel) => {
-    setCtx({ x, y, kind: 'tree', payload: { path, clippedLabel } })
+  const openFolderActions = useCallback<OpenFolderActions>((path, anchor, clippedLabel) => {
+    setCtx({ anchor, kind: 'tree', payload: { path, clippedLabel } })
   }, [])
 
   return {

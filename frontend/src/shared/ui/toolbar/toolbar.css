@@ -3,18 +3,19 @@
   z-index: var(--z-toolbar);
   height: var(--toolbar-h);
   display: grid;
-  /* Let the folder take spare room after the image tools and search field.
-     Selecting images changes the content, never the position of Sort. */
-  grid-template-columns: minmax(0, max-content) max-content minmax(max-content, 1fr);
+  /* Share space equally on either side of the display controls. Shrink
+     the folder and sort fields only after both gaps reach their minimum. */
+  grid-template-columns: minmax(0, max-content) max-content max-content;
+  justify-content: space-between;
   align-items: center;
-  column-gap: clamp(10px, 1.45vw, 24px);
-  padding: 0 14px 0 12px;
+  column-gap: 16px;
+  padding: 0 12px;
   background: var(--panel);
   border-bottom: 1px solid var(--border);
 }
 
 .toolbar-left, .toolbar-right, .toolbar-scope, .toolbar-sort, .toolbar-panels,
-.toolbar-slot, .toolbar-size, .toolbar-center, .brand {
+.toolbar-slot, .toolbar-size, .thumbnail-size, .toolbar-center, .brand {
   display: flex;
   align-items: center;
   min-width: 0;
@@ -29,6 +30,7 @@
   font-weight: 600;
   letter-spacing: -0.55px;
 }
+.toolbar-scope .brand { gap: 9px; font-size: 17px; letter-spacing: -0.4px; }
 
 .brand svg {
   fill: var(--accent-hover);
@@ -39,8 +41,13 @@
 
 .toolbar-scope {
   container: toolbar-scope / inline-size;
-  width: clamp(226px, 21vw, 350px);
-  gap: 10px;
+  gap: 8px;
+}
+
+/* Start Sort at the image gutter. A collapsed rail still has room for
+   the gallery name and selection. A very wide tree leaves room for Sort. */
+@media (min-width: 901px) {
+  .toolbar-scope { width: clamp(252px, var(--grid-left) - 8px, 26vw); }
 }
 
 .toolbar-count {
@@ -53,6 +60,10 @@
   text-overflow: ellipsis;
 }
 .toolbar-count span { display: inline-block; white-space: nowrap; }
+/* Align the first digit with the text inset in Clear selection. */
+@container toolbar-scope (min-width: 110px) {
+  .brand + .toolbar-count { margin-inline-start: 4px; }
+}
 .toolbar-scope[data-selection] .toolbar-count { display: none; }
 .toolbar-folder, .toolbar-quick, .gallery-actions, .gallery-layout {
   display: flex;
@@ -87,7 +98,7 @@
    total on the hidden second line must not squeeze the folder name. */
 .toolbar-folder + .toolbar-count {
   flex: 1 0 auto;
-  min-width: 7ch;
+  min-width: 4ch;
   max-width: calc(100% - 34px);
 }
 .gallery-actions { min-width: 0; max-width: 100%; gap: 4px; flex: none; }
@@ -97,21 +108,28 @@
 }
 /* With a folder, reserve the two actions and let the name take the rest.
    A long count needs room for its digits even with the label hidden. */
-.toolbar-folder ~ .gallery-actions[data-multiple] { flex: 1 0 86px; }
+.toolbar-folder ~ .gallery-actions[data-multiple] {
+  /* Clear selection and its gap occupy 44px. Compare grows on phones. */
+  flex: 1 0 max(78px, 44px + var(--phone-action-width, 32px));
+}
 .toolbar-folder ~ .gallery-actions[data-multiple]:has(.gallery-selection:not([data-digits="1"], [data-digits="2"])) {
   flex-basis: max(86px, 7ch + 32px);
 }
 .toolbar-scope .gallery-selection {
   min-width: 40px;
   flex-shrink: 1;
-  gap: 6px;
-  padding-inline: 8px 5px;
-  background: var(--surface);
+  gap: 4px;
+  padding-inline: 4px;
+  color: var(--text-secondary);
+  font-weight: 400;
 }
-.toolbar-scope .gallery-selection:hover { background: var(--surface-hover); }
-.gallery-selection svg { flex-shrink: 0; }
-@container gallery-actions (width < max(164px, 19ch)) {
+.gallery-selection svg { flex-shrink: 0; color: var(--muted); }
+.gallery-selection:is(:hover, :focus-visible) svg { color: inherit; }
+@container gallery-actions (width < max(156px, 19ch)) {
   .selection-label { display: none; }
+}
+@container gallery-actions (width < max(164px, 20ch)) {
+  .gallery-selection[data-digits="2"] .selection-label { display: none; }
 }
 @container gallery-actions (width < max(196px, 23ch)) {
   .gallery-selection:not([data-digits="1"], [data-digits="2"]) .selection-label { display: none; }
@@ -123,21 +141,22 @@
   max-width: 88px;
   gap: 4px;
   color: var(--accent-hover);
-  padding-inline: 4px;
+  padding-inline: 3px;
 }
 .gallery-compare span { display: none; }
-@container gallery-compare (width >= max(56px, 7.2ch)) {
+@container gallery-compare (width >= max(54px, 7ch)) {
   .gallery-compare span { display: block; }
   .gallery-compare svg { display: none; }
 }
 @container gallery-compare (width >= max(76px, 7.2ch + 22px)) {
   .gallery-compare svg { display: block; }
 }
-@container toolbar-scope (width < max(226px, 15ch + 72px)) {
-  .toolbar-scope[data-selection] .brand { gap: 0; font-size: 0; }
-}
-@container toolbar-scope (max-width: 175px) {
+@container toolbar-scope (width < max(192px, 15ch + 72px)) {
   .toolbar-scope .brand { gap: 0; font-size: 0; }
+}
+@container toolbar-scope (max-width: 200px) {
+  .toolbar-folder { font-size: 13px; gap: 4px; }
+  .toolbar-folder svg { width: 15px; }
 }
 @container toolbar-scope (max-width: 170px) {
   .toolbar-folder { gap: 2px; }
@@ -153,15 +172,12 @@
   .toolbar-scope[data-selection]:not([data-selection="1"]) .toolbar-folder svg { width: 14px; }
 }
 @container toolbar-scope (width < max(146px, 17ch + 10px)) {
-  .toolbar-scope[data-selection]:not([data-selection="1"]) :is(.brand, .toolbar-folder) { display: none; }
+  .toolbar-scope[data-selection]:not([data-selection="1"]) .brand,
+  .toolbar-scope:has(.gallery-selection:not([data-digits="1"], [data-digits="2"])) .toolbar-folder { display: none; }
 }
 @container toolbar-scope (width < max(126px, 8ch + 68px)) {
-  .toolbar-scope[data-selection] .brand { display: none; }
-}
-/* A count or a single clear action can share a much smaller slot with
-   the parent folder than Compare. Let the unit wrap off the count line. */
-@container toolbar-scope (width < max(126px, 15ch + 28px)) {
-  .toolbar-folder + .toolbar-count { min-width: 4ch; }
+  .toolbar-scope[data-selection] .brand,
+  .toolbar-scope[data-selection]:not([data-selection="1"]) .toolbar-folder { display: none; }
 }
 @container toolbar-scope (width < 126px) {
   .gallery-actions { gap: 2px; }
@@ -222,9 +238,9 @@
 .toolbar-back-btn { padding-inline: 8px 12px; }
 .toolbar-shell button:focus-visible { outline-offset: -1px; }
 .toolbar-slot-refresh, .toolbar-filter, .toolbar-sort-dir { flex: none; }
-.toolbar-sort { gap: 10px; }
+.toolbar-sort { gap: 6px; }
 .toolbar-sort-controls {
-  --sort-width: clamp(100px, 20vw - 74px, 150px);
+  --sort-width: clamp(max(110px, 10ch + 26px), 5vw + 62px, 152px);
   display: flex;
   align-items: center;
   min-width: 0;
@@ -241,8 +257,9 @@
   border-radius: var(--radius-sm) 0 0 var(--radius-sm);
 }
 .dropdown-trigger.toolbar-sort-trigger[aria-expanded="true"] { background: var(--surface-hover); }
-@container sort-field (width < max(114px, 9ch + 38px)) {
-  .dropdown-trigger.toolbar-sort-trigger { padding-inline: 6px 4px; gap: 3px; }
+@container sort-field (width < max(126px, 10ch + 40px)) {
+  /* Grow padding out of the space left by ten digits and the chevron. */
+  .dropdown-trigger.toolbar-sort-trigger { padding-inline: clamp(4px, 50cqi - 5ch - 9px, 10px); gap: 3px; }
 }
 @container sort-field (width < calc(9ch + 24px)) {
   .dropdown-trigger[data-compact-label] { padding-inline: 4px; gap: 2px; }
@@ -253,10 +270,10 @@
   .dropdown-trigger[data-compact-label] { justify-content: center; padding-inline: 2px; }
   .dropdown-trigger[data-compact-label] svg { display: none; }
 }
-/* Leave room for the parent arrow, a name such as Run 10 and the count
-   or clear action. Keep Sort anchored through selection changes. */
+/* Let the scope yield first when larger text widens the sort field. Keep
+   seven digits and the Compare action available throughout selection. */
 @media (min-width: 640px) {
-  .toolbar-scope { flex-shrink: 6; min-width: clamp(96px, 11ch + 8px, 142px); }
+  .toolbar-scope { flex-shrink: 20; min-width: clamp(96px, 7ch + 38px, 142px); }
 }
 .toolbar-sort .toolbar-sort-dir.btn {
   background: var(--surface);
@@ -291,14 +308,39 @@
 
 .toolbar-center { justify-content: center; }
 .toolbar-size { gap: 14px; }
-.toolbar-size::before, .toolbar-panels::before {
+.thumbnail-size { position: relative; }
+.thumbnail-target {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+/* Filling each row makes its rendered size differ from the slider target. */
+.toolbar-size .thumbnail-target {
+  display: none;
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  border-radius: var(--radius-sm);
+  padding: 5px 9px;
+  color: var(--text);
+  background: var(--surface-overlay);
+  box-shadow: var(--shadow-md);
+  pointer-events: none;
+}
+/* Native touch dragging may move the range without setting :active. */
+.toolbar-size input:active + .thumbnail-target,
+.toolbar-size input:focus-visible + .thumbnail-target:not([data-hint="dismissed"]),
+.toolbar-size .thumbnail-target[data-hint="touch"] { display: block; }
+.toolbar-panels::before,
+.toolbar-slot-nav::before {
   content: '';
   width: 1px;
   height: 16px;
   background: var(--border);
 }
-.toolbar-size .zoom-slider { width: clamp(86px, 9vw, 152px); min-width: 0; }
-.toolbar-right { justify-content: flex-end; gap: 10px; }
+.toolbar-size .zoom-slider { width: clamp(96px, 10vw, 172px); min-width: 0; }
+.toolbar-right { justify-content: flex-end; gap: 14px; }
 .toolbar-panels { flex: none; gap: 2px; }
 .toolbar-quick { flex: none; }
 .toolbar-quick .toolbar-select { container: toolbar-select / inline-size; min-width: 54px; padding-inline: 4px; }
@@ -307,29 +349,31 @@
   .toolbar-select svg { display: block; }
   .toolbar-select span { display: none; }
 }
-.toolbar-panels::before { margin-right: 7px; }
+.toolbar-panels::before { margin-right: 10px; }
 .toolbar-shell-viewer .toolbar-panels::before { display: none; }
-.gallery-layout { gap: 3px; }
+.gallery-layout { gap: 2px; }
 .gallery-layout .btn-icon { border-radius: var(--radius-sm); }
 .gallery-layout .btn-icon[aria-pressed="true"] { background: var(--accent-muted); color: var(--accent-hover); }
 
-.toolbar-panels .btn-icon[aria-expanded="true"] svg rect {
-  fill: var(--accent-muted);
-}
 .toolbar-panels .btn-icon[aria-expanded="true"] { background: transparent; }
 
-.toolbar-filter > .btn { container: toolbar-filter / inline-size; width: 104px; padding-inline: 5px; gap: 6px; }
+.toolbar-filter > .btn {
+  container: toolbar-filter / inline-size;
+  width: max(96px, 7.5ch + 36px);
+  justify-content: flex-start;
+  padding-inline: 10px 3px;
+  gap: 5px;
+}
+.toolbar-filter > .btn-ghost { color: var(--text-secondary); }
 .toolbar-filter > .btn-active { border-color: transparent; color: var(--accent-hover); }
 .toolbar-filter > .btn svg { flex: none; }
-@container toolbar-filter (width < calc(8ch + 27px)) {
+@container toolbar-filter (width < calc(7ch + 24px)) {
   .toolbar-filters-label { display: none; }
 }
 .toolbar-filters-count {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 18px;
-  padding: 0 4px;
   border-radius: 4px;
   color: inherit;
   font-size: 12px;
@@ -357,7 +401,7 @@
 .toolbar-slot-search-desktop {
   container: search-field / inline-size;
   min-width: 0;
-  width: clamp(216px, 21vw, 360px);
+  width: clamp(206px, 18vw, 310px);
 }
 .toolbar-search > svg { position: absolute; left: 11px; color: var(--muted); pointer-events: none; }
 .toolbar-search input {
@@ -365,14 +409,23 @@
   width: 100%;
   padding-inline: 34px;
   background: var(--surface-inset);
-  border-color: var(--border);
+  border-color: var(--border-subtle);
 }
 .toolbar-search input:not(:focus) { text-overflow: ellipsis; }
 
 .toolbar-search :is(button, kbd) { position: absolute; right: 2px; color: var(--muted); }
 .toolbar-search button { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 5px; }
 .toolbar-search button:hover { color: var(--text); }
-.toolbar-search kbd { right: 12px; font: inherit; font-size: 12px; }
+.toolbar-search kbd {
+  right: 6px;
+  min-width: 17px;
+  text-align: center;
+  font: inherit;
+  font-size: 12px;
+  line-height: 17px;
+  border-radius: 4px;
+  background: var(--surface);
+}
 .toolbar-search:focus-within kbd { visibility: hidden; }
 
 .sync-indicator {
@@ -488,16 +541,12 @@
   .toolbar-shell { column-gap: 10px; }
   .toolbar-right { gap: 6px; }
   .toolbar-slot-search-desktop { width: clamp(172px, 20vw, 224px); }
-  .toolbar-sort { gap: 6px; }
-  .toolbar-size { gap: 9px; }
   .toolbar-size .zoom-slider { width: 86px; }
 }
 
 @media (max-width: 1024px), (max-width: 1160px) and (any-pointer: coarse) {
-  .toolbar-filter > .btn { width: max(44px, 3ch + 24px); padding-inline: 2px; gap: 3px; }
+  .toolbar-filter > .btn { width: max(44px, 3ch + 24px); padding-inline: 2px; gap: 3px; justify-content: center; }
   .toolbar-filter:not(.toolbar-filter-drawer) .toolbar-filters-count {
-    min-width: 0;
-    padding: 0;
     font-size: 11px;
     font-weight: 600;
     background: transparent;
@@ -534,7 +583,20 @@
     box-shadow: inset 0 0 0 1px var(--border);
   }
   .toolbar-search input { background: transparent; border-color: transparent; }
-  .toolbar-search:focus-within { box-shadow: inset 0 0 0 1px var(--accent-hover); }
+}
+
+/* The visual field can be shorter than the input's touch target. Draw
+   one focus ring on the field and let the clear button keep its own. */
+@media (forced-colors: none) {
+  .toolbar-search:has(input:focus-visible) {
+    outline: 2px solid var(--accent-hover);
+    border-radius: var(--radius);
+    box-shadow: none;
+  }
+  .toolbar-search:has(input:focus-visible) input {
+    outline: none;
+    border-color: transparent;
+  }
 }
 
 @media (min-width: 901px) and (any-pointer: coarse) {
@@ -545,7 +607,7 @@
 }
 @media (min-width: 901px) and (max-width: 1160px) and (any-pointer: coarse) {
   .toolbar-shell { padding-inline: 8px; }
-  .toolbar-slot-search-desktop { width: clamp(120px, 100vw - 833px, 172px); }
+  .toolbar-slot-search-desktop { width: clamp(116px, 100vw - 833px, 172px); }
 }
 @media (min-width: 1181px) and (any-pointer: coarse) {
   .toolbar-slot-search-desktop { width: clamp(176px, 50vw - 405px, 340px); }
@@ -576,7 +638,6 @@
   .toolbar-shell-viewer .zoom-slider { width: min(160px, 20vw); min-width: 0; }
   .mobile-drawer[hidden] { visibility: hidden; }
   .toolbar-scope { width: auto; flex: 1; gap: 4px; }
-  .toolbar-folder + .toolbar-count { margin-inline-start: clamp(0px, 100cqi - 108px, 4px); }
   .toolbar-right { gap: 4px; }
   .toolbar-search-row { grid-column: 1 / -1; padding-right: 4px; }
   .toolbar-search-row-hidden { display: none; pointer-events: none; }
@@ -618,6 +679,9 @@
     height: 44px;
   }
   .drawer-size input { width: 100%; height: 44px; min-width: 0; }
+  .drawer-size .thumbnail-size { flex: 1; }
+  .drawer-size .thumbnail-target { min-width: 5.5ch; text-align: right; }
+  .drawer-size .thumbnail-target span { display: none; }
   .drawer-size:last-child { grid-column: 1 / -1; }
   .mobile-drawer .toolbar-fixed-sort {
     grid-column: span 4;
@@ -672,6 +736,7 @@
 @media (min-width: 640px) and (max-width: 900px) {
   .mobile-drawer-row[data-inline-sort] { display: flex; }
   .mobile-drawer-row[data-inline-sort] > * { flex: 1; min-width: 0; }
+  .mobile-drawer-row[data-inline-sort] .drawer-size { flex-basis: 88px; }
   .mobile-drawer-row[data-inline-sort] .mobile-pill { padding-inline: 3px; }
 }
 /* Keep a search link on one line in a split desktop window. At smaller
@@ -689,25 +754,31 @@
   .toolbar-search > svg { left: 9px; }
   .toolbar-search input:placeholder-shown { padding-right: 6px; }
 }
-@media (min-width: 640px) and (max-width: 759px) {
-  .toolbar-slot-search-desktop { width: clamp(118px, 46vw - 180px, 168px); }
+@media (width > 639px) {
+  .toolbar-shell-mobile-browse .toolbar-slot-search-desktop { width: clamp(104px, 50vw - 216px, 159px); }
 }
 /* Give a short query the space occupied by the magnifier in the empty field. */
 @container search-field (width < 146px) {
   .toolbar-search:has(input:not(:placeholder-shown)) > svg { display: none; }
   .toolbar-search input:not(:placeholder-shown) { padding-inline: 9px 38px; }
 }
-@media (min-width: 640px) and (max-width: 699px) {
+/* Keep the folder and score legible when Compare appears in a split window. */
+@media (min-width: 640px) and (max-width: 839px) {
   .toolbar-filter > .btn { width: 44px; }
   .toolbar-quick .toolbar-select { min-width: 44px; }
 }
-@media (min-width: 760px) and (max-width: 900px) {
-  .toolbar-shell-mobile-browse { grid-template-columns: minmax(0, 1fr) auto auto; }
-  .toolbar-shell-mobile-browse .toolbar-center { display: flex; }
-  .toolbar-shell-mobile-browse .toolbar-size::before { display: none; }
-  .toolbar-shell-mobile-browse .toolbar-size { padding-inline: 4px 6px; }
-  .toolbar-shell-mobile-browse .toolbar-size .zoom-slider { width: clamp(72px, 20vw - 80px, 100px); }
-  .toolbar-slot-search-desktop { width: clamp(128px, 30vw - 100px, 172px); }
+@media (min-width: 640px) and (max-width: 839px) and (pointer: fine) and (not (any-pointer: coarse)) {
+  .toolbar-quick .toolbar-select { min-width: 36px; }
+  .toolbar-filter > .btn { width: max(38px, 3ch + 14px); padding-inline: 0; gap: 1px; }
+}
+/* Follow the actual slider when it moves between the toolbar and drawer.
+   This also covers fractional viewport widths at browser zoom. */
+.toolbar-shell-mobile-browse:has(> .toolbar-center > .toolbar-size) {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  .toolbar-center { display: flex; }
+  .toolbar-size { padding-inline: 4px 6px; }
+  .toolbar-size .zoom-slider { width: clamp(72px, 20vw - 90px, 90px); }
+  .toolbar-slot-search-desktop { width: clamp(108px, 46vw - 258px, 158px); }
 }
 /* Keep the same compact controls when a desktop window shares the screen.
    Touch and hybrid devices retain their larger targets. */
@@ -732,6 +803,8 @@
   .toolbar-back-btn { gap: 4px; padding-inline: 2px 8px; }
   .brand { gap: 8px; font-size: 17px; }
   .toolbar-shell-viewer { padding-inline: 6px; column-gap: 0; }
+  .toolbar-shell-viewer .toolbar-left { gap: 0; }
+  .toolbar-slot-nav::before { display: none; }
   .toolbar-shell-viewer :is(.btn, .sync-indicator-button) { min-width: 44px; min-height: 44px; }
 }
 

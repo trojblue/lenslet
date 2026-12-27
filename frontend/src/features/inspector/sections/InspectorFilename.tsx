@@ -28,7 +28,10 @@ export function InspectorFilename({ filename, path, copied, onCopy }: InspectorF
           <span className="inspector-value-clamp inspector-filename" data-clamp>
             {start && ending ? (
               <>
-                <span><PathText text={start} kind="filename" /></span>
+                <span>
+                  <PathText text={start} kind="filename" />
+                  {/[\\/]$/.test(start) && <wbr />}
+                </span>
                 <span><PathText text={ending + extension} kind="filename" /></span>
               </>
             ) : <PathText text={filename} kind="filename" />}

@@ -62,15 +62,6 @@ function ratingLabel(value: StarRating) {
   return !value ? 'Unrated' : value === 1 ? '1 star' : `${value} stars`
 }
 
-function scoreText(value: number) {
-  const copyText = String(value)
-  // Preserve close scores and exact integer IDs. Keep long floating-point
-  // tails in the copy action and its description instead of wrapping a digit.
-  if (copyText.length <= 15 || Number.isSafeInteger(value)) return { value: copyText }
-  const short = Number(value.toPrecision(13))
-  return { value: Number.isFinite(short) ? String(short) : copyText, copyText }
-}
-
 function tableFieldText(raw: unknown) {
   if (raw == null) return { value: '' }
   if (typeof raw === 'string' && /^(?:[/\\]|[a-z]:[/\\]|(?:https?|s3):\/\/)[^\r\n]+$/i.test(raw)) {
@@ -264,7 +255,8 @@ export function BasicsSection({
             <CopyRow
               id="basic:similarity"
               label="Similarity"
-              {...scoreText(similarityScore)}
+              value={String(similarityScore)}
+              kind="score"
               highlighted
               copied={copiedField === 'similarity'}
               onCopy={(text) => onCopyInfo('similarity', text)}
@@ -318,7 +310,8 @@ export function BasicsSection({
                       key={key}
                       id={id}
                       label={getMetricDisplayName(key, metricDisplayNames)}
-                      {...categoryLabel ? { value: categoryLabel } : scoreText(value)}
+                      value={categoryLabel ?? String(value)}
+                      kind={categoryLabel ? undefined : 'score'}
                       highlighted={highlightKey === key}
                       copied={copiedField === id}
                       onCopy={(text) => onCopyInfo(id, text)}

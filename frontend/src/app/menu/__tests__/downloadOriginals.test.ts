@@ -17,7 +17,7 @@ afterEach(() => {
 describe('original image downloads', () => {
   it('keeps the pending command in place and prevents duplicate actions', () => {
     const actions = buildMenuItems({
-      ctx: { kind: 'grid', x: 0, y: 0, payload: { paths: items.map(item => item.path) } },
+      ctx: { kind: 'grid', anchor: { x: 0, y: 0 }, payload: { paths: items.map(item => item.path) } },
       canFindSimilar: false, refreshEnabled: false, selectionReady: true, pending: 'download', run: vi.fn(),
     })
     expect(actions[0]).toMatchObject({ label: 'Downloading…', pending: true })

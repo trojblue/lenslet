@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 from scripts.browser.gui_jitter.fixtures import inspector_storage_payload, register_embedding_fixture
 from scripts.browser.gui_jitter.painted_frames import (
+    arm_painted_frame_click_action,
     mark_painted_frame_action,
     start_painted_frame_trace,
     stop_painted_frame_trace,
@@ -23,6 +24,7 @@ from scripts.browser.gui_jitter.inspector_frames import (
     reopen_comparison,
     set_dirty_inspector_drafts,
     snapshot_quick_view_section,
+    summarize_empty_metadata_trace,
     summarize_first_visible_inspector_frame,
     summarize_inspector_identity_trace,
     toggle_hidden_comparison_image,
@@ -128,6 +130,12 @@ def select_grid_path(page: Any, path: str, browser_timeout_ms: float) -> None:
     )
 
 
+def open_inspector_gallery(page: Any, base_url: str) -> None:
+    # Keep the four Quick View targets in adjacent rows even when the filesystem
+    # gives batches of files the same timestamp. Sorting lives in the URL.
+    page.goto(f"{base_url}?sort=builtin:name:asc", wait_until="domcontentloaded")
+
+
 def prepare_inspector_page(page: Any, base_url: str, browser_timeout_ms: float) -> None:
     register_embedding_fixture(page)
     payload = json.dumps(inspector_storage_payload())
@@ -139,7 +147,7 @@ def prepare_inspector_page(page: Any, base_url: str, browser_timeout_ms: float) 
           }}
         }})()"""
     )
-    page.goto(base_url, wait_until="domcontentloaded")
+    open_inspector_gallery(page, base_url)
     wait_for_grid(page, browser_timeout_ms)
     page.reload(wait_until="domcontentloaded")
     wait_for_grid(page, browser_timeout_ms)
@@ -1037,7 +1045,7 @@ def exercise_inspector_lifecycle(
         payload["lenslet.inspector.metricsExpanded"] = "1"
         payload["lenslet.inspector.export.reverseOrder"] = "1"
         payload["lenslet.inspector.export.highQualityGif"] = "1"
-        page.goto(base_url, wait_until="domcontentloaded")
+        open_inspector_gallery(page, base_url)
         wait_for_grid(page, browser_timeout_ms)
         set_local_storage(page, payload)
         page.reload(wait_until="domcontentloaded")
@@ -1486,7 +1494,7 @@ def exercise_inspector_autoload_off(
             if urlsplit(request.url).path == "/metadata"
             else None,
         )
-        page.goto(base_url, wait_until="domcontentloaded")
+        open_inspector_gallery(page, base_url)
         wait_for_grid(page, browser_timeout_ms)
         select_grid_path(page, QUICK_ONE_PATH, browser_timeout_ms)
         page.wait_for_function(
@@ -1506,9 +1514,50 @@ def exercise_inspector_autoload_off(
             violations.append("autoload-off Inspector did not settle in explicit idle metadata state")
         if metadata_requests:
             violations.append("autoload-off Inspector issued a metadata request")
-        return {"metadata_requests": metadata_requests, "violations": violations}
+        idle_requests = metadata_requests.copy()
+        manual = exercise_empty_metadata_load(page)
+        if len(metadata_requests) - len(idle_requests) != 1:
+            violations.append("manual load did not issue exactly one metadata request")
+        return {
+            "metadata_requests": idle_requests,
+            "manual": manual,
+            "violations": violations + manual["violations"],
+        }
     finally:
         context.close()
+
+
+def exercise_empty_metadata_load(page: Any) -> dict[str, Any]:
+    """Hold the first manual load through a paint before returning a file with no fields."""
+    pending: list[Any] = []
+    page.route("**/metadata?*", lambda route: pending.append(route))
+    load = page.get_by_role("button", name="Load metadata", exact=True)
+    load.focus()
+    section = INSPECTOR_TRACE_SELECTORS["metadata"]
+    start_painted_frame_trace(
+        page,
+        page_id="autoload-off",
+        phase="empty-metadata",
+        selectors={
+            **INSPECTOR_TRACE_SELECTORS,
+            "status": f"{section} .inspector-section-message:focus",
+            "header": f"{section} .inspector-section-header",
+        },
+    )
+    arm_painted_frame_click_action(page, action_id="load-metadata", expected_path=QUICK_ONE_PATH)
+    with page.expect_request("**/metadata?*"):
+        load.press("Enter")
+    page.wait_for_function("() => window.__lensletPaintedFrameTrace.frames.some(f => f.marker)")
+    # The disclosure can also disappear while it has keyboard focus.
+    page.keyboard.press("Shift+Tab")
+    page.locator(f"{section} .inspector-section-title:focus").wait_for()
+    pending[0].fulfill(json={"path": QUICK_ONE_PATH, "format": "png", "meta": {}})
+    page.locator(section).get_by_text("No embedded metadata", exact=True).wait_for()
+    page.evaluate("() => new Promise(requestAnimationFrame)")
+    trace = stop_painted_frame_trace(page)
+    return summarize_empty_metadata_trace(
+        trace, sentinels_by_path=INSPECTOR_SENTINELS, rgb_by_path=INSPECTOR_RGB
+    )
 
 
 def exercise_inspector_dependency_failures(
@@ -1850,7 +1899,7 @@ def run_inspector_probe(base_url: str, max_delta_px: float, browser_timeout_ms: 
             context.add_init_script(FETCH_DELAY_INIT_SCRIPT)
             page = context.new_page()
             page.set_default_timeout(browser_timeout_ms)
-            page.goto(base_url, wait_until="domcontentloaded")
+            open_inspector_gallery(page, base_url)
             try:
                 snapshots = exercise_inspector_probe(page, browser_timeout_ms)
             except Exception as exc:

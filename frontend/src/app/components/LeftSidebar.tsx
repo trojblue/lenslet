@@ -42,6 +42,7 @@ type LeftSidebarProps = {
   initialRootCount?: number
   onOpenFolder: (path: string) => void
   onOpenFolderActions: OpenFolderActions
+  folderMenuPath?: string
   onPullRefreshFolders?: () => Promise<void>
   items: BrowseItemPayload[]
   filteredItems: BrowseItemPayload[]
@@ -96,6 +97,7 @@ export default function LeftSidebar({
   initialRootCount,
   onOpenFolder,
   onOpenFolderActions,
+  folderMenuPath,
   onPullRefreshFolders,
   items,
   filteredItems,
@@ -212,6 +214,7 @@ export default function LeftSidebar({
             onOpen={onOpenFolder}
             onPullRefresh={onPullRefreshFolders}
             onOpenActions={onOpenFolderActions}
+            menuPath={folderMenuPath}
             className="flex-1 min-h-0 overflow-auto scrollbar-thin"
           />
         </div>

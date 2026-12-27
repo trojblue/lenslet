@@ -252,8 +252,7 @@ export default function AppContextMenuItems({
   return (
     <>
       <ContextMenu
-        x={ctx.x}
-        y={ctx.y}
+        anchor={ctx.anchor}
         label={fallback ? 'Copy link' : ctx.kind === 'tree' ? 'Folder actions' : 'Image actions'}
         heading={ctx.kind === 'tree' ? ctx.payload.clippedLabel : imageHeading}
         fallback={fallback}

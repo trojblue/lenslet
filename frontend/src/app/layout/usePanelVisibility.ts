@@ -13,16 +13,26 @@ function panelLayout(width: number, height: number) {
   return width <= sizes.narrowMaxWidth ? 'single' : 'docked'
 }
 
+// Folder commands render outside the pane. Keep the opener visible for
+// dismissal while the keyboard stays on the current command.
+function panelOrigin(control: Element | null) {
+  return control?.closest('.context-menu-panel')
+    ? document.querySelector('.tree-row:has(.tree-row-action-btn[aria-expanded="true"])')
+    : control
+}
+
 function activePanelControl(action: 'resize' | 'toggle'): PanelFocus | null {
   const control = document.activeElement
   if (!(control instanceof HTMLElement)) return null
-  const side = control.closest<HTMLElement>('.sidebar-pane')?.dataset.side
+  const origin = panelOrigin(control)
+  const side = origin?.closest<HTMLElement>('.sidebar-pane')?.dataset.side
   if (side !== 'left' && side !== 'right') return null
   // Editors and keyboard users working inside a pane need it to stay open.
   // A previous mouse click, collapsed rail or resize handle can fall back
   // to the toolbar without bringing a panel over the photos.
-  const keepOpen = action === 'resize' && (isInputElement(control) || control.matches(':focus-visible'))
-    && !control.closest('.sidebar-close, .sidebar-resize-handle, [data-left-content-open="false"]')
+  const workingInPanel = origin !== control || isInputElement(control) || control.matches(':focus-visible')
+  const keepOpen = action === 'resize' && workingInPanel
+    && !origin?.closest('.sidebar-close, .sidebar-resize-handle, [data-left-content-open="false"]')
   return { side, control, keepOpen }
 }
 
@@ -115,7 +125,12 @@ export function usePanelVisibility(
     pendingFocus.current = null
     const active = document.activeElement
     if (active === focus.control && !active.closest('[inert], [hidden]') && active.getClientRects().length) {
-      if (focus.keepOpen) active.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      if (focus.keepOpen) {
+        const origin = panelOrigin(active)
+        const nearest = { block: 'nearest', inline: 'nearest' } as const
+        if (origin !== active) origin?.scrollIntoView(nearest)
+        active.scrollIntoView(nearest)
+      }
     } else if (active === document.body || active === focus.control) {
       panelButton(focus.side)?.focus({ preventScroll: true })
     }
@@ -162,7 +177,7 @@ export function usePanelVisibility(
       // An explicit action can already have focused its target inside the
       // newly opened panel, such as a failed edit in the Inspector.
       const pane = document.getElementById(`sidebar-${panel}`)
-      if (!pane?.contains(document.activeElement)) {
+      if (!pane?.contains(panelOrigin(document.activeElement))) {
         pane?.querySelector<HTMLButtonElement>('.sidebar-close')?.focus({ preventScroll: true })
       }
       if (pane) return linkPanelToToolbar(pane, panel)

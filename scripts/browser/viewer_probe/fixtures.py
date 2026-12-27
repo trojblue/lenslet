@@ -6,6 +6,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 FIXTURE_IMAGE_QUALITY = 88
+DEEP_FOLDER = "beta/Travel/Unedited originals from the southwest expedition in September"
 
 
 def build_fixture_dataset(root: Path) -> None:
@@ -13,9 +14,9 @@ def build_fixture_dataset(root: Path) -> None:
         ("alpha/alpha_00_wide.jpg", (1800, 1200), (48, 90, 140)),
         ("alpha/alpha_01_tall.jpg", (900, 1600), (122, 74, 150)),
         ("alpha/alpha_02_square.jpg", (1200, 1200), (65, 128, 104)),
-        ("beta/beta_00_wide.jpg", (1600, 900), (154, 91, 62)),
-        ("beta/beta_01_tall.jpg", (800, 1400), (70, 118, 165)),
-        ("beta/beta_02_square.jpg", (1000, 1000), (143, 116, 50)),
+        (f"{DEEP_FOLDER}/beta_00_wide.jpg", (1600, 900), (154, 91, 62)),
+        (f"{DEEP_FOLDER}/beta_01_tall.jpg", (800, 1400), (70, 118, 165)),
+        (f"{DEEP_FOLDER}/beta_02_square.jpg", (1000, 1000), (143, 116, 50)),
     ]
     for index, (relative, size, color) in enumerate(specs):
         write_fixture_image(root / relative, size=size, color=color, label=str(index))

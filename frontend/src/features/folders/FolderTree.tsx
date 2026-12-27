@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { BrowseFolderPayload, OpenFolderActions } from '../../lib/types'
+import type { BrowseFolderPayload, ContextMenuAnchor, OpenFolderActions } from '../../lib/types'
 import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderOpen } from 'lucide-react'
 import FolderName from './FolderName'
 import { useFolderTreeKeyboardNav } from './hooks/useFolderTreeKeyboardNav'
@@ -15,6 +15,7 @@ interface FolderTreeProps {
   onOpen: (path: string) => void
   onPullRefresh?: () => Promise<void> | void
   onOpenActions?: OpenFolderActions
+  menuPath?: string
   className?: string
 }
 
@@ -32,6 +33,7 @@ export default function FolderTree({
   onOpen,
   onPullRefresh,
   onOpenActions,
+  menuPath,
   className,
 }: FolderTreeProps) {
   const [expanded, setExpanded] = useState(() => new Map(folderAncestors(current).map(path => [path, true])))
@@ -147,12 +149,13 @@ export default function FolderTree({
         onOpen={onOpen}
         onToggle={toggle}
         onOpenActions={onOpenActions}
+        menuPath={menuPath}
       />
     </div>
   )
 }
 
-type TreeActions = Pick<FolderTreeProps, 'onOpen' | 'onOpenActions'> & {
+type TreeActions = Pick<FolderTreeProps, 'onOpen' | 'onOpenActions' | 'menuPath'> & {
   onToggle: (path: string) => void
 }
 
@@ -239,7 +242,7 @@ type FolderItemProps = TreeActions & {
 }
 
 function FolderItem({
-  item, index, selected, entry, style, onOpen, onToggle, onOpenActions,
+  item, index, selected, entry, style, onOpen, onToggle, onOpenActions, menuPath,
 }: FolderItemProps) {
   const { path, label, count, expanded } = item
   const total = count?.toLocaleString()
@@ -254,10 +257,10 @@ function FolderItem({
     onToggle(path)
   }
 
-  const openActions = (source: HTMLElement, x: number, y: number) => {
+  const openActions = (source: HTMLElement, anchor: ContextMenuAnchor) => {
     const prefix = source.closest('.tree-row')?.querySelector<HTMLElement>('.folder-name > span')
     const clipped = prefix && prefix.scrollWidth > prefix.clientWidth
-    onOpenActions?.(path, { x, y }, clipped ? label : undefined)
+    onOpenActions?.(path, anchor, clipped ? label : undefined)
   }
 
   return (
@@ -282,7 +285,7 @@ function FolderItem({
         event.preventDefault()
         event.stopPropagation()
         event.currentTarget.focus({ preventScroll: true })
-        openActions(event.currentTarget, event.clientX, event.clientY)
+        openActions(event.currentTarget, { x: event.clientX, y: event.clientY })
       }}
     >
       <button
@@ -313,11 +316,11 @@ function FolderItem({
           className="tree-row-action-btn touch-manipulation"
           aria-label={`Open actions for ${label}`}
           aria-haspopup="menu"
+          aria-expanded={menuPath === path}
           onPointerDown={(event) => event.stopPropagation()}
           onClick={(event) => {
             event.stopPropagation()
-            const rect = event.currentTarget.getBoundingClientRect()
-            openActions(event.currentTarget, rect.right - 4, rect.bottom - 4)
+            openActions(event.currentTarget, { trigger: event.currentTarget })
           }}
           tabIndex={entry ? 0 : -1}
         >

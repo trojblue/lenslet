@@ -1,7 +1,7 @@
 export const LAYOUT_BREAKPOINTS = {
   phoneMax: 480,
   compactSortMax: 639,
-  compactSizeMax: 759,
+  compactSizeMax: 799,
   mobileMax: 767,
   narrowMax: 900,
   tabletMax: 1024,

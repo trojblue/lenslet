@@ -472,10 +472,14 @@ button:focus-visible + .media-fit-hint:not([hidden]),
 .grid-hover-caption .filename-text { margin-inline: auto; }
 .filename-tail { flex: none; max-width: max(85%, 100% - 4ch); }
 .filename-text[data-has-folder] .filename-tail { max-width: max(50%, 100% - 7ch); }
-.filename-start, .filename-ending {
+.filename-start, .filename-ending, .media-basename {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+.media-path { display: flex; white-space: pre; }
+/* Preserve a short run prefix even when both parts need truncation. */
+.media-path > .filename-start { flex: 1 0 min(7ch, 28%); max-width: max-content; }
 
 .media-filename {
   position: absolute;
@@ -585,7 +589,7 @@ button:focus-visible + .media-fit-hint:not([hidden]),
   margin-right: calc(-1 * var(--gutter));
 }
 
-/* The inspector's first reorder button starts 5px after the divider. */
+/* Leave clearance for the inspector's header controls inside the divider. */
 .sidebar-resize-handle-right {
   --edge: 1px;
   grid-column: 3;

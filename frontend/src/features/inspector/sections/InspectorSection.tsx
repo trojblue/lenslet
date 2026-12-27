@@ -1,4 +1,4 @@
-import { useId, type CSSProperties, type ReactNode } from 'react'
+import { useCallback, useId, useRef, type CSSProperties, type ReactNode } from 'react'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { ChevronDown, ChevronRight, GripVertical } from 'lucide-react'
@@ -10,6 +10,7 @@ interface InspectorSectionProps {
   sortableId?: string
   sortableEnabled?: boolean
   actions?: ReactNode
+  empty?: { id?: string; text: string }
   children: ReactNode
   contentClassName?: string
 }
@@ -21,6 +22,7 @@ export function InspectorSection({
   sortableId,
   sortableEnabled = false,
   actions,
+  empty,
   children,
   contentClassName,
 }: InspectorSectionProps): JSX.Element {
@@ -32,6 +34,18 @@ export function InspectorSection({
     transition,
   }
   const Chevron = open ? ChevronDown : ChevronRight
+  const header = useRef<HTMLDivElement>(null)
+  const restoreFocus = useRef(false)
+  // Sample at removal, since focus may have left Load or Retry while waiting.
+  // Transfer it only if the header lost the focused control in this commit.
+  const bindHeading = useCallback((node: HTMLElement | null) => {
+    if (!node) {
+      restoreFocus.current = header.current?.contains(document.activeElement) ?? false
+      return
+    }
+    if (restoreFocus.current && document.activeElement === document.body) node.focus()
+    restoreFocus.current = false
+  }, [])
 
   return (
     <section
@@ -41,7 +55,25 @@ export function InspectorSection({
       data-dragging={isDragging}
       data-inspector-section-id={sortableId}
     >
-      <div className="inspector-section-header">
+      <div className="inspector-section-header" ref={header}>
+        {empty ? (
+          <p ref={bindHeading} id={empty.id} tabIndex={-1} className="inspector-section-message">{empty.text}</p>
+        ) : (
+          <>
+            <button
+              ref={bindHeading}
+              type="button"
+              onClick={onToggle}
+              aria-expanded={open}
+              aria-controls={bodyId}
+              className="inspector-section-title"
+            >
+              <Chevron size={15} aria-hidden />
+              <span>{title}</span>
+            </button>
+            {actions && <div className="inspector-section-actions">{actions}</div>}
+          </>
+        )}
         {sortableEnabled && (
           <button
             ref={setActivatorNodeRef}
@@ -55,21 +87,12 @@ export function InspectorSection({
             <GripVertical size={15} aria-hidden />
           </button>
         )}
-        <button
-          type="button"
-          onClick={onToggle}
-          aria-expanded={open}
-          aria-controls={bodyId}
-          className="inspector-section-title"
-        >
-          <Chevron size={15} aria-hidden />
-          <span>{title}</span>
-        </button>
-        {actions && <div className="inspector-section-actions">{actions}</div>}
       </div>
-      <div id={bodyId} className={`inspector-section-body ${contentClassName ?? 'px-3 pb-3'}`} hidden={!open}>
-        {children}
-      </div>
+      {!empty && (
+        <div id={bodyId} className={`inspector-section-body ${contentClassName ?? 'px-3 pb-3'}`} hidden={!open}>
+          {children}
+        </div>
+      )}
     </section>
   )
 }

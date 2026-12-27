@@ -10,6 +10,7 @@ from PIL import Image
 
 from scripts.browser.gui_jitter.shared import wait_for_selectable_cell
 from scripts.browser.viewer_probe.config import ViewerProbeFailure
+from scripts.browser.viewer_probe.fixtures import DEEP_FOLDER
 from scripts.browser.viewer_probe.open_checks import FIXTURE_RGB, PIXEL_TOLERANCE
 from scripts.browser.viewer_probe.page import (
     path_from_cell_id,
@@ -47,6 +48,8 @@ def _record_frames(page: Any) -> None:
       function read() {
         const panel = document.querySelector('[data-inspector-panel]:not([hidden])');
         const dialog = document.querySelector('[data-viewer-loading-state]');
+        const filename = dialog?.querySelector('.viewer-filename span[aria-live]');
+        const basename = filename?.querySelector('.media-basename');
         const title = panel?.querySelector('.inspector-filename-copy')?.getBoundingClientRect();
         const close = panel?.parentElement.querySelector('.sidebar-close')?.getBoundingClientRect();
         const viewport = panel?.getBoundingClientRect();
@@ -54,7 +57,9 @@ def _record_frames(page: Any) -> None:
           elapsedMs: performance.now() - started,
           status: panel?.parentElement.querySelector('.inspector-progress[role=status]:not([hidden])')?.innerText,
           target: dialog?.dataset.currentPath, shown: dialog?.dataset.presentedPath,
-          filename: dialog?.querySelector('.viewer-filename span[aria-live]')?.innerText,
+          filename: filename?.textContent,
+          basename: basename && [basename, ...basename.querySelectorAll('span')].every(el =>
+            el.clientWidth && el.scrollWidth <= el.clientWidth + 1) ? basename.textContent : null,
           viewer: image(dialog?.querySelector('[data-viewer-image=full]')),
           inspected: panel?.dataset.inspectorPresentedPath, inert: panel?.inert,
           requestedRevision: panel?.dataset.inspectorRequestedResetKey,
@@ -291,7 +296,7 @@ def _switch_inspector_layouts(page: Any, path: str, timeout_ms: float) -> list[d
     page.locator("[data-inspector-panel]").evaluate("panel => panel.scrollTop = panel.scrollHeight")
     wait_for_animation_frames(page, timeout_ms)
     page.set_viewport_size({"width": 390, "height": 640})
-    page.locator('button[aria-controls="sidebar-right"]').click()
+    page.get_by_role("button", name="Open inspector", exact=True).click()
     _wait_for_inspector(page, path, timeout_ms)
     wait_for_animation_frames(page, timeout_ms)
     # The filename is the only way to distinguish records backed by the
@@ -308,7 +313,9 @@ def _switch_inspector_layouts(page: Any, path: str, timeout_ms: float) -> list[d
 
 def _resume_keyboard_ratings(page: Any, target: str, edits: list[str], timeout_ms: float) -> None:
     page.set_viewport_size({"width": 540, "height": 365})
-    toggle = page.locator('button[aria-controls="sidebar-right"]')
+    # Enter can arrive before the resize event. Wait for the drawer opener
+    # instead of pressing the previous docked layout's Hide inspector button.
+    toggle = page.get_by_role("button", name="Open inspector", exact=True)
     toggle.press("Enter")
     page.get_by_role("button", name="Close inspector", exact=True).press("Escape")
     if not toggle.evaluate("button => button === document.activeElement"):
@@ -326,6 +333,43 @@ def _resume_keyboard_ratings(page: Any, target: str, edits: list[str], timeout_m
         raise ViewerProbeFailure("A rating shortcut targeted the wrong image after closing Inspector.")
 
 
+def _check_narrow_filenames(context: Any, base_url: str, timeout_ms: float) -> None:
+    """A shared long prefix must not hide the difference between consecutive photos."""
+    page = context.new_page()
+    try:
+        page.set_default_timeout(timeout_ms)
+        page.set_viewport_size({"width": 390, "height": 920})
+        page.add_init_script(seed_storage_script())
+        page.goto(f"{base_url}/#/{DEEP_FOLDER}", wait_until="domcontentloaded")
+        cells = wait_for_visible_grid_cell_ids(page, 2, timeout_ms)[:2]
+        paths = [path_from_cell_id(cell) for cell in cells]
+        _record_frames(page)
+        page.locator(f"[id='{cells[0]}']").dblclick()
+        wait_for_viewer_ready(page, paths[0], timeout_ms)
+        wait_for_animation_frames(page, timeout_ms)
+        page.keyboard.press("ArrowRight")
+        wait_for_viewer_ready(page, paths[1], timeout_ms)
+        wait_for_animation_frames(page, timeout_ms)
+        shown = [frame for frame in _finish_frames(page) if frame.get("viewer")]
+        if not shown or [shown[0]["shown"], shown[-1]["shown"]] != paths:
+            raise ViewerProbeFailure("Missing first or last image during narrow viewer navigation.")
+        for frame in shown:
+            path = frame["shown"]
+            if (
+                not path or frame["filename"] != path.lstrip("/")
+                or frame["basename"] != path.rsplit("/", 1)[-1]
+                or not _has_pixels(frame["viewer"], path)
+            ):
+                raise ViewerProbeFailure(f"Clipped or mismatched viewer filename: {frame}")
+        page.get_by_role("button", name="Show full filename", exact=True).click()
+        if page.locator(".viewer-filename[data-expanded] [aria-live]").inner_text() != paths[1].lstrip("/"):
+            raise ViewerProbeFailure("The disclosure did not restore the full path.")
+        page.keyboard.press("Escape")
+        page.locator(".viewer-filename button:focus").wait_for()
+    finally:
+        page.close()
+
+
 def run_inspector_probe(context: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
     page = context.new_page()
     page.set_default_timeout(timeout_ms)
@@ -333,6 +377,8 @@ def run_inspector_probe(context: Any, base_url: str, timeout_ms: float) -> dict[
     page.goto(base_url, wait_until="domcontentloaded")
     wait_for_shell(page, timeout_ms)
     cells = wait_for_visible_grid_cell_ids(page, 5, timeout_ms)
+    if any(path_from_cell_id(cell).startswith(f"/{DEEP_FOLDER}/") for cell in cells):
+        _check_narrow_filenames(context, base_url.rstrip("/"), timeout_ms)
     first, opened, skipped, last = [path_from_cell_id(cells[i]) for i in (0, 2, 3, 4)]
     cold = _open_first_inspector(page, cells[0], first, timeout_ms)
     paths = (opened, skipped, last)

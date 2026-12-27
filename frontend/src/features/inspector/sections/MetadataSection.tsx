@@ -49,6 +49,7 @@ function MetadataSectionComponent({
   sortableId,
   sortableEnabled = false,
 }: MetadataSectionProps): JSX.Element {
+  const empty = metaLoaded && !hasPilInfo && !metaDisplayNode
   const fileInfoOnly = metaLoaded && hasPilInfo && metaDisplayNode?.kind === 'object'
     && metaDisplayNode.entries.every(({ key }) => key === 'pil_info')
   const expanded = fileInfoOnly ? showPilInfo : open
@@ -86,22 +87,20 @@ function MetadataSectionComponent({
       {metaLoaded && hasPilInfo && (
         <FileInfoToggle shown={expanded && showPilInfo} onToggle={toggleFileInfo} disabled={metadataLoading} />
       )}
-      {(!metaLoaded || hasPilInfo || metaDisplayNode) && (
-        <button
-          type="button"
-          className="btn btn-sm btn-ghost metadata-action"
-          onClick={metadataLoading ? undefined : () => {
-            if (!metaLoaded && !open) onToggle()
-            onMetadataAction()
-          }}
-          disabled={metadataActionDisabled}
-          aria-disabled={metadataLoading || undefined}
-          aria-busy={metadataLoading || undefined}
-          aria-label={metadataActionAriaLabel}
-        >
-          {metadataActionLabel}
-        </button>
-      )}
+      <button
+        type="button"
+        className="btn btn-sm btn-ghost metadata-action"
+        onClick={metadataLoading ? undefined : () => {
+          if (!metaLoaded && !open) onToggle()
+          onMetadataAction()
+        }}
+        disabled={metadataActionDisabled}
+        aria-disabled={metadataLoading || undefined}
+        aria-busy={metadataLoading || undefined}
+        aria-label={metadataActionAriaLabel}
+      >
+        {metadataActionLabel}
+      </button>
       <span className="sr-only" role="status">{metadataActionLabel === 'Copied' && 'Metadata copied'}</span>
     </div>
   )
@@ -113,6 +112,7 @@ function MetadataSectionComponent({
       onToggle={fileInfoOnly ? toggleFileInfo : onToggle}
       sortableId={sortableId}
       sortableEnabled={sortableEnabled}
+      empty={empty ? { text: metaContent } : undefined}
       actions={metadataActions}
     >
       <div className="relative">

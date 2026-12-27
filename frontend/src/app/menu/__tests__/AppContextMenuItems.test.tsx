@@ -49,13 +49,13 @@ describe('gallery link reachability', () => {
 
 describe('context menu actions', () => {
   const options = {
-    ctx: { kind: 'tree' as const, x: 0, y: 0, payload: { path: '/' } },
+    ctx: { kind: 'tree' as const, anchor: { x: 0, y: 0 }, payload: { path: '/' } },
     canFindSimilar: true,
     refreshEnabled: true,
     selectionReady: true,
     run: vi.fn(),
   }
-  const grid = (...paths: string[]) => ({ kind: 'grid' as const, x: 0, y: 0, payload: { paths } })
+  const grid = (...paths: string[]) => ({ kind: 'grid' as const, anchor: { x: 0, y: 0 }, payload: { paths } })
 
   it('omits inapplicable commands for static folders, missing embeddings and groups', () => {
     const folder = buildMenuItems({ ...options, refreshEnabled: false })

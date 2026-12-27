@@ -160,7 +160,11 @@ Metadata with autoload disabled may truthfully present `Load metadata` and
 `Metadata not loaded yet.` Autoload-enabled targets may never show those
 idle controls. A loaded image with only file info should identify it as
 available. `Copy all` includes file info regardless of its disclosure state.
-Omit the copy action when no metadata is available.
+When a completed request finds no metadata, use a single status row in
+place of the disclosure and its actions. Do the same for empty read-only
+notes and tags. Keep the reorder handle, remember the disclosure preference
+for the next image and transfer focus to the status if a focused action
+disappears. Editable notes and tags keep their editors.
 
 ### R4 — Presentation-critical truth is available before paint
 
@@ -241,8 +245,10 @@ Direct links and peer edits may show an image from outside the current
 result. Use the presented gallery path in the viewer, the Inspector heading
 and Recent edits, even if a matching basename is on another page. Keep
 the viewer label until the Inspector can display the path. Show it
-without the leading slash. Copy the full gallery path. Keep ordinary grid
-captions short and qualify duplicate names as needed.
+without the leading slash. Copy the full gallery path. When a viewer label
+is too long, truncate the directory first. Keep a distinguishing folder
+prefix and the filename together with access to the full label. Keep
+ordinary grid captions short and qualify duplicate names as needed.
 
 For a new gallery order, page extension or folder, decode the incoming visible rows at their
 destination before replacing a settled grid. Use the destination's selection
@@ -317,6 +323,18 @@ sort and view controls. Search stays in that row above 480 px, including
 when a shared link opens with a query. At 480 px and below, an open search
 gets a separate line. Browsing, selecting and clearing a selection keep the
 same image origin.
+
+Keep Sort and Filters together at the start of the gallery, layout and size
+in the middle, and Search and panel controls on the right. While adjusting
+thumbnail size, show the target in pixels. Individual images can be larger
+or smaller to fill a row. In the viewer, group Back with Previous and Next
+and keep Zoom next to Fit.
+
+Reserve each folder's menu position even when its icon is hidden. Show
+the icon for the current folder, an open menu, pointer hover, keyboard
+focus and on touch devices. Keep the menu attached to its button as the
+pane changes size. A context click opens the menu at the pointer.
+
 The contextual filter and status line sits at the foot of the gallery. It uses no
 space or tab stop when empty. While occupied it has one fixed height (36 px,
 44 px for narrow or touch screens) and scrolls internally. Its presence may

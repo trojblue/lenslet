@@ -31,7 +31,9 @@ The example uses [Unsplash photos](https://unsplash.com/license) with synthetic 
 4. **Record decisions.** In a writable workspace, use keys `1`–`5` to rate the selection and `0` to clear ratings. Use the Inspector for notes and tags. Click a value in **Basics** to copy it.
 5. **Review the results.** Sort by **Star rating** to see five-star images first. Reverse the order to start with one star. Ties follow filename order. Unrated images stay at the end.
 
-In a small window, open the folder panel or Inspector as needed. The toolbar menu holds controls that no longer fit. Filenames and dimensions are centered below each image by default. In **Settings**, turn on **Single-line captions** for a shorter, left-aligned row.
+Use the slider beside **Grid** and **Justified rows** to set a target thumbnail size. Lenslet fits whole images across each row, so small adjustments can leave the layout unchanged. In a small window, open the toolbar menu for controls that no longer fit.
+
+Filenames and dimensions are centered below each image by default. In **Settings**, turn on **Single-line captions** for a shorter, left-aligned row.
 
 Hover over a photo to reveal the magnifier in its lower right corner. Rest the pointer on the magnifier for a preview or click it to open the viewer. On a touchscreen, tap a photo to reveal its magnifier. To hide it, turn off **Show magnifier** in **Settings**.
 
@@ -106,7 +108,7 @@ Lenslet omits note filters, source URL filters and pasted vectors from links. **
 
 **Save shared folder** stores the search, filters and sort in the workspace. Everyone with access can read them, including any text in a note filter. In a read-only session, **Export JSON** downloads the view to your computer. Both save the rules for showing all results in gallery order. To keep just your picks in their chosen sequence, [export the selection](#export-a-review) or [start a separate review from a ZIP](QUICKSTART_API.md#review-only-your-picks).
 
-The viewer shows the folder with the filename so you can tell identical names in different runs apart. Open **Sync status** and click an image under **Recent edits** to copy its path in the gallery.
+The viewer shows the folder with the filename so you can tell identical names in different runs apart. Click a shortened label to see the full path. Open **Sync status** and click an image under **Recent edits** to copy its path in the gallery.
 
 Edits from other reviewers appear while you work. If two people change the same value, review the conflict and choose **Keep mine** or **Keep theirs**. If the save fails, use **Retry save** before closing the tab.
 

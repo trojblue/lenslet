@@ -33,12 +33,6 @@ def inspector_storage_payload() -> dict[str, str | None]:
     return {
         "rightOpen": "1",
         "autoloadImageMetadata": "true",
-        "sortSpec": json.dumps({"kind": "builtin", "key": "name", "dir": "asc"}),
-        "sortKey": "name",
-        "sortDir": "asc",
-        "selectedMetric": None,
-        "filterAst": json.dumps({"and": []}),
-        "starFilters": json.dumps([]),
         "lenslet.inspector.sections": json.dumps(
             {
                 "quickView": True,

@@ -13,7 +13,7 @@ export function SkipMetadataValues({
           return
         }
         const nextSection = event.currentTarget.closest('.inspector-section')?.nextElementSibling
-        nextSection?.querySelector<HTMLButtonElement>('.inspector-section-title')?.focus()
+        nextSection?.querySelector<HTMLElement>('.inspector-section-title, .inspector-section-message')?.focus()
       }}
     >
       {label}

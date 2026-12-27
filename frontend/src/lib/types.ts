@@ -566,10 +566,11 @@ export type ViewsPayload = {
   views: SavedView[]
 }
 
-export type OpenFolderActions = (path: string, anchor: { x: number; y: number }, clippedLabel?: string) => void
+export type ContextMenuAnchor = { x: number; y: number } | { trigger: HTMLButtonElement }
+export type OpenFolderActions = (path: string, anchor: ContextMenuAnchor, clippedLabel?: string) => void
 
 export type ContextMenuState =
-  | { kind: 'tree'; x: number; y: number; payload: { path: string; clippedLabel?: string } }
-  | { kind: 'grid'; x: number; y: number; payload: { paths: string[] } }
+  | { kind: 'tree'; anchor: ContextMenuAnchor; payload: { path: string; clippedLabel?: string } }
+  | { kind: 'grid'; anchor: ContextMenuAnchor; payload: { paths: string[] } }
 
 export type StarRating = 0 | 1 | 2 | 3 | 4 | 5 | null

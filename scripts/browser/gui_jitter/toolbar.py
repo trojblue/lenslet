@@ -792,7 +792,7 @@ def _hold_folder_children(page: Any) -> None:
             child.ariaLabel === 'variations' && !child.hasAttribute('aria-expanded') &&
             child.querySelector('.tree-expand-btn')?.disabled &&
             visible(label) && label.textContent === 'variations' &&
-            visible(child.querySelector('button[aria-label="Open actions for variations"]'));
+            visible(child.querySelector('button[aria-label="Open actions for variations"][aria-haspopup="menu"][aria-expanded="false"]'));
           trace.children.push(pending ? 'pending' : ready ? 'ready' : 'incomplete');
         }
         trace.frame = requestAnimationFrame(sample);
@@ -816,7 +816,9 @@ def _capture_folder_and_context_surfaces(page: Any, timeout_ms: float) -> dict[s
     )
     _hold_folder_children(page)
     row.get_by_role("button", name="Expand scope_a").click()
-    page.locator(".tree-child-state", has_text="Loading folders").wait_for(state="visible", timeout=timeout_ms)
+    # Keep the pointer over the unvisited slot. The new row must arrive
+    # with its menu available, without waiting for another mouse move.
+    page.locator(".tree-child-state", has_text="Loading folders").hover(timeout=timeout_ms)
     page.wait_for_function("() => window.__lensletSurfaceController.children.length", timeout=timeout_ms)
     pending = {
         "label": label.evaluate("node => { const r = node.getBoundingClientRect(); return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height}; }"),
@@ -831,6 +833,30 @@ def _capture_folder_and_context_surfaces(page: Any, timeout_ms: float) -> dict[s
       cancelAnimationFrame(trace.frame);
       return trace.children;
     }""")
+    child = page.locator('.tree-row[data-path="/scope_a/variations"]')
+    child_menu = child.locator(".tree-row-action-btn")
+    positions = """row => Array.from(row.children, element => {
+      const { left, width } = element.getBoundingClientRect();
+      return [left, width];
+    })"""
+    hovered = child.evaluate(positions)
+    page.mouse.move(0, 0)
+    quiet = child.evaluate(positions)
+    if child_menu.evaluate("button => getComputedStyle(button).opacity !== '0'"):
+        raise SmokeFailure("Inactive folder kept its menu visible after pointer exit.")
+    child.focus()
+    if child.evaluate(positions) != quiet or quiet != hovered:
+        raise SmokeFailure("Folder name, count or menu moved on hover or keyboard focus.")
+    visible = "button => button.checkVisibility({ opacityProperty: true, visibilityProperty: true })"
+    if not child_menu.evaluate(visible):
+        raise SmokeFailure("Keyboard focus did not reveal the folder menu button.")
+    child.press("Shift+F10")
+    page.locator(".context-menu-panel").wait_for(timeout=timeout_ms)
+    if child_menu.get_attribute("aria-expanded") != "true" or not child_menu.evaluate(visible):
+        raise SmokeFailure("The folder menu lost its visible opener.")
+    page.keyboard.press("Escape")
+    if not child.evaluate("row => document.activeElement === row") or child_menu.get_attribute("aria-expanded") != "false":
+        raise SmokeFailure("Dismissing folder actions did not restore the focused row.")
     terminal = {
         "label": label.evaluate("node => { const r = node.getBoundingClientRect(); return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height}; }"),
         "count": count.evaluate("node => { const r = node.getBoundingClientRect(); return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height}; }"),

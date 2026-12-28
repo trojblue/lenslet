@@ -1,3 +1,4 @@
+export const BACKEND_BROWSE_PAGE_SIZE = 1000
 export const RECENT_EDIT_FLASH_MS = 6000
 export const LONG_SYNC_THRESHOLD_MS = 10_000
 export const LAST_EDIT_RELATIVE_MS = 24 * 60 * 60_000

@@ -237,9 +237,9 @@ export function useAppKeyboardShortcuts(params: UseAppKeyboardShortcutsParams) {
       } else if (resolution.kind === 'openParentFolder') {
         state.openFolder(getParentPath(state.current))
       } else if (resolution.kind === 'clearSelection') {
-        state.setSelectedPaths([])
+        if (!state.gallery.retained) state.setSelectedPaths([])
       } else if (resolution.kind === 'exitMobileSelectMode') {
-        state.setMobileSelectMode(false)
+        if (!state.gallery.retained) state.setMobileSelectMode(false)
       } else if (resolution.kind === 'focusSearch') {
         state.focusSearch?.()
       }

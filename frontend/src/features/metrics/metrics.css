@@ -252,6 +252,9 @@
   color: var(--muted);
   white-space: nowrap;
 }
+.facet-option[aria-pressed="true"] [data-count-role="row-filtered-population"] { color: var(--text-secondary); }
+.facet-option[aria-pressed="true"]:hover,
+.rating-filter-options [aria-pressed="true"]:hover { background: var(--accent-strong); }
 
 /* Give the category name priority over side-by-side six-digit counts. */
 @container (max-width: 256px) {
@@ -450,6 +453,7 @@
   .facet-selector .facet-heading { gap: 2px; }
   .facet-selector .facet-heading .btn { padding-inline: 2px; }
   .facet-summary > div { gap: 6px; }
+  .facet-option { gap: 4px; padding-inline: 2px; }
   .score-actions { gap: 4px; }
   .score-action-object { display: none; }
   .derived-panel .score-actions > button { padding-inline: 4px; }
@@ -532,5 +536,47 @@
     }
     .rating-filter-options { grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(min-content, 1fr); }
     .derived-panel button.dropdown-trigger { padding-inline: 4px; gap: 3px; }
+  }
+}
+
+/* Large text can leave too little room for the matched and total counts
+   on one line. Reserve the lines before a selection or filter arrives. */
+@container (width < 21ch) {
+  .facet-summary { line-height: 1.15; }
+  .facet-summary > div { min-height: 1lh; }
+  .facet-summary > div:first-child { min-height: 2lh; }
+  .facet-counts [data-count-role="filtered"]:not([hidden]) { display: block; }
+  .facet-summary > div:has([data-count-role="values"], [data-count-role="classes"]) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 2lh;
+    gap: 0;
+  }
+  .facet-summary :is([data-count-role="values"], [data-count-role="classes"]) { margin-left: 0; }
+
+  [data-categorical-card] { height: 192px; }
+  .facet-option {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 0 5px;
+    padding: 3px 2px;
+    line-height: 1.1;
+  }
+  .facet-option .truncate { max-width: 100%; }
+  .facet-selection { grid-column: 3; }
+  .facet-option [data-count-role="row-filtered-population"] {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: 0.25em;
+    text-align: left;
+    line-height: inherit;
+  }
+}
+@container (width < 16ch) {
+  [data-categorical-card] { height: 9lh; }
+  .facet-option [data-count-role="row-filtered-population"] {
+    flex-direction: column;
+    min-height: 2lh;
   }
 }

@@ -17,17 +17,38 @@ export type ImageTransform = {
 
 export type ImageTransformClampOptions = {
   panSlack?: boolean
+  maxScale?: number
 }
 
 export const MIN_IMAGE_SCALE = 0.05
-export const MAX_IMAGE_SCALE = 8
 
-export type ViewerZoom = { percent: number; min: number; max: number }
+export type ViewerZoom = { percent: number; min: number; max: number; actual: boolean }
+
+// Keep 8× fit available. Larger originals can require more to reach 100%.
+export function maxImageScale(base: number): number {
+  return Math.max(8, 1 / base)
+}
 
 // Scale limits are relative to fit. The toolbar displays actual pixel scale.
-export function viewerZoom(base: number, scale: number): ViewerZoom {
+export function viewerZoom(base: number, scale: number, actual = false): ViewerZoom {
   const percent = (factor: number) => Math.max(1, Math.round(base * factor * 100))
-  return { percent: percent(scale), min: percent(MIN_IMAGE_SCALE), max: percent(MAX_IMAGE_SCALE) }
+  return { percent: percent(scale), min: percent(MIN_IMAGE_SCALE), max: percent(maxImageScale(base)), actual }
+}
+
+function isUnity(scale: number): boolean {
+  return Math.abs(scale - 1) < 1e-10
+}
+
+// At actual size a half-pixel translation blends adjacent source pixels.
+// Keep the original offsets for gesture math and align only the painted origin.
+export function imageTransformStyle(
+  { base, scale, tx, ty }: ImageTransform,
+  pixelRatio = typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1,
+): string {
+  const zoom = base * scale
+  const native = isUnity(zoom) || isUnity(zoom * pixelRatio)
+  const align = (offset: number) => native ? Math.round(offset * pixelRatio) / pixelRatio : offset
+  return `translate(${align(tx)}px, ${align(ty)}px) scale(${zoom})`
 }
 
 function isPositiveFinite(value: number): boolean {
@@ -38,9 +59,11 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
 }
 
-export function clampImageScale(value: number): number {
+export function clampImageScale(value: number, base: number, options?: ImageTransformClampOptions): number {
   if (!Number.isFinite(value)) return 1
-  return Number(clamp(value, MIN_IMAGE_SCALE, MAX_IMAGE_SCALE).toFixed(4))
+  // Keep fractional wheel steps reversible and 1 / base exact.
+  if (isUnity(value)) return 1
+  return clamp(value, MIN_IMAGE_SCALE, options?.maxScale ?? maxImageScale(base))
 }
 
 export function computeImagePanSlack(containerSize: number, renderedSize: number): number {
@@ -96,7 +119,7 @@ export function clampImageTransform(
   options?: ImageTransformClampOptions,
 ): ImageTransform {
   const base = isPositiveFinite(transform.base) ? transform.base : 1
-  const scale = clampImageScale(transform.scale)
+  const scale = clampImageScale(transform.scale, base, options)
   const renderedWidth = image.width * base * scale
   const renderedHeight = image.height * base * scale
 
@@ -125,8 +148,8 @@ export function zoomImageTransformAroundPoint(params: {
   nextScale: number
   clampOptions?: ImageTransformClampOptions
 }): ImageTransform {
-  const currentScale = clampImageScale(params.transform.scale)
-  const nextScale = clampImageScale(params.nextScale)
+  const currentScale = clampImageScale(params.transform.scale, params.transform.base, params.clampOptions)
+  const nextScale = clampImageScale(params.nextScale, params.transform.base, params.clampOptions)
   if (nextScale === currentScale) {
     return clampImageTransform(params.container, params.image, {
       ...params.transform,
@@ -192,11 +215,11 @@ export function restoreImageTransformForCenter(params: {
   container: Size
   image: Size
   center: Point
-  scale: number
+  scale: number | 'actual'
   clampOptions?: ImageTransformClampOptions
 }): ImageTransform {
   const fit = fitImageToContainer(params.container, params.image)
-  const scale = clampImageScale(params.scale)
+  const scale = params.scale === 'actual' ? 1 / fit.base : clampImageScale(params.scale, fit.base, params.clampOptions)
   const tx = (params.container.width / 2) - (clamp(params.center.x, 0, 1) * params.image.width * fit.base * scale)
   const ty = (params.container.height / 2) - (clamp(params.center.y, 0, 1) * params.image.height * fit.base * scale)
   return clampImageTransform(params.container, params.image, {

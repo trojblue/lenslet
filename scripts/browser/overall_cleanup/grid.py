@@ -131,7 +131,7 @@ def collect_adaptive_geometry_evidence(page: Any, name: str) -> dict[str, Any]:
           }) : null
           const grid = document.querySelector('[role="grid"][aria-label="Gallery"]')
           const gridRect = grid ? rectPayload(grid.getBoundingClientRect()) : null
-          const rows = grid ? Array.from(grid.querySelectorAll('[role="row"]')).map((row, rowIndex) => {
+          const rows = grid ? Array.from(grid.querySelectorAll('[role="row"][aria-rowindex]')).map(row => {
             const rowRect = row.getBoundingClientRect()
             const cells = Array.from(row.querySelectorAll('[role="gridcell"][id^="cell-"]')).map((cell) => {
               const rect = cell.getBoundingClientRect()
@@ -142,7 +142,7 @@ def collect_adaptive_geometry_evidence(page: Any, name: str) -> dict[str, Any]:
               }
             })
             return {
-              rowIndex,
+              rowIndex: Number(row.getAttribute('aria-rowindex')) - 1,
               rect: rectPayload(rowRect),
               imageHeight: Number(row.getAttribute('data-adaptive-image-height')),
               cells,
@@ -167,6 +167,7 @@ def collect_adaptive_geometry_evidence(page: Any, name: str) -> dict[str, Any]:
             },
             grid: gridRect,
             targetHeight: Number(grid?.closest('[data-grid-item-size]')?.dataset.gridItemSize),
+            rowCount: Number(grid?.getAttribute('aria-rowcount')),
             rows,
             labels: {
               desktopSort: desktopSort ? desktopSort.textContent.trim() : '',

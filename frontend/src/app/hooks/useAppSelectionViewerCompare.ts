@@ -10,7 +10,7 @@ import {
 import { readCompareEntry, writeCompareEntry } from '../routing/compareHistory'
 import { createMediaHistory } from '../routing/mediaHistory'
 import { browseEntityStore, indexBrowseItems } from '../model/browseEntityStore'
-import { overlayLiveBrowseEntity } from './useGridPresentation'
+import { overlayLiveBrowseEntity, usePresentedValue } from './useGridPresentation'
 import { useBrowseEntityVersion } from './useBrowseEntities'
 import type { FocusGridCell } from './useGalleryFocus'
 
@@ -33,15 +33,30 @@ type GallerySelection = {
 export function useSelectionState() {
   const [viewer, setViewer] = useState(() => resolveHashTargets(readHash()).imageTarget)
   const [compareIndex, setCompareIndex] = useState(() => readCompareEntry()?.index ?? null)
-  const [selection, setSelection] = useState<GallerySelection>(() => ({
+  const [selection, setSelection] = useState<GallerySelection & { repeatFrom?: string }>(() => ({
     selectedPaths: viewer ? [viewer] : readCompareEntry()?.paths ?? [],
   }))
+  const repeating = !!selection.repeatFrom
+  // An arrow key may be released outside the grid or after switching windows.
+  useLayoutEffect(() => {
+    if (!repeating) return
+    const finish = () => setSelection(current => current.repeatFrom ? { ...current, repeatFrom: undefined } : current)
+    const controller = new AbortController()
+    const { signal } = controller
+    window.addEventListener('keyup', finish, { capture: true, signal })
+    window.addEventListener('pointerdown', finish, { capture: true, signal })
+    window.addEventListener('blur', finish, { signal })
+    document.addEventListener('visibilitychange', finish, { signal })
+    return () => controller.abort()
+  }, [repeating])
   // A grid gesture can anchor a range at a photo it just deselected. A
   // replacement from the viewer, history or a menu must retire that anchor.
-  const setSelectedPaths = useCallback((update: SetStateAction<string[]>, range?: GridRange) => {
+  const setSelectedPaths = useCallback((update: SetStateAction<string[]>, range?: GridRange, repeat = false) => {
     setSelection(current => {
       const paths = typeof update === 'function' ? update(current.selectedPaths) : update
-      return paths === current.selectedPaths ? current : { selectedPaths: paths, range }
+      if (paths === current.selectedPaths) return current
+      const repeatFrom = repeat && current.selectedPaths.length === 1 ? current.selectedPaths[0] : undefined
+      return { selectedPaths: paths, range, repeatFrom }
     })
   }, [])
   return { viewer, setViewer, compareIndex, setCompareIndex, ...selection, setSelectedPaths }
@@ -49,6 +64,7 @@ export function useSelectionState() {
 
 type UseAppSelectionViewerCompareParams = {
   selection: ReturnType<typeof useSelectionState>
+  retainGallery: boolean
   multiSelectMode: boolean
   current: string
   itemPaths: string[]
@@ -68,6 +84,7 @@ type UseAppSelectionViewerCompareParams = {
 
 type UseAppSelectionViewerCompareResult = {
   selectedPaths: string[]
+  range?: GridRange
   setSelectedPaths: Dispatch<SetStateAction<string[]>>
   viewer: string | null
   compareOpen: boolean
@@ -92,8 +109,9 @@ type UseAppSelectionViewerCompareResult = {
   closeCompare: () => void
   handleCompareNavigate: (delta: number) => void
   handleNavigate: (delta: number) => string | undefined
+  returnFromViewer: () => void
   resetViewerState: () => void
-  resetForScopeBoundary: (explicitViewerPath?: string | null) => void
+  resetForScopeBoundary: (explicitViewerPath?: string | null, resume?: boolean) => void
   syncHistorySelection: (imageTarget: string | null, changedSearch: boolean) => void
 }
 
@@ -218,6 +236,7 @@ export function resolveScopeBoundaryViewerPath(explicitViewerPath: string | null
 
 export function useAppSelectionViewerCompare({
   selection,
+  retainGallery,
   multiSelectMode,
   current,
   itemPaths,
@@ -234,8 +253,18 @@ export function useAppSelectionViewerCompare({
   loadPrevious,
   focusGridCell,
 }: UseAppSelectionViewerCompareParams): UseAppSelectionViewerCompareResult {
-  const { viewer, setViewer, compareIndex, setCompareIndex, selectedPaths, setSelectedPaths } = selection
+  const { viewer, setViewer, compareIndex, setCompareIndex, setSelectedPaths } = selection
   const compareOpen = compareIndex !== null
+  const [navigation, setNavigation] = useState<ViewerNavigation>(() => window.history.state?.updates ?? { paths: [] })
+  // Peer reviews and previews inspect one photo without replacing the
+  // gallery picks. Escape and canceling a folder change resume the same set.
+  const returnSelection = useMemo<GallerySelection | undefined>(() => navigation.selection
+    ? { selectedPaths: navigation.selection, range: navigation.anchor ? { anchor: navigation.anchor } : undefined }
+    : navigation.preview, [navigation])
+  const gallery = usePresentedValue({
+    selectedPaths: selection.selectedPaths, range: selection.range, preview: navigation.preview, returnSelection,
+  }, retainGallery)
+  const { selectedPaths, range } = viewer || compareOpen ? selection : gallery
   const [mediaHistory] = useState(createMediaHistory)
   const mediaView = viewer ? 'viewer' : compareOpen ? 'compare' : null
   useLayoutEffect(() => {
@@ -246,7 +275,6 @@ export function useAppSelectionViewerCompare({
       window.removeEventListener('pagehide', mediaHistory.flush)
     }
   }, [mediaHistory, mediaView])
-  const [navigation, setNavigation] = useState<ViewerNavigation>(() => window.history.state?.updates ?? { paths: [] })
   const [restoreGridToSelectionToken, setRestoreGridToSelectionToken] = useState(0)
   const lastFocusedPathRef = useRef<string | null>(null)
   const selectedItemsRef = useRef<BrowseItemPayload[]>([])
@@ -363,11 +391,14 @@ export function useAppSelectionViewerCompare({
   }, [])
 
   const resetViewerState = useCallback(() => {
+    // Save the final step even when the folder tree closes the viewer.
+    mediaHistory.flush()
     setViewer(null)
     setNavigation({ paths: [] })
-  }, [])
+  }, [mediaHistory])
 
-  const resetForScopeBoundary = useCallback((explicitViewerPath?: string | null) => {
+  const { selectedPaths: resumePaths, range: resumeRange } = gallery.returnSelection ?? gallery
+  const resetForScopeBoundary = useCallback((explicitViewerPath?: string | null, resume = false) => {
     const preservedViewer = resolveScopeBoundaryViewerPath(explicitViewerPath)
     const entry = readCompareEntry()
     setCompareIndex(entry?.index ?? null)
@@ -377,41 +408,39 @@ export function useAppSelectionViewerCompare({
     }
     if (preservedViewer) {
       setViewer(preservedViewer)
-      setNavigation(window.history.state?.updates ?? { paths: [] })
+      // History already restored this gallery's preview on a canceled switch.
+      if (!resume) setNavigation(window.history.state?.updates ?? { paths: [] })
       setSelectedPaths([preservedViewer])
       lastFocusedPathRef.current = preservedViewer
       return
     }
 
-    setSelectedPaths([])
+    setSelectedPaths(resume ? resumePaths : [], resume ? resumeRange : undefined)
     setViewer(null)
     setNavigation({ paths: [] })
     lastFocusedPathRef.current = null
-  }, [])
+  }, [resumePaths, resumeRange])
 
   const returnFromViewer = useCallback(() => {
     // Peer edits may be outside the filtered result. Reviewing them must
     // leave both the gallery selection and its scroll position intact.
-    if (navigation.selection) {
-      setSelectedPaths(navigation.selection, navigation.anchor ? { anchor: navigation.anchor } : undefined)
-      focusGridCell(null)
-    } else if (navigation.preview) {
-      const { selectedPaths, range, origin } = navigation.preview
-      setSelectedPaths(selectedPaths, range)
+    if (returnSelection) {
+      setSelectedPaths(returnSelection.selectedPaths, returnSelection.range)
       // Space applies to the focused photo, which can be outside the set.
-      focusGridCell(origin, { focusVisible: true })
+      if (navigation.preview) focusGridCell(navigation.preview.origin, { focusVisible: true })
+      else focusGridCell(null)
     } else {
       restoreGridToPath(resolveViewerGridRestorePath(selectedPaths, viewer, lastFocusedPathRef.current))
     }
     resetViewerState()
-  }, [navigation, focusGridCell, resetViewerState, restoreGridToPath, selectedPaths, viewer])
+  }, [navigation.preview, returnSelection, focusGridCell, resetViewerState, restoreGridToPath, selectedPaths, viewer])
 
   // Pick order and the range anchor belong to this visit. On Forward, take
   // the gallery's current picks instead of reviving a stale copy from history.
   const previewFrom = useCallback((origin: string) => {
-    if (!multiSelectMode && selectedPaths.length <= 1) return
-    return { origin, selectedPaths, range: selection.range }
-  }, [multiSelectMode, selectedPaths, selection.range])
+    if (!multiSelectMode && (!selectedPaths.length || (selectedPaths.length === 1 && selectedPaths[0] === origin))) return
+    return { origin, selectedPaths, range }
+  }, [multiSelectMode, selectedPaths, range])
 
   const syncHistorySelection = useCallback((imageTarget: string | null, changedSearch: boolean) => {
     // Back and Forward have already moved to a different entry.
@@ -429,7 +458,7 @@ export function useAppSelectionViewerCompare({
     }
     if (imageTarget) {
       setViewer(imageTarget)
-      const preview = viewer ? navigation.preview : previewFrom(imageTarget)
+      const preview = viewer ? navigation.preview : gallery.preview ?? previewFrom(imageTarget)
       setNavigation(window.history.state?.updates ?? {
         paths: [],
         preview: changedSearch ? undefined : preview,
@@ -442,11 +471,12 @@ export function useAppSelectionViewerCompare({
     } else if (viewer) {
       returnFromViewer()
     }
-  }, [compareOpen, focusGridCell, mediaHistory, navigation.preview, previewFrom, resetViewerState, returnFromViewer, viewer])
+  }, [compareOpen, focusGridCell, gallery.preview, mediaHistory, navigation.preview, previewFrom, resetViewerState,
+    returnFromViewer, viewer])
 
   const openViewer = useCallback((path: string, updates?: string[]) => {
     mediaHistory.flush()
-    const review = updates ? { paths: updates, selection: selectedPaths, anchor: selection.range?.anchor } : undefined
+    const review = updates ? { paths: updates, selection: selectedPaths, anchor: range?.anchor } : undefined
     if (!review) lastFocusedPathRef.current = path
     setViewer(path)
     setSelectedPaths([path])
@@ -456,14 +486,13 @@ export function useAppSelectionViewerCompare({
       preview: previewFrom(path),
     })
     writeImageHash(path, current, review)
-  }, [current, itemPaths, mediaHistory, previewFrom, selectedPaths, selection.range, windowRevision])
+  }, [current, itemPaths, mediaHistory, previewFrom, selectedPaths, range, windowRevision])
 
   const closeViewer = useCallback(() => {
-    mediaHistory.flush()
     returnFromViewer()
     if (viewerMatchesPreviousGallery()) window.history.back()
     else replaceHash(current)
-  }, [current, mediaHistory, returnFromViewer])
+  }, [current, returnFromViewer])
 
   const openCompare = useCallback(() => {
     if (compareOpen || !compareEnabled) return
@@ -528,6 +557,7 @@ export function useAppSelectionViewerCompare({
 
   return {
     selectedPaths,
+    range,
     setSelectedPaths,
     viewer,
     compareOpen,
@@ -552,6 +582,7 @@ export function useAppSelectionViewerCompare({
     closeCompare,
     handleCompareNavigate,
     handleNavigate,
+    returnFromViewer,
     resetViewerState,
     resetForScopeBoundary,
     syncHistorySelection,

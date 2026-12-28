@@ -10,9 +10,8 @@ type Props = {
   draggable?: boolean
   loading?: 'eager' | 'lazy'
   decoded: boolean
-  onLoad: (image: HTMLImageElement) => void
-  onError: (image: HTMLImageElement) => void
-  onRestore?: () => void
+  onReady: () => void
+  onError: () => void
 }
 
 // Regrouping rows remounts cells. Even a cached blob URL takes another frame
@@ -32,7 +31,7 @@ function release(image: HTMLImageElement, src: string) {
 }
 
 export default function ThumbnailImage({
-  src, prepared, alt, width, height, className = '', draggable, loading = 'lazy', decoded, onLoad, onError, onRestore,
+  src, prepared, alt, width, height, className = '', draggable, loading = 'lazy', decoded, onReady, onError,
 }: Props) {
   const host = useRef<HTMLSpanElement>(null)
 
@@ -61,20 +60,31 @@ export default function ThumbnailImage({
     else image.removeAttribute('width')
     if (height) image.height = height
     else image.removeAttribute('height')
-    image.onload = () => onLoad(image)
-    image.onerror = () => onError(image)
-    if (image.loading !== loading) image.loading = loading
     if (image === current) return
     if (current) release(current, src)
     slot.append(image)
     if (image.src) {
       detached?.delete(src)
-      onRestore?.()
-    } else {
-      image.decoding = 'async'
-      image.src = src
+      onReady()
+      return
     }
-  }, [src, prepared, alt, width, height, className, draggable, loading, decoded, onLoad, onError, onRestore])
+    // The same path may be requested again after a retry or refresh.
+    // Only the image still owned by this slot can reveal or fail the card.
+    const ready = () => { if (slot.firstElementChild === image) onReady() }
+    const fail = () => { if (slot.firstElementChild === image) onError() }
+    const decode = () => { void image.decode().then(ready, fail) }
+    image.decoding = 'async'
+    image.loading = loading
+    if (loading === 'lazy') {
+      // Let the browser defer network-backed ranking photos until needed.
+      image.onerror = fail
+      image.onload = decode
+    }
+    image.src = src
+    // The virtual grid has already fetched the bytes. Waiting for a load
+    // event here can cost several frames while moving between rows.
+    if (loading === 'eager') decode()
+  }, [src, prepared, alt, width, height, className, draggable, loading, decoded, onReady, onError])
 
   return <span className="contents" ref={host} />
 }

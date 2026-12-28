@@ -69,7 +69,7 @@ def lazy_surface_timing(
 
 
 def exercise_tool_retry(
-    browser: Any, base_url: str, timeout_ms: float, first_path: str, second_path: str,
+    browser: Any, gallery_url: str, timeout_ms: float, first_path: str, second_path: str,
 ) -> list[str]:
     """Recover from a lost stylesheet and a lost module without losing the selection."""
     context = browser.new_context(viewport={"width": 683, "height": 620})
@@ -81,14 +81,10 @@ def exercise_tool_retry(
     def fail_once(route: Any) -> None:
         route.fulfill(status=503, headers={"Cache-Control": "no-store"}, body="")
 
-    def retry(surface: str) -> None:
-        button = page.locator(f'[data-lazy-surface="{surface}"]').get_by_role("button", name="Retry")
-        button.press("Enter")
-
     try:
         page.route("**/Inspector-*.css", fail_once, times=1)
         page.route("**/CompareViewer-*.js", fail_once, times=1)
-        page.goto(base_url, wait_until="domcontentloaded")
+        page.goto(gallery_url, wait_until="domcontentloaded")
         wait_for_grid(page, timeout_ms)
         first = page.locator(f'[id="cell-{quote(first_path, safe="")}"]')
         second = page.locator(f'[id="cell-{quote(second_path, safe="")}"]')
@@ -96,7 +92,7 @@ def exercise_tool_retry(
         first.click()
         toggle = page.locator('[data-toolbar-control="inspector"]:visible')
         toggle.click()
-        retry("inspector")
+        page.locator('[data-lazy-surface="inspector"]').get_by_role("button", name="Retry").press("Enter")
         preview = page.locator(".inspector-preview-image")
         preview.wait_for()
         if preview.get_attribute("data-preview-path") != first_path or not preview.evaluate(
@@ -107,8 +103,27 @@ def exercise_tool_retry(
             violations.append("Inspector lost keyboard focus after retry")
         wait_for_selectable_cell(second)
         second.click(modifiers=["Control"])
+        # Take focus as soon as Retry mounts. A delayed modal focus handler
+        # used to move it back to Close between focus and the Enter key.
+        page.evaluate("""() => {
+          const observer = new MutationObserver(() => {
+            const buttons = document.querySelectorAll('[data-lazy-surface="overlay"] button')
+            const retry = Array.from(buttons).find(button => button.textContent === 'Retry')
+            if (!retry) return
+            observer.disconnect()
+            retry.focus()
+            requestAnimationFrame(() => requestAnimationFrame(() => {
+              window.retryFocused = document.activeElement === retry
+            }))
+          })
+          observer.observe(document.body, { childList: true, subtree: true })
+        }""")
         page.get_by_role("button", name="Compare selection", exact=True).click()
-        retry("overlay")
+        page.wait_for_function("typeof window.retryFocused === 'boolean'")
+        if not page.evaluate("window.retryFocused"):
+            violations.append("Compare moved focus away from Retry before Enter")
+            return violations
+        page.keyboard.press("Enter")
         page.locator('[data-compare-image="b"]').wait_for()
         paths = page.locator("[data-compare-image]").evaluate_all(
             "images => images.filter(image => image.naturalWidth).map(image => image.dataset.currentPath)"
@@ -139,6 +154,9 @@ def exercise_lazy_surfaces(
 
         return handle
 
+    # Date added can put the second photo outside the virtual window when
+    # the Inspector opens. Keep both targets together for the retry checks.
+    gallery_url = f"{base_url}?sort=builtin:name:asc"
     inspector_context = browser.new_context(viewport={"width": 1280, "height": 900})
     inspector_context.add_init_script(LAZY_SURFACE_FRAME_INIT_SCRIPT)
 
@@ -154,7 +172,7 @@ def exercise_lazy_surfaces(
         inspector_page = inspector_context.new_page()
         inspector_page.on("pageerror", lambda error: inspector_page_errors.append(str(error)))
         inspector_page.set_default_timeout(browser_timeout_ms)
-        inspector_page.goto(base_url, wait_until="domcontentloaded")
+        inspector_page.goto(gallery_url, wait_until="domcontentloaded")
         wait_for_grid(inspector_page, browser_timeout_ms)
         first = inspector_page.locator(f'[id="cell-{quote(first_path, safe="")}"]')
         wait_for_selectable_cell(first)
@@ -186,7 +204,7 @@ def exercise_lazy_surfaces(
         compare_page = compare_context.new_page()
         compare_page.on("pageerror", lambda error: compare_page_errors.append(str(error)))
         compare_page.set_default_timeout(browser_timeout_ms)
-        compare_page.goto(base_url, wait_until="domcontentloaded")
+        compare_page.goto(gallery_url, wait_until="domcontentloaded")
         wait_for_grid(compare_page, browser_timeout_ms)
         for path in (first_path, second_path):
             cell = compare_page.locator(f'[id="cell-{quote(path, safe="")}"]')
@@ -237,7 +255,7 @@ def exercise_lazy_surfaces(
         violations.append(f"Inspector cold chunk raised page errors: {inspector_page_errors}")
     if compare_page_errors:
         violations.append(f"Compare cold chunk raised page errors: {compare_page_errors}")
-    violations.extend(exercise_tool_retry(browser, base_url, browser_timeout_ms, first_path, second_path))
+    violations.extend(exercise_tool_retry(browser, gallery_url, browser_timeout_ms, first_path, second_path))
     return {
         "inspector": inspector_timing,
         "compare": compare_timing,

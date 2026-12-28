@@ -7,49 +7,30 @@ describe('deriveIndicatorState', () => {
       isOffline: true,
       isUnstable: true,
       recentEditActive: true,
-      editingCount: 4,
     })).toBe('offline')
   })
 
-  it('prioritizes unstable over recent and editing when online', () => {
+  it('prioritizes unstable over recent when online', () => {
     expect(deriveIndicatorState({
       isOffline: false,
       isUnstable: true,
       recentEditActive: true,
-      editingCount: 2,
     })).toBe('unstable')
   })
 
-  it('prioritizes recent over editing when connection is stable', () => {
+  it('shows recent edits when the connection is stable', () => {
     expect(deriveIndicatorState({
       isOffline: false,
       isUnstable: false,
       recentEditActive: true,
-      editingCount: 5,
     })).toBe('recent')
   })
 
-  it('returns editing only when server editing count is positive', () => {
+  it('returns to live after the last edit', () => {
     expect(deriveIndicatorState({
       isOffline: false,
       isUnstable: false,
       recentEditActive: false,
-      editingCount: 1,
-    })).toBe('editing')
-    expect(deriveIndicatorState({
-      isOffline: false,
-      isUnstable: false,
-      recentEditActive: false,
-      editingCount: 0,
-    })).toBe('live')
-  })
-
-  it('treats invalid editing counts as not editing', () => {
-    expect(deriveIndicatorState({
-      isOffline: false,
-      isUnstable: false,
-      recentEditActive: false,
-      editingCount: Number.NaN,
     })).toBe('live')
   })
 })

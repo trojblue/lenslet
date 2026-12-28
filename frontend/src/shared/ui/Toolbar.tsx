@@ -1,8 +1,9 @@
+import { MediaNavigation, MediaZoom } from './MediaControls'
 import FitImageButton from './FitImageButton'
 import type { ViewerZoom } from '../../lib/imageTransform'
 import { usePopoverDismiss } from '../hooks/usePopoverDismiss'
 import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef } from 'react'
-import { ArrowLeft, Calculator, ChartColumn, Check, ChevronLeft, ChevronRight, FolderTree, LayoutGrid, ListChecks, Menu, PanelLeft, PanelRight, RefreshCw, Search, SearchCheck, X } from 'lucide-react'
+import { Calculator, ChartColumn, Check, FolderTree, LayoutGrid, ListChecks, Menu, PanelLeft, PanelRight, RefreshCw, Search, SearchCheck, X } from 'lucide-react'
 import GalleryScope, { type GalleryNavigation } from './toolbar/GalleryScope'
 import SearchField, { useSearchFocus } from './toolbar/SearchField'
 import SyncIndicator, { type SyncIndicatorData } from './SyncIndicator'
@@ -54,8 +55,10 @@ function PanelButton({ tool, open = false, onToggle, compact = false }: {
 
 export interface ToolbarProps extends Omit<SortControlsProps, 'disabled' | 'drawer'> {
   rootRef?: React.RefObject<HTMLDivElement>
+  viewerNameRef?: React.Ref<HTMLDivElement>
   focusSearchRef?: React.Ref<() => void>
   onSearch: (q: string) => void
+  onSubmitSearch: (input: HTMLInputElement) => void
   viewerActive?: boolean
   backLabel?: string
   onBack?: () => void
@@ -102,8 +105,10 @@ export interface ToolbarProps extends Omit<SortControlsProps, 'disabled' | 'draw
 
 export default function Toolbar({
   rootRef,
+  viewerNameRef,
   focusSearchRef,
   onSearch,
+  onSubmitSearch,
   viewerActive,
   backLabel = 'Back to grid',
   onBack,
@@ -175,8 +180,6 @@ export default function Toolbar({
   const isCompactViewer = Boolean(viewerActive) && isToolbarCompact
   const sortSlotsVisible = !isCompactViewer
   const topToolbarActionsVisible = !showMobileDrawer
-  const showToolbarNav = !!viewerActive
-  const showBackButton = Boolean(viewerActive && onBack)
   const showRefreshButton = Boolean(!viewerActive && onRefreshRoot)
   const showTopRefreshButton = showRefreshButton && topToolbarActionsVisible
   const showDesktopSearch = !viewerActive && !isPhone && (!isNarrow || !similarityActive)
@@ -194,7 +197,7 @@ export default function Toolbar({
   })
   useImperativeHandle(focusSearchRef, () => focusSearch, [focusSearch])
   const searchField = {
-    inputRef, focusSearch, value: searchValue, onChange: onSearch,
+    inputRef, focusSearch, value: searchValue, onChange: onSearch, onSubmit: onSubmitSearch,
     disabled: searchDisabled,
   }
 
@@ -295,56 +298,17 @@ export default function Toolbar({
             />
           </div>
         )}
-        {(showBackButton || topToolbarActionsVisible) && (
-          <div className="toolbar-slot toolbar-slot-back" hidden={!showBackButton} data-toolbar-slot="back" data-image-navigation>
-            <button
-              ref={viewerBack}
-              data-toolbar-control="back"
-              data-dismiss-overlay
-              className={`toolbar-back-btn btn ${showBackButton ? '' : 'toolbar-control-hidden'}`}
-              onClick={() => {
-                if (!showBackButton) return
-                onBack?.()
-              }}
-              title={backLabel}
-              aria-label={backLabel}
-              aria-hidden={!showBackButton}
-              disabled={!showBackButton}
-              tabIndex={showBackButton ? 0 : -1}
-            >
-              <ArrowLeft size={17} aria-hidden />
-              <span className="toolbar-back-label">Back</span>
-            </button>
-          </div>
+        {viewerActive && (
+          <MediaNavigation
+            backRef={viewerBack}
+            backLabel={backLabel}
+            onBack={onBack}
+            step="image"
+            previous={canPrevImage ? onPrevImage : undefined}
+            next={canNextImage ? onNextImage : undefined}
+          />
         )}
-        <div className="toolbar-slot toolbar-slot-nav" hidden={!showToolbarNav} data-toolbar-slot="nav" data-image-navigation>
-          <div className={`toolbar-nav flex items-center gap-1 ${showToolbarNav ? '' : 'toolbar-control-hidden'}`} aria-hidden={!showToolbarNav}>
-            <button
-              className="btn btn-icon"
-              data-toolbar-control="previous-image"
-              title="Previous image (Left arrow or A)"
-              onClick={() => showToolbarNav && canPrevImage && onPrevImage?.()}
-              aria-label="Previous image"
-              aria-disabled={!showToolbarNav || !canPrevImage}
-              disabled={!showToolbarNav}
-              tabIndex={showToolbarNav ? 0 : -1}
-            >
-              <ChevronLeft size={18} aria-hidden />
-            </button>
-            <button
-              className="btn btn-icon"
-              data-toolbar-control="next-image"
-              title="Next image (Right arrow or D)"
-              onClick={() => showToolbarNav && canNextImage && onNextImage?.()}
-              aria-label="Next image"
-              aria-disabled={!showToolbarNav || !canNextImage}
-              disabled={!showToolbarNav}
-              tabIndex={showToolbarNav ? 0 : -1}
-            >
-              <ChevronRight size={18} aria-hidden />
-            </button>
-          </div>
-        </div>
+        {viewerActive && <div ref={viewerNameRef} className="media-name-slot" />}
       </div>
 
       <div className="toolbar-center">
@@ -352,6 +316,7 @@ export default function Toolbar({
           <>
             <input
               type="range"
+              data-image-slider
               min={zoom?.min ?? 5}
               max={zoom?.max ?? 800}
               step={1}
@@ -361,11 +326,12 @@ export default function Toolbar({
               className="zoom-slider"
               aria-label="Zoom level"
             />
-            <FitImageButton
-              className="viewer-fit"
-              percent={zoom?.percent ?? null}
-              onFit={() => onZoomPercentChange?.('fit')}
-            />
+            <MediaZoom
+              actual={zoom?.actual}
+              toggleActualSize={zoom && onZoomPercentChange ? () => onZoomPercentChange(zoom.actual ? 'fit' : 100) : undefined}
+            >
+              <FitImageButton percent={zoom?.percent ?? null} onFit={() => onZoomPercentChange?.('fit')} />
+            </MediaZoom>
           </>
         ) : (
           !collapseSize && sizeControl && (
@@ -402,7 +368,7 @@ export default function Toolbar({
             {onToggleMultiSelectMode && (
               <button type="button" className="gallery-tool toolbar-select" data-toolbar-control="select"
                 title={selectionAction} aria-label={selectionAction}
-                aria-pressed={multiSelectMode} onClick={onToggleMultiSelectMode}>
+                aria-pressed={multiSelectMode} disabled={navigation?.selectionDisabled} onClick={onToggleMultiSelectMode}>
                 <SelectionIcon size={18} aria-hidden />
                 <span>{selectionAction}</span>
               </button>

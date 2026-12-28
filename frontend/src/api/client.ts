@@ -683,6 +683,7 @@ export const api = {
   },
 
   getThumb: (path: string, signal?: AbortSignal, priority: RequestPriority = 'demand'): Promise<Blob> => {
+    if (priority === 'demand' && !signal?.aborted) thumbCache.prioritize(path)
     return thumbCache.getOrFetch(path, () => fetchThumbnail(path, priority), { signal })
   },
 

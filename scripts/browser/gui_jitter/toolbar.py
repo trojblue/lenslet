@@ -8,6 +8,7 @@ from typing import Any
 
 from scripts.browser.gui_jitter.fixtures import register_embedding_fixture
 from scripts.browser.gui_jitter.forced_colors import exercise_forced_colors
+from scripts.browser.gui_jitter.presence import exercise_presence
 from scripts.browser.gui_jitter.shared import ProbeResult, state_delta, wait_for_grid, wait_for_selectable_cell
 from scripts.smoke_harness import SmokeFailure, import_playwright
 from scripts.browser.viewer_probe.page import path_from_cell_id, wait_for_back_button
@@ -177,8 +178,10 @@ def _start_utility_paint_trace(page: Any, selector: str) -> None:
             const viewportWidth = viewport?.width || window.innerWidth;
             const viewportHeight = viewport?.height || window.innerHeight;
             const seed = node.querySelector('#similarity-path');
+            const choice = node.querySelector('[role="option"][aria-selected="true"]');
             samples.push({
               phase,
+              ...(choice && {choiceOutline: getComputedStyle(choice).outlineStyle}),
               ...(seed && {seedEndVisible: seed.scrollLeft > 0
                 && seed.scrollWidth - seed.clientWidth - seed.scrollLeft <= 1}),
               opacity: Number(style.opacity),
@@ -469,6 +472,23 @@ def _capture_dropdown_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
     panel = page.locator('.dropdown-panel[aria-label="Sort by"]').first
     panel.wait_for(state="visible", timeout=timeout_ms)
     samples = _stop_utility_paint_trace(page)
+    violations = _first_paint_violations("Dropdown", samples)
+    if any(s.get("choiceOutline") != "none" for s in samples if s["visibility"] == "visible"):
+        violations.append("Pointer-opened Sort lost its selected row or drew a keyboard ring on it.")
+
+    def check_keyboard_focus(selected: bool) -> None:
+        focus = panel.evaluate("""panel => {
+          const option = document.getElementById(document.activeElement.getAttribute('aria-activedescendant'));
+          if (!option || !panel.contains(option)) return null;
+          return {selected: option.ariaSelected === 'true', ring: getComputedStyle(option).outlineStyle !== 'none'};
+        }""")
+        if focus != {"selected": selected, "ring": True}:
+            violations.append(f"Sort keyboard focus diverged from its active option: {focus!r}")
+
+    page.keyboard.press("ArrowDown")
+    check_keyboard_focus(selected=False)
+    page.keyboard.press("ArrowUp")
+    check_keyboard_focus(selected=True)
     geometry = page.evaluate(
         """() => {
           const panel = document.querySelector('.dropdown-panel[aria-label="Sort by"]');
@@ -493,6 +513,8 @@ def _capture_dropdown_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
         }"""
     )
     page.keyboard.press("Escape")
+    if not trigger.evaluate("button => button === document.activeElement"):
+        violations.append("Escape did not return focus to Sort.")
     page.evaluate(
         """() => {
           const trigger = document.querySelector('button[aria-label^="Sort by "]');
@@ -509,8 +531,9 @@ def _capture_dropdown_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
         }"""
     )
     page.set_viewport_size({"width": 1440, "height": 240})
-    trigger.click()
+    trigger.press("Enter")
     panel.wait_for(state="visible", timeout=timeout_ms)
+    check_keyboard_focus(selected=True)
     above_before = page.evaluate(
         """() => {
           const panel = document.querySelector('.dropdown-panel[aria-label="Sort by"]');
@@ -566,7 +589,6 @@ def _capture_dropdown_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
         raise SmokeFailure("Failed to capture Dropdown surface geometry.")
     if not isinstance(above_before, dict) or not isinstance(above_after, dict):
         raise SmokeFailure("Failed to capture constrained above-side Dropdown growth.")
-    violations = _first_paint_violations("Dropdown", samples)
     if geometry.get("checkCount") != geometry.get("itemCount"):
         violations.append(f"Dropdown check slots were not reserved for every item: {geometry!r}")
     if any(abs(float(width) - 14.0) > 0.5 for width in geometry.get("checkWidths", [])):
@@ -1116,6 +1138,7 @@ def exercise_surface_stability(page: Any, *, base_url: str, timeout_ms: float) -
         ("count_and_sync", _capture_count_and_sync_slots),
         ("folder_and_context", _capture_folder_and_context_surfaces),
         ("similarity", _capture_similarity_surface),
+        ("presence", exercise_presence),
     )
     for name, capture in stages:
         try:
@@ -1144,6 +1167,36 @@ def exercise_surface_stability(page: Any, *, base_url: str, timeout_ms: float) -
         )
     )
     return checks
+
+
+def _check_shortcuts(page: Any) -> None:
+    """A short split window used to paint one line, then move the list a frame later."""
+    page.set_viewport_size({"width": 350, "height": 620})
+    page.get_by_role("button", name="Show mobile toolbar controls").click()
+    page.locator(".theme-settings-menu-trigger-mobile:visible").click()
+    summary = page.locator(".settings-details summary").filter(has_text="Keyboard shortcuts")
+    summary.evaluate("""summary => {
+      const panel = summary.closest('[role="dialog"]');
+      const frames = window.shortcutFrames = [];
+      const paint = () => {
+        const rows = [...panel.querySelectorAll('.gallery-shortcuts div')];
+        const top = panel.querySelector('.settings-heading').getBoundingClientRect().bottom;
+        const bottom = panel.getBoundingClientRect().bottom;
+        const visible = rows.every(row => {
+          const rect = row.getBoundingClientRect();
+          return rect.height && rect.top >= top && rect.bottom <= bottom && row.scrollWidth <= row.clientWidth + 1;
+        });
+        frames.push({visible, summary: summary.getBoundingClientRect().top, rows: rows.map(row => row.innerText)});
+        if (frames.length < 4) requestAnimationFrame(paint);
+      };
+      summary.addEventListener('click', () => requestAnimationFrame(paint), {capture: true, once: true});
+    }""")
+    summary.click()
+    page.wait_for_function("shortcutFrames.length === 4")
+    frames = page.evaluate("shortcutFrames")
+    first = frames[0]
+    if not first["visible"] or not first["rows"] or any(frame != first for frame in frames):
+        raise SmokeFailure(f"Settings shortcuts were clipped or moved on opening: {frames!r}")
 
 
 def exercise_toolbar_probe(
@@ -1177,6 +1230,7 @@ def exercise_toolbar_probe(
     toggle_button.click()
     wait_for_mobile_search(page, disabled=True, browser_timeout_ms=browser_timeout_ms)
     narrow_restored = snapshot_toolbar(page)
+    _check_shortcuts(page)
 
     # Match the permissions of the running UI, including its browser origin.
     health = page.evaluate("async () => (await fetch('/health')).json()")
@@ -1267,7 +1321,11 @@ def toolbar_violations(
             f"{toolbar_size_deltas(snapshots)!r}"
         )
 
-    assert_hidden_control_state(snapshots.desktop_browse, "back", "desktop browse state", violations)
+    if any(state["controls"]["back"] for state in (snapshots.desktop_browse, snapshots.desktop_restored)):
+        violations.append("desktop browse state: viewer navigation remained mounted")
+    back = snapshots.desktop_viewer["controls"]["back"]
+    if not back or back["disabled"] or back["ariaHidden"] or back["tabIndex"] != 0:
+        violations.append("desktop viewer state: Back must be available to keyboard users")
     if snapshots.refresh_enabled:
         for state in (snapshots.desktop_browse, snapshots.desktop_restored):
             refresh = state["controls"]["refresh"]

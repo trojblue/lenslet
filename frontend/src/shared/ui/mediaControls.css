@@ -1,0 +1,138 @@
+.media-navigation, .toolbar-nav, .media-zoom {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+}
+.media-navigation { gap: 8px; }
+.media-navigation .toolbar-back-btn { padding-inline: 8px 12px; }
+.toolbar-nav::before {
+  content: '';
+  width: 1px;
+  height: 16px;
+  margin-right: 4px;
+  background: var(--border);
+}
+
+.media-navigation .btn, .media-zoom .btn {
+  color: var(--text-secondary);
+  border: 0;
+  background: transparent;
+  font-variant-numeric: tabular-nums;
+}
+.media-navigation .btn:hover:not([aria-disabled="true"]),
+.media-zoom .btn:hover:not([aria-disabled="true"]) {
+  color: var(--text);
+  background: var(--hover);
+}
+.media-navigation .btn:focus-visible, .media-zoom .btn:focus-visible { outline-offset: -2px; }
+
+.media-zoom { gap: 2px; }
+/* The longest percentage must fit without moving the slider or zoom controls. */
+.media-zoom .media-fit-button {
+  width: 78px;
+  gap: 6px;
+  padding-inline: 4px;
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+.media-zoom .media-actual {
+  padding-inline: 5px;
+  gap: 3px;
+  min-width: 36px;
+  font-size: 12px;
+  font-weight: 500;
+}
+.media-zoom .media-actual[aria-pressed="true"] {
+  background: var(--accent-muted);
+  color: var(--accent-hover);
+}
+.media-zoom .media-actual[aria-pressed="true"]:hover { background: var(--accent-strong); }
+
+@media (max-width: 900px), (any-pointer: coarse) {
+  .media-navigation .btn, .media-zoom .btn { min-width: 44px; height: 44px; }
+}
+
+@media (max-width: 480px) {
+  .media-navigation { gap: 0; }
+  .media-navigation .toolbar-back-btn { gap: 4px; padding-inline: 2px 8px; }
+  .toolbar-nav::before { display: none; }
+}
+
+@media (max-width: 443px) {
+  .media-navigation .toolbar-back-label { display: none; }
+  .media-navigation .toolbar-back-btn { width: 44px; padding: 0; }
+  .toolbar-nav, .media-zoom { gap: 0; }
+}
+
+@media (max-width: 399px) {
+  .media-zoom .media-fit-button { width: 64px; gap: 4px; padding: 0; }
+}
+
+@media (max-width: 383px) {
+  .media-zoom .media-fit-button {
+    width: 44px;
+    flex-direction: column;
+    padding: 0;
+    gap: 1px;
+    font-size: 12px;
+  }
+}
+
+.media-fit-hint {
+  display: none;
+  position: fixed;
+  z-index: var(--z-overlay);
+  top: calc(var(--toolbar-h) + 42px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100vw - 24px);
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  background: var(--surface-overlay);
+  box-shadow: var(--shadow-md);
+  white-space: normal;
+  text-align: center;
+  font-size: 13px;
+  pointer-events: none;
+}
+
+button:focus-visible + .media-fit-hint:not([hidden]),
+.media-fit-hint[data-held]:not([hidden]) { display: block; }
+
+/* Keep the same disclosure mounted and focused as space moves it over the stage. */
+@media (max-width: 900px) {
+  .media-name-slot { display: contents; }
+  .media-name-slot .media-filename {
+    top: calc(100% + 8px);
+    max-height: min(48vh, 100dvh - var(--toolbar-h) - 18px);
+  }
+}
+
+@media (width > 900px) {
+  .media-name-slot { display: flex; position: relative; min-width: 0; flex: 1; }
+  .media-name-slot .media-filename { font-size: 13px; }
+  .media-name-slot .media-filename:not([data-expanded]) {
+    position: relative;
+    top: auto;
+    min-width: 0;
+    padding: 6px 8px 6px 4px;
+    background: transparent;
+    color: var(--text-secondary);
+  }
+  .media-name-slot .media-filename[data-expanded] {
+    inset: -16px 0 auto -4px;
+    max-width: none;
+    max-height: 48dvh;
+    padding-block: 6px;
+    background: var(--surface);
+    box-shadow: var(--shadow-lg);
+  }
+  .media-name-slot .media-filename[data-expanded] > button {
+    margin: -6px -9px 0 -9px;
+    align-self: flex-start;
+    inset-block: -6px;
+  }
+}

@@ -1,4 +1,5 @@
-import { Check, ChevronDown, Copy } from 'lucide-react'
+import { Check, Copy } from 'lucide-react'
+import SettingsDetails from './SettingsDetails'
 import type { LaunchSessionPayload, TableLaunchStatusPayload, TableSourceColumnOption } from '../../lib/types'
 import { ClipboardFallback, useClipboardCopy } from './toolbar/clipboard'
 
@@ -82,8 +83,7 @@ export default function SettingsSource({ launchSession, status, column }: Props)
   const copyCommand = launchSession?.copy_command?.trim()
   const table = launchSession?.kind !== 'local_folder' ? status : null
   return (
-    <details className="settings-source">
-      <summary>Source details<ChevronDown size={16} aria-hidden /></summary>
+    <SettingsDetails label="Source details">
       <div className="settings-source-info">
         {launchSession && (
           <>
@@ -101,6 +101,6 @@ export default function SettingsSource({ launchSession, status, column }: Props)
           <span key={warning}>{warning.replace(/^\[lenslet\]\s*/i, '')}</span>
         ))}
       </div>
-    </details>
+    </SettingsDetails>
   )
 }

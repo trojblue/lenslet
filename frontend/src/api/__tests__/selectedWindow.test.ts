@@ -16,6 +16,7 @@ describe('off-page selection', () => {
     const selected = ['/a', '/c', '/b']
     const window = resolveSelectionWindow(null, 'q1', selected, ['/a'])
     expect(window?.paths).toEqual(['/c', '/b'])
+    expect(resolveSelectionWindow(window, null, null, [])).toBe(window)
     expect(resolveSelectionWindow(window, 'q1', ['/a', '/b', '/d'], ['/a', '/d'])).toBe(window)
     expect(resolveSelectionWindow(window, 'q2', selected, ['/a', '/c'])?.paths).toEqual(['/b'])
     expect(resolveSelectionWindow(window, 'q1', selected, selected)).toBeNull()

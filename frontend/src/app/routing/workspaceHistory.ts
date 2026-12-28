@@ -6,6 +6,16 @@ import { readSimilarityRoute } from './similarity'
 // from a popped entry or a pasted URL, which may point at different pixels.
 let imageColumnId: string | null = null
 let columnMismatch = false
+let flushGridPosition: (() => void) | undefined
+
+// The browser only allows replacing the current entry. Save a pending
+// scroll before a folder, viewer, comparison or filter pushes it out of reach.
+export function bindGridPositionWriter(flush: () => void) {
+  flushGridPosition = flush
+  return () => {
+    if (flushGridPosition === flush) flushGridPosition = undefined
+  }
+}
 
 export function currentImageColumnId(): string | null {
   return imageColumnId
@@ -44,8 +54,12 @@ export function urlForCurrentColumn(target: URL): string {
 export function writeHistoryEntry(state: object, replace: boolean, url?: string): void {
   const entry = { ...state, ...identity(workspaceId()) }
   const destination = imageColumnId && url ? urlForCurrentColumn(new URL(url, window.location.href)) : url
-  if (replace) window.history.replaceState(entry, '', destination)
-  else window.history.pushState(entry, '', destination)
+  if (replace) {
+    window.history.replaceState(entry, '', destination)
+  } else {
+    flushGridPosition?.()
+    window.history.pushState(entry, '', destination)
+  }
 }
 
 export function resetHistoryForImageColumn(columnId?: string | null): void {
@@ -59,7 +73,8 @@ function reconcile(id: string): boolean {
   const state = history.state
   const managed = state?.workspaceId === id
   // Never carry private filters or paths over from another workspace.
-  if (!managed && (state?.workspaceId || state?.localView || state?.compare || state?.viewer || state?.updates)) {
+  if (!managed && (state?.workspaceId || state?.localView || state?.compare || state?.viewer
+    || state?.updates || state?.gridPosition || state?.searchOrigin)) {
     history.replaceState(identity(id), '', location.pathname)
     return false
   }

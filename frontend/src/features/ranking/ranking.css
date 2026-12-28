@@ -32,13 +32,13 @@
 
 .ranking-header .brand { margin-right: 16px; }
 .ranking-header h1 { flex: 1; font-weight: 500; color: var(--text-secondary); }
-.ranking-nav, .ranking-instructions, .ranking-size, .ranking-zoom, .ranking-choices {
+.ranking-nav, .ranking-instructions, .ranking-size, .ranking-choices {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
-.ranking-nav > span, .ranking-save-status, .ranking-fullscreen-meta, .ranking-zoom {
+.ranking-nav > span, .ranking-save-status, .ranking-fullscreen-meta {
   font-variant-numeric: tabular-nums;
   font-size: 13px;
   white-space: nowrap;
@@ -286,7 +286,7 @@
 .ranking-fullscreen[open] { display: flex; flex-direction: column; }
 .ranking-fullscreen::backdrop { background: var(--bg); }
 .ranking-fullscreen-header {
-  height: 40px;
+  height: var(--toolbar-h);
   padding: 0 12px;
   background: var(--panel);
   gap: 6px;
@@ -317,8 +317,6 @@
   left: 8px;
   max-height: 30dvh;
 }
-.ranking-zoom { gap: 0; margin-right: 12px; }
-.ranking-zoom span { min-width: 4ch; }
 .ranking-fullscreen-stage {
   flex: 1;
   position: relative;
@@ -451,8 +449,8 @@
     gap: 6px;
   }
   .ranking-column-cards-rank { padding: 5px; }
-  .ranking-zoom { margin-right: 0; }
-  .ranking-zoom .btn-icon, .ranking-fullscreen-header > button span, .ranking-fullscreen-footer > button span { display: none; }
+  .ranking-fullscreen-header .media-zoom .btn-icon, .ranking-fullscreen-header .toolbar-back-label,
+  .ranking-fullscreen-footer > button span { display: none; }
   .ranking-fullscreen-meta { justify-content: start; padding: 0; gap: 6px; }
   .ranking-fullscreen-header { padding-inline: 4px; gap: 2px; }
   .ranking-fullscreen-footer { position: relative; padding-inline: 6px; gap: 4px; }

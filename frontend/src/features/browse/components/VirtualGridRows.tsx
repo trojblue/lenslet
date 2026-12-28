@@ -163,10 +163,11 @@ export default function VirtualGridRows({
             {rowData.items.map(({ item, displayW, displayH, fit }) => {
               const selected = selectedSet.has(item.path)
               const isVisuallySelected = !suppressSelectionHighlight && selected
-              // Only the viewer's current photo may need decoding far outside the viewport.
-              const priority = suppressSelectionHighlight && selectedSet.size === 1 && selected
-                ? 'viewer'
-                : rowPriority
+              // A viewer can return outside the viewport. Ordinary keyboard
+              // focus only takes priority once its row enters the window.
+              const target = suppressSelectionHighlight
+                ? selectedSet.size === 1 && selected
+                : rowPriority === 'visible' && focused === item.path
               const selectionOrder = isVisuallySelected && selectedSet.size > 1
                 ? selectionOrderByPath.get(item.path) ?? null : null
               return (
@@ -183,7 +184,7 @@ export default function VirtualGridRows({
                   recentUpdateKey={recentlyUpdated?.get(item.path) ?? null}
                   tabStop={focused === item.path ? tabStop : undefined}
                   pauseThumbnails={pauseThumbnails}
-                  priority={priority}
+                  priority={target ? 'demand' : rowPriority}
                   highlight={highlight}
                   multiSelectMode={multiSelectMode}
                   captionOrder={captionOrder}

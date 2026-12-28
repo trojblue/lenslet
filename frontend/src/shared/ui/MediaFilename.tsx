@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import { ChevronDown, ChevronUp } from 'lucide-react'
+import { ChevronDown } from 'lucide-react'
 import { useMediaControlRef } from '../hooks/useImageGestures'
 import { FilenameText } from './FilenameText'
 
@@ -12,9 +12,11 @@ type Props = {
 
 // A deep directory can otherwise leave every photo looking like the same
 // "Trip/Unedited originals…_12.jpg". Shorten folders before the filename.
-function ClippedFilename({ label }: { label: string }) {
+function ClippedFilename({ label, side }: Pick<Props, 'label' | 'side'>) {
   const split = Math.max(label.lastIndexOf('/'), label.lastIndexOf('\\'))
-  if (split <= 0) return <FilenameText name={label} />
+  // Compare adds folders only for identical basenames. Keep the part
+  // that distinguishes A from B even when the header is narrow.
+  if (side || split <= 0) return <FilenameText name={label} />
   return (
     <span className="media-path">
       <span className="filename-start">{label.slice(0, split)}</span>
@@ -33,7 +35,6 @@ export default function MediaFilename({ path, label, side, className = '' }: Pro
   const text = useRef<HTMLSpanElement>(null)
   const [clipped, setClipped] = useState(false)
   const [expanded, setExpanded] = useState(false)
-  const Chevron = expanded ? ChevronUp : ChevronDown
   useLayoutEffect(() => { setExpanded(false) }, [path])
   useLayoutEffect(() => {
     const node = text.current
@@ -88,7 +89,7 @@ export default function MediaFilename({ path, label, side, className = '' }: Pro
       {side && <strong>{side}</strong>}
       <span id={id} ref={text} className={expanded ? undefined : 'truncate'} title={path}
         aria-live={side ? undefined : 'polite'}>
-        {clipped && !expanded ? <ClippedFilename label={label} /> : label}
+        {clipped && !expanded ? <ClippedFilename label={label} side={side} /> : label}
       </span>
       {clipped && (
         <button
@@ -102,7 +103,7 @@ export default function MediaFilename({ path, label, side, className = '' }: Pro
             setExpanded(!expanded)
           }}
         >
-          <Chevron size={14} aria-hidden />
+          <ChevronDown className="disclosure-caret" size={14} aria-hidden />
         </button>
       )}
     </div>

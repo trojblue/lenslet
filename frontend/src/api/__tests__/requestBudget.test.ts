@@ -147,10 +147,10 @@ describe('browse request budget', () => {
     expect(snapshot.peakInflight.folders).toBe(2)
   })
 
-  it('starts visible photos first, then the newest nearby rows, and skips a canceled row', async () => {
+  it('prioritizes the active photo, then visible photos, then the newest nearby rows', async () => {
     const started: string[] = []
     const firstBatch = createDeferred<void>()
-    const load = (name: string, priority: 'demand' | 'prefetch') =>
+    const load = (name: string, priority: 'demand' | 'visible' | 'prefetch') =>
       runWithRequestBudget('thumb', () => {
         started.push(name)
         return { promise: firstBatch.promise }
@@ -158,14 +158,16 @@ describe('browse request budget', () => {
 
     const previous = load('previous', 'prefetch')
     const canceled = load('left the window', 'prefetch')
-    const visible = Array.from({ length: 8 }, (_, i) => load(String(i), 'demand'))
+    const visible = Array.from({ length: 8 }, (_, i) => load(String(i), 'visible'))
+    const active = load('active', 'demand')
     const next = load('next', 'prefetch')
     canceled.abort?.()
     await expect(canceled.promise).rejects.toMatchObject({ name: 'AbortError' })
-    expect(started).toEqual(['0', '1', '2', '3', '4', '5'])
+    expect(started).toEqual(['active', '0', '1', '2', '3', '4'])
+    const jump = load('jump', 'demand')
     firstBatch.resolve()
-    await Promise.all([...visible, previous, next].map(task => task.promise))
-    expect(started).toEqual(['0', '1', '2', '3', '4', '5', '6', '7', 'next', 'previous'])
+    await Promise.all([...visible, previous, next, active, jump].map(task => task.promise))
+    expect(started).toEqual(['active', '0', '1', '2', '3', '4', 'jump', '5', '6', '7', 'next', 'previous'])
     expect(getBrowseRequestBudgetSnapshot().peakInflight.thumb).toBe(6)
   })
 

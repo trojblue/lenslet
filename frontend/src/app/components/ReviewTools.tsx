@@ -81,7 +81,7 @@ function ToolStatus({ message, busy = false, onClose, onRetry, allowReload, over
     >
       <span role="status">{visibleMessage}</span>
       <div className="flex flex-wrap gap-2">
-        <button className="btn btn-sm" onClick={onClose} autoFocus={overlay} data-dismiss-overlay>Close</button>
+        <button className="btn btn-sm" onClick={onClose} data-dismiss-overlay>Close</button>
         {onRetry && (
           <button className="btn btn-sm" onClick={event => {
             const stable = overlay

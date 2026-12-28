@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createFolderPositions } from '../folderPositions'
 
-const anchor = { path: '/Album/a.jpg', offset: 42, imageHeight: 240, index: 90 }
+const anchor = { path: '/Album/a.jpg', windowStart: 0, offset: 42, imageHeight: 240, index: 90 }
 
 describe('folder positions', () => {
   it('starts an edited filter at its first result only at the absolute start', () => {
@@ -21,7 +21,7 @@ describe('folder positions', () => {
     const folders = createFolderPositions()
     folders.save('/Album', anchor, 3000)
     folders.save('/Album ', { ...anchor, path: '/Album /b.jpg' }, 0)
-    expect(folders.read('/Album')).toEqual({ ...anchor, index: 3090 })
+    expect(folders.read('/Album')).toEqual({ ...anchor, index: 3090, windowStart: 3000 })
     expect(folders.read('/Album ')?.path).toBe('/Album /b.jpg')
     expect(folders.read('/New')).toBeNull()
   })
@@ -45,7 +45,7 @@ describe('folder positions', () => {
       folders.save(current, anchor, 1000)
       folders.save('/Album', anchor, 0)
       folders.invalidateSubtree('/', current)
-      expect(folders.read(current)).toEqual({ ...anchor, index: 1090 })
+      expect(folders.read(current)).toEqual({ ...anchor, index: 1090, windowStart: 1000 })
       expect(folders.read('/Album')).toBeNull()
       folders.invalidateSubtree('/')
       expect(folders.read(current)).toBeNull()

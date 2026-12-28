@@ -12,10 +12,13 @@ type SelectionWindow = { identity: string; paths: string[] }
 
 export function resolveSelectionWindow(
   previous: SelectionWindow | null,
-  identity: string,
+  identity: string | null,
   selected: readonly string[] | null,
   loaded: readonly string[],
 ): SelectionWindow | null {
+  // A score jump has no new generation until its first page arrives.
+  // Keep the current lookup subscribed through that gap, including Escape.
+  if (identity === null) return previous
   if (!selected?.length) return null
   const pending = new Set(selected)
   for (const path of loaded) pending.delete(path)
@@ -61,7 +64,7 @@ const EMPTY_WINDOW = { paths: [] as string[], positions: new Map<string, number>
 // using the same filter, score population, ordering and projected fields.
 export function useSelectedWindow(
   options: BrowseQueryOptions,
-  identity: string,
+  identity: string | null,
   selected: readonly string[] | null,
   loaded: readonly string[],
 ) {

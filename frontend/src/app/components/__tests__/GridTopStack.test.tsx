@@ -106,8 +106,9 @@ describe('GridTopStack rail', () => {
         },
       ],
     })
+    expect(html).toContain('aria-label="Clear filter composition 0.161–0.612"')
     for (const label of [range, choices]) {
-      expect(html).toContain(`aria-label="Clear filter ${label}"`)
+      expect(html).toContain(`aria-description="${label}"`)
       expect(html).toContain(`title="Clear filter ${label}"`)
     }
     expect(html).toContain('lucide-equal-approximately')

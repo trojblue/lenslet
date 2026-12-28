@@ -8,14 +8,36 @@ import StatusBar, { ActionNotice, statusBarContentKey, useRailItemFocus, type St
 import type { ActionFeedback } from '../model/actionFeedback'
 import type { FilterChip, FilterSummary } from '../model/filterChips'
 
+function rangeSeparator(upper: string) {
+  return upper.startsWith('-') ? ' to ' : '–'
+}
+
+function filterAction({ summary, label }: FilterChip) {
+  const title = `Clear filter ${label}`
+  if (!summary) return { title, 'aria-label': title }
+  // Category names come from the visible options. Their number changes
+  // with the width of the rail. Retain full paths and precision separately.
+  if ('options' in summary) return { title, 'aria-description': label }
+  const [lower, upper] = summary.bounds
+  const value = upper ? lower + rangeSeparator(upper) + upper : lower
+  const display = [summary.field, summary.unavailable && '(unavailable)', summary.operator, value]
+    .filter(Boolean).join(' ')
+  return {
+    title,
+    'aria-label': `Clear filter ${display}`,
+    'aria-description': display === label ? undefined : label,
+  }
+}
+
 function FilterChipSummary({ summary }: { summary: FilterSummary }) {
   const unavailable = 'unavailable' in summary && summary.unavailable
   return (
-    <span className="filter-summary" aria-hidden="true">
+    <span className="filter-summary" aria-hidden={'bounds' in summary || undefined}>
+      {'options' in summary && <span className="sr-only">Clear filter </span>}
       <span className="filter-field">
         <span className={unavailable ? 'min-w-[10ch]' : undefined}>{summary.field}</span>
         {unavailable && ' (unavailable)'}
-      </span>
+      </span>{' '}
       {'bounds' in summary ? (
         <span className="filter-bounds">
           {summary.approximate && <EqualApproximately size={14} aria-hidden />}
@@ -23,7 +45,7 @@ function FilterChipSummary({ summary }: { summary: FilterSummary }) {
           <NumberText label={summary.bounds[0]} />
           {summary.bounds[1] && (
             <>
-              {summary.bounds[1].startsWith('-') ? ' to ' : '–'}
+              {rangeSeparator(summary.bounds[1])}
               <NumberText label={summary.bounds[1]} />
             </>
           )}
@@ -31,8 +53,8 @@ function FilterChipSummary({ summary }: { summary: FilterSummary }) {
       ) : (
         <span className="filter-options">
           {summary.options.map((option, index) => (
-            <span className="truncate" key={index}>
-              {option.includes('/') ? option : <FilenameText name={option} />}
+            <span className="truncate" dir={/\.[a-z0-9]{1,12}$/i.test(option) ? 'rtl' : undefined} key={index}>
+              <bdi>{option}</bdi>
             </span>
           ))}
           {summary.more > 0 && (
@@ -269,8 +291,7 @@ export default function GridTopStack({
             type="button"
             key={chip.id}
             className="filter-chip"
-            aria-label={`Clear filter ${chip.label}`}
-            title={`Clear filter ${chip.label}`}
+            {...filterAction(chip)}
             onClick={() => clear(chip.onRemove)}
           >
             {chip.summary

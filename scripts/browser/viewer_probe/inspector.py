@@ -48,7 +48,8 @@ def _record_frames(page: Any) -> None:
       function read() {
         const panel = document.querySelector('[data-inspector-panel]:not([hidden])');
         const dialog = document.querySelector('[data-viewer-loading-state]');
-        const filename = dialog?.querySelector('.viewer-filename span[aria-live]');
+        const filename = document.querySelector('.viewer-filename span[aria-live]');
+        const label = filename?.parentElement.getBoundingClientRect();
         const basename = filename?.querySelector('.media-basename');
         const title = panel?.querySelector('.inspector-filename-copy')?.getBoundingClientRect();
         const close = panel?.parentElement.querySelector('.sidebar-close')?.getBoundingClientRect();
@@ -58,6 +59,8 @@ def _record_frames(page: Any) -> None:
           status: panel?.parentElement.querySelector('.inspector-progress[role=status]:not([hidden])')?.innerText,
           target: dialog?.dataset.currentPath, shown: dialog?.dataset.presentedPath,
           filename: filename?.textContent,
+          overImage: label && label.bottom > dialog?.getBoundingClientRect().top,
+          expanded: filename?.parentElement.hasAttribute('data-expanded'),
           basename: basename && [basename, ...basename.querySelectorAll('span')].every(el =>
             el.clientWidth && el.scrollWidth <= el.clientWidth + 1) ? basename.textContent : null,
           viewer: image(dialog?.querySelector('[data-viewer-image=full]')),
@@ -339,7 +342,7 @@ def _check_narrow_filenames(context: Any, base_url: str, timeout_ms: float) -> N
     try:
         page.set_default_timeout(timeout_ms)
         page.set_viewport_size({"width": 390, "height": 920})
-        page.add_init_script(seed_storage_script())
+        page.add_init_script(seed_storage_script() + "\nlocalStorage.setItem('rightOpen', '0')")
         page.goto(f"{base_url}/#/{DEEP_FOLDER}", wait_until="domcontentloaded")
         cells = wait_for_visible_grid_cell_ids(page, 2, timeout_ms)[:2]
         paths = [path_from_cell_id(cell) for cell in cells]
@@ -361,11 +364,21 @@ def _check_narrow_filenames(context: Any, base_url: str, timeout_ms: float) -> N
                 or not _has_pixels(frame["viewer"], path)
             ):
                 raise ViewerProbeFailure(f"Clipped or mismatched viewer filename: {frame}")
+        _record_frames(page)
         page.get_by_role("button", name="Show full filename", exact=True).click()
+        page.set_viewport_size({"width": 1200, "height": 720})
+        wait_for_animation_frames(page, timeout_ms)
         if page.locator(".viewer-filename[data-expanded] [aria-live]").inner_text() != paths[1].lstrip("/"):
             raise ViewerProbeFailure("The disclosure did not restore the full path.")
         page.keyboard.press("Escape")
         page.locator(".viewer-filename button:focus").wait_for()
+        wait_for_animation_frames(page, timeout_ms)
+        resized = _finish_frames(page)
+        for frame in resized:
+            if frame.get("filename") != paths[1].lstrip("/") or not _has_pixels(frame["viewer"], paths[1]):
+                raise ViewerProbeFailure(f"Resizing lost the viewer name or pixels: {frame}")
+        if not any(f["expanded"] for f in resized) or resized[-1]["overImage"]:
+            raise ViewerProbeFailure("The collapsed desktop filename must leave the entire image visible.")
     finally:
         page.close()
 

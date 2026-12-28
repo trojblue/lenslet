@@ -44,6 +44,7 @@ export type InspectorPresentationProps = {
   // Undefined outside Viewer, null until its first photo or error is presented.
   presentedViewer?: string | null
   onViewerStatus?: (status: InspectorViewerStatus | undefined) => void
+  repeatFrom?: string
   waitForGallery: boolean
   onPendingRefreshChange?: (pending: { resetKey: string; path: string } | null) => void
 }
@@ -222,6 +223,7 @@ export function useInspectorPresentation({
   similarityScore,
   scopeKey,
   resetKey,
+  repeatFrom,
   waitForGallery,
   onPendingRefreshChange,
   visible,
@@ -231,23 +233,28 @@ export function useInspectorPresentation({
 }: UseInspectorPresentationParams): UseInspectorPresentationResult {
   const multi = selectedPaths.length > 1
   const fallbackItem = items.find((item) => item.path === path) ?? null
-  const sidecarQuery = useSidecar(path ?? '', visible && !multi, resetKey, fallbackItem)
-  const itemDetailQuery = useItemDetail(path ?? '', visible, resetKey)
-  const metadataTarget = useInspectorSingleMetadata({
-    path,
-    autoloadMetadata: autoloadMetadata && visible && selectedPaths.length <= 1,
-    scopeKey: resetKey,
-  })
   const [stored, setStored] = useState<StoredInspectorPresentation | null>(null)
   const storedForScope = stored?.scopeKey === scopeKey ? stored : null
   const retained = storedForScope?.snapshot
   const requestedIdentity = path
     ? inspectorIdentity(resetKey, path, selectedPaths, comparePaths)
     : null
+  // Follow each step while the Inspector keeps up. Once auto-repeat
+  // overtakes a read, skip intermediate targets until the key is released.
+  const deferred = repeatFrom && repeatFrom !== retained?.path && !multi
+    && (!retained || retained.resetKey === resetKey)
+  const enabled = visible && !deferred
+  const sidecarQuery = useSidecar(path ?? '', enabled && !multi, resetKey, fallbackItem)
+  const itemDetailQuery = useItemDetail(path ?? '', enabled, resetKey)
+  const metadataTarget = useInspectorSingleMetadata({
+    path,
+    autoloadMetadata: autoloadMetadata && enabled && !multi,
+    scopeKey: resetKey,
+  })
   const previewRef = useRef<HTMLImageElement>(null)
   const previewResource = useDecodedInspectorPreview(
     path,
-    visible && !multi,
+    enabled && !multi,
     retained?.preview.status === 'ready' ? previewKey(retained.resetKey, retained.path) : null,
     resetKey,
     previewRef,
@@ -402,7 +409,7 @@ export function useInspectorPresentation({
   // the whole transition, including when a previous photo is still visible.
   // The gallery reports its own pending and failed navigation.
   const showLoadingCopy = useMetadataLoadingCopy(
-    visible && (metadataPending || (transitioning && !waitForGallery)) ? requestedIdentity : null,
+    enabled && (metadataPending || (transitioning && !waitForGallery)) ? requestedIdentity : null,
   )
 
   // A prefetched photo can settle immediately before another keypress.

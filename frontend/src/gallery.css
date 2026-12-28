@@ -378,7 +378,7 @@
 }
 .gallery-cell { container-type: inline-size; cursor: pointer; }
 .gallery-cell:focus-visible .grid-item-action-btn { opacity: 1; }
-.thumb-card { border-radius: var(--radius-sm); }
+.gallery-cell, .thumb-card { border-radius: var(--radius-sm); }
 .gallery-cell:has(.thumb-card[aria-busy="true"]) { cursor: progress; }
 .thumbnail-progress {
   position: absolute;
@@ -424,6 +424,7 @@
 }
 .thumb-filename {
   display: block;
+  color: var(--text);
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -486,6 +487,7 @@
   font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
+.thumb-rating { color: var(--star-active); }
 /* Put the score first in the flex flow so the optional dimensions drop
    below the visible line as a unit when a score needs the whole width. */
 .thumb-caption[data-metric] { container: metric-caption / inline-size; }
@@ -522,6 +524,10 @@
   font-weight: 400;
 }
 .gallery-grid[data-compact-captions] .thumb-sequence { justify-content: start; }
+@container (width >= 158px) {
+  .gallery-grid:not([data-compact-captions]) .thumb-filename { font-size: 13px; }
+  .thumb-dimensions, .thumb-metric-name { font-size: 11px; }
+}
 @container (width < 112px) {
   .thumb-caption { padding-inline: 0; }
   .thumb-filename { font-size: 11px; }
@@ -636,6 +642,12 @@
   color: var(--accent-hover);
   background: var(--accent-muted);
 }
+.rail-button:is([aria-pressed="true"], [aria-expanded="true"]):hover,
+.gallery-tool[aria-pressed="true"]:hover,
+.tree-row[aria-selected="true"]:hover,
+.saved-view[aria-pressed="true"]:hover {
+  background: var(--accent-strong);
+}
 .folder-tree-scroll { container-type: inline-size; scroll-padding-block: 4px; }
 .folder-tree {
   --tree-gutter: 5px;
@@ -661,7 +673,7 @@
   height: 32px;
   padding-left: min(var(--tree-depth) * 10px, 16%);
   border-radius: 6px;
-  color: var(--text-secondary);
+  color: var(--text);
   font-size: 13px;
   cursor: pointer;
 }
@@ -767,6 +779,7 @@
 }
 .smart-folders h2 { font-size: 13px; font-weight: 600; }
 .smart-folders .gallery-tool { padding-inline: 6px; }
+.smart-folders .gallery-tool:enabled { color: var(--text-secondary); }
 .smart-folders > header [role="alert"] { line-height: 16px; }
 .smart-folders > header button[aria-disabled="true"] { color: var(--muted); cursor: progress; }
 .smart-folders form { display: grid; flex-shrink: 0; gap: 6px; margin: 4px 6px 10px; }

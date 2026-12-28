@@ -434,6 +434,8 @@ def _query_spec_from_payload(body: BrowseQueryRequest) -> BrowseQuerySpec:
             else None
         ),
         anchor_path=canonical_path(body.anchor_path) if body.anchor_path is not None else None,
+        anchor_before=body.anchor_before,
+        anchor_value=body.anchor_value,
         window_paths=tuple(canonical_path(path) for path in body.window_paths or ()),
     )
 

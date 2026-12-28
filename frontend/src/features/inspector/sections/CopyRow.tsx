@@ -1,5 +1,5 @@
 import { useId } from 'react'
-import { Check, ChevronDown, ChevronUp } from 'lucide-react'
+import { Check, ChevronDown } from 'lucide-react'
 import { useInspectorMetadataDisclosure } from '../hooks/useInspectorMetadataDisclosure'
 import { PathText } from './PathText'
 import { SelectableCopy, selectedTextOnClick } from './SelectableCopy'
@@ -22,7 +22,6 @@ export function CopyRow({
   const valueId = useId()
   const actionId = `${valueId}-copy`
   const { ref, clipped, expanded, toggle } = useInspectorMetadataDisclosure(value, label)
-  const Chevron = expanded ? ChevronUp : ChevronDown
   const fullValue = copyText !== value && copyText.trim() ? copyText : undefined
   const quick = kind === 'quick'
   const action = {
@@ -86,7 +85,7 @@ export function CopyRow({
           title={expanded ? 'Collapse' : 'Show full value'}
           onClick={toggle}
         >
-          <Chevron size={16} aria-hidden />
+          <ChevronDown className="disclosure-caret" size={16} aria-hidden />
         </button>
       )}
       <span className="sr-only" role="status">{copied ? `${label} copied` : ''}</span>

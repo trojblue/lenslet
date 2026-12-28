@@ -436,7 +436,9 @@ def _field_capabilities_payload(
 
 def _facet_query_spec(spec: BrowseQuerySpec, scope_total: int) -> BrowseQuerySpec:
     # Facets describe all matches, including those outside a sparse selection.
-    return replace(spec, offset=0, limit=max(1, scope_total), anchor_path=None, window_paths=())
+    return replace(
+        spec, offset=0, limit=max(1, scope_total), anchor_path=None, anchor_before=None, anchor_value=None, window_paths=(),
+    )
 
 
 def _query_input_keys(

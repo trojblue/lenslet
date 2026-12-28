@@ -4,10 +4,11 @@ import { reportBrowseRequestBudget } from '../lib/browseHotpath'
 type BudgetTask<T> = {
   promise: Promise<T>
   abort?: () => void
+  prioritize?: () => void
 }
 
 type BudgetFactory<T> = () => BudgetTask<T>
-export type RequestPriority = 'demand' | 'prefetch'
+export type RequestPriority = 'demand' | 'visible' | 'prefetch'
 
 type QueueEntry = {
   id: number
@@ -159,10 +160,12 @@ export function runWithRequestBudget<T>(
       return
     }
 
-    // Keep demand in arrival order. Among spare-slot requests, the newest
-    // rows are the ones entering view during a continuous scroll.
-    const firstPrefetch = state.queued.findIndex(entry => entry.priority === 'prefetch')
-    const position = firstPrefetch < 0 ? state.queued.length : firstPrefetch
+    // The keyboard destination may be the last cell mounted. Give it a
+    // slot before the rest of this viewport. Newer spare rows go first.
+    const before = state.queued.findIndex(entry =>
+      entry.priority === 'prefetch' || (priority === 'demand' && entry.priority === 'visible'),
+    )
+    const position = before < 0 ? state.queued.length : before
     state.queued.splice(position, 0, { id: taskId, priority, start, reject })
     // Give every visible cell in the same render a chance to register first.
     if (state.queued.length === 1 && state.inflight.size < state.limit) {
@@ -200,7 +203,17 @@ export function runWithRequestBudget<T>(
     }
   }
 
-  return { promise, abort }
+  // The next keyboard destination often joined the queue as a neighbor.
+  // Give it the next free slot without replacing the shared transfer.
+  const prioritize = () => {
+    if (started || settled) return
+    const index = state.queued.findIndex(entry => entry.id === taskId)
+    if (index < 0) return
+    const [entry] = state.queued.splice(index, 1)
+    entry.priority = 'demand'
+    state.queued.unshift(entry)
+  }
+  return { promise, abort, prioritize }
 }
 
 export function cancelBrowseRequests(endpoints: readonly BrowseEndpoint[] = ENDPOINTS): void {

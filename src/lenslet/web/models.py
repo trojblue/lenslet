@@ -411,12 +411,21 @@ class BrowseQueryRequest(StrictModel):
     projection: BrowseQueryProjectionPayload = Field(default_factory=BrowseQueryProjectionPayload)
     facet_fields: BrowseFacetFieldsPayload | None = None
     anchor_path: str | None = None
+    anchor_before: int | None = Field(None, strict=True, ge=0)
+    anchor_value: float | None = Field(None, strict=True, allow_inf_nan=False)
     window_paths: list[str] | None = Field(None, min_length=1, max_length=BROWSE_QUERY_MAX_LIMIT)
 
     @model_validator(mode="after")
     def validate_window(self) -> "BrowseQueryRequest":
-        if self.window_paths is not None:
+        if self.anchor_before is not None and (self.anchor_path is None or self.anchor_before >= self.limit):
+            raise ValueError("anchor_before requires an anchor path and must be smaller than the page limit")
+        if self.anchor_value is not None:
+            if not isinstance(self.sort, BrowseQueryMetricSortPayload):
+                raise ValueError("anchor value requires a metric sort")
             if self.anchor_path is not None or self.offset:
+                raise ValueError("anchor value cannot be combined with an anchor path or offset")
+        if self.window_paths is not None:
+            if self.anchor_path is not None or self.anchor_value is not None or self.offset:
                 raise ValueError("window paths cannot be combined with an anchor or offset")
             if len(self.window_paths) > self.limit or any(not path.strip() for path in self.window_paths):
                 raise ValueError("window paths must be non-empty and fit in one page")

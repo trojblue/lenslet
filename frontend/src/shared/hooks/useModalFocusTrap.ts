@@ -2,9 +2,9 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
   useCallback,
-  useEffect,
-  useRef,
+  useLayoutEffect,
 } from 'react'
+import { useLatestRef } from './useLatestRef'
 
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -156,25 +156,22 @@ export function useModalFocusTrap<T extends HTMLElement>(
   },
 ): (event: ReactKeyboardEvent<T>) => void {
   const { enabled = true, onEscape } = options
-  const previousFocusRef = useRef<HTMLElement | null>(null)
+  const escapeRef = useLatestRef(onEscape)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!enabled || typeof document === 'undefined') return undefined
-    previousFocusRef.current = document.activeElement instanceof HTMLElement
+    const previousFocus = document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null
 
-    let frameId = 0
     let focusOutTimer = 0
     const focusEntry = () => {
       const dialog = dialogRef.current
-      if (dialog) focusModalEntry(dialog)
+      if (dialog && !dialog.contains(document.activeElement)) focusModalEntry(dialog)
     }
-    try {
-      frameId = window.requestAnimationFrame(focusEntry)
-    } catch {
-      focusEntry()
-    }
+    // Enter before paint. A delayed entry can take focus from a control
+    // the user already reached, especially when loading turns into Retry.
+    focusEntry()
 
     const onFocusIn = (event: FocusEvent) => {
       const dialog = dialogRef.current
@@ -184,15 +181,10 @@ export function useModalFocusTrap<T extends HTMLElement>(
     }
     const scheduleFocusReturn = () => {
       if (focusOutTimer) window.clearTimeout(focusOutTimer)
-      focusOutTimer = window.setTimeout(() => {
-        const dialog = dialogRef.current
-        const active = document.activeElement
-        if (!dialog || (active instanceof Node && dialog.contains(active))) return
-        focusEntry()
-      }, 0)
+      focusOutTimer = window.setTimeout(focusEntry, 0)
     }
     const onDocumentKeyDown = (event: KeyboardEvent) => {
-      handleModalKeyboardEvent(event, dialogRef.current, onEscape)
+      handleModalKeyboardEvent(event, dialogRef.current, escapeRef.current)
     }
     document.addEventListener('focusin', onFocusIn)
     document.addEventListener('focusout', scheduleFocusReturn, true)
@@ -200,23 +192,16 @@ export function useModalFocusTrap<T extends HTMLElement>(
 
     return () => {
       if (focusOutTimer) window.clearTimeout(focusOutTimer)
-      if (frameId) {
-        try {
-          window.cancelAnimationFrame(frameId)
-        } catch {
-          // Ignore environments without cancellable animation frames.
-        }
-      }
       document.removeEventListener('focusin', onFocusIn)
       document.removeEventListener('focusout', scheduleFocusReturn, true)
       document.removeEventListener('keydown', onDocumentKeyDown, true)
       const fallback = document.body instanceof HTMLElement ? document.body : null
-      restoreModalFocus(previousFocusRef.current, fallback)
+      restoreModalFocus(previousFocus, fallback)
     }
-  }, [dialogRef, enabled, onEscape])
+  }, [dialogRef, enabled, escapeRef])
 
   return useCallback((event: ReactKeyboardEvent<T>) => {
     if (!enabled) return
-    handleModalKeyboardEvent(event, dialogRef.current, onEscape)
-  }, [dialogRef, enabled, onEscape])
+    handleModalKeyboardEvent(event, dialogRef.current, escapeRef.current)
+  }, [dialogRef, enabled, escapeRef])
 }

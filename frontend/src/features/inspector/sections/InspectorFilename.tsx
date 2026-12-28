@@ -1,5 +1,5 @@
 import { useId } from 'react'
-import { Check, ChevronDown, ChevronUp } from 'lucide-react'
+import { Check, ChevronDown } from 'lucide-react'
 import { filenameParts } from '../../../shared/ui/FilenameText'
 import { useInspectorMetadataDisclosure } from '../hooks/useInspectorMetadataDisclosure'
 import { PathText } from './PathText'
@@ -15,7 +15,6 @@ interface InspectorFilenameProps {
 export function InspectorFilename({ filename, path, copied, onCopy }: InspectorFilenameProps): JSX.Element {
   const id = useId()
   const { ref, clipped, expanded, toggle } = useInspectorMetadataDisclosure(filename)
-  const Chevron = expanded ? ChevronUp : ChevronDown
   const { start, ending, extension } = filenameParts(filename, true)
   return (
     <div className="inspector-filename-row" ref={ref} data-clipped={clipped || undefined} data-expanded={expanded || undefined}>
@@ -50,7 +49,7 @@ export function InspectorFilename({ filename, path, copied, onCopy }: InspectorF
           onClick={toggle}
           title={path ?? filename}
         >
-          <Chevron size={16} aria-hidden />
+          <ChevronDown className="disclosure-caret" size={16} aria-hidden />
         </button>
       )}
     </div>

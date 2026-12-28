@@ -59,6 +59,14 @@ Count only images with a value for that field, across the entire matching
 population. When a field request fails, retain any matching verified summary
 and offer recovery once at the owner of the failed request.
 
+The gallery's score strip uses the entire filtered distribution. Preview a
+score locally while dragging or stepping with the keyboard. On release or
+Enter, reveal the first nearest finite score in gallery order. Keep ordered
+picks in Select mode or with a multi-selection. For distant scores, hold the
+prior page until the new rows, their decoded thumbnails, and any off-page
+picks are ready. Escape or a failed lookup leaves the reader on the prior
+page. A later focus change takes precedence over the jump.
+
 Wait for a changed search to confirm the pair before opening a new
 comparison. When history restores an existing comparison, keep its pair
 until the search settles. Close it only if the result rules out that pair.
@@ -72,10 +80,18 @@ In a paged gallery, check missing selected paths against the full filtered
 order before promoting a new sort or filter. Use the chosen comparison order
 for selection numbers, comparison pairs, labels and selection exports.
 In Select mode, move keyboard focus independently of the ordered picks.
-Space toggles the focused photo. Enter and the corner magnifier open the
+Keep Select available through a resize until the user chooses Done. Outside
+Select, Ctrl or Cmd with the arrow keys also moves focus independently.
+Space toggles the focused photo. With gallery focus, C opens the same
+ordered picks as the Compare button, subject to the same availability checks.
+Enter and the corner magnifier open the
 viewer without changing the order of the picks or the range anchor. On
 return, restore visible focus without scrolling to an offscreen photo.
 Ratings in the viewer apply only to the displayed image.
+Respond to each arrow step in the gallery. When key repeat overtakes
+Inspector reads, keep its last complete photo and details together and
+disable its actions. Skip reads for intervening photos until key release
+or interruption. Individual key presses still request details immediately.
 If the selection check fails, keep the selection, block edits and exports,
 and offer Retry in the gallery status line.
 Never silently export only the loaded part of a selection.
@@ -148,8 +164,23 @@ or reorder freezes the visit. An unrelated search or sort takes effect on
 return to the gallery.
 Open a new folder at the top unless the link requests a specific image.
 When revisiting a folder, restore the first visible image and its position
-within the viewport, including images beyond the first page. An explicit
-destination takes priority over a resize or page prepend in the same frame.
+within the viewport, including images beyond the first page. Preserve the
+row boundary when the layout is unchanged. Measure the visible offset from
+the image edge so a partial row survives even when only a few pixels remain
+visible. An explicit destination takes priority over a resize or page prepend
+in the same frame.
+For reload, Back and Forward, store that position in the current gallery
+history entry. Without a selection, restore the row for the destination
+search, filter or order. Each search entry also owns its starting row.
+Read the current scroll offset when Search starts, even if the browser
+has yet to send the scroll event or mount the destination rows.
+Clearing a search in the same order returns to that row, even after reload
+or another visit to the same folder. Never reinstate an excluded selection.
+Commit the outgoing row before pushing a new entry. A fresh link starts
+at the first result unless it identifies an image. Never include the row
+or the selection in a gallery link. Discard a stale position on workspace
+or image column changes. The gallery must still work if a browser declines
+the position write.
 
 ### R3 — Pending, absent, empty, and failed are distinct
 
@@ -175,6 +206,9 @@ shared-view state keep their existing precedence. An effect may perform I/O,
 persist, or subscribe, but it must not restore visible state, discover a query
 dependency, notify a parent of data required for the first visible render, or
 otherwise repair an already-painted frame.
+Keep a chosen Inspector order across changes in edit access. Without a
+saved order, put Notes & Tags ahead of Basics and extended metadata for
+editors. Opening a gallery alone must not store that default as a choice.
 
 ### R5 — Frequent utility surfaces are fully painted when visible
 
@@ -182,6 +216,11 @@ Dropdowns, menus, and other frequent utility panels must not mount from
 opacity zero. Their first visible frame is opaque, clamped to the viewport, and
 uses a stable trigger and content shell. Motion that remains must respect
 `prefers-reduced-motion` and must not be required to understand state.
+Limit feedback to the affected control. Hover and press colors can change
+over 100 ms and a disclosure caret can turn over 120 ms. Show focus,
+selection, values and content immediately. In Settings, reveal expanded
+content on its first painted frame. Keep the summary in view and scroll
+only as far as needed to show the available rows.
 
 ### R6 — App-owned controls own frequent popup presentation
 
@@ -189,6 +228,9 @@ Frequently used select-like controls use Lenslet's app-owned Dropdown so the
 closed trigger and open surface share geometry, theme, keyboard behavior, and
 ARIA semantics. Native controls remain only where the plan explicitly keeps
 them or where a focused reproduction does not justify a cutover.
+When a menu reflows, keep the active option visible below the search field.
+If the reader has scrolled away, keep the row they were reading in view
+until they navigate the options or change the search.
 
 ### R7 — Async states retain one control role, content slot, and outer shell
 
@@ -221,6 +263,7 @@ discard a newer decode.
 Give visible photos priority throughout a scroll. Keep a small buffer of
 decoded rows on either side of the viewport when bandwidth permits. Mounting
 extra rows for keyboard navigation does not grant them all network priority.
+Request a keyboard jump destination ahead of its new neighbors.
 Keep the same image element and request as a row enters view. Release queued
 work when a row leaves the buffer.
 
@@ -250,11 +293,35 @@ is too long, truncate the directory first. Keep a distinguishing folder
 prefix and the filename together with access to the full label. Keep
 ordinary grid captions short and qualify duplicate names as needed.
 
+Keep filenames in the viewer and Compare toolbars above 900 px when
+the Inspector does not own the name. In narrower windows let the same
+disclosures sit over the image. Never move zoom controls to accommodate a
+different name. A comparison of two identically named images prioritizes
+the distinguishing folder in each label.
+
+Viewer, Compare and full-screen ranking use Z and 1:1 to toggle actual
+size. Keep the inspected point and scale when the window changes. Snap
+pixel-aligned views to device pixels. Compare fits each side independently
+and applies a shared zoom factor. Name the reference side on the 1:1
+control when the two fit scales differ.
+
+In Compare, hold 1 or 2 or press and hold either image to see it alone.
+Only the clipping and side indicator change. Preserve both decoded images,
+their transforms and the divider position. Loading the original for the
+same pair preserves a pending or active hold. Release restores the split.
+A drag or pinch must never start a preview. A change of pair, focus loss
+or gesture cancellation cannot leave a preview on screen.
+
 For a new gallery order, page extension or folder, decode the incoming visible rows at their
 destination before replacing a settled grid. Use the destination's selection
 and scroll position for this calculation. A newly typed search supersedes any earlier
 pending search immediately, including empty and failed responses that arrive
 before the next request starts.
+
+Enter or Down in Search commits the text immediately. Transfer focus to
+the visible grid tab stop only after its matching results settle. Keep
+the selection unchanged. New input, composition, a change of focus, an
+empty result or a failure must not send focus to a previous result.
 
 ### R9 — Requested and presented identities are separate
 
@@ -291,7 +358,8 @@ presentation throughout the silent interval.
   and expose `aria-busy`. Terminal success, empty, or error commits atomically.
   Incompatible source, table, workspace, or session changes invalidate
   retention immediately.
-- A focused gallery photo awaiting its first thumbnail uses the same 800 ms
+- A focused gallery photo awaiting its first thumbnail gets the next free
+  download slot. Reuse any queued or active transfer. Apply the same 800 ms
   delay from focus. Only that visible photo may show a loading message.
   Keep the caption space and focus in place. Allow activation once the photo
   decodes or its error appears.
@@ -327,8 +395,10 @@ same image origin.
 Keep Sort and Filters together at the start of the gallery, layout and size
 in the middle, and Search and panel controls on the right. While adjusting
 thumbnail size, show the target in pixels. Individual images can be larger
-or smaller to fill a row. In the viewer, group Back with Previous and Next
-and keep Zoom next to Fit.
+or smaller to fill a row. In Grid, choose the column count whose resulting
+thumbnail width is closest to the target, subject to the minimum width.
+In inspection views, group Back with Previous and Next and keep Zoom,
+Fit and 1:1 together.
 
 Reserve each folder's menu position even when its icon is hidden. Show
 the icon for the current folder, an open menu, pointer hover, keyboard
@@ -378,6 +448,8 @@ pasted vectors in a URL, browser history or persistent storage.
 When a panel or thumbnail resize regroups rows, keep the leading photograph
 and its relative scroll position. Keep the visible selection in view if it
 fits and give the active photo priority when it does not.
+Follow the same rule for visible picks that stay in the loaded window
+through a sort. Preserve their original selection order.
 An offscreen selection must not pull the gallery back to it. If the user
 reverses the resize without scrolling, return to the original scroll offset.
 Adaptive rows may move a photo to another column.

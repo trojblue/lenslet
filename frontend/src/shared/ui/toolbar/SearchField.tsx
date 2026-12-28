@@ -54,13 +54,14 @@ type SearchFieldProps = {
   mobile?: boolean
   value: string
   onChange: (value: string) => void
+  onSubmit: (input: HTMLInputElement) => void
   visible: boolean
   disabled: boolean
   onClose?: () => void
 }
 
 export default function SearchField({
-  inputRef, focusSearch, mobile = false, value, onChange, visible, disabled, onClose,
+  inputRef, focusSearch, mobile = false, value, onChange, onSubmit, visible, disabled, onClose,
 }: SearchFieldProps): JSX.Element {
   const interactive = visible && !disabled
   return (
@@ -70,6 +71,8 @@ export default function SearchField({
         data-toolbar-control={mobile ? 'search-mobile' : 'search-desktop'}
         ref={inputRef}
         aria-label="Search filename, tags, notes"
+        aria-description="Press Enter to move to matching images."
+        enterKeyHint="search"
         aria-keyshortcuts={interactive ? '/' : undefined}
         placeholder="Search"
         title={disabled ? 'Exit similarity to search' : value || undefined}
@@ -78,7 +81,15 @@ export default function SearchField({
         // Firefox keeps an edited input scrolled to its last character on blur.
         onBlur={(event) => { event.currentTarget.scrollLeft = 0 }}
         onKeyDown={(event) => {
-          if (event.key !== 'Escape' || event.nativeEvent.isComposing) return
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return
+          if ((event.key === 'Enter' || event.key === 'ArrowDown') &&
+              !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+            event.preventDefault()
+            event.stopPropagation()
+            if (!event.repeat) onSubmit(event.currentTarget)
+            return
+          }
+          if (event.key !== 'Escape') return
           event.stopPropagation()
           if (value) onChange('')
           else if (onClose) onClose()

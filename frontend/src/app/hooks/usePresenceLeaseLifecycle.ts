@@ -1,18 +1,21 @@
-import { useEffect, useRef } from 'react'
-import { api, dispatchPresenceLeave, type ConnectionStatus } from '../../api/client'
+import { useEffect, useRef, useState } from 'react'
+import { api, dispatchPresenceLeave, subscribeEvents, type ConnectionStatus } from '../../api/client'
 import type { PresenceEvent } from '../../lib/types'
 import { FetchError } from '../../lib/fetcher'
 import { PRESENCE_HEARTBEAT_MS, PRESENCE_MOVE_COALESCE_MS } from '../../lib/constants'
 import { useLatestRef } from '../../shared/hooks/useLatestRef'
 
 type Lease = { galleryId: string; id: string; pendingGalleryId?: string }
+type LeaseRequest = { galleryId: string; latest?: PresenceEvent; interrupted: boolean }
 
 type UsePresenceLeaseLifecycleParams = {
   enabled: boolean
-  currentGalleryId: string
+  presentedGalleryId: string
   connectionStatus: ConnectionStatus
-  applyPresenceCounts: (counts: PresenceEvent[]) => void
-  clearPresenceScope: (galleryId: string | null) => void
+}
+
+function validCount(count: PresenceEvent): boolean {
+  return !!count?.gallery_id && Number.isSafeInteger(count.viewing) && count.viewing >= 0
 }
 
 function presenceErrorCode(error: unknown): string | null {
@@ -25,7 +28,7 @@ function presenceErrorCode(error: unknown): string | null {
 async function syncLease(galleryId: string, lease: Lease | null, isCurrent: () => boolean) {
   const join = async (id?: string) => {
     const joined = await api.joinPresence(galleryId, id)
-    return { lease: { galleryId: joined.gallery_id, id: joined.lease_id }, counts: [joined] }
+    return { lease: { galleryId: joined.gallery_id, id: joined.lease_id }, count: joined }
   }
   if (!lease) return join()
 
@@ -34,7 +37,7 @@ async function syncLease(galleryId: string, lease: Lease | null, isCurrent: () =
     const result = await api.movePresence(lease.galleryId, galleryId, lease.id)
     return {
       lease: { galleryId: result.to_scope.gallery_id, id: result.lease_id },
-      counts: [result.from_scope, result.to_scope],
+      count: result.to_scope,
     }
   } catch (error) {
     if (!isCurrent()) throw error
@@ -52,10 +55,12 @@ type PresenceSession = {
 }
 
 export function usePresenceLeaseLifecycle({
-  enabled, currentGalleryId, connectionStatus, applyPresenceCounts, clearPresenceScope,
-}: UsePresenceLeaseLifecycleParams): void {
-  const gallery = useLatestRef(currentGalleryId)
+  enabled, presentedGalleryId, connectionStatus,
+}: UsePresenceLeaseLifecycleParams): number | undefined {
+  const gallery = useLatestRef(presentedGalleryId)
   const session = useRef<PresenceSession | null>(null)
+  const disconnected = useRef(false)
+  const [presence, setPresence] = useState<PresenceEvent>()
 
   // The lease belongs to the page. Folder changes move the current lease and
   // share a single in-flight request with reconnects and heartbeat renewals.
@@ -66,10 +71,26 @@ export function usePresenceLeaseLifecycle({
     let target = gallery.current
     let generation = 0
     let active = true
-    let inFlight = false
+    let inFlight: LeaseRequest | null = null
     let queued = false
 
     const needsSync = () => lease?.galleryId !== target || !!lease.pendingGalleryId
+    // Only a successful join or move confirms this page is counted. The
+    // ordered stream can already be ahead of its delayed HTTP response.
+    const unsubscribe = subscribeEvents(event => {
+      if (!active || event.type !== 'presence') return
+      const count = event.data
+      if (!validCount(count)) return
+      if (inFlight?.galleryId === count.gallery_id) inFlight.latest = count
+      if (lease?.galleryId !== count.gallery_id || lease.pendingGalleryId) return
+      setPresence(previous => previous?.gallery_id === count.gallery_id && previous.viewing !== count.viewing
+        ? count : previous)
+    })
+
+    function disconnect() {
+      if (inFlight) inFlight.interrupted = true
+      setPresence(undefined)
+    }
 
     async function refresh() {
       if (!active) return
@@ -80,12 +101,18 @@ export function usePresenceLeaseLifecycle({
       const started = generation
       const isCurrent = () => started === generation
       const previous = lease
-      inFlight = true
       // Losing a reply can leave the lease at either endpoint. Resolve that
       // move before adding a third folder so pagehide can always name both.
       const retry = previous?.pendingGalleryId
       const destination = retry && previous.galleryId !== target ? retry : target
-      if (previous && previous.galleryId !== destination) previous.pendingGalleryId = destination
+      if (previous && previous.galleryId !== destination) {
+        previous.pendingGalleryId = destination
+        setPresence(undefined)
+      }
+      // A move can also start during an interruption. Renew the lease, but
+      // don't display this count when the connection comes back.
+      const request: LeaseRequest = { galleryId: destination, interrupted: disconnected.current }
+      inFlight = request
       try {
         const next = await syncLease(destination, previous, isCurrent)
         if (!isCurrent()) {
@@ -98,14 +125,18 @@ export function usePresenceLeaseLifecycle({
         }
         lease = next.lease
         if (retry && destination !== target) queued = true
-        applyPresenceCounts(next.counts)
+        const count = request.latest ?? next.count
+        if (!request.interrupted && validCount(count)) {
+          setPresence(previous => previous?.gallery_id === count.gallery_id && previous.viewing === count.viewing
+            ? previous : count)
+        }
       } catch {
         // A reconnect or heartbeat will retry this best-effort update.
       } finally {
-        inFlight = false
+        inFlight = null
         if (queued) {
           queued = false
-          if (needsSync()) void refresh()
+          if (request.interrupted || needsSync()) void refresh()
         }
       }
     }
@@ -124,10 +155,10 @@ export function usePresenceLeaseLifecycle({
       active = false
       generation++
       queued = false
+      disconnect()
       window.clearTimeout(timer)
       if (lease) {
         dispatchPresenceLeave(lease.galleryId, lease.id, lease.pendingGalleryId)
-        clearPresenceScope(lease.galleryId)
         lease = null
       }
     }
@@ -138,7 +169,7 @@ export function usePresenceLeaseLifecycle({
       void refresh()
     }
 
-    session.current = { move, refresh, disconnect: () => clearPresenceScope(lease?.galleryId ?? null) }
+    session.current = { move, refresh, disconnect }
     const heartbeat = window.setInterval(refresh, PRESENCE_HEARTBEAT_MS)
     // A user can cancel beforeunload to finish editing. In that case the
     // browser never fires pageshow to replace a prematurely released lease.
@@ -147,16 +178,16 @@ export function usePresenceLeaseLifecycle({
     void refresh()
     return () => {
       session.current = null
+      unsubscribe()
       window.clearInterval(heartbeat)
       window.removeEventListener('pagehide', leave)
       window.removeEventListener('pageshow', restore)
       leave()
     }
-  }, [enabled, gallery, applyPresenceCounts, clearPresenceScope])
+  }, [enabled, gallery])
 
-  useEffect(() => session.current?.move(), [currentGalleryId])
+  useEffect(() => session.current?.move(), [presentedGalleryId])
 
-  const disconnected = useRef(false)
   useEffect(() => {
     if (connectionStatus === 'live' && disconnected.current) {
       disconnected.current = false
@@ -166,4 +197,7 @@ export function usePresenceLeaseLifecycle({
       session.current?.disconnect()
     }
   }, [connectionStatus])
+
+  if (!enabled || connectionStatus !== 'live' || presence?.gallery_id !== presentedGalleryId) return
+  return presence.viewing > 0 ? presence.viewing : undefined
 }

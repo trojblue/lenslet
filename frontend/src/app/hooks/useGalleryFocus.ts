@@ -48,7 +48,11 @@ export function useGalleryFocus(gridRef: RefObject<HTMLElement | null>, retained
       const grid = gridRef.current
       if (!grid || grid.parentElement?.closest('[inert]')) return
       const active = document.activeElement
-      if (active && active !== request.owner && active !== document.body &&
+      // Closing a temporary panel returns to its opener automatically. An
+      // explicit destination from inside that panel takes priority.
+      const pane = request.owner?.closest('.sidebar-pane')
+      const returnedToOpener = pane && active?.getAttribute('aria-controls') === pane.id
+      if (active && active !== request.owner && active !== document.body && !returnedToOpener &&
           !active.matches('[data-toolbar-control="compare"], [data-browse-shell]')) return
       if (grid.hasAttribute('inert')) return focusGridTabStop()
       const cell = request.path

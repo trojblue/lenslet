@@ -3,6 +3,7 @@ import type {
   MutableRefObject,
   PointerEvent as ReactPointerEvent,
 } from 'react'
+import { useEscapeCancel } from '../../../shared/hooks/useEscapeCancel'
 import type { MetricBounds } from '../../../lib/types'
 import { histogramValueAt, normalizeRange, type Range } from '../model/histogram'
 import { usePrepaintEffect } from '../model/facetPresentation'
@@ -99,17 +100,7 @@ export function useMetricHistogramInteraction({
 
   usePrepaintEffect(cancelDrag, [cancelDrag, metricKey, domain?.min, domain?.max])
 
-  usePrepaintEffect(() => {
-    if (!dragging) return
-    const onEscape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || !dragRef.current) return
-      event.preventDefault()
-      event.stopPropagation()
-      cancelDrag()
-    }
-    window.addEventListener('keydown', onEscape, true)
-    return () => window.removeEventListener('keydown', onEscape, true)
-  }, [cancelDrag, dragging])
+  useEscapeCancel(dragging, cancelDrag)
 
   const readPointerValue = (clientX: number): number | null => {
     if (!domain) return null

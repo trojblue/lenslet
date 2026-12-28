@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { BrowseFolderPayload, ContextMenuAnchor, OpenFolderActions } from '../../lib/types'
-import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderOpen } from 'lucide-react'
+import { ChevronRight, Ellipsis, Folder, FolderOpen } from 'lucide-react'
 import FolderName from './FolderName'
 import { useFolderTreeKeyboardNav } from './hooks/useFolderTreeKeyboardNav'
 import { folderAncestors, useFolderTreeRows, type TreeRoot, type TreeRow, type TreeFolder, type TreeStatus } from './hooks/useFolderTreeRows'
@@ -248,7 +248,6 @@ function FolderItem({
   const total = count?.toLocaleString()
   const compact = count != null && count >= 100_000 ? compactTotal.format(count) : undefined
   const countLabel = count == null ? undefined : `${total} ${count === 1 ? 'item' : 'items'}`
-  const ExpandIcon = expanded ? ChevronDown : ChevronRight
   const LeafIcon = selected ? FolderOpen : Folder
 
   const toggle = (event: React.MouseEvent<HTMLButtonElement>) => {
@@ -299,7 +298,7 @@ function FolderItem({
       >
         {expanded === undefined
           ? <LeafIcon size={15} strokeWidth={1.6} aria-hidden />
-          : <ExpandIcon size={15} aria-hidden />}
+          : <ChevronRight className="disclosure-arrow" size={15} aria-hidden />}
       </button>
       <FolderName name={label} />{' '}
       <span

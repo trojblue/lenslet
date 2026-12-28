@@ -36,7 +36,7 @@ function destination(name: string) {
   if (name === 'theme') return visibleControl('.theme-settings-menu-trigger-sidebar') ?? control('drawer-theme')
   if (name === 'clear-search') return visibleControl('.toolbar-search button') ?? control('search-toggle')
   if (name === 'search-toggle') return control('search-desktop')
-  if (name === 'zoom') return visibleControl('.viewer-fit')
+  if (name === 'zoom') return visibleControl('.toolbar-shell-viewer .media-fit-button')
   return control(name) ?? control(`drawer-${name}`)
 }
 

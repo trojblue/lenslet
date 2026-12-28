@@ -4,20 +4,32 @@ import {
   imageKeyAction,
   shouldSuppressImageClickAfterInteraction,
   transformForGesture,
+  wheelZoomSteps,
 } from '../useImageGestures'
 
 describe('useZoomPan interaction guards', () => {
+  it('zooms by the wheel distance across event sizes and browser units', () => {
+    const steps = (deltaY: number, deltaMode = 0) => wheelZoomSteps({ deltaMode, deltaY })
+    expect(steps(-1) * 12).toBeCloseTo(steps(-12))
+    expect(steps(-120)).toBe(1)
+    expect(steps(3, 1)).toBe(-1)
+    expect(steps(-1, 2)).toBe(1)
+    expect(steps(620)).toBe(-1)
+  })
+
   it('uses the typed zoom character and leaves navigation, ratings and browser shortcuts alone', () => {
     const key = { key: '+', ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, isComposing: false }
     expect(imageKeyAction(key)).toEqual({ zoom: 1 })
     expect(imageKeyAction({ ...key, key: '=' })).toEqual({ zoom: 1 })
     expect(imageKeyAction({ ...key, key: '−' })).toEqual({ zoom: -1 })
+    expect(imageKeyAction({ ...key, key: 'z' })).toEqual({ zoom: 'actual' })
     expect(imageKeyAction({ ...key, key: 'ArrowRight', shiftKey: true })).toEqual({ x: -1, y: 0 })
     for (const other of ['d', 'a', '0', '1', 'ArrowRight', 'ArrowLeft', 'é', '変換']) {
       expect(imageKeyAction({ ...key, key: other })).toBeNull()
     }
     for (const modifier of ['ctrlKey', 'altKey', 'metaKey', 'isComposing']) {
       expect(imageKeyAction({ ...key, [modifier]: true })).toBeNull()
+      expect(imageKeyAction({ ...key, key: 'z', [modifier]: true })).toBeNull()
     }
   })
 

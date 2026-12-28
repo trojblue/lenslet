@@ -9,6 +9,7 @@ import {
   type QueryClient,
   type UseQueryOptions,
 } from '@tanstack/react-query'
+import { BACKEND_BROWSE_PAGE_SIZE } from '../lib/constants'
 import { api } from './client'
 import { shareFieldData } from './fieldCache'
 import { isImageColumnError, retryImageRead } from '../lib/fetcher'
@@ -36,7 +37,6 @@ import type { AnalysisOwnershipChannel, GetFolderOptions } from './client'
 
 export const DEFAULT_FOLDER_GC_TIME_MS = 5 * 60_000
 export const RECURSIVE_FOLDER_GC_TIME_MS = 60_000
-export const BACKEND_BROWSE_PAGE_SIZE = 1000
 type RecursiveFolderQueryKey = readonly ['folder', string, 'recursive', number, number | null, 'items' | 'count']
 
 type FolderQueryOptions = {
@@ -60,6 +60,8 @@ export type BrowseQueryOptions = {
   facetFields?: BrowseFacetFields
   generationToken?: string | null
   anchorPath?: string | null
+  anchorBefore?: number
+  anchorValue?: number
 }
 
 export type AnalysisQueryKey = readonly [
@@ -80,8 +82,9 @@ export type WindowRequestToken = readonly [
   number,
   number,
   string,
+  string | number | null,
   string | null,
-  string | null,
+  number | null,
 ]
 
 export const folderQueryKey = (
@@ -158,8 +161,7 @@ export function buildBrowseQueryRequest(
   const textQuery = normalizeSearchQuery(options.textQuery ?? '')
   const derivedMetric = normalizeDerivedMetricSpec(options.derivedMetric ?? null)
   const facetFields = options.facetFields ? normalizeFacetFields(options.facetFields) : null
-  const anchorPath = page === 0 ? normalizeSearchScopePath(options.anchorPath ?? '') : null
-  return {
+  const request: BrowseQueryRequest = {
     path: normalizeSearchScopePath(options.path),
     recursive: options.recursive ?? true,
     offset,
@@ -172,8 +174,16 @@ export function buildBrowseQueryRequest(
     unsupported_metric_intent: normalizeUnsupportedToken(options.unsupportedToken),
     projection: normalizeProjection(options.projection),
     ...(facetFields ? { facet_fields: facetFields } : {}),
-    ...(anchorPath && anchorPath !== '/' ? { anchor_path: anchorPath } : {}),
   }
+  if (page !== 0) return request
+  const anchorPath = normalizeSearchScopePath(options.anchorPath ?? '')
+  if (anchorPath !== '/') {
+    request.anchor_path = anchorPath
+    if (options.anchorBefore != null) request.anchor_before = options.anchorBefore
+  } else if (options.anchorValue != null) {
+    request.anchor_value = options.anchorValue
+  }
+  return request
 }
 
 function activeRandomSeedForAnalysis(request: BrowseQueryRequest): string | number | null {
@@ -226,8 +236,11 @@ export const windowRequestToken = (
     request.offset,
     request.limit,
     JSON.stringify(request.projection),
-    request.anchor_path ?? null,
+    // A jump resolves to a photo. Follow that path on refresh without
+    // discarding or reloading the window that delivered it.
+    (offset === 0 ? options.anchorValue : undefined) ?? request.anchor_path ?? null,
     generationToken,
+    request.anchor_before ?? null,
   ] as const
 }
 
@@ -355,14 +368,14 @@ export function projectedWindowSeed(
   client: QueryClient,
   target: WindowRequestToken,
 ): BrowsePages | undefined {
-  const [, analysis, offset, limit, , anchor, generation] = target
+  const [, analysis, offset, limit, , anchor, generation, before] = target
   const scope = JSON.stringify(analysis)
   const matches = client.getQueryCache().findAll({
     queryKey: ['folder-query'],
     predicate: ({ queryKey, state }) => (
       state.dataUpdateCount > 0 && !state.isInvalidated
       && queryKey[2] === offset && queryKey[3] === limit
-      && queryKey[5] === anchor && queryKey[6] === generation
+      && queryKey[5] === anchor && queryKey[6] === generation && queryKey[7] === before
       && JSON.stringify(queryKey[1]) === scope
     ),
   })
@@ -388,7 +401,7 @@ function browseQueryMeta({
 
 export type BrowseQueryMeta = ReturnType<typeof browseQueryMeta>
 
-export function useBrowseQuery(options: BrowseQueryOptions & { enabled?: boolean }) {
+export function useBrowseQuery(options: BrowseQueryOptions & { enabled?: boolean; resumeWindow?: boolean }) {
   const pollingEnabled = usePollingEnabled()
   const queryClient = useQueryClient()
   const queryKey = browseQueryKey(options)
@@ -422,7 +435,9 @@ export function useBrowseQuery(options: BrowseQueryOptions & { enabled?: boolean
       return lastPage.item_paths.length && loadedThrough < lastPage.filtered_total ? loadedThrough : undefined
     },
     enabled: options.enabled ?? true,
-    staleTime: 0,
+    // A cancelled score jump returns to the still-visible, subscribed rows.
+    // Avoid refetching every page. Invalidated data still requires a refresh.
+    staleTime: options.resumeWindow && queryClient.getQueryState(queryKey)?.dataUpdateCount ? Infinity : 0,
     gcTime: RECURSIVE_FOLDER_GC_TIME_MS,
     retry: retryImageRead(1),
     retryDelay: (attempt) => Math.min(1000 * Math.pow(2, attempt), 5000),

@@ -51,6 +51,7 @@ describe('Toolbar refresh trigger', () => {
         filtersOpen={false}
         setFiltersOpen={() => {}}
         onSearch={() => {}}
+        onSubmitSearch={() => {}}
         onRefreshRoot={() => {}}
         settings={{ value: 'teal', onChange: () => {} }}
       />,
@@ -67,6 +68,7 @@ describe('Toolbar refresh trigger', () => {
         filtersOpen={false}
         setFiltersOpen={() => {}}
         onSearch={() => {}}
+        onSubmitSearch={() => {}}
         settings={{ value: 'teal', onChange: () => {} }}
       />,
     )
@@ -88,6 +90,7 @@ describe('Toolbar refresh trigger', () => {
         filtersOpen={false}
         setFiltersOpen={() => {}}
         onSearch={() => {}}
+        onSubmitSearch={() => {}}
         settings={{ value: 'teal', onChange: () => {} }}
       />,
     )
@@ -102,6 +105,7 @@ describe('Toolbar refresh trigger', () => {
         filtersOpen={false}
         setFiltersOpen={() => {}}
         onSearch={() => {}}
+        onSubmitSearch={() => {}}
         viewerActive
         onBack={() => {}}
         canNextImage
@@ -113,11 +117,12 @@ describe('Toolbar refresh trigger', () => {
 
     expect(html).toContain('data-toolbar-slot="back"')
     expect(html).toMatch(/<div[^>]*data-toolbar-slot="nav"[^>]*data-image-navigation/)
-    expect(html).toMatch(/aria-label="Next image"[^>]*aria-disabled="false"[^>]*tabindex="0"/)
-    expect(html).toMatch(/aria-label="Previous image"[^>]*aria-disabled="true"[^>]*tabindex="0"/)
+    expect(html).toMatch(/aria-label="Next image"[^>]*aria-disabled="false"/)
+    expect(html).toMatch(/aria-label="Previous image"[^>]*aria-disabled="true"/)
     expect(html).toMatch(/<button(?=[^>]*aria-label="Fit image to window")[^>]*aria-disabled="true"/)
     expect(html).not.toMatch(/<button(?=[^>]*aria-label="(?:(?:Previous|Next) image|Fit image to window)")[^>]*\sdisabled=/)
-    expect(html).toMatch(/data-toolbar-control="back"[^>]*aria-hidden="false"/)
+    expect(html).toContain('data-toolbar-control="back"')
+    expect(html).not.toMatch(/data-toolbar-control="(?:back|previous-image|next-image)"[^>]*(?:aria-hidden="true"|tabindex="-1")/)
     expect(html).toMatch(/data-toolbar-control="refresh"(?=[^>]*aria-hidden="true")(?=[^>]*disabled="")(?=[^>]*tabindex="-1")/)
     const searchControl = phone ? 'search-toggle' : 'search-desktop'
     expect(html).toMatch(new RegExp(`data-toolbar-control="${searchControl}"(?=[^>]*aria-hidden="true")(?=[^>]*disabled="")(?=[^>]*tabindex="-1")`))
@@ -132,6 +137,7 @@ describe('Toolbar refresh trigger', () => {
         filtersOpen={false}
         setFiltersOpen={() => {}}
         onSearch={() => {}}
+        onSubmitSearch={() => {}}
         onRefreshRoot={() => {}}
         settings={{ value: 'teal', onChange: () => {} }}
       />,
@@ -155,6 +161,7 @@ describe('Toolbar refresh trigger', () => {
         filtersOpen={false}
         setFiltersOpen={() => {}}
         onSearch={() => {}}
+        onSubmitSearch={() => {}}
         metricKeys={['quality_score']}
         settings={{ value: 'teal', onChange: () => {} }}
       />,
@@ -170,6 +177,7 @@ describe('Toolbar refresh trigger', () => {
         filtersOpen={false}
         setFiltersOpen={() => {}}
         onSearch={() => {}}
+        onSubmitSearch={() => {}}
         settings={{ value: 'teal', onChange: () => {} }}
       />,
     )
@@ -184,6 +192,7 @@ describe('Toolbar refresh trigger', () => {
         filtersOpen={false}
         setFiltersOpen={() => {}}
         onSearch={() => {}}
+        onSubmitSearch={() => {}}
         metricKeys={['@derived/rubric_1']}
         metricDisplayNames={{ '@derived/rubric_1': 'Rubric score' }}
         settings={{ value: 'teal', onChange: () => {} }}
@@ -200,6 +209,7 @@ describe('Toolbar refresh trigger', () => {
         filtersOpen={false}
         setFiltersOpen={() => {}}
         onSearch={() => {}}
+        onSubmitSearch={() => {}}
         viewMode="adaptive"
         onGridItemSize={() => {}}
         settings={{ value: 'teal', onChange: () => {} }}
@@ -214,7 +224,7 @@ describe('Toolbar refresh trigger', () => {
 })
 
 describe('Gallery scope', () => {
-  const navigation = { onClearSelection: vi.fn(), onCompare: vi.fn(), compareDisabled: false }
+  const navigation = { onClearSelection: vi.fn(), onCompare: vi.fn(), selectionDisabled: false }
 
   it('keeps the full count and describes a partial selection against the matching items', () => {
     const html = renderToStaticMarkup(

@@ -12,6 +12,7 @@ from ..diagnostics import request_phase
 from ..metrics import DerivedMetricZStat, HistogramDomain, ZScoreAccumulator
 from .names import filename_contains, sort_by_filename
 from .ratings import normalize_rating, rating_bucket, sort_by_rating
+from .windows import nearest_metric_index, resolve_browse_window_offset, selected_window_positions
 
 
 CompareOp = Literal["<", "<=", ">", ">="]
@@ -223,6 +224,8 @@ class BrowseQuerySpec:
     projection: BrowseWindowProjection = field(default_factory=BrowseWindowProjection)
     facet_fields: BrowseFacetFields | None = None
     anchor_path: str | None = None
+    anchor_before: int | None = None
+    anchor_value: float | None = None
     window_paths: tuple[str, ...] = ()
 
 
@@ -363,6 +366,13 @@ def evaluate_browse_records(
                 ),
                 None,
             )
+        elif normalized.anchor_value is not None and isinstance(normalized.sort, MetricSortSpec):
+            anchor_index = nearest_metric_index(
+                ordered,
+                normalized.anchor_value,
+                descending=normalized.sort.direction == "desc",
+                score=lambda record: _finite_number((record.metrics or {}).get(normalized.sort.key)),
+            )
         start = resolve_browse_window_offset(normalized, len(ordered), anchor_index)
         end = start + max(0, normalized.limit)
         window = tuple(ordered[start:end])
@@ -372,35 +382,6 @@ def evaluate_browse_records(
         offset=start,
         derived_metric_status=derived_metric_status,
     )
-
-
-def selected_window_positions(ordered: Iterable[T], wanted: set[T], limit: int) -> tuple[int, ...]:
-    """Locate a selection after filtering and sorting, without changing the query population."""
-    if not wanted or limit <= 0:
-        return ()
-    positions: list[int] = []
-    for index, value in enumerate(ordered):
-        if value in wanted:
-            positions.append(index)
-            if len(positions) >= min(limit, len(wanted)):
-                break
-    return tuple(positions)
-
-
-def resolve_browse_window_offset(
-    spec: BrowseQuerySpec,
-    filtered_total: int,
-    anchor_index: int | None,
-) -> int:
-    """An anchor follows a photo. Its offset keeps the same rows if the photo leaves."""
-    offset = max(0, spec.offset)
-    if spec.anchor_path is None or spec.limit <= 0:
-        return offset
-    last = max(0, filtered_total - spec.limit)
-    if anchor_index is None:
-        # Preserve even a partial final page unless it has vanished entirely.
-        return offset if offset < filtered_total else last
-    return min(max(0, anchor_index - spec.limit // 2), last)
 
 
 def evaluate_derived_metric_for_records(
@@ -851,6 +832,10 @@ def browse_window_request_token(
         },
         "anchor_path": spec.anchor_path,
     }
+    if spec.anchor_before is not None:
+        payload["anchor_before"] = spec.anchor_before
+    if spec.anchor_value is not None:
+        payload["anchor_value"] = spec.anchor_value
     if spec.window_paths:
         payload["window_paths"] = sorted(set(spec.window_paths))
     if generation_token is not None:

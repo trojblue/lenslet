@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { Check, ChevronDown } from 'lucide-react'
 import { usePopoverDismiss } from '../hooks/usePopoverDismiss'
 import {
   MENU_VIEWPORT_MARGIN_PX,
@@ -7,6 +8,7 @@ import {
   getVisibleViewportBounds,
   subscribeVisibleViewportChanges,
   type MenuSide,
+  type MenuSize,
 } from '../../lib/menuPosition'
 import {
   filterDropdownOptions,
@@ -59,14 +61,32 @@ export interface DropdownProps {
 interface FloatingPanelPosition {
   x: number
   y: number
+  minHeight?: number
+  minWidth: number
   maxHeight: number
   maxWidth: number
   triggerWidth: number
 }
 
+type OpenMode = 'pointer' | 'keyboard'
+
 const DEFAULT_SEARCH_THRESHOLD = 12
 const DROPDOWN_PANEL_MAX_HEIGHT_PX = 420
 const useIsomorphicLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
+
+type ScrollAnchor = { row: HTMLElement, offset: number }
+
+// A user can scroll away from the active option without changing it.
+// Sample one row below the sticky search field, independent of list length.
+function browseAnchor(panel: HTMLElement, active: HTMLElement | null): ScrollAnchor | null {
+  const bounds = panel.getBoundingClientRect()
+  const top = bounds.top + (parseFloat(getComputedStyle(panel).scrollPaddingTop) || 0)
+  const current = active?.getBoundingClientRect()
+  if (current && current.top >= top - 1 && current.bottom <= bounds.bottom + 1) return null
+  const hit = document.elementFromPoint(bounds.left + bounds.width / 2, top + 12)
+  const row = hit?.closest<HTMLElement>('[role="option"], .dropdown-label')
+  return row && panel.contains(row) ? { row, offset: row.getBoundingClientRect().top - bounds.top } : null
+}
 
 export function getDropdownPanelClassName(
   panelClassName = '',
@@ -100,7 +120,8 @@ export default function Dropdown({
   'aria-invalid': invalid,
 }: DropdownProps) {
   const listboxId = useId()
-  const [open, setOpen] = useState(false)
+  const [openMode, setOpenMode] = useState<OpenMode | null>(null)
+  const open = openMode !== null
   const [searchQuery, setSearchQuery] = useState('')
   const [navigatedValue, setNavigatedValue] = useState<string | null>(null)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -110,7 +131,8 @@ export default function Dropdown({
   const listboxRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
   const highlightedRef = useRef<HTMLButtonElement>(null)
-  const placementRef = useRef<{ side: MenuSide, above: number, below: number } | null>(null)
+  const scrollAnchor = useRef<ScrollAnchor | null>(null)
+  const placementRef = useRef<{ side: MenuSide, above: number, below: number, size: MenuSize } | null>(null)
   const [panelPosition, setPanelPosition] = useState<FloatingPanelPosition | null>(null)
 
   const flatOptions = useMemo(() => flattenDropdownOptions(options), [options])
@@ -118,11 +140,15 @@ export default function Dropdown({
   const effectiveSearchable = editable || searchable === true || (
     searchable === 'auto' && flatOptions.length >= searchThreshold
   )
+  const hasSearchField = effectiveSearchable && !editable
+  const minimumWidth = effectiveSearchable ? 184 : width === 'trigger' ? 96 : 160
+  // Measure the whole list while hidden, even if a printable key opened it.
+  const query = hasSearchField && !panelPosition ? '' : searchQuery
   const filteredOptions = useMemo(() => (
     effectiveSearchable
-      ? filterDropdownOptions(options, searchQuery)
+      ? filterDropdownOptions(options, query)
       : { options, totalCount: flatOptions.length, matchCount: flatOptions.length }
-  ), [effectiveSearchable, flatOptions.length, options, searchQuery])
+  ), [effectiveSearchable, flatOptions.length, options, query])
   const visibleFlatOptions = useMemo(
     () => flattenDropdownOptions(filteredOptions.options),
     [filteredOptions.options],
@@ -134,6 +160,9 @@ export default function Dropdown({
     ? new Map(flatOptions.map((option, index) => [option.value, `${listboxId}-option-${index}`]))
     : null, [flatOptions, listboxId, open])
   const activeOptionId = highlightedValue !== null ? optionIds?.get(highlightedValue) : undefined
+  // Keep the active descendant and scroll target on pointer open. Draw its
+  // ring only for keyboard use, including an arrow after a mouse click.
+  const showFocus = openMode === 'keyboard' || navigatedValue !== null || searchQuery !== ''
 
   const updatePanelPosition = useCallback(() => {
     if (!open) return
@@ -145,35 +174,44 @@ export default function Dropdown({
     const panelRect = panel.getBoundingClientRect()
     const viewport = getVisibleViewportBounds()
     const maxWidth = Math.max(1, viewport.width - MENU_VIEWPORT_MARGIN_PX * 2)
-    const panelHeight = Math.min(
-      DROPDOWN_PANEL_MAX_HEIGHT_PX,
-      Math.max(panel.scrollHeight + panel.offsetHeight - panel.clientHeight, panelRect.height),
-    )
+    const previous = placementRef.current
+    // Keep the search field in place when matches disappear. Remember the
+    // unconstrained list size so the on-screen keyboard can come and go.
+    const priorSize = hasSearchField ? previous?.size : undefined
+    const autoSearchWidth = hasSearchField && width === 'auto'
+    const size = {
+      width: Math.max(panelRect.width, autoSearchWidth ? priorSize?.width ?? 0 : 0),
+      height: Math.min(DROPDOWN_PANEL_MAX_HEIGHT_PX, Math.max(
+        panel.scrollHeight + panel.offsetHeight - panel.clientHeight, panelRect.height, priorSize?.height ?? 0,
+      )),
+    }
     // Filtering can resize the menu. Keep its side until the available space
     // changes, such as when the keyboard appears or the trigger scrolls.
     const above = anchorRect.top - viewport.top
     const below = viewport.bottom - anchorRect.bottom
-    const previous = placementRef.current
     const next = getDropdownPanelPosition({
       anchorRect,
-      menuSize: { width: panelRect.width, height: panelHeight },
+      menuSize: size,
       viewport,
       align,
       preferredSide: previous?.above === above && previous.below === below ? previous.side : undefined,
     })
-    placementRef.current = { side: next.side, above, below }
+    placementRef.current = { side: next.side, above, below, size }
 
     const maxHeight = Math.min(DROPDOWN_PANEL_MAX_HEIGHT_PX, next.availableHeight)
+    const minWidth = Math.min(maxWidth, autoSearchWidth ? size.width : minimumWidth)
+    const minHeight = hasSearchField && next.side === 'above' ? Math.min(size.height, maxHeight) : undefined
     const triggerWidth = anchorRect.width
     setPanelPosition((prev) => (
       prev?.x === next.x && prev.y === next.y && prev.maxHeight === maxHeight
+        && prev.minWidth === minWidth && prev.minHeight === minHeight
         && prev.maxWidth === maxWidth && prev.triggerWidth === triggerWidth
-        ? prev : { x: next.x, y: next.y, maxHeight, maxWidth, triggerWidth }
+        ? prev : { x: next.x, y: next.y, minHeight, minWidth, maxHeight, maxWidth, triggerWidth }
     ))
-  }, [align, open])
+  }, [align, hasSearchField, minimumWidth, open, width])
 
   const closeDropdown = useCallback((focusTrigger = false) => {
-    setOpen(false)
+    setOpenMode(null)
     setSearchQuery('')
     setNavigatedValue(null)
     setPanelPosition(null)
@@ -189,10 +227,10 @@ export default function Dropdown({
     if (disabled || containerRef.current?.closest('[hidden], [inert]')) closeDropdown()
   })
 
-  const openDropdown = useCallback((seedQuery?: string) => {
+  const openDropdown = useCallback((mode: OpenMode, seedQuery = '') => {
     if (disabled) return
-    if (seedQuery !== undefined) setSearchQuery(seedQuery)
-    setOpen(true)
+    setSearchQuery(seedQuery)
+    setOpenMode(mode)
   }, [disabled])
 
   useIsomorphicLayoutEffect(() => {
@@ -225,9 +263,21 @@ export default function Dropdown({
   }, [editable, effectiveSearchable, visible])
 
   useIsomorphicLayoutEffect(() => {
-    if (!visible) return
-    highlightedRef.current?.scrollIntoView({ block: 'nearest' })
-  }, [highlightedValue, panelPosition?.maxHeight, searchQuery, visible])
+    scrollAnchor.current = null
+  }, [highlightedValue, searchQuery, visible])
+
+  useIsomorphicLayoutEffect(() => {
+    const panel = panelRef.current
+    if (!panel || !visible) return
+    // A narrower panel can wrap names or switch every option to a larger
+    // touch target without changing the available height.
+    const anchor = scrollAnchor.current
+    if (anchor && panel.contains(anchor.row)) {
+      panel.scrollTop += anchor.row.getBoundingClientRect().top - panel.getBoundingClientRect().top - anchor.offset
+    } else {
+      highlightedRef.current?.scrollIntoView({ block: 'nearest' })
+    }
+  }, [highlightedValue, panelPosition?.maxHeight, panelPosition?.maxWidth, panelPosition?.triggerWidth, searchQuery, visible])
 
   const handleSelect = useCallback((optValue: string) => {
     closeDropdown(!editable)
@@ -277,13 +327,13 @@ export default function Dropdown({
     if (open) return handlePanelKeyDown(event)
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
-      openDropdown()
+      openDropdown('keyboard')
       if (event.key === 'ArrowUp' && !findEnabledOption(flatOptions, value)) {
         moveHighlight(-1)
       }
     } else if (effectiveSearchable && isPrintableKey(event) && event.key !== ' ') {
       event.preventDefault()
-      openDropdown(event.key)
+      openDropdown('keyboard', event.key)
     }
   }
 
@@ -295,14 +345,10 @@ export default function Dropdown({
     }
     if (event.key === 'Tab' && open) {
       closeDropdown()
-    } else if (event.key === 'ArrowDown') {
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
-      if (!open) openDropdown(searchQuery)
-      moveHighlight(1)
-    } else if (event.key === 'ArrowUp') {
-      event.preventDefault()
-      if (!open) openDropdown(searchQuery)
-      moveHighlight(-1)
+      if (!open) openDropdown('keyboard', searchQuery)
+      moveHighlight(event.key === 'ArrowDown' ? 1 : -1)
     } else if (event.key === 'Enter' && open) {
       event.preventDefault()
       if (highlightedValue !== null) selectHighlighted()
@@ -322,7 +368,7 @@ export default function Dropdown({
         id={optionIds?.get(opt.value)}
         ref={opt.value === highlightedValue ? highlightedRef : undefined}
         className="dropdown-item"
-        data-highlighted={opt.value === highlightedValue}
+        data-highlighted={showFocus && opt.value === highlightedValue}
         disabled={opt.disabled}
         onClick={() => !opt.disabled && handleSelect(opt.value)}
         role="option"
@@ -331,17 +377,12 @@ export default function Dropdown({
         {opt.icon && <span className="shrink-0">{opt.icon}</span>}
         <span className="dropdown-item-label">{opt.label}</span>
         <span className="dropdown-item-check" aria-hidden="true">
-          {opt.value === value && (
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="text-accent">
-              <polyline points="20 6 9 17 4 12" />
-            </svg>
-          )}
+          {opt.value === value && <Check size={14} strokeWidth={2.5} />}
         </span>
       </button>
     ))
   }
 
-  const minimumWidth = effectiveSearchable ? 184 : width === 'trigger' ? 96 : 160
   const panelStyle: React.CSSProperties = {
     position: 'fixed',
     left: panelPosition?.x ?? 0,
@@ -349,20 +390,22 @@ export default function Dropdown({
     visibility: visible ? 'visible' : 'hidden',
     maxHeight: panelPosition?.maxHeight,
     maxWidth: panelPosition?.maxWidth,
-    minWidth: Math.min(minimumWidth, panelPosition?.maxWidth ?? minimumWidth),
+    minHeight: panelPosition?.minHeight,
+    minWidth: panelPosition?.minWidth ?? minimumWidth,
     width: width === 'trigger' ? panelPosition?.triggerWidth : width === 'auto' ? 'max-content' : width,
   }
 
   const panelNode = open ? (
     <div
       ref={panelRef}
-      className={getDropdownPanelClassName(panelClassName, effectiveSearchable && !editable)}
+      className={getDropdownPanelClassName(panelClassName, hasSearchField)}
       style={panelStyle}
       role={portal && ariaLabel ? 'region' : 'group'}
       aria-label={ariaLabel}
       onKeyDown={handlePanelKeyDown}
+      onScroll={event => { scrollAnchor.current = browseAnchor(event.currentTarget, highlightedRef.current) }}
     >
-      {effectiveSearchable && !editable && (
+      {hasSearchField && (
         <div className="dropdown-search-wrap">
           <input
             ref={searchInputRef}
@@ -440,16 +483,15 @@ export default function Dropdown({
           aria-activedescendant={activeOptionId}
           autoComplete="off"
           spellCheck={false}
-          onFocus={() => openDropdown('')}
+          onFocus={() => openDropdown('pointer')}
           onClick={() => {
-            if (!open) openDropdown('')
+            if (!open) openDropdown('pointer')
           }}
           onChange={(event) => {
             const nextValue = event.currentTarget.value
             onChange(nextValue)
-            setSearchQuery(nextValue)
             setNavigatedValue(null)
-            if (!open) openDropdown(nextValue)
+            openDropdown('keyboard', nextValue)
           }}
           onKeyDown={handleEditableKeyDown}
         />
@@ -459,7 +501,7 @@ export default function Dropdown({
           type="button"
           className={`dropdown-trigger ${triggerClassName}`}
           data-compact-label={compactLabel}
-          onClick={() => open ? closeDropdown() : openDropdown()}
+          onClick={event => open ? closeDropdown() : openDropdown(event.detail ? 'pointer' : 'keyboard')}
           onKeyDown={handleTriggerKeyDown}
           disabled={disabled}
           title={title}
@@ -473,20 +515,13 @@ export default function Dropdown({
         >
           <span className="truncate">{selectedLabel}</span>
           {showChevron && (
-            <svg
+            <ChevronDown
               aria-hidden
-              width="10"
-              height="10"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              className={`shrink-0 opacity-60 transition-transform ${open ? 'rotate-180' : ''}`}
-            >
-              <polyline points="6 9 12 15 18 9" />
-            </svg>
+              size={10}
+              viewBox="3 3 18 18"
+              strokeWidth={2.2}
+              className="disclosure-caret shrink-0 opacity-85"
+            />
           )}
         </button>
       )}

@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useMemo, useRef, useState } from 'react'
 import type { BrowseItemPayload } from '../../../lib/types'
+import { useEscapeCancel } from '../../../shared/hooks/useEscapeCancel'
 import { finiteMetricValue } from '../../../lib/metrics'
 import { usePrepaintEffect } from '../../metrics/model/facetPresentation'
 import {
@@ -11,32 +12,30 @@ import {
   histogramValueAt,
 } from '../../metrics/model/histogram'
 import {
-  computeMetricRailHistogram,
   type MetricRailHistogram,
   type MetricRailState,
   metricRailProgressFromValue,
   metricRailStopForKey,
-  metricValueAtProgress,
   metricValueFromRailProgress,
 } from '../model/metricRail'
 
-const BIN_COUNT = 48
 const QUANTILES = [0.1, 0.24, 0.5, 0.74, 0.9]
+const DOMAIN_STEPS = 1000
 
 export interface MetricRailSettings {
   metricKey: string
   metricLabel?: string
   sortDir: 'asc' | 'desc'
-  state?: MetricRailState
-  histogramOverride?: MetricRailHistogram | null
-  populationComplete?: boolean
+  state: MetricRailState
+  histogram: MetricRailHistogram | null
+  populationComplete: boolean
+  targetPath?: string | null
   onJumpToMetricValue: (value: number) => void
   onRetry?: () => void
 }
 
 interface Viewport {
   items: BrowseItemPayload[]
-  scrollRef: React.RefObject<HTMLDivElement>
   currentIndex?: number
 }
 
@@ -69,78 +68,51 @@ function MetricScrollbar({
   items,
   metricKey,
   metricLabel,
-  scrollRef,
   sortDir,
   currentIndex,
-  state = 'ready',
-  histogramOverride = null,
-  populationComplete = true,
+  state,
+  histogram,
+  populationComplete,
   onJumpToMetricValue,
   onRetry,
 }: MetricRailSettings & Viewport) {
-  const { orderedValues, numericValues } = useMemo(() => {
-    const ordered: Array<number | null> = []
-    const numeric: number[] = []
-    for (const it of items) {
-      const value = finiteMetricValue(it.metrics?.[metricKey])
-      ordered.push(value)
-      if (value != null) numeric.push(value)
-    }
-    return { orderedValues: ordered, numericValues: numeric }
-  }, [items, metricKey])
-  const loadedHistogram = useMemo(() => (
-    computeMetricRailHistogram(numericValues, BIN_COUNT)
-  ), [numericValues])
-  const histogram = histogramOverride ?? loadedHistogram
   const quantiles = useMemo(
     () => histogram ? computeHistogramQuantiles(histogram, QUANTILES) : [],
     [histogram],
   )
 
-  const [scrollProgress, setScrollProgress] = useState(0)
   const [hoverProgress, setHoverProgress] = useState<number | null>(null)
+  const track = useRef<HTMLDivElement>(null)
+  const [drag, setDrag] = useState<number | 'mouse' | null>(null)
+  const finishDrag = useCallback(() => {
+    if (typeof drag === 'number' && track.current?.hasPointerCapture(drag)) track.current.releasePointerCapture(drag)
+    setDrag(null)
+    setHoverProgress(null)
+  }, [drag])
+  useEscapeCancel(drag != null, finishDrag)
   const [previewIndex, setPreviewIndex] = useState<number | null>(null)
-  // A keyboard step visits the next distinct value in gallery order.
-  // This avoids landing in gaps or skipping tightly clustered scores.
-  const stops = useMemo(
-    () => populationComplete ? Array.from(new Set(numericValues)) : [],
-    [numericValues, populationComplete],
-  )
-
-  useEffect(() => {
-    const el = scrollRef.current
-    if (!el) return
-
-    const update = () => {
-      const max = Math.max(1, el.scrollHeight - el.clientHeight)
-      const next = clamp01(max > 0 ? el.scrollTop / max : 0)
-      setScrollProgress(next)
+  // Step through distinct scores when all are known. In a paged view
+  // preview a point on the full distribution, never a partial rank.
+  const stops = useMemo(() => {
+    if (!populationComplete) return null
+    const values: number[] = []
+    const index = new Map<number, number>()
+    for (const item of items) {
+      const score = finiteMetricValue(item.metrics?.[metricKey])
+      if (score == null || index.has(score)) continue
+      index.set(score, values.length)
+      values.push(score)
     }
-
-    update()
-    el.addEventListener('scroll', update, { passive: true })
-    window.addEventListener('resize', update)
-    return () => {
-      el.removeEventListener('scroll', update)
-      window.removeEventListener('resize', update)
-    }
-  }, [scrollRef, items.length])
+    return { values, index }
+  }, [items, metricKey, populationComplete])
 
   usePrepaintEffect(() => {
     setHoverProgress(null)
     setPreviewIndex(null)
   }, [metricKey, sortDir, items.length, state])
 
-  const domain = histogram ? { min: histogram.min, max: histogram.max } : null
-  const leadingValue = currentIndex == null ? null : orderedValues[currentIndex]
-  const scrollValue = leadingValue ?? metricValueAtProgress(orderedValues, scrollProgress)
-  const currentStop = useMemo(
-    () => scrollValue == null ? 0 : Math.max(0, stops.indexOf(scrollValue)),
-    [stops, scrollValue],
-  )
-
   const label = metricLabel ?? metricKey
-  if (state !== 'ready' || !histogram || !domain) {
+  if (state !== 'ready' || !histogram) {
     return (
       <div
         className="relative h-full w-full flex items-center justify-center rounded bg-surface-inset border border-border/60"
@@ -171,43 +143,62 @@ function MetricScrollbar({
       </div>
     )
   }
-  const railDomain = domain
-
-  const preview = previewIndex == null ? null : stops[previewIndex]
+  // The virtual grid already tracks the leading row. A second listener
+  // tied to scrollTop would re-render on every pixel and lose its position
+  // whenever a page is prepended. Unscored rows follow every finite score.
+  const domain = { min: histogram.min, max: histogram.max }
+  const leadingValue = finiteMetricValue(items[currentIndex ?? 0]?.metrics?.[metricKey])
+  const scrollValue = leadingValue ?? (sortDir === 'desc' ? domain.min : domain.max)
+  const scrollPosition = metricRailProgressFromValue(scrollValue, domain, sortDir)
+  const currentStop = stops ? (stops.index.get(scrollValue) ?? 0)
+    : domain.min === domain.max ? 0 : Math.round(scrollPosition * DOMAIN_STEPS)
+  const stopCount = stops?.values.length ?? (domain.min === domain.max ? 1 : DOMAIN_STEPS + 1)
+  const stopValue = (index: number) => stops
+    ? stops.values[index] : metricValueFromRailProgress(index / DOMAIN_STEPS, domain, sortDir)
+  const preview = previewIndex == null ? null : stopValue(previewIndex)
   const hoverValue = preview ?? (hoverProgress == null ? null : metricValueFromRailProgress(hoverProgress, domain, sortDir))
   const hoverY = preview != null
     ? progressToY(metricRailProgressFromValue(preview, domain, sortDir))
     : hoverProgress != null ? progressToY(hoverProgress) : null
   const isDesc = sortDir === 'desc'
-  const jumpEnabled = stops.length > 0
+  const jumpEnabled = stopCount > 0
   const railClassName = `w-full h-full rounded bg-surface-inset border border-border/60 ${
-    jumpEnabled ? 'cursor-crosshair touch-none peer-focus-visible:outline-2 peer-focus-visible:outline-accent-hover' : 'cursor-default'
+    jumpEnabled ? 'peer-focus-visible:outline-2 peer-focus-visible:outline-accent-hover' : ''
   }`
-  const scrollY = scrollValue == null
-    ? progressToY(scrollProgress)
-    : progressToY(metricRailProgressFromValue(scrollValue, railDomain, sortDir))
+  const scrollY = progressToY(scrollPosition)
 
-  function readPointer(event: React.PointerEvent<SVGSVGElement>) {
+  function readPointer(event: React.MouseEvent<HTMLDivElement>) {
     const rect = event.currentTarget.getBoundingClientRect()
-    if (!event.isPrimary || rect.height <= 0) return
-    const progress = clamp01((event.clientY - rect.top) / rect.height)
+    if (rect.height <= 0) return
+    const y = event.clientY - rect.top
+    // Allow taps on the first and last few pixels to select the exact ends.
+    const edge = 'pointerType' in event && event.pointerType === 'touch' ? 5 : 2
+    const progress = y <= edge ? 0 : y >= rect.height - edge ? 1 : y / rect.height
     setHoverProgress(progress)
-    if (jumpEnabled && event.currentTarget.hasPointerCapture(event.pointerId)) {
-      onJumpToMetricValue(metricValueFromRailProgress(progress, railDomain, sortDir))
-    }
+    return metricValueFromRailProgress(progress, domain, sortDir)
   }
 
-  function releasePointer(event: React.PointerEvent<SVGSVGElement>) {
-    if (!event.isPrimary) return
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId)
-    }
-    if (event.type === 'pointercancel' || event.pointerType !== 'mouse') setHoverProgress(null)
+  // On hybrid devices a mouse can deliver only mouse events. Preventing
+  // pointerdown suppresses the matching mousedown on pointer devices.
+  function beginDrag(event: React.MouseEvent<HTMLDivElement>, id: number | 'mouse') {
+    if (!jumpEnabled || drag != null || event.button !== 0) return
+    event.preventDefault()
+    setPreviewIndex(null)
+    if (typeof id === 'number') event.currentTarget.setPointerCapture(id)
+    setDrag(id)
+    readPointer(event)
+  }
+
+  function commitDrag(event: React.MouseEvent<HTMLDivElement>, id: number | 'mouse') {
+    if (drag !== id) return
+    const value = readPointer(event)
+    finishDrag()
+    if (value != null && jumpEnabled) onJumpToMetricValue(value)
   }
 
   function handleKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
     if (event.altKey || event.ctrlKey || event.metaKey) return
-    const next = metricRailStopForKey(event.key, previewIndex ?? currentStop, stops.length)
+    const next = metricRailStopForKey(event.key, previewIndex ?? currentStop, stopCount)
     if (next != null) {
       event.preventDefault()
       setPreviewIndex(next)
@@ -216,13 +207,14 @@ function MetricScrollbar({
       setPreviewIndex(null)
     } else if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault()
-      if (!event.repeat) onJumpToMetricValue(preview ?? stops[currentStop])
+      if (!event.repeat) onJumpToMetricValue(preview ?? stopValue(currentStop))
     }
   }
 
   return (
     <div
-      className="relative h-full w-full flex items-stretch pointer-events-auto"
+      ref={track}
+      className={`metric-rail-track relative h-full w-full flex items-stretch${jumpEnabled ? ' cursor-crosshair touch-none' : ''}`}
       data-metric-rail={metricKey}
       data-metric-rail-state="ready"
       data-metric-rail-count={histogram.count}
@@ -230,6 +222,16 @@ function MetricScrollbar({
       data-metric-rail-max={histogram.max}
       data-metric-rail-bins={histogram.bins.join(',')}
       data-metric-rail-quantiles={quantiles.join(',')}
+      onPointerDown={event => { if (event.isPrimary) beginDrag(event, event.pointerId) }}
+      onPointerMove={event => { if (event.isPrimary) readPointer(event) }}
+      onPointerUp={event => commitDrag(event, event.pointerId)}
+      onPointerCancel={event => { if (event.pointerId === drag) finishDrag() }}
+      onLostPointerCapture={event => { if (event.pointerId === drag) finishDrag() }}
+      onPointerLeave={() => setHoverProgress(null)}
+      onMouseDown={event => beginDrag(event, 'mouse')}
+      onMouseMove={event => { if (drag === 'mouse') readPointer(event) }}
+      onMouseUp={event => commitDrag(event, 'mouse')}
+      onMouseLeave={() => { if (drag === 'mouse') finishDrag() }}
     >
       {jumpEnabled && (
         <input
@@ -237,12 +239,12 @@ function MetricScrollbar({
           className="peer pointer-events-none absolute inset-0 m-0 h-full w-full opacity-0 [writing-mode:vertical-lr]"
           dir="ltr"
           min={0}
-          max={stops.length - 1}
+          max={stopCount - 1}
           value={previewIndex ?? currentStop}
           aria-orientation="vertical"
           aria-label={`Jump by ${label}`}
-          aria-valuetext={String(preview ?? stops[currentStop])}
-          aria-description="Use the arrow keys to preview a value. Press Enter to jump to the image."
+          aria-valuetext={String(preview ?? stopValue(currentStop))}
+          aria-description="Use the arrow keys to preview a value. Press Enter to jump to the nearest score."
           onFocus={() => setPreviewIndex(currentStop)}
           onBlur={() => setPreviewIndex(null)}
           onChange={event => setPreviewIndex(event.currentTarget.valueAsNumber)}
@@ -258,31 +260,21 @@ function MetricScrollbar({
         // native range remains the rail's only keyboard stop.
         tabIndex={jumpEnabled ? -1 : undefined}
         aria-label={`${label} metric distribution rail ${describeHistogramDomain(domain)}`}
-        onPointerDown={(e) => {
-          if (!jumpEnabled || !e.isPrimary || e.button !== 0) return
-          e.preventDefault()
-          e.currentTarget.setPointerCapture(e.pointerId)
-          readPointer(e)
-        }}
-        onPointerMove={readPointer}
-        onPointerUp={releasePointer}
-        onPointerCancel={releasePointer}
-        onPointerLeave={() => setHoverProgress(null)}
       >
-        <title>{jumpEnabled ? label : `${label} backend summary`}</title>
         {renderScrollbarBars(histogram, 'var(--border-strong)', { flip: isDesc })}
-        {renderQuantileTicks(quantiles, railDomain, { sortDir, color: 'var(--muted)' })}
-        {renderLine(scrollY, { color: 'var(--highlight)', strokeWidth: 0.8 })}
-        {hoverY != null && renderLine(hoverY, { color: 'var(--text-secondary)', strokeWidth: 0.6, dashed: true })}
+        {renderQuantileTicks(quantiles, domain, { sortDir, color: 'var(--muted)' })}
       </svg>
+      <span className="metric-rail-position" style={{ top: markerTop(scrollY) }} />
+      {hoverY != null && <span className="metric-rail-cursor" style={{ top: markerTop(hoverY) }} />}
       {hoverValue != null && hoverY != null && (
         <div
-          className="pointer-events-none absolute right-full mr-2 px-1.5 py-0.5 rounded border border-border bg-surface text-[11px] text-text tabular-nums whitespace-nowrap shadow"
-          style={{ top: `${hoverY}%`, transform: 'translateY(-50%)' }}
+          className="metric-rail-hint"
+          style={{ top: markerTop(hoverY) }}
         >
           <span aria-hidden="true">
-            {preview == null ? formatHistogramValue(hoverValue, domain) : formatInputValue(preview)}
-            {preview != null && <kbd className="ml-2 text-muted">Enter</kbd>}
+            {preview == null ? 'Jump near ' : ''}
+            {preview != null && stops ? formatInputValue(preview) : formatHistogramValue(hoverValue, domain)}
+            {preview != null && <kbd>Enter</kbd>}
           </span>
           {preview == null && <span className="sr-only">{hoverValue}</span>}
         </div>
@@ -359,20 +351,9 @@ function renderQuantileTicks(
   })
 }
 
-function renderLine(y: number, options: { color: string; strokeWidth?: number; dashed?: boolean }) {
-  return (
-    <line
-      x1={0}
-      y1={y}
-      x2={10}
-      y2={y}
-      stroke={options.color}
-      strokeWidth={options.strokeWidth ?? 0.6}
-      strokeDasharray={options.dashed ? '1.2 1.2' : undefined}
-      opacity={0.95}
-      vectorEffect="non-scaling-stroke"
-    />
-  )
+// Keep the endpoints fully visible inside the rounded track.
+function markerTop(y: number): string {
+  return `clamp(3px, ${y}%, 100% - 3px)`
 }
 
 function progressToY(progress: number): number {

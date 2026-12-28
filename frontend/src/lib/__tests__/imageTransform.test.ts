@@ -5,8 +5,10 @@ import {
   clampImageTransform,
   computeImagePanSlack,
   fitImageToContainer,
+  imageTransformStyle,
   panImageTransform,
   restoreImageTransformForCenter,
+  viewerZoom,
   zoomImageTransformAroundPoint,
 } from '../imageTransform'
 
@@ -30,8 +32,8 @@ describe('image transform math', () => {
   })
 
   it('clamps scale and offsets so the rendered image cannot leave blank space while zoomed', () => {
-    expect(clampImageScale(100)).toBe(8)
-    expect(clampImageScale(0.001)).toBe(0.05)
+    expect(clampImageScale(100, 1)).toBe(8)
+    expect(clampImageScale(0.001, 1)).toBe(0.05)
 
     const transform = clampImageTransform(
       { width: 500, height: 400 },
@@ -41,6 +43,28 @@ describe('image transform math', () => {
 
     expect(transform.tx).toBe(0)
     expect(transform.ty).toBe(-400)
+  })
+
+  it('reaches actual size for a large original in a narrow stage and keeps it while panning', () => {
+    const container = { width: 390, height: 796 }
+    const image = { width: 4096, height: 2048 }
+    const fit = fitImageToContainer(container, image)
+    expect(viewerZoom(fit.base, fit.scale).max).toBe(100)
+    const transform = zoomImageTransformAroundPoint({
+      container, image, transform: fit, point: { x: 195, y: 398 }, nextScale: 20,
+    })
+    expect(transform.scale * transform.base).toBe(1)
+    expect(panImageTransform({ container, image, transform, dx: 1, dy: -1 })).toEqual({
+      ...transform, tx: transform.tx + 1, ty: transform.ty - 1,
+    })
+  })
+
+  it('aligns the painted origin when the image maps to CSS or device pixels', () => {
+    const transform = { base: 0.5, scale: 2, tx: 10.5, ty: 12.25 }
+    expect(imageTransformStyle(transform, 1)).toBe('translate(11px, 12px) scale(1)')
+    expect(imageTransformStyle(transform, 2)).toBe('translate(10.5px, 12.5px) scale(1)')
+    expect(imageTransformStyle({ ...transform, scale: 1 }, 2)).toBe('translate(10.5px, 12.5px) scale(0.5)')
+    expect(imageTransformStyle({ ...transform, scale: 1.5 }, 1)).toBe('translate(10.5px, 12.25px) scale(0.75)')
   })
 
   it('keeps strict clamping as the default for centered and zoomed images', () => {

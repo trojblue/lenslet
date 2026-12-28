@@ -5,8 +5,8 @@ import Brand from '../Brand'
 export type GalleryNavigation = {
   folder?: { path: string; name: string; openParent: () => void }
   onClearSelection: () => void
-  onCompare: () => void
-  compareDisabled: boolean
+  selectionDisabled: boolean
+  onCompare?: () => void
 }
 
 type GalleryScopeProps = {
@@ -63,6 +63,7 @@ export default function GalleryScope({ navigation, count, total, selectedCount }
             title={selectionScope
               ? `Clear selection (Esc)\n${selectedAmount} of ${selectionScope} selected`
               : `Clear selection (Esc)\n${selectedAmount} selected`}
+            disabled={navigation.selectionDisabled}
             onClick={navigation.onClearSelection}
           >
             <span className="truncate">
@@ -76,10 +77,11 @@ export default function GalleryScope({ navigation, count, total, selectedCount }
               type="button"
               data-toolbar-control="compare"
               className="gallery-tool gallery-compare"
-              title="Compare selection"
+              title="Compare selection (C)"
               aria-label="Compare selection"
+              aria-keyshortcuts={navigation.onCompare ? 'C' : undefined}
               aria-haspopup="dialog"
-              disabled={navigation.compareDisabled}
+              disabled={!navigation.onCompare}
               onClick={navigation.onCompare}
             >
               <SquareSplitHorizontal size={18} aria-hidden />

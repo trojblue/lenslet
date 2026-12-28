@@ -492,7 +492,9 @@ def _exercise_retry(browser: Any, base_url: str, timeout_ms: float) -> dict[str,
     try:
         page.set_default_timeout(timeout_ms)
         page.route("**/file?*", fail_once)
-        page.add_init_script("localStorage.setItem('viewMode', 'grid')")
+        # Force two columns so the second magnifier opens a left-facing
+        # preview with a real pointer gap, independent of first-run density.
+        page.add_init_script("Object.assign(localStorage, {viewMode:'grid', gridItemSize:'360'})")
         page.goto(base_url, wait_until="domcontentloaded")
         first, path = _visible_paths(page, 2)
         origin = page.locator(f"[id='{_cell_id(first)}']")

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type RefObject } from 'react'
 import { flushSync } from 'react-dom'
 import { createBrowserFrameScheduler } from '../../lib/frameScheduler'
-import { hasShortcutModifier, isInputElement } from '../../lib/keyboard'
-import { DOUBLE_CLICK_SUPPRESSION_MS } from '../../lib/touch'
+import { hasShortcutModifier, isImageSlider, isInputElement } from '../../lib/keyboard'
+import { DOUBLE_CLICK_SUPPRESSION_MS, LONG_PRESS_DELAY_MS } from '../../lib/touch'
 import {
   clampImageScale, clampImageTransform, panImageTransform, zoomImageTransformAroundPoint,
   type ImageTransform, type ImageTransformClampOptions, type Point, type Size,
@@ -93,6 +93,13 @@ export function stagePoint(event: Pick<MouseEvent, 'clientX' | 'clientY'>, bound
   return { x: event.clientX - bounds.left, y: event.clientY - bounds.top }
 }
 
+// A smooth scroll can send many tiny deltas per notch. Scale by distance in
+// the browser's reported units and cap a single event at one keyboard step.
+export function wheelZoomSteps({ deltaMode, deltaY }: Pick<WheelEvent, 'deltaMode' | 'deltaY'>): number {
+  const unitsPerStep = deltaMode === 0 ? 120 : deltaMode === 1 ? 3 : 1
+  return Math.max(-1, Math.min(1, -deltaY / unitsPerStep))
+}
+
 export function useWheelZoom(
   container: RefObject<HTMLElement | null>,
   zoom: (direction: number, point: Point) => void,
@@ -101,12 +108,14 @@ export function useWheelZoom(
     const stage = container.current
     if (!stage) return
     function onWheel(event: WheelEvent) {
-      if (event.defaultPrevented || !event.deltaY || event.ctrlKey || event.metaKey) return
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey) return
+      const steps = wheelZoomSteps(event)
+      if (!steps) return
       if (event.target instanceof Element && event.target.closest('button, [role="alert"], .media-filename')) return
       const bounds = readElementSize(container.current)
       if (!bounds) return
       event.preventDefault()
-      zoom(event.deltaY > 0 ? -1 : 1, stagePoint(event, bounds))
+      zoom(steps, stagePoint(event, bounds))
     }
     // React delegates wheel events to a passive listener. Only the image
     // stage consumes wheel input, leaving browser zoom shortcuts untouched.
@@ -120,11 +129,12 @@ const ZOOM_BASE = 1.2
 
 type ImageKeyEvent = Pick<KeyboardEvent, 'key' | 'altKey' | 'ctrlKey' | 'metaKey' | 'shiftKey' | 'isComposing'>
 
-export function imageKeyAction(event: ImageKeyEvent): { zoom: number } | Point | null {
+export function imageKeyAction(event: ImageKeyEvent): { zoom: number | 'actual' } | Point | null {
   if (event.isComposing || hasShortcutModifier(event)) return null
   // Match the typed character across keyboard layouts and the numeric pad.
   if (event.key === '+' || event.key === '=') return { zoom: 1 }
   if (event.key === '-' || event.key === '−') return { zoom: -1 }
+  if (!event.shiftKey && event.key.toLowerCase() === 'z') return { zoom: 'actual' }
   if (!event.shiftKey) return null
   switch (event.key) {
     case 'ArrowLeft': return { x: 1, y: 0 }
@@ -164,7 +174,7 @@ export function transformForGesture(
   if (factor === 1) {
     return panImageTransform({ container, image, transform, dx, dy, clampOptions })
   }
-  const nextScale = clampImageScale(transform.scale * factor)
+  const nextScale = clampImageScale(transform.scale * factor, transform.base, clampOptions)
   // A moving pinch translates and scales in a single step. Clamping the
   // two operations separately loses the anchor near an image edge.
   if (dx || dy) {
@@ -194,9 +204,11 @@ type GestureStart<T> = {
 export function useImageGestures<T>(
   initial: T,
   move: (transform: T, gesture: ImageGesture) => T | null,
+  { allowHold = false } = {},
 ) {
   const [transform, setTransform] = useState(initial)
   const [dragging, setDragging] = useState(false)
+  const [heldAt, setHeldAt] = useState<number | null>(null)
   const [scheduler] = useState(createBrowserFrameScheduler)
   const transformRef = useRef(initial)
   const containerRef = useRef<HTMLDivElement | null>(null)
@@ -206,6 +218,7 @@ export function useImageGestures<T>(
   useEffect(() => () => scheduler.cancel(), [scheduler])
 
   const anchorGesture = useCallback((moved = false) => {
+    setHeldAt(null)
     const [a, b] = pointers.current.values()
     start.current = a ? {
       origin: b ? getCenter(a, b) : a,
@@ -219,7 +232,13 @@ export function useImageGestures<T>(
   const commit = useCallback((next: T) => {
     scheduler.cancel()
     transformRef.current = next
-    if (start.current) anchorGesture(start.current.moved)
+    // An original can decode under a stationary finger. Keep the same
+    // contact (including its hold timer) until it moves or is released.
+    const contact = start.current
+    if (contact) {
+      if (contact.moved || pointers.current.size > 1) anchorGesture(contact.moved)
+      else contact.transform = next
+    }
     setTransform(next)
   }, [anchorGesture, scheduler])
 
@@ -241,12 +260,15 @@ export function useImageGestures<T>(
 
   useWheelZoom(containerRef, zoomBy)
 
-  const handleImageKey = useCallback((event: KeyboardEvent): boolean => {
-    if (event.defaultPrevented || isInputElement(event.target)) return false
+  const handleImageKey = useCallback((event: KeyboardEvent, toggleActualSize: () => void): boolean => {
+    if (event.defaultPrevented) return false
     const action = imageKeyAction(event)
     if (!action) return false
+    if (isInputElement(event.target) && !(isImageSlider(event.target) && 'zoom' in action)) return false
     if ('zoom' in action) {
-      zoomBy(action.zoom)
+      if (action.zoom === 'actual') {
+        if (!event.repeat) toggleActualSize()
+      } else zoomBy(action.zoom)
     } else {
       const container = readElementSize(containerRef.current)
       if (!container) return false
@@ -265,8 +287,29 @@ export function useImageGestures<T>(
     }
     pointers.current.clear()
     start.current = null
+    setHeldAt(null)
     setDragging(false)
   }, [])
+
+  useEffect(() => {
+    if (!dragging) return
+    // Only an uninterrupted, stationary first contact can reveal one side.
+    // A pan marks it as moved. A pinch or release replaces the gesture.
+    const contact = start.current
+    const timer = allowHold && contact && pointers.current.size === 1 ? window.setTimeout(() => {
+      const width = containerRef.current?.clientWidth
+      if (width && start.current === contact && !contact.moved) setHeldAt(contact.origin.x / width)
+    }, LONG_PRESS_DELAY_MS) : undefined
+    window.addEventListener('blur', cancelGesture)
+    if (allowHold) document.addEventListener('focusin', cancelGesture)
+    document.addEventListener('visibilitychange', cancelGesture)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('blur', cancelGesture)
+      if (allowHold) document.removeEventListener('focusin', cancelGesture)
+      document.removeEventListener('visibilitychange', cancelGesture)
+    }
+  }, [allowHold, cancelGesture, dragging])
 
   const handlePointerDown = useCallback((event: StageEvent, first?: ImageContact | null) => {
     if (event.button !== 0 || pointers.current.size >= 2) return
@@ -311,19 +354,19 @@ export function useImageGestures<T>(
   const endPointer = useCallback((event: StageEvent) => {
     if (event.type === 'lostpointercapture' && event.target !== event.currentTarget) return
     if (!pointers.current.has(event.pointerId)) return
-    if (shouldSuppressImageClickAfterInteraction({
+    if (heldAt != null || shouldSuppressImageClickAfterInteraction({
       panMoved: Boolean(start.current?.moved),
       pinchActive: pointers.current.size > 1,
     })) suppressUntil.current = performance.now() + DOUBLE_CLICK_SUPPRESSION_MS
     pointers.current.delete(event.pointerId)
     tryReleasePointerCapture(event.currentTarget, event.pointerId)
     anchorGesture()
-  }, [anchorGesture])
+  }, [anchorGesture, heldAt])
 
   const shouldSuppressSurfaceClick = useCallback(() => performance.now() < suppressUntil.current, [])
 
   return {
-    transform, transformRef, commit, cancelGesture, containerRef, dragging, zoomBy, handleImageKey,
+    transform, transformRef, commit, cancelGesture, containerRef, dragging, heldAt, zoomBy, handleImageKey,
     handlePointerDown, handlePointerMove, handlePointerUp: endPointer, handlePointerCancel: endPointer,
     shouldSuppressSurfaceClick,
   }

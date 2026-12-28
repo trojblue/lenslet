@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import math
 import random
+from unittest.mock import patch
 
 import lenslet.storage.table.query_engine as query_engine_module
 import pytest
@@ -167,6 +168,28 @@ def _annotate_parity_rows(storage: TableStorage) -> None:
         sidecar["notes"] = "blue target" if index % 10 == 0 else "ordinary note"
         sidecar["tags"] = ["tag-needle"] if index % 15 == 0 else []
         storage.set_sidecar(path, sidecar)
+
+
+def test_metric_anchor_uses_logarithmic_reads_on_a_cached_order() -> None:
+    rows = _parity_rows(2048)
+    storage = _storage(rows)
+    engine = storage.query_engine
+    base = BrowseQuerySpec("/gallery", True, 0, 3, sort=MetricSortSpec("q1", "asc"))
+    analysis = engine.analyze_filter(_scope_rows(storage), base)
+    order = engine.order(analysis, base.sort, key=engine.order_key(analysis, base))
+    seek = replace(base, anchor_value=9.5)
+    assert engine.filter_key(seek) == analysis.key
+    assert engine.order_key(analysis, seek) == order.key
+    assert engine.window_key(order, seek) != engine.window_key(order, base)
+
+    first_max = next(i for i, row in enumerate(order.ordered_row_ids) if rows[row]["q1"] == 9)
+    store = storage._require_row_store()
+    initial = store.materialized_item_count
+    with patch.object(engine, "_analysis_metric_value", wraps=engine._analysis_metric_value) as read:
+        page = storage.query_browse_scope_from_analysis(seek, analysis, order)
+    assert page.offset == first_max - 1
+    assert read.call_count <= 2 * len(rows).bit_length() + 2
+    assert store.materialized_item_count == initial + 3
 
 
 def test_filter_order_and_window_keys_invalidate_only_their_semantic_layer() -> None:

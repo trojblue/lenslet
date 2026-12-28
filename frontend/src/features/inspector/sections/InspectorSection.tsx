@@ -1,7 +1,7 @@
 import { useCallback, useId, useRef, type CSSProperties, type ReactNode } from 'react'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
-import { ChevronDown, ChevronRight, GripVertical } from 'lucide-react'
+import { ChevronRight, GripVertical } from 'lucide-react'
 
 interface InspectorSectionProps {
   title: string
@@ -33,7 +33,6 @@ export function InspectorSection({
     transform: CSS.Transform.toString(transform),
     transition,
   }
-  const Chevron = open ? ChevronDown : ChevronRight
   const header = useRef<HTMLDivElement>(null)
   const restoreFocus = useRef(false)
   // Sample at removal, since focus may have left Load or Retry while waiting.
@@ -68,7 +67,7 @@ export function InspectorSection({
               aria-controls={bodyId}
               className="inspector-section-title"
             >
-              <Chevron size={15} aria-hidden />
+              <ChevronRight className="disclosure-arrow" size={15} aria-hidden />
               <span>{title}</span>
             </button>
             {actions && <div className="inspector-section-actions">{actions}</div>}

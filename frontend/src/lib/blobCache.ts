@@ -11,6 +11,7 @@ interface CacheEntry {
 type AbortableBlobFetchResult = {
   promise: Promise<Blob>
   abort?: () => void
+  prioritize?: () => void
 }
 
 type InflightEntry = AbortableBlobFetchResult & { consumers: number }
@@ -44,6 +45,10 @@ export class BlobLRUCache {
 
   has(key: string): boolean {
     return this.store.has(key)
+  }
+
+  prioritize(key: string): void {
+    this.inflight.get(key)?.prioritize?.()
   }
 
   // Only failed surfaces listen. A successful retry elsewhere lets them
@@ -131,7 +136,7 @@ export class BlobLRUCache {
     } catch (error) {
       return Promise.reject(error)
     }
-    const { promise, abort } = isAbortableBlobFetchResult(fetchResult) ? fetchResult : { promise: fetchResult }
+    const { promise, abort, prioritize } = isAbortableBlobFetchResult(fetchResult) ? fetchResult : { promise: fetchResult }
 
     // A refresh can retire a request and start a replacement with the same
     // path. Late responses must neither populate nor delete the new entry.
@@ -145,7 +150,7 @@ export class BlobLRUCache {
         if (current()) this.inflight.delete(key)
       })
 
-    const entry: InflightEntry = { promise: wrappedPromise, abort, consumers: 0 }
+    const entry: InflightEntry = { promise: wrappedPromise, abort, prioritize, consumers: 0 }
     this.inflight.set(key, entry)
     return this.consume(key, entry, signal)
   }

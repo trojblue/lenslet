@@ -1,6 +1,7 @@
 /* Keep render path local on mobile; avoid external font CSS blocking first paint. */
 @import "tailwindcss";
 @import './theme.css' layer(base);
+@import './shared/ui/controls.css';
 
 ::selection {
   background: var(--accent-strong);
@@ -136,69 +137,6 @@
 
 .scrollbar-hidden::-webkit-scrollbar { height: 0; width: 0; }
 
-.zoom-slider {
-  width: 140px;
-  height: 32px;
-  cursor: pointer;
-}
-
-/* The native range keeps its track and thumb in the user's contrast palette. */
-@media not (forced-colors: active) {
-  .zoom-slider {
-    appearance: none;
-    -webkit-appearance: none;
-    background: transparent;
-  }
-
-  .zoom-slider::-webkit-slider-runnable-track {
-    height: 3px;
-    background: var(--border-hover);
-    border-radius: 2px;
-  }
-  .zoom-slider::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    width: 12px;
-    height: 12px;
-    border-radius: 50%;
-    background: var(--text);
-    margin-top: -4.5px;
-  }
-
-  .zoom-slider::-moz-range-track {
-    height: 3px;
-    background: var(--border-hover);
-    border-radius: 2px;
-  }
-  .zoom-slider::-moz-range-thumb {
-    width: 12px;
-    height: 12px;
-    border-radius: 50%;
-    background: var(--text);
-    border: none;
-  }
-}
-
-/* Visible focus ring for accessibility */
-*:focus-visible {
-  outline: 2px solid var(--accent-hover);
-  outline-offset: 2px;
-  border-radius: 6px;
-}
-
-@media (forced-colors: active) {
-  /* A double ring distinguishes keyboard focus on an active toggle. */
-  button[aria-pressed="true"]:not(.ranking-card-select),
-  button[aria-controls^="sidebar-"][aria-expanded="true"] {
-    outline: 3px solid Highlight;
-    outline-offset: -3px;
-  }
-  button[aria-pressed="true"]:not(.ranking-card-select):focus-visible,
-  button[aria-controls^="sidebar-"][aria-expanded="true"]:focus-visible {
-    outline-style: double;
-    outline-offset: -1px;
-  }
-}
-
 .thumb-updated-ring {
   border-color: color-mix(in oklab, var(--accent) 55%, var(--border));
   box-shadow:
@@ -258,8 +196,8 @@
 .media-error-overlay-viewer .media-error-message { font-size: 13px; }
 .media-error-overlay .media-retry { width: 60px; padding-inline: 4px; }
 
-@media (max-height: 280px) {
-  .viewer-filename + .media-error-overlay-viewer {
+@media (max-height: 280px) and (max-width: 900px) {
+  .app-shell:has(.viewer-filename) .media-error-overlay-viewer {
     top: 36px;
     padding-block: 0 4px;
     gap: 4px;
@@ -267,41 +205,6 @@
 }
 
 .z-viewer { z-index: var(--z-viewer); }
-
-.viewer-fit.btn { gap: 6px; padding-inline: 8px; font-variant-numeric: tabular-nums; }
-.viewer-fit span { min-width: 4ch; }
-
-@media (max-width: 359px) {
-  .viewer-fit.btn { flex-direction: column; width: 44px; gap: 1px; padding: 0; font-size: 12px; }
-}
-
-.media-fit-button {
-  -webkit-touch-callout: none;
-  user-select: none;
-}
-
-.media-fit-hint {
-  display: none;
-  position: fixed;
-  z-index: var(--z-overlay);
-  top: calc(var(--toolbar-h) + 42px);
-  left: 50%;
-  transform: translateX(-50%);
-  width: max-content;
-  max-width: calc(100vw - 24px);
-  padding: 6px 10px;
-  border-radius: var(--radius-sm);
-  color: var(--text);
-  background: var(--surface-overlay);
-  box-shadow: var(--shadow-md);
-  white-space: normal;
-  text-align: center;
-  font-size: 13px;
-  pointer-events: none;
-}
-
-button:focus-visible + .media-fit-hint:not([hidden]),
-.media-fit-hint[data-held]:not([hidden]) { display: block; }
 
 /* Offset elements that need to sit below the toolbar */
 .toolbar-offset {
@@ -374,8 +277,12 @@ button:focus-visible + .media-fit-hint:not([hidden]),
   background: rgb(15 15 15 / 90%);
   color: var(--text);
   opacity: 0.72;
+  transition: var(--control-feedback);
 }
-.grid-item-preview-hotspot:is(:hover, :focus-visible) .grid-item-preview-corner { opacity: 1; }
+.grid-item-preview-hotspot:is(:hover, :focus-visible) .grid-item-preview-corner {
+  opacity: 1;
+  color: var(--accent-hover);
+}
 .grid-selection-order-badge {
   position: absolute;
   top: 8px;
@@ -548,8 +455,6 @@ button:focus-visible + .media-fit-hint:not([hidden]),
   .media-filename[data-expanded] > button { width: 44px; height: 44px; }
 }
 
-.viewer-filename { left: 8px; max-width: calc(100% - 16px); }
-
 .media-loading-status {
   position: absolute;
   bottom: max(12px, env(safe-area-inset-bottom));
@@ -613,14 +518,16 @@ button:focus-visible + .media-fit-hint:not([hidden]),
   border-radius: 2px;
   background: var(--muted);
   opacity: .55;
+  transition: var(--control-feedback);
   pointer-events: none;
 }
 
 .sidebar-resize-handle:is(:hover, :active, :focus-visible)::before {
-  height: 100%;
   opacity: 1;
   background: var(--accent-hover);
 }
+
+.sidebar-resize-handle:is(:active, :focus-visible)::before { height: 100%; }
 
 .sidebar-resize-handle:focus-visible { outline: none; }
 .sidebar-resize-handle:focus-visible::before { width: 4px; }
@@ -663,14 +570,51 @@ button:focus-visible + .media-fit-hint:not([hidden]),
   display: flex;
   align-items: stretch;
   justify-content: center;
-  padding: 12px 2px;
+  padding: 12px 0;
+}
 
+.metric-rail-track {
+  --track-margin: 2px;
+  padding-inline: var(--track-margin);
+}
+
+.metric-rail-position,
+.metric-rail-cursor {
+  position: absolute;
+  inset-inline: var(--track-margin);
+  transform: translateY(-50%);
+  pointer-events: none;
+  border-top: 2px solid var(--highlight);
+}
+
+.metric-rail-cursor { border-top: 1px dashed var(--text-secondary); }
+
+@media (pointer: coarse) {
+  :root { --metric-rail-w: 24px; }
+  .metric-rail-track { --track-margin: 5px; }
 }
 
 .metric-rail-slot.is-inactive,
 .metric-rail-slot.is-inert {
   pointer-events: none;
 }
+
+.metric-rail-hint {
+  pointer-events: none;
+  position: absolute;
+  right: calc(100% + 8px);
+  transform: translateY(-50%);
+  z-index: 3;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  box-shadow: var(--shadow-md);
+}
+.metric-rail-hint kbd { margin-left: 12px; color: var(--text-secondary); }
 
 @media (forced-colors: active) {
   /* The keyboard range here uses a plotted SVG as its visible track. */
@@ -683,6 +627,8 @@ button:focus-visible + .media-fit-hint:not([hidden]),
     --highlight: Highlight;
     --text-secondary: Highlight;
   }
+  .metric-rail-position { border-color: Highlight; }
+  .metric-rail-cursor { border-color: CanvasText; }
   [data-metric-rail] > svg rect { opacity: .55; }
   [data-metric-rail] > svg line { stroke-width: 1.5; }
 }
@@ -742,7 +688,7 @@ button:focus-visible + .media-fit-hint:not([hidden]),
   background: var(--surface);
   color: var(--text);
   font-size: 13px;
-  transition: background-color 0.1s, border-color 0.1s;
+  transition: var(--control-feedback);
 }
 
 .input::placeholder,
@@ -775,7 +721,7 @@ button:focus-visible + .media-fit-hint:not([hidden]),
   color: var(--text);
   font-size: 13px;
   resize: vertical;
-  transition: background-color 0.1s, border-color 0.1s;
+  transition: var(--control-feedback);
 }
 
 .ui-textarea::placeholder {
@@ -910,17 +856,13 @@ button:focus-visible + .media-fit-hint:not([hidden]),
   background: var(--surface);
   color: var(--text);
   cursor: pointer;
-  transition: background-color 0.1s, border-color 0.1s;
+  transition: var(--control-feedback);
   white-space: nowrap;
 }
 
 .btn:hover:where(:not(:disabled, [aria-disabled="true"])) {
   background: var(--surface-hover);
   border-color: var(--border-hover);
-}
-
-.btn:active:where(:not(:disabled, [aria-disabled="true"])) {
-  background: var(--surface-active);
 }
 
 .btn:disabled, .btn[aria-disabled="true"] {
@@ -1003,10 +945,10 @@ button:focus-visible + .media-fit-hint:not([hidden]),
   background: var(--surface);
   color: var(--text);
   cursor: pointer;
-  transition: background-color 0.1s, border-color 0.1s;
+  transition: var(--control-feedback);
 }
 
-.dropdown-trigger:hover:where(:not(:disabled, [aria-disabled="true"])) {
+.dropdown-trigger:is(:hover, [aria-expanded="true"]):where(:not(:disabled, [aria-disabled="true"])) {
   background: var(--surface-hover);
   border-color: var(--border-hover);
 }
@@ -1035,6 +977,7 @@ input.dropdown-trigger:not(:disabled) { cursor: text; }
 
 .dropdown-panel-searchable {
   --dropdown-search-height: 32px;
+  scrollbar-gutter: stable;
   /* Keep the active row below the sticky field, including its padding, rule and gap. */
   scroll-padding-top: calc(var(--dropdown-search-height) + 17px);
 }
@@ -1085,7 +1028,7 @@ input.dropdown-trigger:not(:disabled) { cursor: text; }
   border-radius: 6px;
   cursor: pointer;
   text-align: left;
-  transition: background 0.1s;
+  transition: var(--control-feedback);
 }
 
 .dropdown-item-label {
@@ -1096,10 +1039,10 @@ input.dropdown-trigger:not(:disabled) { cursor: text; }
 
 .dropdown-item:hover:where(:not(:disabled, [aria-disabled="true"])),
 .dropdown-item[data-highlighted="true"] {
-  background: var(--hover);
+  background: var(--surface-hover);
 }
 
-.dropdown-panel [role="listbox"]:focus-visible[aria-activedescendant] { outline: none; }
+.dropdown-panel [role="listbox"]:focus-visible:has([data-highlighted="true"]) { outline: none; }
 .dropdown-item[data-highlighted="true"] {
   outline: 2px solid var(--accent-hover);
   outline-offset: -2px;
@@ -1110,13 +1053,21 @@ input.dropdown-trigger:not(:disabled) { cursor: text; }
   color: var(--accent-hover);
 }
 
-.dropdown-item:is([aria-selected="true"], [aria-pressed="true"]):is([data-highlighted="true"], :hover) {
-  background: color-mix(in oklab, var(--accent-muted) 82%, var(--hover));
+.dropdown-item[aria-pressed="true"] .text-muted { color: var(--text-secondary); }
+
+.dropdown-item:is([aria-selected="true"], [aria-pressed="true"]):hover:where(:not(:disabled, [aria-disabled="true"])) {
+  background: var(--accent-strong);
+  color: var(--text);
 }
 
 .dropdown-item:is(:disabled, [aria-disabled="true"]) {
   color: var(--muted);
   cursor: not-allowed;
+}
+
+@media (forced-colors: active) {
+  .dropdown-item[data-highlighted="true"] { outline-color: Highlight; }
+  .dropdown-item:hover:where(:not(:disabled, [aria-disabled="true"])) { text-decoration: underline; }
 }
 
 /* Dropdown divider */
@@ -1174,8 +1125,8 @@ input.dropdown-trigger:not(:disabled) { cursor: text; }
 }
 /* Reduced motion preference */
 @media (prefers-reduced-motion: reduce) {
-  * { 
-    animation: none !important; 
-    transition: none !important; 
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
   }
 }

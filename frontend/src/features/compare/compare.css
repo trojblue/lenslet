@@ -27,35 +27,16 @@
   font-variant-numeric: tabular-nums;
 }
 
-.compare-header > button { justify-self: start; }
-
-.compare-header button {
-  padding-inline: 8px;
-  color: var(--text-secondary);
-  background: transparent;
-  border: 0;
-  height: 36px;
-  min-width: 36px;
-  gap: 6px;
+.compare-heading { display: flex; align-items: center; gap: 12px; }
+.compare-heading:last-child, .compare-heading:last-child .media-name-slot { justify-content: end; }
+.compare-count {
+  color: var(--muted);
+  white-space: nowrap;
 }
-
-.compare-header button:hover:not(:disabled, [aria-disabled="true"]) { background: var(--surface-hover); color: var(--text); }
-.compare-header button:is(:disabled, [aria-disabled="true"]) { color: var(--muted); }
-.compare-header button:focus-visible { outline-offset: -2px; }
-
-.compare-zoom,
-.compare-navigation {
-  display: flex;
-  gap: 2px;
-  align-items: center;
-}
-
-.compare-navigation { justify-content: flex-end; }
-.compare-navigation > span { color: var(--muted); margin-right: 12px; white-space: nowrap; }
 
 /* Reserve the widest factor so zooming never moves the + and − buttons. */
-.compare-zoom .viewer-fit.btn { width: 92px; padding-inline: 4px; }
-.compare-zoom .viewer-fit span { min-width: 0; }
+.compare-header .compare-zoom .media-fit-button { width: 96px; }
+.compare-zoom .media-actual { width: 44px; padding: 0; }
 
 .compare-stage {
   position: relative;
@@ -150,16 +131,27 @@
   box-shadow: 0 0 0 2px white;
 }
 
-.compare-label { max-width: calc(50% - 16px); }
-.compare-label[data-side="A"] { left: 8px; }
-.compare-label[data-side="B"] { right: 8px; }
 .compare-label strong { font-weight: 600; color: var(--accent-hover); }
 .compare-label[data-expanded] strong { position: sticky; top: 4px; }
+
+.compare-dialog[data-compare-preview] .compare-divider-hit {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.compare-dialog[data-compare-preview="A"] .compare-label[data-side="A"] strong,
+.compare-dialog[data-compare-preview="B"] .compare-label[data-side="B"] strong {
+  color: #171717;
+  background: var(--accent-hover);
+  border-radius: 3px;
+  padding-inline: 3px;
+  margin-inline: -3px;
+}
 
 .media-error-overlay-compare {
   pointer-events: auto;
   cursor: default;
-  top: 40px;
+  top: 0;
   padding: 8px 12px 12px;
   font-size: 13px;
   overflow-wrap: anywhere;
@@ -207,19 +199,20 @@
 .compare-stage[data-has-image] .media-error-overlay-compare[data-side="A"] { left: 8px; }
 .compare-stage[data-has-image] .media-error-overlay-compare[data-side="B"] { right: 8px; }
 
-@media (max-width: 900px), (pointer: coarse) {
-  .compare-header { padding-inline: 6px; }
-  .compare-header button { height: 44px; min-width: 44px; }
+@media (width > 900px) {
+  .compare-header { column-gap: 20px; }
+  .compare-heading { min-width: 0; }
 }
-
 @media (max-width: 900px) {
-  .compare-navigation button span { display: none; }
-  .compare-navigation > span { margin-right: 4px; }
+  .compare-header { padding-inline: 12px 8px; }
+  .compare-label:not([data-expanded]) { max-width: calc(50% - 16px); }
+  .compare-label[data-side="A"] { left: 8px; }
+  .compare-label[data-side="B"] { right: 8px; }
+  .media-error-overlay-compare { top: 40px; }
 }
-
-@media (max-width: 580px) {
-  .compare-header > button span { display: none; }
-  .compare-navigation > span {
+@media (max-width: 540px) {
+  .compare-header { padding-inline: 6px; }
+  .compare-count {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -228,26 +221,12 @@
   }
   .media-error-overlay-compare { gap: 4px; }
 }
-
-@media (max-width: 379px) {
-  .compare-zoom .viewer-fit.btn {
-    flex-direction: column;
-    width: 56px;
-    gap: 1px;
-    padding: 0;
-    font-size: 12px;
-  }
-  .compare-zoom .viewer-fit span { white-space: normal; line-height: 1.1; }
+@media (max-width: 383px) {
+  .compare-header .compare-zoom .media-fit-button { width: 56px; }
+  .compare-zoom .media-fit-button span { line-height: 1.1; white-space: normal; }
 }
-
-@media (max-width: 359px) {
-  .compare-header { padding-inline: 2px; }
-  .compare-header button { padding-inline: 4px; }
-}
-
 @media (max-width: 331px) {
   .compare-header { padding-inline: 0; }
-  .compare-navigation, .compare-zoom { gap: 0; }
 }
 
 @media (max-width: 480px), (max-height: 330px) {

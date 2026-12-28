@@ -22,6 +22,7 @@ from scripts.browser.annotation_latency.probe import (
     arm_projection_probe,
     filtered_gallery_url,
     install_projection_probe,
+    open_wide_metrics,
     projection_snapshot,
     run_superseded_filter_sequence,
     visible_paths,
@@ -248,31 +249,13 @@ def _run_filter_and_wide_panel_acceptance(
 
     metric_dropdown_scrollbar = _metric_dropdown_scrollbar_evidence(page)
     evidence.phase = "wide_panel"
-    show_all = page.locator("button[data-metric-show-all]")
     page_errors: list[str] = []
     page.on(
         "pageerror",
         lambda error: page_errors.append(getattr(error, "stack", None) or str(error)),
     )
-    render_started = time.monotonic()
-    show_all.click()
+    first_render_ms, initial_mounted = open_wide_metrics(page, timeout_ms)
     virtual_list = page.locator('[data-virtual-field-list="metric"]')
-    page.wait_for_timeout(250)
-    if virtual_list.count() == 0:
-        metric_button_count = show_all.count()
-        raise SmokeFailure(
-            "metric Show all did not mount its virtual list: "
-            f"pressed={show_all.get_attribute('aria-pressed') if metric_button_count else None} "
-            f"metric_buttons={metric_button_count} page_errors={page_errors}"
-        )
-    virtual_list.wait_for(state="visible")
-    page.wait_for_function(
-        """() => document.querySelectorAll(
-          '[data-virtual-field-card="metric"]'
-        ).length > 0"""
-    )
-    first_render_ms = round((time.monotonic() - render_started) * 1_000.0, 3)
-    initial_mounted = page.locator('[data-virtual-field-card="metric"]').count()
     virtual_list.focus()
     virtual_list.press("End")
     page.wait_for_function(
@@ -285,6 +268,8 @@ def _run_filter_and_wide_panel_acceptance(
     )
     final_mounted = page.locator('[data-virtual-field-card="metric"]').count()
     wide_requests = evidence.phase_summary("wide_panel")
+    if page_errors:
+        raise SmokeFailure(f"wide Metrics page errors: {page_errors}")
     if first_render_ms >= 500:
         raise SmokeFailure(f"wide Metrics first render missed 500 ms: {first_render_ms}")
     if max(initial_mounted, final_mounted) > 40:

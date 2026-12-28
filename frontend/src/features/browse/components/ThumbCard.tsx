@@ -6,7 +6,6 @@ import type { ImageDimensions } from '../../../lib/fetcher'
 import { browserDecodeMediaError, mediaErrorSummary, type MediaResourceError } from '../../../lib/mediaResourceState'
 import { useThumbnailResource } from '../hooks/useThumbnailResource'
 import { thumbnailObjectUrlCache } from '../model/thumbnailObjectUrlCache'
-import { decodeThumbnailBeforeReveal } from '../model/thumbnailReveal'
 import type { ThumbnailPriority } from '../model/virtualGridPrefetch'
 import MediaErrorMessage from '../../../shared/ui/MediaErrorMessage'
 import ThumbnailImage from '../../../shared/ui/ThumbnailImage'
@@ -100,17 +99,7 @@ export default function ThumbCard({
     else if (retryClick.current) event.stopPropagation()
   }
 
-  const markFailed = useCallback((image: HTMLImageElement) => {
-    if (!hostRef.current?.contains(image) || (image.currentSrc || image.src) !== url) return
-    setFailedUrl(url)
-  }, [url])
-  const revealDecodedImage = useCallback((image: HTMLImageElement) => {
-    if (decoded) return
-    void decodeThumbnailBeforeReveal(image).then(() => {
-      if (!hostRef.current?.contains(image) || (image.currentSrc || image.src) !== url) return
-      reveal()
-    }, () => markFailed(image))
-  }, [decoded, reveal, markFailed, url])
+  const markFailed = useCallback(() => setFailedUrl(url), [url])
 
   useEffect(() => {
     if (decoded) markFirstThumbnailRendered(path)
@@ -138,10 +127,9 @@ export default function ThumbCard({
           src={url}
           prepared={resource.status === 'ready' ? resource.image : undefined}
           alt={name}
-          loading={priority === 'viewer' ? 'eager' : 'lazy'}
+          loading="eager"
           decoded={decoded}
-          onRestore={reveal}
-          onLoad={revealDecodedImage}
+          onReady={reveal}
           onError={markFailed}
           width={displayW ? Math.round(displayW) : undefined}
           height={displayH ? Math.round(displayH) : undefined}

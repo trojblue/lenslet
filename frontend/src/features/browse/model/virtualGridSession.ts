@@ -1,3 +1,4 @@
+import { BACKEND_BROWSE_PAGE_SIZE } from '../../../lib/constants'
 import type { BrowseItemPayload } from '../../../lib/types'
 import { getRowScrollTop } from './virtualGridScrollLifecycle'
 
@@ -37,15 +38,28 @@ export type AdaptiveRowMetric = {
 export type GridScrollAnchor = {
   path: string
   index: number
+  windowStart: number
   offset: number
   imageHeight: number
 }
 
+// Start a distant page on a real row boundary. Starting at an arbitrary
+// half-page before the photo can shift it horizontally by several columns.
+export function getResumeWindowStart(layout: VirtualGridLayoutLike, index: number): number {
+  const start = index - Math.floor(BACKEND_BROWSE_PAGE_SIZE / 2)
+  if (start <= 0) return 0
+  if (layout.mode === 'grid') return start - start % layout.columns
+  return layout.rows[findAdaptiveRowIndex(layout.rows, start)]?.items[0]?.originalIndex ?? 0
+}
+
 // Preserve the visible fraction of a photograph when its row changes size.
 // A negative offset is the small gap before the first visible image.
-export function getAnchorScrollTop(anchor: GridScrollAnchor, row: AdaptiveRowMetric, caption: number): number {
+export function getAnchorScrollTop(anchor: GridScrollAnchor, row: AdaptiveRowMetric, caption: number, inset: number): number {
   const { offset, imageHeight } = anchor
-  return row.start + (offset <= 0 ? offset : offset * (row.height - caption) / imageHeight)
+  const within = offset <= 0 ? offset : offset * (row.height - caption) / imageHeight
+  // Fractional justified rows otherwise lose a pixel on each restoration
+  // in engines that truncate the value assigned to scrollTop.
+  return Math.round(row.start + inset + within)
 }
 
 export type VisibleGridCellLike = {
@@ -273,4 +287,31 @@ export function getRestoreScrollTopForPath(options: GetRestoreScrollTopForPathPa
   if (!row) return null
   if (!revealWithin) return row.start
   return getRowScrollTop(revealWithin.scrollTop, revealWithin.clientHeight, row.start, row.height)
+}
+
+export type VisibleSelection = { paths: readonly string[]; active: string | null }
+
+// Reflow and sort both move picks between rows. Only consider photos that
+// were in view and still belong to the loaded window, in their new order.
+export function getSelectionScrollTop(
+  grid: Omit<GetRestoreScrollTopForPathParams, 'path' | 'revealWithin'>,
+  selection: VisibleSelection,
+  { scrollTop, clientHeight }: { scrollTop: number; clientHeight: number },
+): number | null {
+  let start = Infinity
+  let end = 0
+  let target: AdaptiveRowMetric | null = null
+  for (const path of selection.paths) {
+    const row = getGridRowForPath({ ...grid, path })
+    if (!row) continue
+    start = Math.min(start, row.start)
+    end = Math.max(end, row.start + row.height)
+    if (!target || path === selection.active) target = row
+  }
+  if (!target) return null
+  if (end - start <= clientHeight) return getRowScrollTop(scrollTop, clientHeight, start, end - start)
+  // When the pair no longer fits, use the spare height for the other
+  // photo while keeping the active one fully in view.
+  const top = Math.min(Math.max(scrollTop, start), end - clientHeight)
+  return getRowScrollTop(top, clientHeight, target.start, target.height)
 }

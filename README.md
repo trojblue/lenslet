@@ -27,11 +27,13 @@ The example uses [Unsplash photos](https://unsplash.com/license) with synthetic 
 
 1. **Order the review.** Put each run in its own folder. The tree lists `Run 2` before `Run 10`. Choose **Filename** in ascending order to see `step_2.png` before `step_10.png`. For a curated table, choose **Table order** to follow the input rows.
 2. **Inspect a photo.** Double-click it or select it and press Enter. Use the arrow keys to move and Esc to return. On a touch screen, tap once to select and again to open.
-3. **Compare images.** Ctrl-click a second photo (Cmd-click on Mac) or use **Select**, then choose **Compare**. Drag the divider, zoom with `+` or `−` and pan with Shift and the arrow keys. Click the zoom readout to fit both images and center the divider.
+3. **Compare images.** Ctrl-click a second photo (Cmd-click on Mac) or use **Select**, then press `C` or choose **Compare**. Drag the divider. Click the zoom readout to fit both images and center the divider.
 4. **Record decisions.** In a writable workspace, use keys `1`–`5` to rate the selection and `0` to clear ratings. Use the Inspector for notes and tags. Click a value in **Basics** to copy it.
 5. **Review the results.** Sort by **Star rating** to see five-star images first. Reverse the order to start with one star. Ties follow filename order. Unrated images stay at the end.
 
 Use the slider beside **Grid** and **Justified rows** to set a target thumbnail size. Lenslet fits whole images across each row, so small adjustments can leave the layout unchanged. In a small window, open the toolbar menu for controls that no longer fit.
+
+Reload the gallery in the same tab to resume at the visible row with the selection cleared. Back and Forward remember where you stopped in each search or sort. A colleague opening the gallery link starts at the first result. Share an image link to point them to a particular example.
 
 Filenames and dimensions are centered below each image by default. In **Settings**, turn on **Single-line captions** for a shorter, left-aligned row.
 
@@ -48,6 +50,8 @@ For exact identifiers, open **Other table fields** in the Inspector. If a numeri
 ### Inspect scores
 
 Sort by a metric to see its value beside each filename or below it, where space allows. A dash means the image has no score. The ≈ symbol marks a rounded value.
+
+Use the narrow chart on the right edge of the gallery to jump to a score anywhere in the filtered results. Drag to preview a value and release to see the nearest image. With the chart focused, use the arrow keys to preview, Enter to jump and Esc to cancel. If you have several images selected, a jump keeps your picks. Press Space to add the focused image.
 
 Open **Metrics** to choose a field. Drag across its histogram or enter a minimum, a maximum or both. Each chart counts images with a value for that field across the full result, so its count can differ from the gallery total. Select a single image to see the exact score. You can copy that number back into a filter.
 
@@ -72,22 +76,30 @@ One ZIP can hold up to 65,535 distinct images and must be under 2 GiB. Each remo
 
 ### Work from the keyboard
 
-Focus a photo to use these shortcuts. On a Mac, use Cmd in place of Ctrl and Option in place of Alt.
+Focus a photo to use these shortcuts. On a Mac, use Cmd in place of Ctrl and Option in place of Alt. You can also find shortcuts in **Settings**.
 
 In **Select** mode, tap images in order or move with the arrow keys and press Space to pick them. Use the corner magnifier or press Enter to inspect a photo. On a touchscreen, use **Open in viewer** in an unselected photo’s menu to inspect it without adding it to your picks. Esc returns to your picks. Ratings in the viewer apply only to the open image.
 
 | In the gallery | Keys |
 | --- | --- |
 | Move one image or one screen | Arrow keys or Page Up and Page Down |
+| Move focus while keeping your picks | Ctrl with the arrow keys |
 | Move to the first or last image in the row | Home or End |
 | Jump to the start or the last loaded image | Ctrl+Home or Ctrl+End |
 | Toggle an image in the selection | Space |
+| Compare two or more selected images | C |
 | Extend the selection | Shift with the arrow keys, or Shift-click |
 | Add a range to earlier picks | Ctrl+Shift with the arrow keys, or Ctrl+Shift-click |
 | Select all **loaded** images | Ctrl+A. If the count is partial, load more and select again. |
 | Open the focused image or return to the grid | Enter or Esc |
-| Search the gallery | `/` |
+| Search the gallery | `/` to search, then Enter or Down to focus a result |
 | Toggle the folder panel or Inspector | Ctrl+B or Ctrl+Alt+B |
+
+In Search, press Esc to clear the text. If you have no selection and the order and filters are unchanged, this brings you back to the row you were reviewing.
+
+In the viewer, Compare and full-screen ranking, press `Z` to switch between fit and actual size. Press `+` or `−` to zoom and Shift with the arrow keys to pan.
+
+In **Compare**, hold `1` to see image A or `2` to see image B. You can also press and hold either side of the image. Release to restore the divider. Both sides zoom together. If the button reads **A 1:1**, image A sets the scale. Image B uses the same multiple of its own fit size.
 
 ### Share a review
 
@@ -503,7 +515,9 @@ rsync -a --delete frontend/dist/ src/lenslet/frontend/
 
 ## Gallery API
 
-- `POST /folders/query` pages through ordered results. `POST /folders/facets` provides counts and distributions for the full matching population.
+- `POST /folders/query` pages through ordered results. For a metric sort, pass a finite `anchor_value` to center the page on the nearest score. Ties follow gallery order. Omit `anchor_path`, `window_paths` and `offset` for that request.
+  To return to a particular image, pass its `anchor_path`. By default Lenslet centers the image in a full page. To restore a grid row, use `anchor_before` with the path to request the number of preceding images, from zero to `limit - 1`. The last page may be shorter.
+- `POST /folders/facets` provides counts and distributions for the full matching population.
 - `GET /folders?recursive=1` returns the full recursive list in one response. Use `count_only` when you only need the total.
 - `GET /file` serves one original. `POST /file/archive` takes a JSON object with a `paths` array in download order.
 - `GET /health` reports the workspace, permissions, indexing progress and the current event position. See [Development](DEVELOPMENT.md) for the gallery's live update and build contracts.

@@ -23,7 +23,7 @@
   scroll-padding-block: 56px 8px;
 }
 
-.settings-heading, .setting-switch, .settings-source summary {
+.settings-heading, .setting-switch, .settings-details summary {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -64,7 +64,7 @@
   min-height: 36px;
   border-radius: var(--radius-sm);
 }
-.settings-theme-options button:hover, .settings-source summary:hover, .setting-switch:hover {
+.settings-theme-options button:hover, .settings-details summary:hover, .setting-switch:hover {
   color: var(--text);
   background: var(--hover);
 }
@@ -89,6 +89,7 @@
   height: 12px;
   border-radius: 50%;
   background: var(--bg);
+  transition: var(--control-transform);
 }
 .setting-switch[aria-checked="true"] span { background: var(--accent); }
 .setting-switch[aria-checked="true"] span::after { transform: translateX(14px); }
@@ -102,9 +103,6 @@
   .setting-switch span::after { background: ButtonText; }
   .setting-switch[aria-checked="true"] span { background: Highlight; }
   .setting-switch[aria-checked="true"] span::after { background: HighlightText; }
-}
-@media (prefers-reduced-motion: no-preference) {
-  .setting-switch span::after { transition: transform 120ms ease; }
 }
 
 .settings-column { display: grid; grid-template-columns: minmax(0, 1fr); padding-block: 0 8px; }
@@ -130,7 +128,6 @@
   outline-offset: -2px;
 }
 .settings-column-label button:hover { text-decoration: underline; }
-.settings-column-label [aria-expanded="true"] svg { transform: rotate(180deg); }
 @container (max-width: 188px) {
   .settings-column-label {
     display: grid;
@@ -142,10 +139,47 @@
 }
 .settings-column-error { font-size: 13px; padding-bottom: 8px; user-select: text; }
 .settings-column .dropdown-trigger { width: 100%; }
-.settings-source { margin-top: 4px; }
-.settings-source summary { color: var(--text-secondary); cursor: pointer; list-style: none; }
-.settings-source summary::-webkit-details-marker { display: none; }
-.settings-source[open] summary svg { transform: rotate(180deg); }
+.gallery-shortcuts {
+  padding: 2px 8px 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+}
+.gallery-shortcuts dd { white-space: nowrap; }
+
+.gallery-shortcuts div,
+.gallery-shortcuts dd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gallery-shortcuts div {
+  min-height: 28px;
+  padding-block: 2px;
+  justify-content: space-between;
+}
+
+.gallery-shortcuts kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  color: var(--text-secondary);
+  background: var(--surface-inset);
+  border-radius: 4px;
+  font: inherit;
+}
+@media (max-width: 900px) and (max-height: 700px), (max-height: 520px) {
+  .gallery-shortcuts div { min-height: 23px; padding-block: 1px; }
+  .gallery-shortcuts kbd { height: 20px; }
+}
+
+.settings-details:first-of-type { margin-top: 4px; }
+.settings-details summary { color: var(--text-secondary); cursor: pointer; list-style: none; }
+.settings-details summary::-webkit-details-marker { display: none; }
 .settings-source-info {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -169,7 +203,7 @@
 .settings-source-info dd { text-align: right; font-variant-numeric: tabular-nums; }
 
 @media (pointer: coarse), (max-width: 900px) {
-  .setting-switch, .settings-source summary, .settings-theme-options button, .settings-source-info button,
+  .setting-switch, .settings-details summary, .settings-theme-options button, .settings-source-info button,
   .settings-column-label, .settings-column-label button { min-height: 44px; }
   .settings-column { padding-bottom: 2px; }
 }
@@ -180,5 +214,5 @@
 @media (max-height: 620px) {
   .settings-theme { padding-block: 0 5px; }
   .settings-column { padding-bottom: 0; }
-  .settings-source { margin-top: 0; }
+  .settings-details:first-of-type { margin-top: 0; }
 }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { MutableRefObject } from 'react'
 import {
   INSPECTOR_WIDGET_DEFAULT_ORDER,
+  INSPECTOR_WIDGET_EDIT_ORDER,
   parseStoredInspectorWidgetOrder,
   reorderInspectorWidgetOrder,
   type InspectorWidgetId,
@@ -21,13 +22,14 @@ export type InspectorSectionKey = 'quickView' | 'overview' | 'compare' | 'basics
 
 type UseInspectorUiStateParams = {
   path: string | null
+  canWrite: boolean
   feedbackContextKey?: string | null
   metadataCompareAvailable: boolean
   autoloadMetadataCompare: boolean
 }
 
 type UseInspectorUiStateResult = {
-  sectionOrder: InspectorWidgetId[]
+  sectionOrder: readonly InspectorWidgetId[]
   reorderSectionOrder: (activeId: InspectorWidgetId, overId: InspectorWidgetId) => void
   metadataCompareReady: boolean
   openSections: Record<InspectorSectionKey, boolean>
@@ -75,17 +77,18 @@ const DEFAULT_SECTION_STATE: Record<InspectorSectionKey, boolean> = {
   notes: true,
 }
 
-function readStoredSectionOrder(): InspectorWidgetId[] {
-  return readInspectorStoredValue(
+function readStoredSectionOrder(): InspectorWidgetId[] | null {
+  return readInspectorStoredValue<InspectorWidgetId[] | null>(
     INSPECTOR_SECTION_ORDER_STORAGE_KEY,
     (raw) => {
+      if (raw === null) return { value: null }
       const parsed = parseStoredInspectorWidgetOrder(raw)
       return {
         value: parsed.order,
         rewriteValue: parsed.shouldRewrite ? JSON.stringify(parsed.order) : undefined,
       }
     },
-    [...INSPECTOR_WIDGET_DEFAULT_ORDER],
+    null,
   )
 }
 
@@ -151,11 +154,13 @@ function clearTimer(timerRef: MutableRefObject<number | null>): void {
 
 export function useInspectorUiState({
   path,
+  canWrite,
   feedbackContextKey = path,
   metadataCompareAvailable,
   autoloadMetadataCompare,
 }: UseInspectorUiStateParams): UseInspectorUiStateResult {
-  const [sectionOrder, setSectionOrder] = useState<InspectorWidgetId[]>(readStoredSectionOrder)
+  const [customOrder, setCustomOrder] = useState(readStoredSectionOrder)
+  const sectionOrder = customOrder ?? (canWrite ? INSPECTOR_WIDGET_EDIT_ORDER : INSPECTOR_WIDGET_DEFAULT_ORDER)
   const [metadataRequested, setMetadataRequested] = useState(false)
   if (!metadataCompareAvailable && metadataRequested) setMetadataRequested(false)
   const [openSections, setOpenSections] = useState<Record<InspectorSectionKey, boolean>>(
@@ -221,8 +226,10 @@ export function useInspectorUiState({
   const toggleMetadataSection = useCallback(() => toggleSection('metadata'), [toggleSection])
   const toggleNotesSection = useCallback(() => toggleSection('notes'), [toggleSection])
   const reorderSectionOrder = useCallback((activeId: InspectorWidgetId, overId: InspectorWidgetId) => {
-    setSectionOrder((prev) => reorderInspectorWidgetOrder(prev, activeId, overId))
-  }, [])
+    const next = reorderInspectorWidgetOrder(sectionOrder, activeId, overId)
+    setCustomOrder(next)
+    writeInspectorStoredJson(INSPECTOR_SECTION_ORDER_STORAGE_KEY, next)
+  }, [sectionOrder])
 
   const toggleMetricsExpanded = useCallback(() => {
     setMetricsExpanded((prev) => !prev)
@@ -288,10 +295,6 @@ export function useInspectorUiState({
       quickViewCopyTimeoutRef.current = null
     }, 900)
   }, [feedbackContextKey])
-
-  useEffect(() => {
-    writeInspectorStoredJson(INSPECTOR_SECTION_ORDER_STORAGE_KEY, sectionOrder)
-  }, [sectionOrder])
 
   useEffect(() => {
     writeInspectorStoredJson(INSPECTOR_QUICK_VIEW_PATHS_STORAGE_KEY, quickViewCustomPaths)

@@ -1,10 +1,12 @@
-import { useLayoutEffect, useRef, type RefObject } from 'react'
-import type { GridGeometry, ReorderTop } from '../model/gridMediaWindow'
+import { useLayoutEffect, useRef, type MutableRefObject, type RefObject } from 'react'
+import { getGridWindow, type GridGeometry, type ReorderTop } from '../model/gridMediaWindow'
 import { gridCell, gridNeighbors } from '../model/gridFocus'
 import { getDemandThumbPaths } from '../model/virtualGridPrefetch'
 import {
   getAnchorScrollTop,
   getGridRowForPath,
+  getResumeWindowStart,
+  getSelectionScrollTop,
   getTopAnchorPathForVisibleRows,
   type GridScrollAnchor,
   type VirtualRowLike,
@@ -71,14 +73,20 @@ export function getReorderedFocusTop(
 // A dock or thumbnail resize can completely regroup rows. Keep the first
 // visible image (skip a trailing caption) and how far through it we were.
 function getPosition(frame: Viewport): GridScrollAnchor | null {
-  const { top, inset, options, items, layout, virtualRows } = frame
+  const { top, inset, options, items, layout, adaptiveRowMeta } = frame
+  // The scrollbar can move thousands of rows ahead of the mounted cards.
+  // Locate the first photo in the layout, skipping any trailing caption.
   const caption = options.captionH + options.gap
-  const path = getTopAnchorPathForVisibleRows(items, layout, virtualRows, top - inset + caption)
+  const y = Math.max(0, top - inset + caption)
+  const { rows } = getGridWindow(layout, adaptiveRowMeta, y, 1)
+  const path = getTopAnchorPathForVisibleRows(items, layout, rows, y)
   if (!path) return null
   const from = visiblePhotoRow(frame, path)
   if (!from) return null
+  const index = frame.pathToIndex.get(path)!
   return {
-    path, index: frame.pathToIndex.get(path)!, offset: top - from.start,
+    path, index, windowStart: getResumeWindowStart(layout, index),
+    offset: top - inset - from.start,
     imageHeight: Math.max(1, from.height - caption),
   }
 }
@@ -90,36 +98,30 @@ function getAnchor(frame: Viewport, selected: ReadonlySet<string>, focused: stri
   const caption = options.captionH + options.gap
   // Read only the visible rows, even with the whole dataset selected. A user
   // who scrolled away from a selection should stay where they are.
-  const visible = selected.size === 0 ? [] : getDemandThumbPaths(
+  // In Select mode the keyboard target is independent of the ordered picks.
+  // Space after a resize must still act on that photo.
+  const visible = !focused && !selected.size ? [] : getDemandThumbPaths(
     virtualRows, layout, items, top - inset + caption, height - caption,
-  ).filter(path => selected.has(path))
+  ).filter(path => path === focused || selected.has(path))
   return {
-    ...position, width, options, top, height, selected,
-    first: visible[0], last: visible[visible.length - 1],
-    active: focused && visible.includes(focused) ? focused : visible[0],
+    ...position, width, options, top, height, selected, focused,
+    visible,
     firstPath: items[0]?.path,
   }
 }
 
 function getReflowTop(anchor: Anchor, frame: GridGeometry, height: number, inset: number) {
-  const { path, options, first, last, active } = anchor
+  const { path, options, visible, focused } = anchor
   if (frame.width === anchor.width && height === anchor.height && anchor.firstPath === frame.items[0]?.path
     && options.captionH === frame.options.captionH && options.viewMode === frame.options.viewMode
     && options.targetCell === frame.options.targetCell) return anchor.top
 
   const row = getGridRowForPath({ ...frame, path })
   if (!row) return null
-  const top = getAnchorScrollTop(anchor, row, frame.options.captionH + frame.options.gap)
-  if (!first) return top
-  // Reveal both ends of a comparison when they fit. Otherwise keep the
-  // keyboard target fully in view as a row breaks across multiple lines.
-  const start = getGridRowForPath({ ...frame, path: first })
-  const end = last === first ? start : getGridRowForPath({ ...frame, path: last })
-  if (!start || !end) return top
-  const span = end.start + end.height - start.start
-  if (span <= height - inset) return getRowScrollTop(top, height - inset, start.start, span)
-  const target = getGridRowForPath({ ...frame, path: active })
-  return target ? getRowScrollTop(top, height - inset, target.start, target.height) : top
+  const top = getAnchorScrollTop(anchor, row, frame.options.captionH + frame.options.gap, inset)
+  return getSelectionScrollTop(frame, { paths: visible, active: focused }, {
+    scrollTop: top, clientHeight: height - inset,
+  }) ?? top
 }
 
 function prepended(before: GridGeometry, after: GridGeometry): boolean {
@@ -137,22 +139,41 @@ function remember(frame: Viewport) {
 
 export function useGridReflow(
   grid: RefObject<HTMLElement | null>,
-  frame: GalleryFrame,
   selected: ReadonlySet<string>,
   focused: string | null,
-  takeRequestedTop: (grid: HTMLElement, reflow: boolean) => number | null,
-  restore: (grid: HTMLElement, top: number) => void,
-  onPosition?: Viewport['onPosition'],
+  syncScroll?: MutableRefObject<(() => void) | null>,
 ) {
   const previous = useRef<Viewport | null>(null)
   const origin = useRef<Anchor | null>(null)
+
+  function sameTargets(anchor: Anchor) {
+    // A modal temporarily suppresses grid focus. Keep the original position
+    // until a different photo actually receives focus or the picks change.
+    return anchor.selected === selected && (!focused || anchor.focused === focused)
+  }
+
+  function anchorFor(last: Viewport) {
+    const anchor = origin.current
+    return anchor && sameTargets(anchor) ? anchor : getAnchor(last, selected, focused)
+  }
+
+  // Resolve ordinary resizes before mounting any rows. On a new result the
+  // browse query already prepared a window for its own destination.
+  function resizeTarget(next: GridGeometry) {
+    const last = previous.current
+    if (!last || last.items !== next.items || (last.width === next.width && last.options === next.options)) return null
+    const anchor = anchorFor(last)
+    const top = anchor && getReflowTop(anchor, next, last.height, last.inset)
+    return top === null ? null : { top, height: last.height }
+  }
+
   // Use the same destination to stage a live reorder and to reveal it.
   // The gallery landmark parks focus while the old cells are inert.
   const reorderTop: ReorderTop = (element, next, height) => {
     const last = previous.current
     if (!last || last.pathToIndex === next.pathToIndex) return null
     if (prepended(last, next)) {
-      const anchor = origin.current?.selected === selected ? origin.current : getAnchor(last, selected, focused)
+      const anchor = anchorFor(last)
       return anchor && getReflowTop(anchor, next, height, last.inset)
     }
     if (!focused) return null
@@ -173,11 +194,20 @@ export function useGridReflow(
         remember(prior)
       }
     }
+    if (syncScroll) syncScroll.current = scroll
     element.addEventListener('scroll', scroll, { passive: true })
-    return () => element.removeEventListener('scroll', scroll)
-  }, [grid])
+    return () => {
+      if (syncScroll) syncScroll.current = null
+      element.removeEventListener('scroll', scroll)
+    }
+  }, [grid, syncScroll])
 
-  useLayoutEffect(() => {
+  function commit(
+    frame: GalleryFrame,
+    takeRequestedTop: (grid: HTMLElement, reflow: boolean) => number | null,
+    restore: (grid: HTMLElement, top: number) => void,
+    onPosition?: Viewport['onPosition'],
+  ) {
     const element = grid.current
     if (!element) return
     const last = previous.current
@@ -186,7 +216,7 @@ export function useGridReflow(
     const height = element.clientHeight
     const earlier = last && prepended(last, frame)
     const sameStart = last && last.items[0]?.path === frame.items[0]?.path
-    if (origin.current?.selected !== selected) origin.current = null
+    if (origin.current && !sameTargets(origin.current)) origin.current = null
     const resized = last && (last.width !== frame.width || last.height !== height || last.options !== frame.options)
     // A viewer can close in the same commit that prepends earlier pages.
     // The requested photo takes precedence over preserving the old viewport.
@@ -200,7 +230,7 @@ export function useGridReflow(
     } else if (last && reflow) {
       // Reuse this anchor until the user scrolls. Choosing a new first cell
       // from a regrouped row on every toggle slowly walks up the gallery.
-      const anchor = origin.current ?? getAnchor(last, selected, focused)
+      const anchor = anchorFor(last)
       top = anchor && getReflowTop(anchor, frame, height, inset)
       origin.current = anchor
     } else if (!sameStart || last.top !== element.scrollTop) {
@@ -214,6 +244,6 @@ export function useGridReflow(
     }
     if (last?.top !== current.top || last.virtualRows !== frame.virtualRows
       || last.layout !== frame.layout || last.onPosition !== onPosition) remember(current)
-  })
-  return reorderTop
+  }
+  return { resizeTarget, reorderTop, commit }
 }

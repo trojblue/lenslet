@@ -1,11 +1,10 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import type { QueryClient } from '@tanstack/react-query'
 import type { ConnectionStatus } from '../../api/client'
 import type {
   HealthMode,
   HealthResponse,
   LaunchSessionPayload,
-  PresenceEvent,
   TableLaunchStatusPayload,
 } from '../../lib/types'
 import {
@@ -23,8 +22,7 @@ import type { ItemCacheUpdateOptions, ItemCacheUpdatePayload } from '../model/ap
 
 type UseAppPresenceSyncParams = {
   initialHealth: HealthResponse
-  current: string
-  currentGalleryId: string
+  presentedGalleryId: string
   itemPaths: string[]
   queryClient: QueryClient
   updateItemCaches: (payload: ItemCacheUpdatePayload, options?: ItemCacheUpdateOptions) => void
@@ -33,8 +31,7 @@ type UseAppPresenceSyncParams = {
 type UseAppPresenceSyncResult = {
   connectionStatus: ConnectionStatus
   connectionLabel: string
-  presence: PresenceEvent | undefined
-  editingCount: number
+  viewerCount: number | undefined
   recentEditActive: boolean
   hasEdits: boolean
   lastEditedLabel: string
@@ -53,13 +50,11 @@ type UseAppPresenceSyncResult = {
 
 export function useAppPresenceSync({
   initialHealth,
-  current,
-  currentGalleryId,
+  presentedGalleryId,
   itemPaths,
   queryClient,
   updateItemCaches,
 }: UseAppPresenceSyncParams): UseAppPresenceSyncResult {
-  const [presenceByGallery, setPresenceByGallery] = useState<Record<string, PresenceEvent>>({})
   const {
     offViewActivity,
     recentTouches,
@@ -86,55 +81,23 @@ export function useAppPresenceSync({
     launchSession,
   } = useAppHealthPolling(initialHealth)
 
-  const applyPresenceCounts = useCallback((counts: PresenceEvent[]) => {
-    if (!counts.length) return
-    setPresenceByGallery((prev) => {
-      let changed = false
-      const next = { ...prev }
-      for (const count of counts) {
-        const existing = prev[count.gallery_id]
-        if (existing && existing.viewing === count.viewing && existing.editing === count.editing) {
-          continue
-        }
-        next[count.gallery_id] = count
-        changed = true
-      }
-      return changed ? next : prev
-    })
-  }, [])
-
-  const clearPresenceScope = useCallback((galleryId: string | null) => {
-    if (!galleryId) return
-    setPresenceByGallery((prev) => {
-      if (!(galleryId in prev)) return prev
-      const next = { ...prev }
-      delete next[galleryId]
-      return next
-    })
-  }, [])
-
   const connectionStatus = useAppSyncEvents({
     // Boot health precedes browsing. Replay edits made before the stream opens.
     initialEventId: initialHealth.presence?.replay_newest_event_id ?? 0,
     initialEpoch: initialHealth.presence?.replay_epoch,
     queryClient,
     updateItemCaches,
-    applyPresenceCounts,
     markRecentActivity,
     markRecentTouch,
     updateLastEdited,
   })
 
-  usePresenceLeaseLifecycle({
+  const viewerCount = usePresenceLeaseLifecycle({
     enabled: persistenceEnabled,
-    currentGalleryId,
+    presentedGalleryId,
     connectionStatus,
-    applyPresenceCounts,
-    clearPresenceScope,
   })
 
-  const presence = presenceByGallery[current]
-  const editingCount = presence?.editing ?? 0
   const connectionLabel = useMemo(() => getConnectionLabel(connectionStatus), [connectionStatus])
 
   const offViewPaths = useMemo(
@@ -149,8 +112,7 @@ export function useAppPresenceSync({
   return {
     connectionStatus,
     connectionLabel,
-    presence,
-    editingCount,
+    viewerCount,
     recentEditActive,
     hasEdits,
     lastEditedLabel,

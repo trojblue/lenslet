@@ -6,10 +6,10 @@ from ...browse.query import (
     BrowseQueryFolderEntry,
     BrowseQueryResult,
     BrowseQuerySpec,
+    MetricSortSpec,
     browse_query_request_token,
-    resolve_browse_window_offset,
-    selected_window_positions,
 )
+from ...browse.windows import resolve_browse_window_offset, selected_window_positions
 from ...diagnostics import request_phase
 from ..source.paths import normalize_item_path
 from .facets import build_table_query_facet_summary, metric_keys_for_query_spec
@@ -124,6 +124,8 @@ def query_scope_from_analysis(
             anchor_index = ordered.ordered_row_ids.index(anchor_row_id)
         except ValueError:
             pass
+    elif spec.anchor_value is not None and isinstance(spec.sort, MetricSortSpec):
+        anchor_index = storage.query_engine.metric_anchor_index(analysis, ordered, spec.sort, spec.anchor_value)
     start = resolve_browse_window_offset(spec, len(ordered.ordered_row_ids), anchor_index)
     storage.query_engine.window_key(
         ordered,

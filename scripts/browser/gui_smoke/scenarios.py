@@ -511,29 +511,32 @@ def run_inspector_reorder_scenario(page: Page, timeout_ms: float) -> InspectorRe
     assert_inspector_separator_position(page, timeout_ms)
 
     inspector_default_order = inspector_section_order(page)
-    assert_section_precedes(inspector_default_order, "metadata", "basics", "default order assertion")
+    assert_section_precedes(inspector_default_order, "notes", "basics", "default order assertion")
+    assert_section_precedes(inspector_default_order, "basics", "metadata", "default order assertion")
+    if page.evaluate("localStorage.getItem('lenslet.inspector.sectionOrder.v2')") is not None:
+        raise SmokeFailure("Opening the inspector should not save a default order as a preference.")
 
     reorder_basics = page.get_by_role("button", name="Reorder Basics").first
-    reorder_metadata = page.get_by_role("button", name="Reorder Metadata").first
+    reorder_notes = page.get_by_role("button", name="Reorder Notes & Tags").first
     basics_box = reorder_basics.bounding_box()
-    metadata_box = reorder_metadata.bounding_box()
-    if basics_box is None or metadata_box is None:
+    notes_box = reorder_notes.bounding_box()
+    if basics_box is None or notes_box is None:
         raise SmokeFailure("Inspector reorder handles are not visible for section-order validation.")
 
     basics_center_x = float(basics_box["x"]) + (float(basics_box["width"]) * 0.5)
     basics_center_y = float(basics_box["y"]) + (float(basics_box["height"]) * 0.5)
-    metadata_center_x = float(metadata_box["x"]) + (float(metadata_box["width"]) * 0.5)
-    metadata_center_y = float(metadata_box["y"]) + (float(metadata_box["height"]) * 0.5)
+    notes_center_x = float(notes_box["x"]) + (float(notes_box["width"]) * 0.5)
+    notes_center_y = float(notes_box["y"]) + (float(notes_box["height"]) * 0.5)
 
     page.mouse.move(basics_center_x, basics_center_y)
     page.mouse.down()
-    page.mouse.move(metadata_center_x, metadata_center_y, steps=18)
+    page.mouse.move(notes_center_x, notes_center_y, steps=18)
     page.mouse.up()
 
     inspector_reordered_order = wait_for_section_precedence(
         page,
         first="basics",
-        second="metadata",
+        second="notes",
         timeout_ms=10_000,
         context="post-drag order assertion",
     )
@@ -545,7 +548,7 @@ def run_inspector_reorder_scenario(page: Page, timeout_ms: float) -> InspectorRe
     inspector_reloaded_order = wait_for_section_precedence(
         page,
         first="basics",
-        second="metadata",
+        second="notes",
         timeout_ms=10_000,
         context="reload persistence assertion",
     )
@@ -961,14 +964,25 @@ def run_derived_metric_workflow(page: Page, timeout_ms: float) -> DerivedMetricS
             f"Visible paths={visible_paths_after_rank!r}."
         )
 
-    rail = page.locator("svg[aria-label*='metric distribution rail']").first
-    rail.wait_for(state="visible", timeout=timeout_ms)
-    rail_box = rail.bounding_box()
-    if rail_box is None:
-        raise SmokeFailure("Metric distribution rail has no visible bounding box.")
-    rail_title = rail.locator("title").first.text_content(timeout=timeout_ms) or ""
-    if "backend summary" not in rail_title:
-        raise SmokeFailure(f"Metric rail did not advertise backend-summary mode: {rail_title!r}.")
+    rail = page.locator('[data-metric-rail="@derived/score_v1"]')
+    rail.locator("svg").wait_for(state="visible", timeout=timeout_ms)
+    if rail.get_attribute("data-metric-rail-count") != str(metric_rail_summary_count):
+        raise SmokeFailure("Metric distribution does not cover the filtered population.")
+    # End previews the lowest score in descending order. Its earliest tie
+    # is outside the initial thousand, so Enter must request a new window.
+    control = rail.get_by_role("slider")
+    control.press("End")
+    with page.expect_response(derived_metric_browse_response, timeout=timeout_ms) as jump:
+        control.press("Enter")
+    target = (response_request_json(jump.value) or {}).get("anchor_value")
+    if target is None or str(target) != rail.get_attribute("data-metric-rail-min"):
+        raise SmokeFailure(f"Expected a jump to the minimum derived score, got {target!r}.")
+    result = jump.value.json()
+    if result["offset"] < 1000 or len(result["items"]) != 1000:
+        raise SmokeFailure("The score jump did not return a bounded window near the end.")
+    page.locator(
+        '.gallery-cell[aria-selected="true"]:focus .thumb-filename[title="/ranked/item_0105.jpg"]'
+    ).wait_for(state="visible", timeout=timeout_ms)
 
     return DerivedMetricSmokeResult(
         metric_inputs=metric_inputs,
@@ -1002,7 +1016,11 @@ def run_compare_export_scenario(page: Page, timeout_ms: float) -> None:
     metadata.uncheck()
 
     # A different photo's commands must leave the ordered comparison intact.
-    other = page.get_by_role("gridcell", selected=False).get_by_role("button", name="Open actions for").first
+    # Scrolling an action button into view can change the first mounted
+    # cell. Check focus on the same photo that actually opened the menu.
+    visible = wait_for_visible_grid_cell_ids(page, minimum_count=3, timeout_ms=timeout_ms)
+    other_id = next(cell_id for cell_id in visible if cell_id not in {first_cell_id, second_cell_id})
+    other = page.locator(f"[id='{other_id}'][aria-selected=false]").get_by_role("button", name="Open actions for")
     other.click()
     page.get_by_role("menuitem", name="Download", exact=True, disabled=False).wait_for()
     page.keyboard.press("Escape")

@@ -1,16 +1,15 @@
 import { useCallback, useId, useRef, useState } from 'react'
 import { Check, CloudOff, CloudAlert, Cloud, Copy, UsersRound, Pencil, History, LockKeyhole } from 'lucide-react'
 import type { SyncStatus } from '../../api/items'
-import type { PresenceEvent } from '../../lib/types'
 import { usePopoverDismiss } from '../hooks/usePopoverDismiss'
 import { ClipboardFallback, useClipboardCopy } from './toolbar/clipboard'
 import { useToolbarPanel } from './toolbar/useToolbarPanel'
 
-export type SyncIndicatorState = 'connecting' | 'offline' | 'unstable' | 'recent' | 'editing' | 'live'
+export type SyncIndicatorState = 'connecting' | 'offline' | 'unstable' | 'recent' | 'live'
 
 export type SyncIndicatorData = {
   state: SyncIndicatorState
-  presence?: PresenceEvent
+  viewerCount?: number
   syncStatus: SyncStatus
   readOnly: boolean
   review?: { path: string; onReview: () => void }
@@ -34,7 +33,6 @@ const STATUS_ICON = {
   offline: CloudOff,
   unstable: CloudAlert,
   recent: History,
-  editing: Pencil,
   live: UsersRound,
 }
 
@@ -43,14 +41,19 @@ const PREVIEW_COUNT = 2
 function saveLabel(status: SyncStatus, hasDraft: boolean, readOnly: boolean) {
   if (status.state === 'error') return status.message || 'Unsaved changes'
   if (hasDraft) return 'Unsaved changes'
-  if (status.state === 'saving') return 'Saving…'
   if (status.state === 'syncing') return 'Syncing…'
-  return readOnly ? 'Read-only' : 'Saved'
+  // The workspace also reports pending saves made by other reviewers.
+  if (readOnly) return 'Read-only'
+  return status.state === 'saving' ? 'Saving…' : 'Saved'
 }
 
-function RecentEdits({ entries }: { entries: SyncIndicatorData['recentTouches'] }) {
+function RecentEdits({ entries: latest }: { entries: SyncIndicatorData['recentTouches'] }) {
   const { copy, copying, state } = useClipboardCopy()
   const [expanded, setExpanded] = useState(false)
+  // A new edit can push the focused row behind Show more, or put a
+  // different path under the pointer just before a click.
+  const [held, setHeld] = useState<typeof latest>()
+  const entries = held ?? latest
 
   function renderEdit({ path, label, timeLabel }: SyncIndicatorData['recentTouches'][number]) {
     const status = state?.key === path ? state.status : null
@@ -78,7 +81,17 @@ function RecentEdits({ entries }: { entries: SyncIndicatorData['recentTouches'] 
   }
 
   return (
-    <div className="sync-indicator-section">
+    <div
+      className="sync-indicator-section"
+      onPointerEnter={() => setHeld(entries)}
+      onPointerLeave={({ currentTarget }) => {
+        if (!currentTarget.matches(':focus-within')) setHeld(undefined)
+      }}
+      onFocus={() => setHeld(entries)}
+      onBlur={({ currentTarget, relatedTarget }) => {
+        if (!currentTarget.contains(relatedTarget) && !currentTarget.matches(':hover')) setHeld(undefined)
+      }}
+    >
       <h3>Recent edits</h3>
       <ul>{entries.slice(0, PREVIEW_COUNT).map(renderEdit)}</ul>
       {entries.length > PREVIEW_COUNT && (
@@ -94,7 +107,7 @@ function RecentEdits({ entries }: { entries: SyncIndicatorData['recentTouches'] 
 
 export default function SyncIndicator({
   state,
-  presence,
+  viewerCount,
   syncStatus,
   readOnly,
   review,
@@ -131,10 +144,12 @@ export default function SyncIndicator({
   const showDraft = hasDraft && state !== 'unstable' && state !== 'offline'
   const showLock = readOnly && state !== 'offline' && state !== 'unstable'
   const StatusIcon = showDraft ? Pencil : showLock ? LockKeyhole : STATUS_ICON[state]
+  const viewing = viewerCount && !readOnly ? `${viewerCount} viewing with edit access` : undefined
   const summary = [
     syncLabel,
+    readOnly && syncLabel !== 'Read-only' && 'Read-only',
     connectionLabel,
-    presence && `${presence.viewing} viewing, ${presence.editing} editing`,
+    viewing,
   ].filter(Boolean).join(', ')
 
   usePopoverDismiss(open, rootRef, () => setOpen(false))
@@ -156,8 +171,8 @@ export default function SyncIndicator({
           <>
             <StatusIcon className={`sync-state-${showDraft ? 'editing' : state}`} size={17} aria-hidden />
             {readOnly && <span className="sync-permission">Read-only</span>}
-            {!isNarrow && presence && !readOnly && (
-              <span className="sync-indicator-count">{presence.viewing}</span>
+            {!isNarrow && !readOnly && (
+              <span className="sync-indicator-count min-w-[2ch] text-left">{viewerCount}</span>
             )}
           </>
         )}
@@ -181,9 +196,7 @@ export default function SyncIndicator({
             <div className="flex justify-between items-start gap-3">
               <strong>{syncLabel}</strong><span className="text-muted">{connectionLabel}</span>
             </div>
-            {presence && <div className="flex gap-4 text-muted mt-1">
-              <span>{presence.viewing} viewing</span><span>{presence.editing} editing</span>
-            </div>}
+            {!readOnly && <div className="text-muted mt-1 min-h-[1lh]">{viewing}</div>}
             {hasEdits && !recentTouches.length && <div className="text-muted">Last edited {lastEditedLabel}</div>}
             {hasDraft && <div className="text-accent">Leave the field to save.</div>}
           </div>

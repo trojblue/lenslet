@@ -106,14 +106,15 @@
   container: gallery-actions / inline-size;
   flex: 1;
 }
-/* With a folder, reserve the two actions and let the name take the rest.
-   A long count needs room for its digits even with the label hidden. */
+/* Reserve the count, its clear icon and Compare before sizing the folder.
+   Account for the browser's minimum text size, even for two digits. */
 .toolbar-folder ~ .gallery-actions[data-multiple] {
-  /* Clear selection and its gap occupy 44px. Compare grows on phones. */
-  flex: 1 0 max(78px, 44px + var(--phone-action-width, 32px));
+  --count-width: max(44px, 2ch + 28px);
+  flex: 1 0 calc(var(--count-width) + var(--phone-action-width, 34px));
 }
 .toolbar-folder ~ .gallery-actions[data-multiple]:has(.gallery-selection:not([data-digits="1"], [data-digits="2"])) {
-  flex-basis: max(86px, 7ch + 32px);
+  /* Leave room for six digits and a thousands separator. */
+  --count-width: max(52px, 7ch + 6px);
 }
 .toolbar-scope .gallery-selection {
   min-width: 40px;
@@ -141,7 +142,12 @@
   max-width: 88px;
   gap: 4px;
   color: var(--accent-hover);
+  background: var(--accent-muted);
   padding-inline: 3px;
+}
+.toolbar-scope .gallery-compare:enabled:hover { background: var(--accent-strong); }
+.toolbar-shell:has(.gallery-compare) .toolbar-select[aria-pressed="true"]:not(:hover, :focus-visible) {
+  background: transparent;
 }
 .gallery-compare span { display: none; }
 @container gallery-compare (width >= max(54px, 7ch)) {
@@ -234,8 +240,14 @@
 }
 
 .toolbar-control-hidden { visibility: hidden; pointer-events: none; }
-.toolbar-shell-viewer { grid-template-columns: 1fr auto 1fr; }
-.toolbar-back-btn { padding-inline: 8px 12px; }
+/* Leave room for a distinguishing folder and basename before the slider.
+   Neither the path nor Inspector visibility should shift the zoom controls. */
+.toolbar-shell-viewer {
+  grid-template-columns: minmax(390px, 1fr) auto minmax(max-content, 1fr);
+  column-gap: 20px;
+}
+.toolbar-shell-viewer .zoom-slider { width: clamp(108px, 20vw - 80px, 140px); }
+
 .toolbar-shell button:focus-visible { outline-offset: -1px; }
 .toolbar-slot-refresh, .toolbar-filter, .toolbar-sort-dir { flex: none; }
 .toolbar-sort { gap: 6px; }
@@ -256,7 +268,6 @@
   border-color: transparent;
   border-radius: var(--radius-sm) 0 0 var(--radius-sm);
 }
-.dropdown-trigger.toolbar-sort-trigger[aria-expanded="true"] { background: var(--surface-hover); }
 @container sort-field (width < max(126px, 10ch + 40px)) {
   /* Grow padding out of the space left by ten digits and the chevron. */
   .dropdown-trigger.toolbar-sort-trigger { padding-inline: clamp(4px, 50cqi - 5ch - 9px, 10px); gap: 3px; }
@@ -284,13 +295,13 @@
 .toolbar-fixed-sort { font-size: 13px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .toolbar-sort-controls .toolbar-fixed-sort { width: calc(var(--sort-width) + 36px); }
 
-.toolbar-shell .btn-icon, .toolbar-back-btn {
+.toolbar-shell .btn-icon {
   color: var(--text-secondary);
   background: transparent;
   border-color: transparent;
 }
 
-.toolbar-shell .btn-icon:hover:not(:disabled, [aria-disabled="true"]), .toolbar-back-btn:hover {
+.toolbar-shell .btn-icon:hover:not(:disabled, [aria-disabled="true"]) {
   color: var(--text);
   background-color: var(--hover);
   border-color: transparent;
@@ -332,8 +343,7 @@
 .toolbar-size input:active + .thumbnail-target,
 .toolbar-size input:focus-visible + .thumbnail-target:not([data-hint="dismissed"]),
 .toolbar-size .thumbnail-target[data-hint="touch"] { display: block; }
-.toolbar-panels::before,
-.toolbar-slot-nav::before {
+.toolbar-panels::before {
   content: '';
   width: 1px;
   height: 16px;
@@ -452,7 +462,7 @@
 .sync-indicator-local { color: var(--accent-hover); }
 .sync-permission { display: none; white-space: nowrap; }
 /* Keep the permission in the toolbar even on shared links to a single photo. */
-@media (min-width: 481px) {
+@media (min-width: 540px) {
   .toolbar-shell-viewer .sync-indicator-button:has(.sync-permission) { width: auto; padding-inline: 8px; }
   .toolbar-shell-viewer .sync-permission { display: inline; }
 }
@@ -568,7 +578,7 @@
 
 @media (any-pointer: coarse) and (forced-colors: none) {
   .toolbar-shell:not(.toolbar-shell-viewer) :is(
-    .btn-icon, .toolbar-sort-trigger, .toolbar-select, .gallery-selection, .toolbar-filter > .btn
+    .btn-icon, .toolbar-sort-trigger, .toolbar-select, .gallery-selection, .gallery-compare, .toolbar-filter > .btn
   ) {
     border-block: 4px solid transparent;
     background-clip: padding-box;
@@ -614,7 +624,6 @@
 }
 
 @media (max-width: 900px) {
-  :root { --metric-rail-w: 16px; }
   .sync-indicator-button { width: 44px; }
 
   .toolbar-shell {
@@ -626,6 +635,10 @@
   }
 
   .toolbar-shell-viewer { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .media-name-slot .viewer-filename {
+    left: calc(var(--overlay-left) + 8px);
+    max-width: calc(100% - var(--overlay-left) - var(--overlay-right) - 16px);
+  }
   .toolbar-shell-mobile-browse { padding-inline: 6px; column-gap: 2px; }
   .toolbar-shell-mobile-browse .toolbar-left { gap: 6px; }
   .toolbar-shell-mobile-browse .toolbar-center, .toolbar-shell-mobile-browse .gallery-layout { display: none; }
@@ -755,7 +768,11 @@
   .toolbar-search input:placeholder-shown { padding-right: 6px; }
 }
 @media (width > 639px) {
-  .toolbar-shell-mobile-browse .toolbar-slot-search-desktop { width: clamp(104px, 50vw - 216px, 159px); }
+  /* Leave seven digits for the selection and ten for the sort field
+     before growing Search. These reservations scale with minimum fonts. */
+  .toolbar-shell-mobile-browse .toolbar-slot-search-desktop {
+    width: clamp(104px, min(50vw - 216px, 100vw - 400px - 17ch), 159px);
+  }
 }
 /* Give a short query the space occupied by the magnifier in the empty field. */
 @container search-field (width < 146px) {
@@ -782,57 +799,59 @@
 }
 /* Keep the same compact controls when a desktop window shares the screen.
    Touch and hybrid devices retain their larger targets. */
-@media (min-width: 481px) and (pointer: fine) and (not (any-pointer: coarse)) {
+@media (pointer: fine) and (not (any-pointer: coarse)) {
   .toolbar-shell:not(.toolbar-shell-viewer) :is(
-    .btn-icon, .gallery-tool, .toolbar-sort-trigger, .toolbar-filter > .btn, .sync-indicator-button, .toolbar-search input
+    .btn-icon, .gallery-tool, .toolbar-sort-trigger, .toolbar-filter > .btn, .sync-indicator-button, .toolbar-slot-search-desktop input
   ) {
     height: 28px;
     min-height: 28px;
   }
-  .toolbar-shell-mobile-browse :is(.btn-icon, .sync-indicator-button) { width: 36px; }
+  .toolbar-shell-mobile-browse { --compact-tool-width: 36px; }
+  .toolbar-shell-mobile-browse :is(.btn-icon, .sync-indicator-button) { width: var(--compact-tool-width); }
   .toolbar-shell-mobile-browse .toolbar-sort-dir.btn { width: 32px; }
-  .toolbar-search input { font-size: 13px; }
-  .toolbar-search button { width: 26px; height: 26px; }
+  .toolbar-slot-search-desktop input { font-size: 13px; }
+  .toolbar-slot-search-desktop button { width: 26px; height: 26px; }
 }
 @media (max-width: 600px) {
   .toolbar-shell-viewer .zoom-slider { display: none; }
-  .toolbar-shell-viewer .viewer-fit.btn { height: 40px; }
 }
 
 @media (max-width: 480px) {
-  .toolbar-back-btn { gap: 4px; padding-inline: 2px 8px; }
   .brand { gap: 8px; font-size: 17px; }
   .toolbar-shell-viewer { padding-inline: 6px; column-gap: 0; }
   .toolbar-shell-viewer .toolbar-left { gap: 0; }
-  .toolbar-slot-nav::before { display: none; }
   .toolbar-shell-viewer :is(.btn, .sync-indicator-button) { min-width: 44px; min-height: 44px; }
 }
 
-@media (max-width: 419px) {
-  .toolbar-back-label { display: none; }
-  .toolbar-back-btn { width: 44px; padding: 0; }
-  .toolbar-shell-viewer :is(.toolbar-nav, .toolbar-panels, .toolbar-right) { gap: 0; }
+@media (max-width: 443px) {
+  .toolbar-shell-viewer :is(.toolbar-panels, .toolbar-right) { gap: 0; }
 }
 
-@media (max-width: 439px) {
-  .toolbar-shell-mobile-browse {
-    /* Keep six digits beside Compare, including with a browser minimum font. */
-    --phone-action-width: clamp(24px, (100vw - max(116px, 11ch + 48px)) / 6, 44px);
+/* Below 364px, share the space left by Fit and 1:1 equally between
+   navigation and the three tools. Keep the full height for touch. */
+@media (max-width: 363px) {
+  .toolbar-shell-viewer :is(.media-navigation .btn, .toolbar-right .btn, .sync-indicator-button) {
+    width: calc((100vw - 100px) / 6);
+    min-width: 0;
   }
+}
+
+@media (max-width: 480px) {
+  .toolbar-shell-mobile-browse {
+    /* Share the available width between five tools and Compare. The
+       folder keeps growing as the window widens, even at larger text sizes. */
+    --phone-action-width: clamp(24px, (100vw - max(112px, 12ch + 26px)) / 6, var(--compact-tool-width, 44px));
+    padding-inline: 4px;
+  }
+  .toolbar-shell-mobile-browse .toolbar-left { gap: 2px; }
+  .toolbar-shell-mobile-browse .toolbar-select { min-width: 44px; font-size: 12px; }
   .toolbar-shell-mobile-browse :is(.btn.btn-icon, .sync-indicator-button, .gallery-compare) {
     width: var(--phone-action-width);
     min-width: var(--phone-action-width);
-    height: 44px;
   }
-  .toolbar-shell-mobile-browse .gallery-compare { min-width: 34px; }
+  .toolbar-shell-mobile-browse .gallery-compare { height: 44px; }
 }
 @media (max-width: 379px) {
-  .toolbar-shell-mobile-browse {
-    --phone-action-width: clamp(24px, (100vw - max(102px, 12ch + 22px)) / 6, 38px);
-    padding-inline: 2px;
-  }
-  .toolbar-shell-mobile-browse .toolbar-select { min-width: 46px; font-size: 12px; }
-  .toolbar-shell-mobile-browse .toolbar-left { gap: 0; }
   .toolbar-count, .mobile-pill, .mobile-pill.dropdown-trigger { font-size: 12px; }
   .toolbar-right { gap: 1px; }
 }

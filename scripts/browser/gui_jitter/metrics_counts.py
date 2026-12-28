@@ -46,6 +46,13 @@ def _end_trace(page: Any) -> dict[str, Any]:
 
 def _edit_filtered_rows(page: Any, base_url: str, field: Any) -> dict[str, Any]:
     """A peer rates a photo beyond the loaded page, then the selected photo."""
+    # Exercise a pinned panel with enlarged text while the counts and
+    # selection change. The initial range edit covers the default sizes.
+    page.add_style_tag(content="""
+        [data-metrics-panel], [data-metrics-panel] :is(.facet-summary, .facet-option, [data-count-role]) {
+            font-size: 18px;
+        }
+    """)
     page.get_by_role("button", name="Include unrated", exact=True).click()
     page.wait_for_function("""() => {
         const {browsePresentationTarget, browseRequestedTarget} = document.querySelector('[data-browse-shell]').dataset;
@@ -131,6 +138,12 @@ _WATCH_COUNTS = """(input, [total, action]) => {
     if (totals.some(el => !!el.offsetWidth !== (expected !== total) ||
         el.parentElement.scrollWidth > el.parentElement.clientWidth + 1))
       failure('redundant or clipped totals');
+    if (totals.some(el => {
+      const summary = el.closest('.facet-summary');
+      const selection = summary.querySelector('[data-count-role=selected]');
+      return el.parentElement.getBoundingClientRect().bottom > selection.getBoundingClientRect().top + 1 ||
+        selection.scrollWidth > selection.clientWidth + 1;
+    })) failure('overlapping or clipped selection');
     // Each bin holds up to 40 items. The peer removes one from bin 0 or 31.
     const bar = (h, i) => expected !== total && i > 31 ? 0 : h - (peer && !old && i === (offpage ? 0 : 31) ? 2.5 : 0);
     if (base.length !== 40 || population.length !== 40 || filtered.length !== 40 ||

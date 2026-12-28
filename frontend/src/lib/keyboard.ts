@@ -54,12 +54,17 @@ export function isInputElement(target: EventTarget | null): boolean {
   ) !== null
 }
 
-/**
- * Check if an event has the platform-appropriate modifier key (Ctrl on Windows/Linux, Cmd on Mac).
- */
+export function isImageSlider(target: EventTarget | null): boolean {
+  return typeof HTMLInputElement !== 'undefined' && target instanceof HTMLInputElement
+    && target.type === 'range' && target.hasAttribute('data-image-slider')
+}
+
+export function platformModifier(): 'Ctrl' | 'Cmd' {
+  return typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? 'Cmd' : 'Ctrl'
+}
+
 export function hasPlatformMod(e: KeyboardEvent | MouseEvent): boolean {
-  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
-  return isMac ? e.metaKey : e.ctrlKey
+  return platformModifier() === 'Cmd' ? e.metaKey : e.ctrlKey
 }
 
 export function hasShortcutModifier(e: KeyboardLikeEvent): boolean {
@@ -138,9 +143,9 @@ export function shouldHandleDialogNavigationKey(
 }
 
 export function shouldHandleViewerNavigationKey(e: KeyboardTargetEvent): boolean {
-  return getHorizontalNavigationDelta(e) !== null
-    && !hasShortcutModifier(e)
-    && !isInputElement(e.target)
+  if (getHorizontalNavigationDelta(e) === null || hasShortcutModifier(e)) return false
+  // The zoom and divider sliders own their arrows. A and D still step photos.
+  return !isInputElement(e.target) || (isImageSlider(e.target) && !e.key.startsWith('Arrow'))
 }
 
 export function onKey(

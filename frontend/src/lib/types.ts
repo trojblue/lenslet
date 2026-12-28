@@ -72,6 +72,8 @@ export type BrowseQueryRequest = {
   projection: BrowseWindowProjection
   facet_fields?: BrowseFacetFields | null
   anchor_path?: string | null
+  anchor_before?: number
+  anchor_value?: number
   window_paths?: string[]
 }
 

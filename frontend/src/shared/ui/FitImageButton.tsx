@@ -2,20 +2,19 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { Scan } from 'lucide-react'
 import { LongPressController } from '../../lib/touch'
 
-const shortcuts = 'Zoom with + or −. Pan with Shift + arrows.'
+const shortcuts = 'Z switches between fit and actual size. Zoom with + or −. Pan with Shift + arrows.'
 
 type Props = {
   onFit: () => void
   label?: string
   title?: string
-  className?: string
 } & (
   | { percent: number | null; readout?: never; detail?: never }
   | { readout: string | null; detail?: string; percent?: never }
 )
 
 export default function FitImageButton({
-  percent, readout, detail, onFit, label = 'Fit image to window', title = label, className = '',
+  percent, readout, detail, onFit, label = 'Fit image to window', title = label,
 }: Props) {
   const id = useId()
   const [dismissed, setDismissed] = useState(false)
@@ -36,7 +35,7 @@ export default function FitImageButton({
     <>
       <button
         type="button"
-        className={`btn btn-ghost media-fit-button ${className}`}
+        className="btn btn-ghost media-fit-button"
         aria-disabled={unavailable}
         onPointerDown={(event) => {
           suppressTap.current = unavailable
@@ -65,7 +64,7 @@ export default function FitImageButton({
       <span className="media-fit-hint" role="tooltip" id={`${id}-shortcuts`}
         data-held={held || undefined} hidden={unavailable || (dismissed && !held)}>
         {detail && <span className="block">{detail} </span>}
-        {shortcuts}
+        {held ? `Tap to ${title.toLowerCase()}. Pinch to zoom.` : shortcuts}
       </span>
     </>
   )

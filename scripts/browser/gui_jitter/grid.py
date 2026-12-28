@@ -22,7 +22,7 @@ from scripts.browser.gui_jitter.grid_media_window import exercise_anchor_refill,
 from scripts.browser.gui_jitter.grid_order import exercise_grid_order
 from scripts.browser.gui_jitter.grid_sort import exercise_review_order
 from scripts.browser.gui_jitter.grid_preferences import exercise_grid_preferences
-from scripts.browser.gui_jitter.grid_resize import exercise_grid_resize
+from scripts.browser.gui_jitter.grid_resize import exercise_grid_resize, exercise_picker_resize
 from scripts.browser.gui_jitter.grid_selection import (
     exercise_anchor_removal,
     exercise_filtered_viewer_paging,
@@ -514,9 +514,11 @@ def exercise_atomic_browse_continuity(
     select_sort_option(page, "Date added", timeout_ms)
     wait_for_sort_state(page, "Date added", "desc", timeout_ms)
     wait_for_steady_presentation(page, timeout_ms)
-    # Unrated excluded the original selection. Explicitly select that same
-    # image again before testing a search which should keep it selected.
-    page.locator(f'[id="cell-{quote(selected_path, safe="")}"]').click()
+    # Unrated cleared the selection. Reversing the order puts the original
+    # photo at the far end, outside the rows mounted by the virtualizer.
+    page.get_by_role("grid", name="Gallery").evaluate("grid => { grid.scrollTop = grid.scrollHeight }")
+    first_cell.locator('img[data-thumbnail-reveal="decoded"]').wait_for(timeout=timeout_ms)
+    first_cell.click()
     search = page.get_by_label("Search filename, tags, notes").first
 
     matching_term = selected_path.rsplit("/", 1)[-1].split(".", 1)[0]
@@ -1691,6 +1693,9 @@ def run_table_grid_probe(config: GridProbeConfig) -> ProbeResult:
                 checks["media_window"] = exercise_grid_media_window(page, config.base_url)
                 checks["grid_order"] = exercise_grid_order(page, config.base_url)
                 if config.generated_fixture:
+                    checks["picker_resize"] = exercise_picker_resize(
+                        browser, config.base_url, config.browser_timeout_ms, paged=True,
+                    )
                     checks["anchor_removal"] = exercise_anchor_removal(page, config.base_url)
                     checks["anchor_refill"] = exercise_anchor_refill(page, config.base_url)
                     checks["filtered_viewer_paging"] = exercise_filtered_viewer_paging(page, config.base_url)

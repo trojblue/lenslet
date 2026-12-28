@@ -22,11 +22,11 @@ describe('SyncIndicator stable text slots', () => {
         state="unstable"
         hasDraft
         syncStatus={{ state: 'error', message: 'Review this edit' }}
-        presence={{ gallery_id: '/', viewing: 2, editing: 1 }}
+        viewerCount={2}
       />,
     )
 
-    expect(html).toContain('aria-label="Sync status, Review this edit, Connected, 2 viewing, 1 editing"')
+    expect(html).toContain('aria-label="Sync status, Review this edit, Connected, 2 viewing with edit access"')
     expect(html).toContain('sync-state-unstable')
     expect(html).toContain('data-active="false"')
   })
@@ -56,5 +56,14 @@ describe('SyncIndicator stable text slots', () => {
     expect(html).toContain('Sync status, Read-only, Offline')
     expect(html).toContain('sync-state-offline')
     expect(html).toContain('class="sync-permission">Read-only</span>')
+  })
+
+  it('keeps read-only access clear while another reviewer saves', () => {
+    const html = renderToStaticMarkup(
+      <SyncIndicator {...BASE_PROPS} readOnly viewerCount={2} syncStatus={{ state: 'saving' }} />,
+    )
+    expect(html).toContain('aria-label="Sync status, Read-only, Connected"')
+    expect(html).not.toContain('Saving')
+    expect(html).not.toContain('viewing')
   })
 })

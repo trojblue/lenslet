@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { QueryClient } from '@tanstack/react-query'
+import { BACKEND_BROWSE_PAGE_SIZE } from '../../lib/constants'
 import { bindWorkspace } from '../../lib/workspace'
 import { api, buildFolderQuery } from '../client'
 import {
@@ -8,7 +9,6 @@ import {
   resetBrowseRequestBudgetForTests,
 } from '../requestBudget'
 import {
-  BACKEND_BROWSE_PAGE_SIZE,
   analysisQueryKey,
   browseQueryKey,
   buildBrowseQueryRequest,
@@ -212,6 +212,33 @@ describe('folder api query helpers', () => {
     expect(analysisQueryKey(anchored)).toEqual(analysisQueryKey(base))
     expect(folderFacetsQueryKey(anchored)).toEqual(folderFacetsQueryKey(base))
     expect(windowRequestToken(anchored, 0)).not.toEqual(windowRequestToken(base, 0))
+    const positioned = { ...anchored, anchorBefore: 502 }
+    expect(buildBrowseQueryRequest(positioned)).toMatchObject({ offset: 0, anchor_before: 502, anchor_path: anchored.anchorPath })
+    expect(buildBrowseQueryRequest(positioned, 1290).offset).toBe(1290)
+    expect(buildBrowseQueryRequest(positioned, { before: 290 })).toMatchObject({ offset: 0, limit: 290 })
+    expect(analysisQueryKey(positioned)).toEqual(analysisQueryKey(base))
+    expect(windowRequestToken(positioned, 0)).not.toEqual(windowRequestToken(anchored, 0))
+  })
+
+  it('seeks once by score, then refreshes by image without changing the window identity', () => {
+    const initial: BrowseQueryOptions = {
+      path: '/shots',
+      recursive: true,
+      filters: { and: [] },
+      sort: { kind: 'metric', key: 'score', dir: 'desc' },
+      anchorValue: 0,
+    }
+    const resolved = { ...initial, anchorPath: '/shots/closest.jpg' }
+    expect(buildBrowseQueryRequest(initial).anchor_value).toBe(0)
+    expect(buildBrowseQueryRequest(resolved).anchor_value).toBeUndefined()
+    expect(buildBrowseQueryRequest(resolved).anchor_path).toBe(resolved.anchorPath)
+    expect(windowRequestToken(initial, 0)).toEqual(windowRequestToken(resolved, 0))
+    expect(windowRequestToken(initial, 0)).not.toEqual(windowRequestToken({ ...initial, anchorValue: 1 }, 0))
+    expect(analysisQueryKey(initial)).toEqual(analysisQueryKey({ ...initial, anchorValue: 1 }))
+    for (const page of [1000, { before: 520 }]) {
+      expect(buildBrowseQueryRequest(initial, page).anchor_value).toBeUndefined()
+      expect(buildBrowseQueryRequest(resolved, page).anchor_path).toBeUndefined()
+    }
   })
 
   it('includes valid derived metrics in browse-query request bodies', () => {

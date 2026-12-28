@@ -11,6 +11,11 @@ export type InspectorWidgetId = (typeof INSPECTOR_WIDGET_IDS)[number]
 
 export const INSPECTOR_WIDGET_DEFAULT_ORDER: readonly InspectorWidgetId[] = INSPECTOR_WIDGET_IDS
 
+// Keep annotation controls in reach even when an image has many table columns.
+export const INSPECTOR_WIDGET_EDIT_ORDER: readonly InspectorWidgetId[] = [
+  'quickView', 'overview', 'notes', 'basics', 'compareMetadata', 'metadata',
+]
+
 const INSPECTOR_WIDGET_ID_SET: ReadonlySet<string> = new Set(INSPECTOR_WIDGET_IDS)
 
 export type InspectorWidgetOrderParseResult = {

@@ -1,5 +1,5 @@
 import { useCallback, useId, useLayoutEffect, useRef } from 'react'
-import { ChevronDown, ChevronUp, Star, X } from 'lucide-react'
+import { ChevronDown, Star, X } from 'lucide-react'
 import type { PendingSidecarEdit } from '../../../api/items'
 import { getParentPath } from '../../../lib/paths'
 import { finiteMetricValue } from '../../../lib/metrics'
@@ -106,7 +106,6 @@ export function BasicsSection({
 }: BasicsSectionProps): JSX.Element {
   const metricsId = useId()
   const tableSummaryId = useId()
-  const MetricsChevron = metricsExpanded ? ChevronUp : ChevronDown
   const singleItem = !multi && !statusMessage ? currentItem : null
   const highlightKey = sortSpec?.kind === 'metric' ? sortSpec.key : null
   const metrics = Object.entries(singleItem?.metrics ?? {})
@@ -293,7 +292,7 @@ export function BasicsSection({
                     aria-controls={metricsId}
                   >
                     {metricsExpanded ? 'Show less' : 'Show more'}
-                    <MetricsChevron size={15} aria-hidden />
+                    <ChevronDown className="disclosure-caret" size={15} aria-hidden />
                   </button>
                 )}
               </div>

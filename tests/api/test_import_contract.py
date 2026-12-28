@@ -75,6 +75,7 @@ ALLOWED_RANKING_SHARED_IMPORTS = {
     "../../shared/ui/Brand",
     "../../shared/ui/FilenameText",
     "../../shared/ui/FitImageButton",
+    "../../shared/ui/MediaControls",
     "../../shared/ui/MediaFilename",
     "../../shared/ui/ThumbnailImage",
     "../../shared/ui/lazySurface",

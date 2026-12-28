@@ -15,11 +15,12 @@ from lenslet.server import create_app_from_storage
 from lenslet.storage.dataset import DatasetStorage
 from lenslet.storage.memory import MemoryStorage
 from lenslet.storage.table import TableStorage, TableStorageOptions
-from lenslet.web.models import BrowseFacetFieldsPayload, BrowseQueryMetricRangePayload
+from lenslet.web.models import BrowseFacetFieldsPayload, BrowseQueryMetricRangePayload, BrowseQueryRequest
 
 
-def _storage(root: Path, kind: str) -> MemoryStorage | DatasetStorage | TableStorage:
-    scores = [None, -2.0, 0.0, 2.0, 3.0]
+def _storage(
+    root: Path, kind: str, scores: tuple[float | None, ...] = (None, -2.0, 0.0, 2.0, 3.0),
+) -> MemoryStorage | DatasetStorage | TableStorage:
     paths = [f"gallery/image{i}.jpg" for i in range(len(scores))]
     (root / "gallery").mkdir()
     for path in paths:
@@ -40,6 +41,98 @@ def _storage(root: Path, kind: str) -> MemoryStorage | DatasetStorage | TableSto
             item = "/" + path
             storage.set_sidecar(item, {**storage.ensure_sidecar(item), "metrics": {"score": score}})
     return storage
+
+
+@pytest.mark.parametrize("kind", ["folder", "dataset", "table"])
+def test_metric_anchor_centers_the_first_closest_filtered_score(tmp_path: Path, kind: str) -> None:
+    app = create_app_from_storage(_storage(tmp_path, kind, (None, -2, -2, 0, 2, 2, 4, 4, 6)))
+    headers = {"X-Lenslet-Client-Session": "seek", "X-Lenslet-Query-Revision": "1"}
+    sort = {"kind": "metric", "key": "score", "dir": "asc"}
+    body = {
+        "path": "/gallery", "recursive": True, "limit": 3, "sort": sort,
+        "filters": {"and": [{"nameNotContains": {"value": "image8"}}]},
+        "projection": {"metric_keys": ["score"]},
+    }
+
+    async def check() -> None:
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers,
+        ) as client:
+            async def post(route: str = "query", **options: Any) -> dict[str, Any]:
+                response = await client.post("/folders/" + route, json={**body, **options})
+                assert response.status_code == 200, response.text
+                return response.json()
+
+            first = await post()
+            tied = await post(anchor_value=3)
+            last = await post(anchor_value=6)
+            facets = await post("facets", anchor_value=6)
+            assert len({page["request_token"] for page in (first, tied, last)}) == 3
+            assert all(page["analysis_query_key"] == facets["analysis_query_key"] for page in (first, tied, last))
+            assert tied["filtered_total"] == facets["total_items"] == 8
+            assert facets["metrics"]["score"]["histogram"]["count"] == 7
+            assert tied["offset"] == 2
+            assert [row["name"] for row in tied["items"]] == ["image3.jpg", "image4.jpg", "image5.jpg"]
+            assert last["offset"] == 4
+            assert [row["metrics"]["score"] for row in last["items"]] == [2, 4, 4]
+
+            path = tied["items"][1]["path"]
+            align_left = await post(anchor_path=path, anchor_before=0)
+            align_right = await post(anchor_path=path, anchor_before=2)
+            centered = await post(anchor_path=path)
+            assert [page["offset"] for page in (align_left, align_right, centered)] == [3, 1, 2]
+            assert align_left["items"][0]["path"] == align_right["items"][-1]["path"] == path
+            assert len({page["request_token"] for page in (align_left, align_right, centered)}) == 3
+            assert align_left["analysis_query_key"] == align_right["analysis_query_key"] == facets["analysis_query_key"]
+            final = await post(anchor_path="/gallery/image0.jpg", anchor_before=0)
+            assert final["offset"] == 7 and len(final["items"]) == 1
+
+            desc = {**sort, "dir": "desc"}
+            for target, expected in ((3, 6), (2.4, 4), (0, 3), (-10, 1)):
+                page = await post(sort=desc, anchor_value=target, limit=1, projection={})
+                assert page["items"][0]["name"] == f"image{expected}.jpg"
+                assert page["items"][0]["metrics"] is None
+
+            derived = "@derived/negative"
+            page = await post(
+                sort={**desc, "key": derived}, anchor_value=-3.8, projection={"metric_keys": [derived]},
+                derived_metric={
+                    "version": 1, "id": "negative", "name": "Negative", "intercept": 0,
+                    "numericTerms": [{"key": "score", "weight": -1, "missing": "invalid"}],
+                },
+            )
+            assert page["offset"] == 4
+            assert page["items"][1]["metrics"] == {derived: -4}
+            assert page["derived_metric_status"]["score_population_count"] == 8
+            missing = await post(sort={**sort, "key": "absent"}, anchor_value=1)
+            assert missing["offset"] == 0 and len(missing["items"]) == 3
+            empty = await post(anchor_value=1, filters={"and": [{"metricRange": {"key": "score", "min": 9}}]})
+            assert empty["offset"] == empty["filtered_total"] == 0 and empty["items"] == []
+
+    asyncio.run(check())
+
+
+def test_anchor_before_requires_a_path_and_a_position_within_the_page() -> None:
+    for invalid in (
+        {"anchor_path": None}, {"anchor_before": -1}, {"anchor_before": 3},
+        {"anchor_before": "1"}, {"anchor_before": True},
+    ):
+        with pytest.raises(ValidationError):
+            BrowseQueryRequest.model_validate({
+                "anchor_path": "/gallery/image0.jpg", "limit": 3, "anchor_before": 1, **invalid,
+            })
+
+
+def test_metric_anchor_requires_one_finite_value_and_a_metric_sort() -> None:
+    body = {"anchor_value": 0, "sort": {"kind": "metric", "key": "score"}}
+    for invalid in (
+        {"sort": {"kind": "builtin", "key": "name"}}, {"offset": 1},
+        {"anchor_path": "/image.jpg"}, {"window_paths": ["/image.jpg"]},
+        {"anchor_value": False}, {"anchor_value": "0"}, {"anchor_value": math.inf},
+        {"anchor_value": -math.inf}, {"anchor_value": math.nan},
+    ):
+        with pytest.raises(ValidationError):
+            BrowseQueryRequest.model_validate({**body, **invalid})
 
 
 @pytest.mark.parametrize("kind", ["folder", "dataset", "table"])

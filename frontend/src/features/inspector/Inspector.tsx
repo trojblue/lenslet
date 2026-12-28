@@ -100,6 +100,7 @@ export default function Inspector({
   selectedPaths = [],
   gallerySelection,
   selectionBlocked = false,
+  repeatFrom,
   waitForGallery,
   comparePaths,
   items = [],
@@ -145,6 +146,7 @@ export default function Inspector({
     similarityScore: path ? similarityScores?.get(path) : undefined,
     scopeKey: presentationScopeKey,
     resetKey: presentationResetKey,
+    repeatFrom,
     waitForGallery,
     visible,
     autoloadMetadata: autoloadImageMetadata,
@@ -206,6 +208,7 @@ export default function Inspector({
     markMetadataValueCopied,
   } = useInspectorUiState({
     path: presentedPath,
+    canWrite,
     feedbackContextKey: presentation
       ? `${presentationResetKey}\n${presentation.identity}`
       : null,
@@ -689,7 +692,7 @@ export default function Inspector({
   const panel = (
     <div className="app-right-panel inspector-panel col-start-3 row-start-2 border-l border-border bg-panel overflow-auto scrollbar-thin relative" {...panelProps}>
       {manualCopy && <InspectorCopyFallback {...manualCopy} onDismiss={() => setManualCopy(null)} />}
-      {!path && !enabled && <EmptyInspector canWrite={canWrite} />}
+      {!path && !enabled && <EmptyInspector />}
       {path && columnIssue && (
         <div className="p-3 text-sm space-y-2">
           <div role="alert">{columnIssue.message}</div>

@@ -3,28 +3,28 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from scripts.smoke_harness import SmokeFailure
 
 
-_WATCH_RESIZE = """(trackActive) => {
+_SELECTED_CELL = '[role="gridcell"][aria-selected="true"][tabindex="0"]'
+_PICKER_FOCUS = '[role="gridcell"][aria-selected="false"][tabindex="0"]:focus-visible'
+_WATCH_RESIZE = """(selector) => {
   const grid = document.querySelector('[role="grid"]');
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 1;
   const context = canvas.getContext('2d', { willReadFrequently: true });
   const sample = (phase) => {
     const row = grid.querySelector('[role="row"]');
-    const selector = trackActive
-      ? '[role="gridcell"][aria-selected="true"][tabindex="0"]'
-      : '[role="gridcell"][id]';
-    const cells = Array.from(grid.querySelectorAll(selector)).slice(0, 4);
+    const cells = Array.from(grid.querySelectorAll(selector || '[role="gridcell"][id]')).slice(0, 4);
     const images = cells.map(cell => {
       const image = cell.querySelector('img');
       if (!image?.complete || !image.naturalWidth || !image.currentSrc ||
           image.dataset.thumbnailReveal !== 'decoded' || getComputedStyle(image).opacity !== '1') {
         return null;
       }
-      if (trackActive) {
+      if (selector) {
         const bounds = grid.getBoundingClientRect();
         const photo = cell.querySelector('.gallery-media').getBoundingClientRect();
         if (photo.height < 1 || photo.top < bounds.top - 1 || photo.bottom > bounds.bottom + 1) return null;
@@ -49,7 +49,7 @@ _WATCH_RESIZE = """(trackActive) => {
   };
 
   const initial = sample('initial');
-  if (initial.images.length !== (trackActive ? 1 : 4) || initial.images.includes(null)) return false;
+  if (initial.images.length !== (selector ? 1 : 4) || initial.images.includes(null)) return false;
   const frames = window.__lensletResizeFrames = [initial];
   // A resize rAF precedes ResizeObserver delivery. Register after the app's
   // observer so the first sample sees the layout about to be painted.
@@ -161,11 +161,20 @@ def _dismiss_temporary_inspector(page: Any) -> None:
         else:
             tags = panel.get_by_label("Tags for selected items", exact=True)
             tags.press("Tab")
-            if not toggle.evaluate(focused):
-                raise SmokeFailure("Tab after Tags did not reach the Inspector button")
+            if not panel.get_by_role("button", name="Basics", exact=True).evaluate(focused):
+                raise SmokeFailure("Tab after Tags did not reach Basics")
             page.keyboard.press("Shift+Tab")
             if not tags.evaluate(focused):
                 raise SmokeFailure("Shift+Tab did not return to Tags")
+            # A pair ends with the metadata comparison. Its last action
+            # depends on which fields the two photos have in common.
+            last = panel.locator('button:enabled:visible, input:enabled:visible, textarea:enabled:visible').last
+            last.press("Tab")
+            if not toggle.evaluate(focused):
+                raise SmokeFailure("Tab from the last action did not reach the Inspector button")
+            page.keyboard.press("Shift+Tab")
+            if not last.evaluate(focused):
+                raise SmokeFailure("Shift+Tab did not return to the last Inspector action")
             page.keyboard.press("Tab")
         page.keyboard.press("Escape")
         panel.wait_for(state="hidden")
@@ -238,7 +247,7 @@ def _dock_inspector(browser: Any, base_url: str, timeout_ms: float, *, pair: boo
             photos.nth(3).click(modifiers=["ControlOrMeta"])
         frames: list[dict[str, Any]] = []
         for action in ("Open inspector", "Hide inspector"):
-            page.wait_for_function(_WATCH_RESIZE, arg=True)
+            page.wait_for_function(_WATCH_RESIZE, arg=_SELECTED_CELL)
             page.get_by_role("button", name=action, exact=True).click()
             page.wait_for_function("window.__lensletResizeFrames.length === 4")
             frames.extend(page.evaluate("window.__lensletResizeFrames"))
@@ -278,7 +287,7 @@ def _regroup_cell_controls(page: Any) -> list[dict[str, Any]]:
     for selector, width, height in (("[data-grid-action]", 1093, 614), (".grid-item-preview-hotspot", 911, 512)):
         label = photo.locator(selector).get_attribute("aria-label")
         page.keyboard.press("Tab")
-        page.wait_for_function(_WATCH_RESIZE, arg=True)
+        page.wait_for_function(_WATCH_RESIZE, arg=_SELECTED_CELL)
         page.set_viewport_size({"width": width, "height": height})
         page.wait_for_function("window.__lensletResizeFrames.length === 4")
         frames = page.evaluate("window.__lensletResizeFrames")
@@ -294,6 +303,59 @@ def _regroup_cell_controls(page: Any) -> list[dict[str, Any]]:
             page.keyboard.press("Escape")
             menu.wait_for(state="hidden")
     return samples
+
+
+def exercise_picker_resize(
+    browser: Any, base_url: str, timeout_ms: float, *, paged: bool = False,
+) -> list[dict[str, Any]]:
+    """Keep an unpicked keyboard target through three, two and one column layouts."""
+    page = browser.new_page(viewport={"width": 900, "height": 640})
+    try:
+        page.set_default_timeout(timeout_ms)
+        page.add_init_script("Object.assign(localStorage, {viewMode: 'grid', gridItemSize: '260'})")
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.get_by_role("button", name="Select", exact=True).click()
+        cells = page.locator(".gallery-cell")
+        cells.first.locator('img[data-thumbnail-reveal="decoded"]').wait_for()
+        if paged:
+            # At this depth the old pixel offset would request unrelated rows.
+            page.locator(".gallery-grid").evaluate("grid => grid.scrollTop = grid.scrollHeight / 2")
+            page.wait_for_function("Number(document.querySelector('.gallery-grid [aria-rowindex]')?.ariaRowIndex) > 100")
+        active = page.locator('.gallery-cell[tabindex="0"]')
+        active.locator('img[data-thumbnail-reveal="decoded"]').wait_for()
+        first = active.get_attribute("id")
+        active.press("Space")
+        for _ in range(3):
+            page.keyboard.press("ArrowRight")
+        mounted = set(cells.evaluate_all("cells => cells.map(c => decodeURIComponent(c.id.slice(5)))"))
+        requested: set[str] = set()
+
+        def record_request(request: Any) -> None:
+            url = urlsplit(request.url)
+            if url.path == "/thumb":
+                requested.update(parse_qs(url.query).get("path", []))
+
+        page.on("request", record_request)
+        frames = []
+        for width, columns in ((480, 2), (360, 1)):
+            page.wait_for_function(_WATCH_RESIZE, arg=_PICKER_FOCUS)
+            page.set_viewport_size({"width": width, "height": 640})
+            page.wait_for_function("window.__lensletResizeFrames.length === 4")
+            initial, *resized = page.evaluate("window.__lensletResizeFrames")
+            if initial["columns"] != columns + 1 or any(f["columns"] != columns for f in resized):
+                raise SmokeFailure(f"Unexpected density at {width}px: {initial}, {resized}")
+            frames.extend([initial, *resized])
+        if unexpected := requested - mounted:
+            raise SmokeFailure(f"Narrowing the grid requested unrelated thumbnails: {sorted(unexpected)}")
+        if frames[-1]["top"] <= frames[0]["top"] or any(frame["images"] != frames[0]["images"] for frame in frames):
+            raise SmokeFailure(f"Resizing lost the focused photo in Select mode: {frames}")
+        page.keyboard.press("Space")
+        picks = page.locator("[data-browse-shell]").evaluate("e => JSON.parse(e.dataset.selectedPaths)")
+        if picks != [unquote(cell[5:]) for cell in (first, frames[0]["images"][0]["id"])]:
+            raise SmokeFailure(f"Space toggled the wrong photo after resizing: {picks}")
+        return frames
+    finally:
+        page.close()
 
 
 def exercise_grid_resize(browser: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
@@ -333,6 +395,7 @@ def exercise_grid_resize(browser: Any, base_url: str, timeout_ms: float) -> dict
         "initial": initial,
         "frames": frames,
         "controls": controls,
+        "picker": exercise_picker_resize(browser, base_url, timeout_ms),
         "inspector": _dock_inspector(browser, base_url, timeout_ms),
         "comparison": _dock_inspector(browser, base_url, timeout_ms, pair=True),
         "split_desktop": _split_desktop(browser, base_url, timeout_ms),

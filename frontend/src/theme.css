@@ -9,19 +9,19 @@
 
 :root {
   color-scheme: dark;
-  --bg: #111111;
-  --panel: #1b1b1b;
-  --hover: #292929;
-  --border: #303030;
+  --bg: #171819;
+  --panel: #1f2022;
+  --hover: #2d2f32;
+  --border: #323437;
   --thumb-bg: transparent;
-  --surface: #242424;
-  --surface-hover: #303030;
-  --surface-active: #393939;
-  --surface-overlay: #181818;
-  --surface-inset: #141414;
-  --text: #f2f2f2;
-  --text-secondary: #d2d2d2;
-  --muted: #a3a3a3;
+  --surface: #27292c;
+  --surface-hover: #35383d;
+  --surface-active: #41454a;
+  --surface-overlay: #1b1d20;
+  --surface-inset: #17181a;
+  --text: #f3f4f6;
+  --text-secondary: #d7dade;
+  --muted: #a9adb3;
 
   /* The preset accent is also used by the workspace favicon. */
   --accent: #3b82f6;
@@ -46,22 +46,31 @@
   --info: #72c8ff;
 
   --border-subtle: rgb(255 255 255 / 7%);
-  --border-strong: #444;
-  --border-hover: #606060;
+  --border-strong: #43464b;
+  --border-hover: #6e737a;
   --shadow-sm: 0 1px 2px rgb(0 0 0 / 35%);
   --shadow-md: 0 8px 18px rgb(0 0 0 / 40%);
   --shadow-lg: 0 12px 30px rgb(0 0 0 / 45%);
   --shadow-xl: 0 18px 40px rgb(0 0 0 / 50%);
+  --control-feedback: none;
+  --control-transform: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root {
+    --control-feedback: background-color 100ms ease-out, border-color 100ms ease-out;
+    --control-transform: transform 120ms ease-out;
+  }
 }
 
 :root[data-lenslet-theme="charcoal"] {
   --bg: #111215;
   --panel: #181b20;
-  --hover: #232933;
+  --hover: #272e38;
   --border: #323945;
   --surface: #20252d;
-  --surface-hover: #2a313c;
-  --surface-active: #323b47;
+  --surface-hover: #303845;
+  --surface-active: #394552;
   --surface-overlay: #15181d;
   --surface-inset: #0e0f12;
   --text: #f1f5f9;

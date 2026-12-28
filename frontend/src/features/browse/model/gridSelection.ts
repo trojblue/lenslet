@@ -25,8 +25,8 @@ export type GridGesture = {
   additive?: boolean
 }
 
-// Select mode separates focus from the ordered picks. Moving alone must
-// also leave the last toggle in place as the anchor for either kind of range.
+// Select mode and Ctrl/Cmd+Arrow move focus without replacing the picks
+// or the anchor for a subsequent Shift range.
 export function gridSelectionChange(
   input: Omit<RangeInput, 'gesture'> & GridGesture & { multiSelectMode: boolean },
 ) {
@@ -35,7 +35,7 @@ export function gridSelectionChange(
     const gesture = !additive ? 'replace' : source === 'click' ? 'add' : 'addWithArrows'
     return selectGridRange({ ...input, gesture })
   }
-  if (source === 'move' && multiSelectMode) return null
+  if (source === 'move' && (multiSelectMode || additive)) return null
   const toggle = source === 'space' || (source === 'click' && (multiSelectMode || additive))
   return { paths: toggle ? toggleSelectedPath(selected, to) : [to], range: { anchor: to } }
 }

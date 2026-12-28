@@ -59,18 +59,9 @@ export function RankingCard({
     if (selected) onSelectionReady(decoded && !failed)
   }, [selected, decoded, failed, onSelectionReady])
 
-  function fail(element: HTMLImageElement) {
-    if (!element.isConnected) return
+  function fail() {
     setDecodedUrl(undefined)
     onFailure()
-  }
-  async function decode(element: HTMLImageElement) {
-    try {
-      await element.decode()
-      if (element.isConnected) reveal()
-    } catch {
-      fail(element)
-    }
   }
 
   const id = image.image_id
@@ -128,8 +119,7 @@ export function RankingCard({
               alt=""
               decoded={decoded}
               draggable={false}
-              onLoad={decode}
-              onRestore={reveal}
+              onReady={reveal}
               onError={fail}
             />
           )}

@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+from io import BytesIO
 from typing import Any
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
+
+from PIL import Image
 
 from scripts.browser.gui_jitter.fixtures import jpeg_payload
 from scripts.browser.gui_jitter.shared import wait_for_grid, wait_for_selectable_cell
+from scripts.smoke_harness import SmokeFailure
 
 COMPARE_EXPECTED_RGB = {
     "/quick_00_meta.png": (72, 36, 120),
@@ -192,24 +196,14 @@ def _exercise_compare_media(
     try:
         page = context.new_page()
         page.set_default_timeout(browser_timeout_ms)
-        page.goto(base_url, wait_until="domcontentloaded")
+        # The three fixtures sort next to one another regardless of their
+        # creation time or how many offscreen rows the grid keeps mounted.
+        page.goto(f"{base_url}?sort=builtin:name:asc", wait_until="domcontentloaded")
         wait_for_grid(page, browser_timeout_ms)
-        scroll_root = page.locator('[role="grid"][aria-label="Gallery"]').first
-
-        def select_path(path: str) -> None:
-            cell = page.locator(f'[id="cell-{quote(path, safe="")}"]').first
-            if cell.count() == 0:
-                at_top = path in {"/quick_00_meta.png", "/quick_01_meta.png"}
-                scroll_root.evaluate(
-                    "element => { element.scrollTop = 0; }"
-                    if at_top
-                    else "element => { element.scrollTop = element.scrollHeight; }"
-                )
+        for path in ("/quick_01_meta.png", "/quick_00_meta.png", "/sample_001.jpg"):
+            cell = page.locator(f'[id="cell-{quote(path, safe="")}"]')
             wait_for_selectable_cell(cell)
             cell.click(modifiers=["Control"])
-
-        for path in ("/quick_01_meta.png", "/quick_00_meta.png", "/sample_001.jpg"):
-            select_path(path)
         page.wait_for_function(
             """() => JSON.parse(document.querySelector('[data-browse-shell]')?.getAttribute('data-selected-paths') || '[]').length === 3""",
             timeout=browser_timeout_ms,
@@ -282,7 +276,7 @@ def _exercise_compare_media(
               requestAnimationFrame(sample);
             }"""
         )
-        dialog.get_by_text("Next", exact=True).click()
+        dialog.get_by_role("button", name="Next pair", exact=True).click()
         page.wait_for_function(
             """identity => window.__lensletMediaFailureDeliveries.includes(identity)
               && window.__lensletCompareMediaFrames.filter(frame => frame.targetB === '/sample_001.jpg').length >= 12""",
@@ -348,6 +342,197 @@ def _exercise_compare_media(
         context.close()
 
 
+def _check_compare_hold(page: Any, original: bytes) -> None:
+    """Keep a held side visible as both original images replace the previews."""
+    pending: list[Any] = []
+
+    def delay_original(route: Any) -> None:
+        pending.append(route)
+
+    # Start with cold originals. Viewer can already have prefetched both.
+    page.route("**/file?*", delay_original)
+    page.reload(wait_until="domcontentloaded")
+    cells = page.get_by_role("gridcell")
+    for index in range(3):
+        cells.nth(index).locator('img[data-thumbnail-reveal="decoded"]').wait_for()
+        cells.nth(index).click(modifiers=["Control"] if index else [])
+    page.get_by_role("button", name="Compare selection").click()
+    page.wait_for_function("""() =>
+      document.querySelectorAll('[data-compare-image][data-resource-kind=thumbnail]').length === 2""")
+    page.mouse.move(490, 350)
+    page.mouse.down()
+    page.locator('[data-compare-preview=B]').wait_for()
+    page.evaluate("""() => {
+      const dialog = document.querySelector('.compare-dialog');
+      const frames = window.holdFrames = [];
+      function sample() {
+        const img = document.elementFromPoint(150, 350)?.querySelector('[data-compare-image]');
+        const originals = dialog.querySelectorAll('[data-compare-image][data-resource-kind=full]');
+        frames.push([dialog.dataset.comparePreview, img?.dataset.compareImage,
+          Boolean(img?.complete && img.naturalWidth), originals.length]);
+        if (!frames.slice(-3).every(frame => frame[3] === 2)) requestAnimationFrame(sample);
+      }
+      sample();
+    }""")
+    page.unroute("**/file?*", delay_original)
+    for route in pending:
+        route.fulfill(body=original, content_type="image/png")
+    page.wait_for_function("holdFrames.slice(-3).every(frame => frame[3] === 2)")
+    frames = page.evaluate("holdFrames")
+    if any(frame[:3] != ["B", "b", True] for frame in frames):
+        raise SmokeFailure(f"Compare lost the held image during decode: {frames[:5]} ... {frames[-3:]}")
+    page.keyboard.press("Shift+Tab")
+    page.locator('[data-image-slider]:focus').wait_for()
+    if page.locator('[data-compare-preview]').count():
+        raise SmokeFailure("The comparison divider received focus while hidden by a preview")
+    page.mouse.up()
+
+
+def _check_compare_preview(page: Any) -> None:
+    """At 1:1 the entire image should switch without moving either original."""
+    page.wait_for_function("""() =>
+      document.querySelectorAll('[data-compare-image][data-resource-kind="full"]').length === 2""")
+    page.evaluate("""() => {
+      const slider = document.activeElement;
+      const split = slider.value;
+      const dialog = slider.closest('.compare-dialog');
+      const images = [...dialog.querySelectorAll('[data-compare-image]')];
+      const snapshot = () => images.map(img => [img.currentSrc, img.style.transform,
+        img.isConnected && img.complete && img.naturalWidth && img.dataset.currentPath]);
+      const before = JSON.stringify(snapshot());
+      window.watchPreview = type => {
+        const check = window.previewCheck = { frames: [] };
+        const paint = () => {
+          const layers = [0.25, 0.75].map(fraction => {
+            const layer = document.elementFromPoint(innerWidth * fraction, innerHeight / 2);
+            return layer?.querySelector('[data-compare-image]')?.dataset.compareImage;
+          });
+          if (document.activeElement !== slider || slider.value !== split ||
+              JSON.stringify(snapshot()) !== before) check.changed = true;
+          check.frames.push([dialog.dataset.comparePreview, ...layers]);
+          if (check.frames.length < 3) requestAnimationFrame(paint);
+        };
+        window.addEventListener(type, () => requestAnimationFrame(paint), {capture: true, once: true});
+      };
+    }""")
+    for action, key, expected in (
+        ("down", "1", ["A", "a", "a"]), ("down", "2", ["B", "b", "b"]),
+        ("up", "2", ["A", "a", "a"]), ("up", "1", [None, "a", "b"]),
+    ):
+        page.evaluate("action => watchPreview('key' + action)", action)
+        (page.keyboard.down if action == "down" else page.keyboard.up)(key)
+        page.wait_for_function("previewCheck.frames.length === 3")
+        result = page.evaluate("previewCheck")
+        if result.get("changed") or result["frames"] != [expected] * 3:
+            raise SmokeFailure(f"Compare preview lost the image, zoom or divider on {key} {action}: {result}")
+
+
+def _exercise_image_detail(browser: Any, base_url: str, browser_timeout_ms: float) -> dict[str, int]:
+    """At 100% a half-pixel translation blends alternating columns into gray."""
+    context = browser.new_context(viewport={"width": 641, "height": 700})
+    try:
+        page = context.new_page()
+        page.set_default_timeout(browser_timeout_ms)
+        payload = BytesIO()
+        Image.frombytes("L", (6144, 192), b"\x00\xff" * (3072 * 192)).save(payload, format="PNG")
+        page.route("**/file?*", lambda route: route.fulfill(body=payload.getvalue(), content_type="image/png"))
+        page.goto(base_url, wait_until="domcontentloaded")
+        cells = page.get_by_role("gridcell")
+
+        def inspect(selector: str, slider: str) -> int:
+            def wait_for_width(width: int) -> None:
+                page.wait_for_function(
+                    "([selector, width]) => document.querySelector(selector)?.getBoundingClientRect().width === width",
+                    arg=[selector, width],
+                )
+
+            image = page.locator(selector)
+            image.wait_for()
+            path = image.get_attribute("data-current-path")
+            # This original needs more than 8× fit. Verify both ways to reach it.
+            actual = page.get_by_role("button", name="1:1 actual size", exact=True)
+            actual.click()
+            wait_for_width(6144)
+            # The selected zoom is an absolute scale, even when the fitted
+            # width changes. Include the first frame at the new stage size.
+            page.evaluate(
+                """selector => {
+                  window.detailFrames = [];
+                  const img = document.querySelector(selector);
+                  const toggle = document.querySelector('.media-actual');
+                  function read() {
+                    window.detailFrames.push([innerWidth, img.getBoundingClientRect().width,
+                      img.complete && img.naturalWidth, toggle.ariaPressed]);
+                  }
+                  addEventListener('resize', () => requestAnimationFrame(() => {
+                    read();
+                    requestAnimationFrame(read);
+                  }), {once: true});
+                }""",
+                selector,
+            )
+            page.set_viewport_size({"width": 711, "height": 700})
+            page.wait_for_function("window.detailFrames.length === 2")
+            frames = page.evaluate("window.detailFrames")
+            if frames != [[711, 6144, 6144, "true"]] * 2:
+                raise SmokeFailure(f"{slider} lost original resolution while resizing: {frames!r}")
+            page.keyboard.press("z")
+            wait_for_width(711)
+            page.set_viewport_size({"width": 641, "height": 700})
+            wait_for_width(641)
+
+            control = page.get_by_role("slider", name=slider, exact=True)
+            previous = int(control.input_value())
+            control.press("ArrowRight")
+            if int(control.input_value()) != previous + 1:
+                raise SmokeFailure(f"{slider} lost its native arrow key")
+            for key, width in (("z", 6144), ("-", 5120), ("=", 6144)):
+                page.keyboard.press(key)
+                wait_for_width(width)
+            # Sample the composited image to the left of the divider.
+            shot = page.screenshot(clip={"x": 210, "y": 350, "width": 40, "height": 1})
+            dark, light = Image.open(BytesIO(shot)).convert("L").getextrema()
+            if slider == "Comparison divider":
+                _check_compare_preview(page)
+            page.keyboard.press("d")
+            page.wait_for_function(
+                """([selector, path]) => {
+                  const next = document.querySelector(selector);
+                  return next && next.dataset.currentPath !== path && next.complete && next.naturalWidth;
+                }""",
+                arg=[selector, path],
+            )
+            return light - dark
+
+        cells.first.locator('img[data-thumbnail-reveal="decoded"]').wait_for()
+        missing, following = [
+            unquote(cells.nth(i).get_attribute("id").removeprefix("cell-")) for i in (2, 3)
+        ]
+
+        def missing_original(route: Any) -> None:
+            if parse_qs(urlparse(route.request.url).query).get("path") == [missing]:
+                route.fulfill(status=404, json={"detail": "Image unavailable."})
+            else:
+                route.fallback()
+
+        page.route("**/file?*", missing_original)
+        cells.first.press("Enter")
+        viewer = inspect('img[data-viewer-image="full"]', "Zoom level")
+        # The range keeps native arrow keys. A missing original must not
+        # trap letter navigation when the range still has focus.
+        page.get_by_role("slider", name="Zoom level", exact=True).press("d")
+        page.locator(f'[data-viewer-loading-state="error"][data-presented-path="{missing}"]').wait_for()
+        page.keyboard.press("d")
+        page.locator(f'img[data-viewer-image="full"][data-current-path="{following}"]').wait_for()
+        page.unroute("**/file?*", missing_original)
+        page.keyboard.press("Escape")
+        _check_compare_hold(page, payload.getvalue())
+        compare = inspect('img[data-compare-image="a"][data-resource-kind="full"]', "Comparison divider")
+        return {"viewer": viewer, "compare": compare}
+    finally:
+        context.close()
+
+
 def exercise_sprint6_browse_media(
     browser: Any,
     base_url: str,
@@ -356,10 +541,14 @@ def exercise_sprint6_browse_media(
 ) -> dict[str, Any]:
     cold = _exercise_cold_thumbnail(browser, base_url, browser_timeout_ms)
     compare = _exercise_compare_media(browser, base_url, browser_timeout_ms, source_column)
+    detail = _exercise_image_detail(browser, base_url, browser_timeout_ms)
     pending = cold["pending"]
     decoded = cold["decoded"]
     final_pair = compare["final_pair"]
     violations: list[str] = []
+    for surface, contrast in detail.items():
+        if contrast < 255 - PIXEL_TOLERANCE:
+            violations.append(f"{surface} lost one-pixel detail at 100% zoom")
     if pending["opacity"] > 0 or pending["reveal"] == "decoded":
         violations.append("cold thumbnail became visible before its delayed decode completed")
     if decoded["reveal"] != "decoded" or decoded["opacity"] < 0.99:
@@ -381,7 +570,7 @@ def exercise_sprint6_browse_media(
         final_pair["presentedB"],
     ):
         violations.append("Compare did not atomically settle the delayed target pair")
-    return {"cold_thumbnail": cold, "compare": compare, "violations": violations}
+    return {"cold_thumbnail": cold, "compare": compare, "one_pixel_contrast": detail, "violations": violations}
 
 
 def install_ranking_probe_routes(context: Any) -> None:

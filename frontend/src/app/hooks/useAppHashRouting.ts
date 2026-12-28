@@ -49,7 +49,11 @@ export function useAppHashRouting({
     const applyHash = () => {
       const { folderTarget, imageTarget, directViewer } = readGalleryRoute()
       syncHistorySelectionRef.current(imageTarget)
-      if (currentRef.current !== folderTarget) bumpRestoreGridToSelectionTokenRef.current()
+      // A folder traversal resumes its viewport. Only a linked photo can
+      // override it, including when Back cancels a pending folder change.
+      if (imageTarget && !window.history.state?.updates && currentRef.current !== folderTarget) {
+        bumpRestoreGridToSelectionTokenRef.current()
+      }
       setCurrent(folderTarget, directViewer)
     }
 

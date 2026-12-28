@@ -46,6 +46,7 @@ from ...browse.query import (
     query_dependency_manifest,
 )
 from ...browse.ratings import normalize_rating, sort_by_rating
+from ...browse.windows import nearest_metric_index
 from ...metrics import (
     DerivedMetricZStat,
     ZScoreAccumulator,
@@ -485,6 +486,8 @@ class TableWindowKey:
     metric_keys: tuple[str, ...] = ()
     categorical_keys: tuple[str, ...] = ()
     anchor_path: str | None = None
+    anchor_before: int | None = None
+    anchor_value: float | None = None
     window_paths: tuple[str, ...] = ()
 
 
@@ -593,7 +596,24 @@ class TableQueryEngine:
             metric_keys=_normalized_keys(metric_keys),
             categorical_keys=_normalized_keys(categorical_keys),
             anchor_path=spec.anchor_path,
+            anchor_before=spec.anchor_before,
+            anchor_value=spec.anchor_value,
             window_paths=tuple(sorted(set(spec.window_paths))),
+        )
+
+    def metric_anchor_index(
+        self,
+        analysis: TableFilterAnalysis,
+        order: TableOrderAnalysis,
+        sort: MetricSortSpec,
+        target: float,
+    ) -> int | None:
+        def score(row_id: int) -> float | None:
+            slot = self.columns.slot_for_row(row_id)
+            return self._analysis_metric_value(analysis, row_id, slot, sort.key)
+
+        return nearest_metric_index(
+            order.ordered_row_ids, target, descending=sort.direction == "desc", score=score,
         )
 
     def refresh_analysis(

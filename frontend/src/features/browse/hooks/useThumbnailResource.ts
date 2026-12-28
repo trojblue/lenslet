@@ -1,6 +1,7 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { PreparedThumbnails } from './useGridMedia'
 import { api } from '../../../api/client'
+import { thumbCache } from '../../../lib/blobCache'
 import { useLatestRef } from '../../../shared/hooks/useLatestRef'
 import type { ThumbnailPriority } from '../model/virtualGridPrefetch'
 import {
@@ -20,10 +21,13 @@ type ThumbnailResourceState =
   | { status: 'error'; error: MediaResourceError; retry: () => void }
 
 export function useThumbnailResource(path: string, priority?: ThumbnailPriority): ThumbnailResourceState {
-  // Moving from a neighboring row into the viewport keeps the same request.
-  // Consult priority only when starting a new one.
+  // Focus can move to a mounted cell whose request is already queued.
+  // Keep its subscription and abort signal intact as the viewport moves.
   const enabled = Boolean(priority)
   const priorityRef = useLatestRef(priority)
+  useEffect(() => {
+    if (priority === 'demand') thumbCache.prioritize(path)
+  }, [path, priority])
   const preparedWindow = useContext(PreparedThumbnails)
   const prepared = preparedWindow?.get(path)
   const leaseRef = useRef<ThumbnailObjectUrlLease | null>(null)
@@ -91,7 +95,7 @@ export function useThumbnailResource(path: string, priority?: ThumbnailPriority)
 
     const request = new AbortController()
     setState({ status: 'loading' })
-    api.getThumb(path, request.signal, priorityRef.current === 'prefetch' ? 'prefetch' : 'demand')
+    api.getThumb(path, request.signal, priorityRef.current)
       .then((blob) => {
         if (request.signal.aborted) return
         adoptLease(thumbnailObjectUrlCache.acquire(path, blob))

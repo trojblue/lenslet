@@ -1,6 +1,6 @@
 import { useViewHistory } from './hooks/useViewHistory'
 import { useImageLabels } from './hooks/useImageLabels'
-import { useSearchTerm } from './hooks/useSearchTerm'
+import { useSearchSubmission, useSearchTerm } from './hooks/useSearchTerm'
 import { viewerZoom, type ViewerZoom } from '../lib/imageTransform'
 import { GRID_ITEM_SIZE_CONTRACT } from '../lib/gridItemSize'
 import {
@@ -8,7 +8,6 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
-  useReducer,
   useRef,
   useState,
 } from 'react'
@@ -89,7 +88,6 @@ import { ActionNotice } from './components/StatusBar'
 import { deriveIndicatorState } from './presenceUi'
 import { getCompareFilePrefetchPaths, getViewerFilePrefetchPaths } from '../features/browse/model/prefetchPolicy'
 import {
-  closestMetricPathForValue,
   computeMetricRailHistogram,
   resolveMetricRailPresentation,
 } from '../features/browse/model/metricRail'
@@ -130,7 +128,9 @@ import { useAppActions } from './hooks/useAppActions'
 import { useAppHashRouting, useBrowseScope } from './hooks/useAppHashRouting'
 import { useAppKeyboardShortcuts } from './hooks/useAppKeyboardShortcuts'
 import { useImageAnnotations } from './hooks/useImageAnnotations'
-import { createFolderPositions, type FolderRestoreReason } from './model/folderPositions'
+import type { FolderRestoreReason } from './model/folderPositions'
+import { useFolderPositions } from './hooks/useFolderPositions'
+import { useMetricNavigation } from './hooks/useMetricNavigation'
 import { useGalleryFocus } from './hooks/useGalleryFocus'
 import type { GridScrollAnchor } from '../features/browse/model/virtualGridSession'
 import { useFolderRefreshActions } from './hooks/useFolderRefreshActions'
@@ -233,7 +233,7 @@ export default function AppShell({
   const [gridItemSize, setGridItemSize] = useState<number>(
     () => initialPersistedSettings.gridItemSize ?? GRID_ITEM_SIZE_CONTRACT.default,
   )
-  const [mobileSelectMode, setMobileSelectMode] = useState(false)
+  const [multiSelectMode, setMultiSelectMode] = useState(false)
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false)
   const dismissalGuard = useDismissalGuard()
   const {
@@ -245,8 +245,8 @@ export default function AppShell({
     !!similarityState || window.location.hash.startsWith('#!') || linksToResults(initialSharedViewState),
   )
   const hasTouch = useMediaQuery('(any-pointer: coarse)')
-  const mobileSelectEnabled = hasTouch || viewportWidth <= LAYOUT_BREAKPOINTS.narrowMax
-  const multiSelectMode = mobileSelectEnabled && mobileSelectMode
+  // Widening a split window must leave Done available until the user exits Select.
+  const showSelect = multiSelectMode || hasTouch || viewportWidth <= LAYOUT_BREAKPOINTS.narrowMax
   const [mobileSearchOpen, setMobileSearchOpen] = useState(() => viewportWidth <= LAYOUT_BREAKPOINTS.phoneMax && !!query)
   const [compactCaptions, setCompactCaptions] = useState(() => initialPersistedSettings.compactCaptions ?? false)
   const [showMagnifier, setShowMagnifier] = useState(() => initialPersistedSettings.showMagnifier ?? true)
@@ -284,6 +284,7 @@ export default function AppShell({
   const browseShellRef = useRef<HTMLDivElement>(null)
   const gridScrollRef = useRef<HTMLDivElement>(null)
   const toolbarRef = useRef<HTMLDivElement>(null)
+  const [viewerNameSlot, setViewerNameSlot] = useState<HTMLDivElement | null>(null)
   const focusSearchRef = useRef<() => void>(null)
   const [itemQueryIndex] = useState(() => new ItemQueryPathIndex())
   const previousScopeRef = useRef(current)
@@ -298,16 +299,10 @@ export default function AppShell({
     userLeftOpen: !compact && leftOpen,
     userRightOpen: !compact && rightOpen,
   })
-  const [positions] = useState(createFolderPositions)
-  const invalidateFolderSessionSubtree = positions.invalidateSubtree
-  const [gridRestore, requestGridRestore] = useReducer(
-    (previous: { token: number }, reason: FolderRestoreReason) => ({ token: previous.token + 1, reason }),
-    { token: 0, reason: 'resume' },
-  )
-  const restoreGridAnchor = useMemo(
-    () => positions.read(current, gridRestore.reason),
-    [current, positions, gridRestore],
-  )
+  const {
+    savePosition, syncScroll, requestGridRestore, restoreGridAnchor, restoreToken, invalidateFolderSessionSubtree,
+    restoreVisit, searchChanged, searchOrigin, positionToken, resetPositions,
+  } = useFolderPositions(current, { query, viewState, randomSeed }, gridScrollRef)
 
   usePersistedAppShellSettings({
     viewMode,
@@ -416,6 +411,7 @@ export default function AppShell({
     filteredCount,
     scopeTotal,
     anchored,
+    metricJump,
     windowRevision,
     ratingRestoreToken,
     startAtTop,
@@ -433,6 +429,7 @@ export default function AppShell({
     gallerySelection: selection.viewer ? null : selection.selectedPaths,
     initialViewerPath: window.history.state?.updates ? null : selection.viewer,
     viewerEntryToken,
+    positionToken,
     folderPosition: restoreGridAnchor,
     current,
     query: requestedQuery,
@@ -464,6 +461,7 @@ export default function AppShell({
     privateSearchId: similarityState?.privateSearchId,
     viewState,
     query,
+    searchOrigin,
     randomSeed,
     tool: leftTool,
     unsupportedMetricIntent: analysisUnsupportedMetricIntent,
@@ -578,6 +576,7 @@ export default function AppShell({
   const orderSeed = viewState.sort.kind === 'builtin' && viewState.sort.key === 'random' ? randomSeed : null
   const gridOrderKey = JSON.stringify([
     anchored,
+    typeof anchored === 'number' ? windowRevision : null,
     normalizedQ,
     viewState.sort,
     orderSeed,
@@ -637,16 +636,14 @@ export default function AppShell({
   // Matches span the dataset. Keep the originating folder for Exit and shared links.
   const visibleFolder = presentedSimilarity && similarityError?.kind !== 'unsupported' ? '/' : folder.path
   const changingSimilarity = presentedSimilarity !== similarityState
+  const retainGallery = changingSimilarity || waitForGallery
   const adjustableSearch = gridPresentation.phase === 'steady'
     && typeof similarityLocation === 'object' ? similarityLocation : null
   const adjustSimilaritySearch = adjustableSearch ? () => setSimilarityDialog('adjust') : undefined
   // A history traversal can close a viewer and restore a search together.
   // Leave its origin intact for Exit, but never inspect an unavailable hit.
   const inGallery = !selection.viewer && selection.compareIndex === null
-  const presentedSelection = usePresentedValue(
-    inGallery && similarityState && !browseTargetSettled ? NO_SELECTION : selection.selectedPaths,
-    inGallery && (changingSimilarity || waitForGallery),
-  )
+  const waitingForResults = inGallery && similarityState && !browseTargetSettled
   const itemPaths = gridPresentation.membershipPaths
   const imageLabel = useImageLabels(itemPaths, visibleFolder)
   const membershipSettled = (
@@ -659,9 +656,18 @@ export default function AppShell({
   const hasMoreFolderItems = hasNextPage || preparingPage === 'after'
   const isLoadingMoreFolderItems = fetchingNextPage || preparingPage === 'after'
   const loadMoreFolderItems = preparingPage ? undefined : fetchNextPage
-  const { focusGridTabStop, focusGridCell } = useGalleryFocus(gridScrollRef, gridBlocked)
+  // A jump supplies an explicit keyboard destination as its page settles.
+  // Keep automatic tab-stop restoration parked until that decision is made.
+  const { focusGridTabStop, focusGridCell } = useGalleryFocus(gridScrollRef, gridBlocked || metricJump.pending)
+  const submitSearch = useSearchSubmission(
+    query,
+    restoreQuery,
+    query !== requestedQuery || gridPresentation.phase !== 'steady',
+    membershipSettled && itemPaths.length ? focusGridTabStop : undefined,
+  )
   const {
     selectedPaths,
+    range,
     setSelectedPaths,
     viewer,
     compareOpen,
@@ -686,11 +692,13 @@ export default function AppShell({
     closeCompare,
     handleCompareNavigate,
     handleNavigate,
+    returnFromViewer,
     resetViewerState,
     resetForScopeBoundary,
     syncHistorySelection,
   } = useAppSelectionViewerCompare({
-    selection: { ...selection, selectedPaths: presentedSelection },
+    selection: waitingForResults ? { ...selection, selectedPaths: NO_SELECTION, range: undefined } : selection,
+    retainGallery,
     multiSelectMode,
     offPageItems,
     offPagePositions,
@@ -712,8 +720,10 @@ export default function AppShell({
   const membershipError = unavailable || targetGridStatus.kind === 'failed'
     ? targetGridStatus.title
     : selectionFailed ? 'Couldn’t check the selection' : null
-  const membershipBlocked = changingSimilarity || waitForGallery || selectionPending || membershipError !== null
+  const membershipBlocked = retainGallery || selectionPending || membershipError !== null
   const selectionBlocked = imageColumnBlocked || (!viewer && membershipBlocked)
+  const compareSelection = compareEnabled && !selectionBlocked && !gridBlocked && query === requestedQuery
+    ? openCompare : undefined
   // A peer rating may reorder an unfiltered gallery without changing who
   // belongs to it. Keep an editor live unless a new scope or a missing
   // selection actually needs a membership check.
@@ -770,7 +780,11 @@ export default function AppShell({
   useAppHashRouting({
     current,
     setCurrent,
-    syncHistorySelection: (target) => syncHistorySelection(target, restoreView()),
+    syncHistorySelection: (target) => {
+      const { changedSearch, snapshot } = restoreView()
+      restoreVisit(changedSearch || selection.viewer || selection.selectedPaths.length ? null : snapshot)
+      syncHistorySelection(target, changedSearch)
+    },
     bumpRestoreGridToSelectionToken,
   })
   const metricsBaseItems = gridPresentation.ratingItems
@@ -795,8 +809,7 @@ export default function AppShell({
   const {
     connectionStatus,
     connectionLabel,
-    presence,
-    editingCount,
+    viewerCount,
     recentEditActive,
     hasEdits,
     lastEditedLabel,
@@ -812,8 +825,7 @@ export default function AppShell({
     clearOffViewActivity,
   } = useAppPresenceSync({
     initialHealth,
-    current,
-    currentGalleryId,
+    presentedGalleryId: sanitizePath(visibleFolder),
     itemPaths: gridPresentation.membershipPaths,
     queryClient,
     updateItemCaches,
@@ -836,8 +848,8 @@ export default function AppShell({
   }, [themeHealthMode, themeWorkspaceId])
 
   const handleGridPositionChange = useCallback((anchor: GridScrollAnchor) => {
-    if (!presentedSimilarity) positions.save(folder.path, anchor, gridPresentation.windowOffset)
-  }, [folder.path, positions, gridPresentation.windowOffset, presentedSimilarity])
+    if (!presentedSimilarity) savePosition(folder.path, anchor, gridPresentation.windowOffset)
+  }, [folder.path, savePosition, gridPresentation.windowOffset, presentedSimilarity])
   const requestGridContextRestore = useCallback((reason: FolderRestoreReason) => {
     bumpRestoreGridToSelectionToken()
     requestGridRestore(selectedPaths.length ? 'resume' : reason)
@@ -897,12 +909,12 @@ export default function AppShell({
     isOffline: connectionStatus === 'offline',
     isUnstable,
     recentEditActive,
-    editingCount,
   })
-  const handleSearchChange = useCallback((nextQuery: string) => {
+  const handleSearchChange = (nextQuery: string) => {
+    searchChanged(nextQuery, selectedPaths.length > 0)
     if (nextQuery) setQuery(nextQuery)
     else restoreQuery('')
-  }, [restoreQuery])
+  }
   const updateFilters = useCallback((updater: (filters: FilterAST) => FilterAST) => {
     requestGridContextRestore('filter')
     setViewState((prev) => ({
@@ -931,27 +943,18 @@ export default function AppShell({
     }))
   }, [requestGridContextRestore])
 
-  const handleMetricRailJump = useCallback((value: number) => {
-    if (gridPresentation.retained || !gridPresentation.metricRailKey) return
-    const path = closestMetricPathForValue(
-      gridPresentation.items,
-      gridPresentation.metricRailKey,
-      value,
-    )
-    if (!path) return
-    rememberFocusedPath(path)
-    setSelectedPaths([path])
-    bumpRestoreGridToSelectionToken()
-    focusGridCell(path)
-  }, [
-    bumpRestoreGridToSelectionToken,
-    focusGridCell,
-    gridPresentation.items,
-    gridPresentation.metricRailKey,
-    gridPresentation.retained,
-    rememberFocusedPath,
+  const metricNavigation = useMetricNavigation({
+    gallery: gridPresentation,
+    jump: metricJump,
+    keepSelection: multiSelectMode || selectedPaths.length > 1,
+    overlayActive,
+    membershipSettled,
     setSelectedPaths,
-  ])
+    rememberFocusedPath,
+    focusGridCell,
+    clearActionFeedback,
+    reportActionError,
+  })
 
   const {
     cancelPendingSimilaritySearch,
@@ -1063,11 +1066,7 @@ export default function AppShell({
 
   const derivedRankDisabledReason = getDerivedMetricRankDisabledReason(similarityActive || changingSimilarity)
 
-  useEffect(() => {
-    if (mobileSelectEnabled) return
-    if (!mobileSelectMode) return
-    setMobileSelectMode(false)
-  }, [mobileSelectEnabled, mobileSelectMode])
+  useLayoutEffect(() => setMultiSelectMode(false), [folder.path])
 
   useGridResizeGestures({
     gridRef: gridScrollRef,
@@ -1097,13 +1096,14 @@ export default function AppShell({
   }, [compareIndexClamped, compareOpen, comparePaths, overlayItems, proxyHttpOriginals])
 
   const openFolder = useCallback((p: string) => {
-    resetViewerState()
-    if (similarityState) clearSimilarity()
     const safe = sanitizePath(p)
+    if (viewer && safe === current && !similarityState) returnFromViewer()
+    else resetViewerState()
+    if (similarityState) clearSimilarity()
     setCurrent(safe)
     if (safe !== current) writeHash(safe)
     else if (viewer) openGalleryFromViewer()
-  }, [clearSimilarity, current, openGalleryFromViewer, resetViewerState, setCurrent, similarityState, viewer])
+  }, [clearSimilarity, current, openGalleryFromViewer, resetViewerState, returnFromViewer, setCurrent, similarityState, viewer])
 
   const {
     ctx,
@@ -1150,17 +1150,17 @@ export default function AppShell({
     // Reset the request owner before shared folder queries refetch.
     resetHistoryForImageColumn(requestedColumns.source_column_id)
     retireTableSource(queryClient)
-    invalidateFolderSessionSubtree('/')
+    resetPositions()
     setDismissedTableSourceWarning(null)
     setCtx(null)
     closeSimilarityDialog()
     setSimilarityState(null)
-    setMobileSelectMode(false)
+    setMultiSelectMode(false)
     resetForScopeBoundary()
     previousScopeRef.current = '/'
     resetScope('/')
   }, [
-    activeColumn, closeSimilarityDialog, dismissColumnError, focusGridCell, invalidateFolderSessionSubtree, overlayActive, queryClient,
+    activeColumn, closeSimilarityDialog, dismissColumnError, focusGridCell, resetPositions, overlayActive, queryClient,
     requestedColumns, resetForScopeBoundary, resetScope, setCtx, tableSourceColumns,
   ])
 
@@ -1172,14 +1172,17 @@ export default function AppShell({
     const { folderTarget, imageTarget } = readGalleryRoute()
     const explicitViewerPath = resolveExplicitViewerForScope(current, folderTarget, imageTarget)
 
-    resetForScopeBoundary(explicitViewerPath)
+    // Returning to the still-visible folder cancels an unpresented destination.
+    // Its ordered picks and range anchor still belong to this gallery.
+    const canceled = waitForGallery && !changingFolder && !changingSimilarity
+    resetForScopeBoundary(explicitViewerPath, canceled)
     setCtx(null)
     closeSimilarityDialog()
     if (!similarityState) setSimilarityState(null)
-    setMobileSelectMode(false)
     requestGridRestore('resume')
     cancelBrowseRequests(explicitViewerPath ? ['thumb'] : ['thumb', 'file'])
-  }, [closeSimilarityDialog, current, resetForScopeBoundary, setCtx, setSimilarityState, similarityState])
+  }, [changingFolder, changingSimilarity, closeSimilarityDialog, current,
+    resetForScopeBoundary, setCtx, setSimilarityState, similarityState, waitForGallery])
 
   const smartFolders = useSmartFolders({
     current,
@@ -1238,7 +1241,7 @@ export default function AppShell({
     setSelectedPaths,
     setLeftOpen,
     setRightOpen,
-    setMobileSelectMode,
+    setMobileSelectMode: setMultiSelectMode,
     focusSearch: presentedSimilarity || changingSimilarity ? undefined : () => focusSearchRef.current?.(),
   })
 
@@ -1275,6 +1278,7 @@ export default function AppShell({
   const overlayRight = `${layoutModel.overlayInsets.right}px`
   const toolbarHeight = `${layoutModel.shellReserves.toolbarHeightPx}px`
   const gallerySettings: GallerySettings = {
+    canWrite: persistenceEnabled,
     value: themePreset,
     onChange: handleThemePresetChange,
     compactCaptions,
@@ -1329,7 +1333,7 @@ export default function AppShell({
         label: 'Clear search and filters',
         run: () => { restoreQuery(''); handleClearFilters() },
       }
-      : searching ? { label: 'Clear search', run: () => restoreQuery('') }
+      : searching ? { label: 'Clear search', run: () => handleSearchChange('') }
       : activeFilterCount ? { label: 'Clear filters', run: handleClearFilters }
       : similarityActive ? { label: 'Exit similarity', run: clearSimilarity }
       : current !== '/' ? { label: 'Open parent folder', run: () => openFolder(getParentPath(current)) }
@@ -1390,8 +1394,10 @@ export default function AppShell({
     >
       <Toolbar
         rootRef={toolbarRef}
+        viewerNameRef={setViewerNameSlot}
         focusSearchRef={focusSearchRef}
         onSearch={handleSearchChange}
+        onSubmitSearch={submitSearch}
         viewerActive={!!viewer}
         backLabel={viewer && viewerReturnsToImage() ? 'Back to previous image' : 'Back to grid'}
         onBack={closeViewer}
@@ -1451,15 +1457,15 @@ export default function AppShell({
             setSelectedPaths([])
             focusGridTabStop()
           },
-          onCompare: openCompare,
-          compareDisabled: !compareEnabled || selectionBlocked || gridBlocked || query !== requestedQuery,
+          selectionDisabled: gridBlocked,
+          onCompare: compareSelection,
         }}
         multiSelectMode={multiSelectMode}
         selectedCount={selectedPaths.length}
-        onToggleMultiSelectMode={mobileSelectEnabled ? (() => setMobileSelectMode((prev) => !prev)) : undefined}
+        onToggleMultiSelectMode={showSelect ? (() => setMultiSelectMode((prev) => !prev)) : undefined}
         syncIndicator={{
           state: indicatorState,
-          presence,
+          viewerCount,
           syncStatus,
           readOnly: !persistenceEnabled,
           review: annotations.review,
@@ -1594,9 +1600,9 @@ export default function AppShell({
               metricLabel: getMetricDisplayName(gridPresentation.metricRailKey, folder.metricDisplayNames),
               sortDir: gridPresentation.metricRailSortDir,
               state: gridPresentation.metricRailState,
-              histogramOverride: gridPresentation.metricRailHistogram,
+              histogram: gridPresentation.metricRailHistogram,
               populationComplete: metricsFilteredItemsComplete,
-              onJumpToMetricValue: handleMetricRailJump,
+              ...metricNavigation,
               onRetry: () => { void metricRailFacetsQuery.refetch() },
             } : undefined}
             orderKey={gridOrderKey}
@@ -1607,19 +1613,21 @@ export default function AppShell({
             presentationPhase={gridPresentation.phase}
             proxyHttpOriginals={proxyHttpOriginals}
             selected={selectedPaths}
-            range={selection.range}
+            range={range}
             comparisonOrder={comparePaths}
             restoreToSelectionToken={restoreGridToSelectionToken + ratingRestoreToken}
             targetSelection={selection.selectedPaths}
-            restoreToTopAnchorToken={gridRestore.token}
+            restoreToTopAnchorToken={restoreToken}
             restoreToTopAnchor={restoreGridAnchor}
             multiSelectMode={multiSelectMode}
             onSelectionChange={selection.setSelectedPaths}
             onOpenViewer={openViewer}
+            onCompare={compareSelection}
             highlight={searching ? normalizedQ : ''}
             recentlyUpdated={highlightedPaths}
             onVisiblePathsChange={handleVisiblePathsChange}
             onPositionChange={handleGridPositionChange}
+            syncScroll={syncScroll}
             suppressSelectionHighlight={overlayActive}
             viewMode={viewMode}
             targetCellSize={gridItemSize}
@@ -1652,10 +1660,11 @@ export default function AppShell({
               columnIssue={showColumnInInspector ? columnIssue : null}
               similarityScores={presentedSimilarity?.scores}
               selectionBlocked={editsBlocked && !!(viewer || selectedPaths.length)}
+              repeatFrom={overlayActive || gridBlocked ? undefined : selection.repeatFrom}
               waitForGallery={waitForGallery}
               path={viewer ?? selectedPaths[0] ?? null}
               selectedPaths={viewerSelection ?? selectedPaths}
-              gallerySelection={viewer ? null : selectedPaths}
+              gallerySelection={viewer || retainGallery ? null : selectedPaths}
               comparePaths={viewerSelection ?? comparePaths}
               presentedViewer={viewer ? presentedViewer : undefined}
               onViewerStatus={setViewerInspector}
@@ -1721,7 +1730,7 @@ export default function AppShell({
             columnRejected={!!columnIssue}
             columnNotice={dialogNotice}
             onRate={annotations.rate}
-            showName={!showRight || !viewerInspector?.hasFilename || !!columnIssue}
+            nameSlot={showRight && viewerInspector?.hasFilename && !columnIssue ? null : viewerNameSlot}
             blocked={Boolean(panel) || !!similarityDialog}
             onZoomChange={setCurrentZoom}
             waitForPresentation={waitForGallery || waitForSelection || (

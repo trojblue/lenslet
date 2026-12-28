@@ -5,6 +5,8 @@ import { usePopoverDismiss } from '../hooks/usePopoverDismiss'
 import { focusToolbarControl } from './toolbar/useToolbarFocus'
 import { originalMediaAllowsDirect } from '../../features/media/originalImageResource'
 import SettingsSource from './SettingsSource'
+import SettingsDetails from './SettingsDetails'
+import GalleryShortcuts from './GalleryShortcuts'
 import { THEME_PRESETS, resolveThemePresetId, type ThemePresetId } from '../../theme/runtime'
 import type {
   CompareOrderMode,
@@ -35,6 +37,7 @@ type SourceColumnLoad = {
 
 export type GallerySettings = {
   value: ThemePresetId
+  canWrite?: boolean
   onChange: (themeId: ThemePresetId) => void
   compactCaptions?: boolean
   onCompactCaptionsChange?: (enabled: boolean) => void
@@ -200,7 +203,7 @@ export function ImageColumnSetting({ value: selected, columns, onChange, switchi
           {switching && <span aria-hidden>Switching…</span>}
           {error && (
             <button ref={keepColumnFocus} type="button" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(!expanded)}>
-              Change failed <ChevronDown size={15} aria-hidden />
+              Change failed <ChevronDown className="disclosure-caret" size={15} aria-hidden />
             </button>
           )}
         </div>
@@ -230,6 +233,7 @@ export function ImageColumnSetting({ value: selected, columns, onChange, switchi
 
 export default function ThemeSettingsMenu({
   value,
+  canWrite = false,
   onChange,
   placement,
   compactCaptions = false,
@@ -402,6 +406,9 @@ export default function ThemeSettingsMenu({
         />
       )}
       <SettingsSource launchSession={launchSession} status={tableLaunchStatus} column={selectedSourceStatus} />
+      <SettingsDetails label="Keyboard shortcuts">
+        <GalleryShortcuts canWrite={canWrite} />
+      </SettingsDetails>
     </div>
   ) : null
 

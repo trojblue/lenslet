@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest'
 import type { BrowseItemPayload } from '../../../../lib/types'
 import {
   collectVisiblePaths,
+  getAnchorScrollTop,
+  getResumeWindowStart,
   trackViewportPhotos,
   getRestoreScrollTopForPath,
+  getSelectionScrollTop,
   getTopAnchorPathForVisibleCells,
   getTopAnchorPathForVisibleRows,
   resolveVirtualGridRestoreDecision,
@@ -33,6 +36,33 @@ function makePathToIndex(items: BrowseItemPayload[]): Map<string, number> {
 }
 
 describe('virtual grid session contracts', () => {
+  it('keeps the starting column and the last visible pixels of a photo on a distant page', () => {
+    const grid = { mode: 'grid' as const, columns: 8, rowH: 141 }
+    const windowStart = getResumeWindowStart(grid, 3200)
+    expect(windowStart).toBe(2696)
+    const saved = { path: '/near.jpg', index: 3200, windowStart, offset: 99, imageHeight: 100 }
+    const row = { start: 500, height: 141 }
+    expect(getAnchorScrollTop(saved, row, 41, 11)).toBe(610)
+    expect(getAnchorScrollTop(saved, { ...row, start: 499.8 }, 41, 11)).toBe(610)
+    expect(getAnchorScrollTop(saved, { start: 500, height: 241 }, 41, 11)).toBe(709)
+    expect(getAnchorScrollTop({ ...saved, offset: -11 }, row, 41, 11)).toBe(500)
+  })
+
+  it('keeps a reordered pair together or gives the active image priority in a short window', () => {
+    const grid = {
+      pathToIndex: makePathToIndex(['a', 'b', 'c', 'd', 'e', 'f'].map(makeItem)),
+      layout: { mode: 'grid' as const, columns: 2, rowH: 100 },
+      adaptiveRowMeta: null,
+    }
+    const picks = { paths: ['f', 'c'], active: 'c' }
+    const view = { scrollTop: 0, clientHeight: 220 }
+    expect(getSelectionScrollTop(grid, picks, view)).toBe(80)
+    const short = { ...view, clientHeight: 150 }
+    expect(getSelectionScrollTop(grid, picks, short)).toBe(100)
+    expect(getSelectionScrollTop(grid, { ...picks, active: 'f' }, short)).toBe(150)
+    expect(getSelectionScrollTop(grid, { paths: ['z'], active: null }, short)).toBeNull()
+  })
+
   it.each(['grid', 'adaptive'] as const)('reports only visible photos for %s peer updates', (mode) => {
     const items = ['a', 'b', 'c', 'd', 'e', 'f'].map(makeItem)
     const rows = [0, 1, 2].map(index => ({ index, start: index * 100, end: (index + 1) * 100 }))

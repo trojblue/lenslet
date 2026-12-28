@@ -22,10 +22,16 @@ def check_search_return(browser: Browser, base_url: str, timeout_ms: float) -> N
     try:
         page.goto(f"{base_url}/?sort=builtin%3Aname%3Aasc", wait_until="domcontentloaded")
         grid = page.get_by_role("grid", name="Gallery")
-        for count in (1000, 2000, 3000, 4000):
+        for count in (1000, 2000, 3000):
             page.locator(f'[role=grid][data-grid-loaded-count="{count}"]').wait_for()
-            grid.evaluate("el => el.scrollTop = el.scrollHeight" if count < 4000 else "el => el.scrollTop = 0")
+            grid.evaluate("el => el.scrollTop = el.scrollHeight")
+        page.locator('[role=grid][data-grid-loaded-count="4000"]').wait_for()
         search = page.get_by_role("textbox", name="Search filename, tags, notes")
+        # Start typing at the top before the browser has delivered the
+        # scroll event. The previous leading photo is three pages away.
+        search.evaluate("""input => input.addEventListener('input', () => {
+          document.querySelector('[role=grid]').scrollTop = 0
+        }, {once:true})""")
         search.fill("item_4")
         page.locator('[role=gridcell][id$="item_4000.jpg"] img[data-thumbnail-reveal="decoded"]').wait_for()
         page.evaluate("""() => {

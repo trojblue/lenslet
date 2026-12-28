@@ -20,8 +20,9 @@ def exercise_filter_chips(page: Any, base_url: str) -> dict[str, Any]:
     page.set_viewport_size({"width": 600, "height": 400})
     page.goto(f"{base_url}?{query}", wait_until="domcontentloaded")
     rail = page.locator("[data-grid-top-rail]")
-    button = page.get_by_role("button", name=f"Clear filter quality_score {lower}–{upper}", exact=True)
+    button = page.get_by_role("button", name="Clear filter quality_score 0.161–0.612", exact=True)
     button.wait_for()
+    page.get_by_role("button", name="Clear filter review_group review-0 review-2", exact=True).wait_for()
     values = rail.evaluate("""rail => {
       const bounds = rail.querySelector('.filter-bounds');
       const options = rail.querySelector('.filter-options');
@@ -37,7 +38,8 @@ def exercise_filter_chips(page: Any, base_url: str) -> dict[str, Any]:
     if (
         values["bounds"] != "0.161–0.612" or not values["fits"] or not values["approximate"]
         or values["options"] != ["review-0", "review-2"]
-        or button.get_attribute("title") != button.get_attribute("aria-label")
+        or button.get_attribute("aria-description") != f"quality_score {lower}–{upper}"
+        or button.get_attribute("title") != f"Clear filter quality_score {lower}–{upper}"
     ):
         raise SmokeFailure(f"Applied filters lost their active thresholds or categories: {values}")
 

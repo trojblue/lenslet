@@ -1,12 +1,13 @@
+import type { RequestPriority } from '../../../api/requestBudget'
 import type { BrowseItemPayload } from '../../../lib/types'
 import type { VirtualRowLike } from './virtualGridSession'
 
-export type ThumbnailPriority = 'viewer' | 'visible' | 'prefetch'
+export type ThumbnailPriority = RequestPriority
 export type VisibleRowRange = { startIndex: number; endIndex: number }
 
 // Mounting extra rows keeps focus and scroll position stable. Only the two
 // nearest rows on each side should compete for spare thumbnail slots.
-const PREFETCH_ROWS = 2
+export const PREFETCH_ROWS = 2
 
 export function rowThumbnailPriority(
   index: number,

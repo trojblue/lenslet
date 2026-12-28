@@ -1,11 +1,12 @@
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { ArrowLeft, ArrowUpToLine, ChevronLeft, ChevronRight, Minus, Plus } from 'lucide-react'
-import { MIN_IMAGE_SCALE, MAX_IMAGE_SCALE } from '../../lib/imageTransform'
+import { ArrowUpToLine } from 'lucide-react'
+import { imageTransformStyle, maxImageScale, MIN_IMAGE_SCALE } from '../../lib/imageTransform'
 import { useModalDialog } from '../../shared/hooks/useModalDialog'
 import { useDelayedVisibility } from '../../shared/hooks/useDelayedVisibility'
 import { useMediaControlRef } from '../../shared/hooks/useImageGestures'
 import { LAZY_SURFACE_LOADING_COPY_DELAY_MS } from '../../shared/ui/lazySurface'
 import { useZoomPan } from '../../shared/hooks/useZoomPan'
+import { MediaNavigation, MediaZoom } from '../../shared/ui/MediaControls'
 import FitImageButton from '../../shared/ui/FitImageButton'
 import MediaFilename from '../../shared/ui/MediaFilename'
 import { revealRankOnFocus } from './hooks/useRankingKeyboard'
@@ -34,7 +35,7 @@ export default function RankingFullscreen({
   const retryRef = useMediaControlRef<HTMLButtonElement>()
   const {
     containerRef, imgRef, scale, base, tx, ty, dragging, prepareImagePromotion, resetView,
-    zoomToPercent, handleImageKey, handlePointerDown, handlePointerMove, handlePointerUp, handlePointerCancel,
+    actual, toggleActualSize, zoomToPercent, handleImageKey, handlePointerDown, handlePointerMove, handlePointerUp, handlePointerCancel,
   } = useZoomPan()
   const [presented, setPresented] = useState<LabeledImage | null>(null)
   const [failed, setFailed] = useState<LabeledImage | null>(null)
@@ -135,9 +136,13 @@ export default function RankingFullscreen({
       onClose={(event) => { if (!event.currentTarget.open) onClose() }}
     >
       <header className="ranking-fullscreen-header">
-        <button data-initial-focus className="btn btn-ghost" aria-label="Back to ranking" onClick={onClose} title="Back to ranking (Esc)">
-          <ArrowLeft size={18} aria-hidden /><span>Back</span>
-        </button>
+        <MediaNavigation
+          backLabel="Back to ranking"
+          onBack={onClose}
+          step="image"
+          previous={targetIndex > 0 ? () => navigate(-1) : undefined}
+          next={targetIndex < instance.images.length - 1 ? () => navigate(1) : undefined}
+        />
         <div className="ranking-fullscreen-meta">
           {presented && (
             <>
@@ -146,21 +151,16 @@ export default function RankingFullscreen({
             </>
           )}
         </div>
-        <div className="ranking-zoom">
-          <button className="btn btn-icon btn-ghost" aria-label="Zoom out" onClick={() => zoomToPercent(zoom / 1.25)} disabled={!presented || scale <= MIN_IMAGE_SCALE}>
-            <Minus size={17} aria-hidden />
-          </button>
+        <MediaZoom
+          steps={{
+            zoomOut: presented && scale > MIN_IMAGE_SCALE ? () => zoomToPercent(zoom / 1.25) : undefined,
+            zoomIn: presented && scale < maxImageScale(base) ? () => zoomToPercent(zoom * 1.25) : undefined,
+          }}
+          actual={actual}
+          toggleActualSize={presented ? toggleActualSize : undefined}
+        >
           <FitImageButton percent={presented ? zoom : null} onFit={resetView} />
-          <button className="btn btn-icon btn-ghost" aria-label="Zoom in" onClick={() => zoomToPercent(zoom * 1.25)} disabled={!presented || scale >= MAX_IMAGE_SCALE}>
-            <Plus size={17} aria-hidden />
-          </button>
-        </div>
-        <button className="btn btn-icon btn-ghost" aria-label="Previous image" title="Previous image (A)" onClick={() => navigate(-1)} disabled={!targetIndex}>
-          <ChevronLeft size={19} aria-hidden />
-        </button>
-        <button className="btn btn-icon btn-ghost" aria-label="Next image" title="Next image (D)" onClick={() => navigate(1)} disabled={targetIndex === instance.images.length - 1}>
-          <ChevronRight size={19} aria-hidden />
-        </button>
+        </MediaZoom>
       </header>
       <div
         ref={containerRef}
@@ -186,7 +186,7 @@ export default function RankingFullscreen({
               aria-hidden={!displayed}
               onLoad={(event) => { if (!displayed) void decode(event.currentTarget, image) }}
               onError={() => { if (image === current.current) setFailed(image) }}
-              style={displayed ? { transform: `translate(${tx}px, ${ty}px) scale(${base * scale})` } : { visibility: 'hidden' }}
+              style={displayed ? { transform: imageTransformStyle({ base, scale, tx, ty }) } : { visibility: 'hidden' }}
             />
           )
         })}

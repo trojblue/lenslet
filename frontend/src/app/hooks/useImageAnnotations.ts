@@ -114,7 +114,8 @@ export function useImageAnnotations({
     if (access === 'blocked' || !selectedPaths.length) return
     if (viewer && (selectedPaths.length !== 1 || viewer !== selectedPaths[0])) return
     if (!viewer && origin === 'shortcut') {
-      if (isGridCellPending(document.activeElement?.closest('[role="gridcell"]'))) return
+      const focused = document.activeElement?.closest('[role="gridcell"]')
+      if (focused?.ariaSelected === 'false' || isGridCellPending(focused)) return
       // A keyboard jump can change selection before its row mounts. Do not
       // rate a single photo that the gallery has not brought into view.
       if (selectedPaths.length === 1) {

@@ -1,7 +1,6 @@
 import { finiteMetricValue } from '../../../lib/metrics'
 import type { BrowseItemPayload } from '../../../lib/types'
 import {
-  clamp01,
   computeHistogramFromValues,
   formatInputValue,
   histogramPosition,
@@ -105,40 +104,34 @@ export function metricValueFromRailProgress(
   return histogramValueAt(sortDir === 'desc' ? 1 - progress : progress, domain)
 }
 
+// Scores are ordered, with ties in folder order and missing values at
+// the end. Match the query's first nearest item even for a large tied run.
 export function closestMetricPathForValue(
   items: readonly BrowseItemPayload[],
   metricKey: string,
   targetValue: number,
+  sortDir: SortDirection,
 ): string | null {
-  const target = finiteMetricValue(targetValue)
-  if (target == null) return null
-
-  let bestPath: string | null = null
-  let bestDistance = Number.POSITIVE_INFINITY
-  for (const item of items) {
-    const value = finiteMetricValue(item.metrics?.[metricKey])
-    if (value == null) continue
-    const distance = Math.abs(value - target)
-    if (distance >= bestDistance) continue
-    bestDistance = distance
-    bestPath = item.path
+  if (!Number.isFinite(targetValue) || !items.length) return null
+  const sign = sortDir === 'desc' ? -1 : 1
+  const target = targetValue * sign
+  const scoreAt = (index: number) => {
+    const score = finiteMetricValue(items[index]?.metrics?.[metricKey])
+    return score == null ? Infinity : score * sign
   }
-  return bestPath
-}
-
-export function metricValueAtProgress(
-  values: readonly (number | null)[],
-  progress: number,
-): number | null {
-  if (!values.length) return null
-  const idx = Math.round(clamp01(progress) * (values.length - 1))
-  const direct = values[idx]
-  if (direct != null) return direct
-  for (let offset = 1; offset < values.length; offset += 1) {
-    const up = idx - offset
-    if (up >= 0 && values[up] != null) return values[up] as number
-    const down = idx + offset
-    if (down < values.length && values[down] != null) return values[down] as number
+  function firstAtLeast(value: number, end = items.length) {
+    let start = 0
+    while (start < end) {
+      const mid = Math.floor((start + end) / 2)
+      if (scoreAt(mid) < value) start = mid + 1
+      else end = mid
+    }
+    return start
   }
-  return null
+
+  const next = firstAtLeast(target)
+  if (!next) return scoreAt(0) === Infinity ? null : items[0].path
+  const previous = scoreAt(next - 1)
+  const index = scoreAt(next) - target < target - previous ? next : firstAtLeast(previous, next)
+  return items[index].path
 }

@@ -20,7 +20,7 @@ const EMPTY_ROOT_KEYS: BrowseCapabilityKeys = {
 
 describe('choosing the ordered gallery window', () => {
   const key = { identity: 'ascending', sessionResetToken: 1, viewerEntryToken: 0 }
-  const folder = { path: '/shots/1800.jpg', index: 1799, offset: 10, imageHeight: 150 }
+  const folder = { path: '/shots/1800.jpg', index: 1799, windowStart: 0, offset: 10, imageHeight: 150 }
   const path = '/shots/1.jpg'
   const gallery = resolveBrowseAnchor(null, key, null, [], null)
 
@@ -45,6 +45,17 @@ describe('choosing the ordered gallery window', () => {
     expect(resolveBrowseAnchor(gallery, pasted, path, null, folder).path).toBe(path)
     const otherFolder = { ...reentry, viewerEntryToken: 1 }
     expect(resolveBrowseAnchor(gallery, otherFolder, path, null, folder).path).toBe(path)
+  })
+
+  it('uses a previous visit once, including its row alignment, without changing folder sessions', () => {
+    const visit = { ...key, positionToken: 4 }
+    const position = { ...folder, index: 4038, windowStart: 3533 }
+    const restored = resolveBrowseAnchor(gallery, visit, null, [], position)
+    expect(restored).toMatchObject({ path: position.path, before: 505, mode: 'entry' })
+    expect(resolveBrowseAnchor(restored, visit, null, [path], position)).toBe(restored)
+    const sorted = resolveBrowseAnchor(restored, { ...visit, identity: 'descending' }, null, [path], position)
+    expect(sorted).toMatchObject({ path, mode: 'reorder' })
+    expect(sorted.before).toBeUndefined()
   })
 
   it('restores the original selection on exit even when similarity and the gallery use the same filters', () => {

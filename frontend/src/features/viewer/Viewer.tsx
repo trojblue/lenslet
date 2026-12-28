@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { viewerZoom, type ViewerZoom } from '../../lib/imageTransform'
+import { createPortal } from 'react-dom'
+import { imageTransformStyle, viewerZoom, type ViewerZoom } from '../../lib/imageTransform'
 import { galleryPathLabel } from '../../lib/imageLabels'
 import { decodeImage, useOriginalImage } from '../media/useOriginalImage'
 import { useCloseOnDoubleClick } from '../media/useCloseOnDoubleClick'
@@ -10,6 +11,7 @@ import {
   getHorizontalNavigationDelta,
   hasActiveShortcutPopup,
   hasShortcutModifier,
+  isImageSlider,
   isInputElement,
   isKeyboardRegionTarget,
   isRatingShortcutTarget,
@@ -121,7 +123,7 @@ interface ViewerProps {
   blocked: boolean
   columnRejected?: boolean
   columnNotice?: ReactNode
-  showName: boolean
+  nameSlot: HTMLElement | null
   onZoomRequestConsumed?: () => void
 }
 
@@ -141,7 +143,7 @@ export default function Viewer({
   blocked,
   columnRejected,
   columnNotice,
-  showName,
+  nameSlot,
   requestedZoomPercent,
   onZoomRequestConsumed,
 }: ViewerProps) {
@@ -154,6 +156,7 @@ export default function Viewer({
     containerRef,
     imgRef,
     prepareImagePromotion,
+    actual,
     resetView,
     zoomToPercent,
     handleImageKey,
@@ -235,12 +238,14 @@ export default function Viewer({
         if (!e.repeat && !pending && displayed?.path === path) onRate(rating)
         return
       }
-      const onSlider = e.target instanceof HTMLInputElement && e.target.type === 'range'
+      const onSlider = isImageSlider(e.target)
       if (e.key === 'Escape' && (onSlider || !isInputElement(e.target))) {
         e.preventDefault()
         onClose()
         return
       }
+      // A zoom request can precede the first decode. Keep it with that image.
+      if (onSlider && !displayed && pending) return
       if (handleImageKey(e)) {
         keyboardMove.current = null
         return
@@ -262,8 +267,8 @@ export default function Viewer({
   }, [blocked, canNext, canPrev, onClose, displayed, handleImageKey, onNavigate, onRate, path, pending])
 
   useLayoutEffect(() => {
-    onZoomChange(displayed ? viewerZoom(base, scale) : null)
-  }, [base, scale, displayed, onZoomChange])
+    onZoomChange(displayed ? viewerZoom(base, scale, actual) : null)
+  }, [base, scale, actual, displayed, onZoomChange])
 
   useLayoutEffect(() => {
     containerRef.current?.toggleAttribute('inert', blocked)
@@ -300,12 +305,14 @@ export default function Viewer({
       onPointerCancel={handlePointerCancel}
       onLostPointerCapture={handlePointerCancel}
     >
-      {showName && presented && (
+      {/* Keep the toolbar label bound to the decoded image during navigation. */}
+      {nameSlot && presented && !blocked && createPortal(
         <MediaFilename
           className="viewer-filename"
           path={presented.request.path}
           label={galleryPathLabel(presented.request.path)}
-        />
+        />,
+        nameSlot,
       )}
       {showLoader && !failure && (
         <div data-viewer-loader="neutral" className="media-loading-status" role="status">
@@ -329,7 +336,7 @@ export default function Viewer({
           label={galleryPathLabel(layer.path)}
           active={key === layer.key}
           presentedKey={displayed?.key}
-          transform={`translate(${tx}px, ${ty}px) scale(${base * scale})`}
+          transform={imageTransformStyle({ base, scale, tx, ty })}
           onSettled={pending && key === layer.key && !waitForPresentation ? settle : undefined}
         />
       ))}

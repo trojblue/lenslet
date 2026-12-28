@@ -1,5 +1,5 @@
 import React from 'react'
-import { ChevronDown, ChevronRight } from 'lucide-react'
+import { ChevronRight } from 'lucide-react'
 import { CopyRow } from './CopyRow'
 import type { InspectorWidgetId } from '../model/inspectorWidgetOrder'
 import type { QuickViewRow } from '../model/quickViewFields'
@@ -36,7 +36,6 @@ function QuickViewSectionComponent({
 }: QuickViewSectionProps): JSX.Element {
   const [customPathsOpen, setCustomPathsOpen] = React.useState(false)
   const errorId = React.useId()
-  const Chevron = customPathsOpen ? ChevronDown : ChevronRight
 
   return (
     <InspectorSection
@@ -71,7 +70,7 @@ function QuickViewSectionComponent({
           aria-expanded={customPathsOpen}
           aria-label="Toggle custom JSON paths"
         >
-          <Chevron size={15} aria-hidden />
+          <ChevronRight className="disclosure-arrow" size={15} aria-hidden />
           <span>Custom JSON paths</span>
         </button>
         {customPathsOpen && (

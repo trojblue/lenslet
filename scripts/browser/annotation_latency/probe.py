@@ -130,6 +130,41 @@ def filtered_gallery_url(base_url: str) -> str:
     return f"{base_url}/?{query}#/gallery"
 
 
+def open_wide_metrics(page: Any, timeout_ms: float) -> tuple[float, int]:
+    """Time the first usable pair of charts, including the previously unseen field."""
+    button = page.locator("button[data-metric-show-all]")
+    # The first histogram is retained but inert during the batched request.
+    # A mounted list alone can pass even with a stalled facet response.
+    timing = button.evaluate_handle("""button => {
+      const result = { peak: 0 };
+      function usable(card) {
+        const host = card?.querySelector('[data-metric-card-host][data-facet-state="ready"]');
+        const chart = host?.querySelector('svg.facet-histogram');
+        if (!chart || host.closest('[inert]') || host.dataset.facetPresentedField !== card.dataset.fieldKey ||
+            host.querySelectorAll('input:enabled').length !== 2) return false;
+        const { x, y, width, height } = chart.getBoundingClientRect();
+        return width && height && host.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+      }
+      button.addEventListener('click', ({timeStamp}) => {
+        function sample() {
+          const cards = document.querySelectorAll('[data-virtual-field-card="metric"]');
+          result.peak = Math.max(result.peak, cards.length);
+          if (usable(cards[0]) && usable(cards[1])) result.ms = performance.now() - timeStamp;
+          else requestAnimationFrame(sample);
+        }
+        requestAnimationFrame(sample);
+      }, {capture: true, once: true});
+      return result;
+    }""")
+    try:
+        button.click()
+        page.wait_for_function("t => t.ms != null", arg=timing, timeout=timeout_ms)
+        result = timing.json_value()
+        return round(result["ms"], 3), result["peak"]
+    finally:
+        timing.dispose()
+
+
 def run_superseded_filter_sequence(page: Any) -> dict[str, Any]:
     stale_body = table_query_body(["metric_000", "metric_001", "metric_002"])
     fresh_body = json.loads(json.dumps(stale_body))

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import {
-  BACKEND_BROWSE_PAGE_SIZE,
   analysisQueryKey,
   browseQueryKey,
   shouldRemoveRecursiveFolderQuery,
@@ -17,7 +16,10 @@ import { useEmbeddings } from '../../api/embeddings'
 import { cancelBrowseRequests } from '../../api/client'
 import { applyFilterAst } from '../../features/browse/model/filters'
 import { hasVisibleGridSelection } from '../../features/browse/model/gridFocus'
+import type { MetricJump } from './useMetricNavigation'
+import { closestMetricPathForValue } from '../../features/browse/model/metricRail'
 import type { GridScrollAnchor } from '../../features/browse/model/virtualGridSession'
+import { BACKEND_BROWSE_PAGE_SIZE } from '../../lib/constants'
 import { FetchError, isImageColumnError } from '../../lib/fetcher'
 import type { SimilarityState } from './useSimilarityState'
 import {
@@ -57,6 +59,7 @@ type UseAppDataScopeParams = {
   gallerySelection: string[] | null
   initialViewerPath: string | null
   viewerEntryToken: number
+  positionToken?: number
   folderPosition: GridScrollAnchor | null
   current: string
   query: string
@@ -71,12 +74,21 @@ type BrowseWindowKey = {
   identity: string | null
   sessionResetToken: number
   viewerEntryToken: number
+  positionToken?: number
 }
 
 type BrowseAnchor = BrowseWindowKey & {
   path: string | null
-  mode: 'entry' | 'reorder' | 'start'
+  value?: number
+  before?: number
+  mode: 'entry' | 'reorder' | 'start' | 'metric'
   revision: number
+}
+
+type MetricJumpRequest = {
+  origin: BrowseAnchor
+  target: BrowseAnchor
+  keepSelection: boolean
 }
 
 // Choose the destination before requesting page one. Selecting or opening
@@ -89,14 +101,19 @@ export function resolveBrowseAnchor(
   folderPosition: GridScrollAnchor | null,
 ): BrowseAnchor {
   const entering = previous?.sessionResetToken !== key.sessionResetToken
+    || (key.positionToken != null && previous?.positionToken !== key.positionToken)
   const linked = !previous || previous.viewerEntryToken !== key.viewerEntryToken
   if (!entering && !linked && previous?.identity === key.identity) return previous
   const next = { ...key, revision: (previous?.revision ?? 0) + 1 }
   if (key.identity === null) return { ...next, path: null, mode: 'entry' }
   if (linked && viewer) return { ...next, path: viewer, mode: 'entry' }
   if (entering) {
-    const resume = folderPosition && folderPosition.index >= BACKEND_BROWSE_PAGE_SIZE
-    return { ...next, path: resume ? folderPosition.path : null, mode: 'entry' }
+    if (folderPosition && (folderPosition.index >= BACKEND_BROWSE_PAGE_SIZE || folderPosition.windowStart > 0)) {
+      const { index, path, windowStart } = folderPosition
+      const before = windowStart > 0 ? index - windowStart : undefined
+      return { ...next, path, before, mode: 'entry' }
+    }
+    return { ...next, path: null, mode: 'entry' }
   }
   // Reorders and returns from similarity follow one photo. Multiple
   // selections still use the sparse lookup against the complete order.
@@ -175,7 +192,8 @@ type UseAppDataScopeResult = {
   items: BrowseItemPayload[]
   filteredCount: number
   scopeTotal: number
-  anchored: string | null
+  anchored: string | number | null
+  metricJump: MetricJump
   windowRevision: number
   ratingRestoreToken: number
   startAtTop: boolean
@@ -359,6 +377,7 @@ export function useAppDataScope({
   gallerySelection,
   initialViewerPath,
   viewerEntryToken,
+  positionToken,
   folderPosition,
   current,
   query,
@@ -425,19 +444,38 @@ export function useAppDataScope({
     viewState.sort,
   ])
   const identity = JSON.stringify([sessionResetToken, analysisQueryKey(browseQueryOptions)])
-  const windowKey = { identity: similarityActive ? null : identity, sessionResetToken, viewerEntryToken }
+  const windowKey = { identity: similarityActive ? null : identity, sessionResetToken, viewerEntryToken, positionToken }
   const [previousAnchor, setAnchor] = useState<BrowseAnchor | null>(null)
-  const anchor = resolveBrowseAnchor(previousAnchor, windowKey, initialViewerPath, gallerySelection, folderPosition)
-  if (previousAnchor !== anchor) setAnchor(anchor)
+  const origin = resolveBrowseAnchor(previousAnchor, windowKey, initialViewerPath, gallerySelection, folderPosition)
+  if (previousAnchor !== origin) setAnchor(origin)
+  // A seek requests a single window from the same order. Keep the origin
+  // available until the new photo is decoded, including on failure or Escape.
+  const [request, setRequest] = useState<MetricJumpRequest | null>(null)
+  const jumpRevision = useRef(0)
+  const [resumeWindow, setResumeWindow] = useState(false)
+  useEffect(() => { if (resumeWindow) setResumeWindow(false) }, [resumeWindow])
+  const jump = request?.origin === origin ? request.target : null
+  if (request && !jump) setRequest(null)
+  const startJump = useCallback((value: number, keepSelection: boolean) => {
+    // A cancelled page may still be cached when trying the same score again.
+    jumpRevision.current = Math.max(jumpRevision.current, origin.revision) + 1
+    const target: BrowseAnchor = {
+      ...origin, mode: 'metric', value, path: null, before: undefined, revision: jumpRevision.current,
+    }
+    setRequest({ origin, target, keepSelection })
+  }, [origin])
+  const anchor = jump ?? origin
   const anchorPath = anchor.path
-  const goToStart = useCallback(() => setAnchor(prev => prev && { ...prev, path: null, mode: 'start' }), [])
+  const goToStart = useCallback(() => setAnchor(prev => prev && { ...prev, path: null, before: undefined, value: undefined, mode: 'start' }), [])
   // A prior visit to this image might have loaded many surrounding pages.
   // Re-enter at its current position, without refetching that entire range.
-  const windowOptions = useMemo(() => anchorPath ? {
+  const windowOptions = useMemo(() => anchorPath || anchor.value != null ? {
     ...browseQueryOptions,
     anchorPath,
+    anchorBefore: anchor.before,
+    anchorValue: anchor.value,
     generationToken: `${browseQueryOptions.generationToken}:${anchor.revision}`,
-  } : browseQueryOptions, [browseQueryOptions, anchorPath, anchor.revision])
+  } : browseQueryOptions, [browseQueryOptions, anchorPath, anchor.before, anchor.value, anchor.revision])
   const browseTargetIdentity = useMemo(() => (
     similarityState
       ? JSON.stringify(['similarity', similarityState.createdAt, viewState.filters])
@@ -456,6 +494,7 @@ export function useAppDataScope({
   const waitingForFields = panelRequest.tool !== 'folders' && metricsSchema?.state === 'pending'
   const { query: browseQuery, data: browseData, refreshing } = useBrowseQuery({
     ...windowOptions,
+    resumeWindow,
     enabled: !similarityActive && browseQueryUnavailableReason === null && !waitingForFields,
   })
   const refetch = useCallback(() => browseQuery.refetch(), [browseQuery.refetch])
@@ -594,6 +633,15 @@ export function useAppDataScope({
   const hasMoreFolderItems = !similarityActive && browseQueryUnavailableReason === null && browseQuery.hasNextPage
   const windowOffset = similarityActive ? 0 : firstBrowsePage?.offset ?? 0
   const initialPage = browseData?.pages[browseData.pageParams.indexOf(0)]
+  const jumpPath = useMemo(() => (
+    jump?.value != null && viewState.sort.kind === 'metric' && initialPage
+      ? closestMetricPathForValue(items, viewState.sort.key, jump.value, viewState.sort.dir) : null
+  ), [initialPage, items, jump, viewState.sort])
+  const finishJump = useCallback((accept: boolean) => {
+    if (accept && jump && jumpPath) setAnchor({ ...jump, path: jumpPath })
+    else if (jump) setResumeWindow(true)
+    setRequest(null)
+  }, [jump, jumpPath])
   // An anchored response either contains the linked image or establishes
   // its absence. Closing an excluded image needs no additional lookup.
   const excluded = firstBrowsePage?.excludedRatingPath
@@ -601,7 +649,8 @@ export function useAppDataScope({
     excluded && gallerySelection ? gallerySelection.filter(path => path !== excluded) : gallerySelection
   ), [excluded, gallerySelection])
   const anchorChecked = initialPage && unchecked?.length === 1 && unchecked[0] === anchorPath
-  const checkSelection = (hasMoreFolderItems || windowOffset > 0) && browseQuery.isFetched && !anchorChecked
+  const checkSelection = (!jump || request?.keepSelection) && (hasMoreFolderItems || windowOffset > 0)
+    && browseQuery.isFetched && !anchorChecked
   // Viewer return has an explicit destination even if a live reorder moved
   // the photo out of the gallery while its selection was suppressed.
   const lastViewer = useRef(initialViewerPath)
@@ -613,9 +662,13 @@ export function useAppDataScope({
   const follow = ratingOrder && single && !loaded && single !== anchorPath
     && (single === lastViewer.current || single === rating.missing || hasVisibleGridSelection(single, true))
   if (follow) setAnchor({ ...anchor, path: single, mode: 'reorder', revision: anchor.revision + 1 })
+  // Selected positions belong to the order and its generation. Moving
+  // the viewport within that order does not change a verified position.
+  const selectionIdentity = jump && !firstBrowsePage ? null
+    : JSON.stringify([identity, browseProjection, firstBrowsePage?.generation_token, excluded])
   const selectedWindow = useSelectedWindow(
     browseQueryOptions,
-    JSON.stringify([browseTargetIdentity, firstBrowsePage?.generation_token, excluded]),
+    selectionIdentity,
     checkSelection && !loaded && !follow ? unchecked : null,
     browsePaths,
   )
@@ -626,8 +679,8 @@ export function useAppDataScope({
   }, [fetchPreviousPage])
   // Fill a small gap automatically. A distant image must never cause a
   // full scan, even when the user later pages back toward the beginning.
-  const fillPrefix = anchor.mode === 'entry' && anchorPath !== null && windowOffset > 0 && initialPage !== undefined
-    && initialPage.offset <= 2 * BACKEND_BROWSE_PAGE_SIZE
+  const fillPrefix = anchor.mode === 'entry' && anchor.before == null && anchorPath !== null && windowOffset > 0
+    && initialPage !== undefined && initialPage.offset <= 2 * BACKEND_BROWSE_PAGE_SIZE
   // Restoring the visible row needs the final row layout. Publishing a
   // temporary slice first can move a selected photo when the prefix arrives.
   const restoringPosition = fillPrefix && anchorPath === folderPosition?.path && !browseQuery.isError
@@ -639,6 +692,12 @@ export function useAppDataScope({
   }, [fetchNextPage])
   const rejected = isImageColumnError(browseQuery.error)
   const browseFailed = browseQuery.isError && !refreshing && !browseQuery.isFetchPreviousPageError && !rejected
+  let jumpError = null
+  if (jump && !rejected && !browseQuery.isFetching) {
+    if (browseQuery.error) jumpError = browseQuery.error
+    else if (selectedWindow.failed) jumpError = new Error('Couldn’t check the selection.')
+    else if (initialPage && !jumpPath) jumpError = new Error('No matching score is available.')
+  }
   const loadMoreFolderItems = hasMoreFolderItems && !browseQuery.isFetching && !browseFailed && !rejected
     ? fetchMore
     : undefined
@@ -649,7 +708,7 @@ export function useAppDataScope({
     data,
     isLoading: similarityState ? similarityState.status === 'pending' : browseQuery.isLoading || waitingForFields,
     isFetching: !similarityActive && browseQuery.isFetching && !browseQuery.isFetchingNextPage && !browseQuery.isFetchingPreviousPage,
-    isError: similarityState ? similarityState.status === 'failed' : browseFailed,
+    isError: similarityState ? similarityState.status === 'failed' : browseFailed && !jump,
     selectionFailed: selectedWindow.failed,
     selectionPending: selectedWindow.pending,
     offPageItems,
@@ -673,7 +732,8 @@ export function useAppDataScope({
     items,
     filteredCount,
     scopeTotal,
-    anchored: anchorPath,
+    anchored: anchor.value ?? anchorPath,
+    metricJump: { start: startJump, finish: finishJump, pending: !!jump, path: jumpPath, error: jumpError },
     windowRevision: anchor.revision,
     ratingRestoreToken: rating.ratingRestoreToken,
     startAtTop: anchor.mode === 'start',
@@ -693,7 +753,8 @@ export function useAppDataScope({
     analysisUnsupportedMetricIntent,
     browseTargetIdentity,
     browseTargetSettled: similarityState ? similarityState.status === 'ready' : (
-      firstBrowsePage !== undefined && browseQuery.isFetched && !refreshing && !rejected && !selectedWindow.pending && !restoringPosition
+      firstBrowsePage !== undefined && browseQuery.isFetched && !refreshing && !rejected && !selectedWindow.pending
+      && !restoringPosition && (!jump || (!!jumpPath && !jumpError))
     ),
   }
 }

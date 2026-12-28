@@ -198,6 +198,23 @@ describe('thumb prefetch api contract', () => {
   beforeEach(resetPrefetchTestState)
   afterEach(resetPrefetchTestState)
 
+  it('gives the latest focused thumbnail the next slot without restarting a shared download', async () => {
+    const started: string[] = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+      started.push(new URL(String(url), 'http://localhost').searchParams.get('path')!)
+      return new Response('image')
+    })
+    const { thumb: limit } = getBrowseRequestBudgetSnapshot().limits
+    const occupied = Array.from({ length: limit }, (_, i) => api.getThumb(`/active-${i}.jpg`))
+    const row = ['/first.jpg', '/second.jpg', '/third.jpg'].map(path => api.getThumb(path, undefined, 'visible'))
+    const inspector = api.getThumb('/second.jpg')
+    thumbCache.prioritize('/third.jpg')
+    expect(started).toHaveLength(limit)
+    await Promise.all([...occupied, ...row, inspector])
+    expect(started.slice(limit)).toEqual(['/third.jpg', '/second.jpg', '/first.jpg'])
+    expect(getBrowseRequestBudgetSnapshot().peakInflight.thumb).toBe(limit)
+  })
+
   it('shares a transfer through prefetch, a row remount and independent Inspector cancellation', async () => {
     let finish!: (response: Response) => void
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(

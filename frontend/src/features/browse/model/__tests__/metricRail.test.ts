@@ -7,7 +7,6 @@ import {
   galleryScorePrecision,
   metricRailProgressFromValue,
   metricRailStopForKey,
-  metricValueAtProgress,
   metricValueFromRailProgress,
   resolveMetricRailPresentation,
 } from '../metricRail'
@@ -91,8 +90,8 @@ describe('metric rail model', () => {
       makeItem('/missing.jpg', null),
     ]
 
-    expect(closestMetricPathForValue(items, 'score', 63)).toBe('/mid.jpg')
-    expect(closestMetricPathForValue(items, 'score', 2)).toBe('/low.jpg')
+    expect(closestMetricPathForValue(items, 'score', 63, 'desc')).toBe('/mid.jpg')
+    expect(closestMetricPathForValue(items, 'score', 2, 'desc')).toBe('/low.jpg')
   })
 
   it('keeps extreme finite distributions aligned when inspecting or scrubbing the rail', () => {
@@ -107,9 +106,19 @@ describe('metric rail model', () => {
     }
   })
 
-  it('keeps the scroll marker tied to the nearest visible ordered metric value', () => {
-    expect(metricValueAtProgress([100, 80, null, 20], 0.66)).toBe(80)
-    expect(metricValueAtProgress([100, 80, null, 20], 0.5)).toBe(80)
+  it('resolves ties in gallery order, ignoring the unscored tail even at extremes', () => {
+    const missing = makeItem('/missing.jpg', null)
+    const same = [makeItem('/first.jpg', 2), makeItem('/second.jpg', 2)]
+    const higher = makeItem('/higher.jpg', 6)
+    const ascending = [...same, higher, missing]
+    const descending = [higher, ...same, missing]
+    expect(closestMetricPathForValue(ascending, 'score', 4, 'asc')).toBe('/first.jpg')
+    expect(closestMetricPathForValue(descending, 'score', 4, 'desc')).toBe('/higher.jpg')
+    expect(closestMetricPathForValue(descending, 'score', -10, 'desc')).toBe('/first.jpg')
+    expect(closestMetricPathForValue(ascending, 'score', 22, 'asc')).toBe('/higher.jpg')
+    expect(closestMetricPathForValue([missing], 'score', 1, 'desc')).toBeNull()
+    const extreme = [makeItem('/a.jpg', 1.7e308), makeItem('/b.jpg', 1.6e308)]
+    expect(closestMetricPathForValue(extreme, 'score', -1e308, 'desc')).toBe('/b.jpg')
   })
 
   it('builds a value-domain histogram from finite values', () => {

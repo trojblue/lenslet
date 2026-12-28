@@ -25,7 +25,6 @@ import {
 import type {
   AcceptedEventIdentity,
   LabelPersistenceState,
-  PresenceEvent,
   Sidecar,
   StarRating,
 } from '../../lib/types'
@@ -99,7 +98,6 @@ type UseAppSyncEventsParams = {
   initialEpoch?: string
   queryClient: QueryClient
   updateItemCaches: (payload: ItemCacheUpdatePayload, options?: ItemCacheUpdateOptions) => void
-  applyPresenceCounts: (counts: PresenceEvent[]) => void
   markRecentActivity: (path: string, eventType: RecentActivityKind, eventId: number | null) => void
   markRecentTouch: (path: string, eventType: RecentActivityKind, updatedAt?: string | null) => void
   updateLastEdited: (updatedAt?: string | null) => void
@@ -125,7 +123,6 @@ export function useAppSyncEvents({
   initialEpoch,
   queryClient,
   updateItemCaches,
-  applyPresenceCounts,
   markRecentActivity,
   markRecentTouch,
   updateLastEdited,
@@ -325,16 +322,10 @@ export function useAppSyncEvents({
         )
         return
       }
-      if (evt.type === 'presence') {
-        const data = evt.data
-        if (!data?.gallery_id) return
-        applyPresenceCounts([data])
-        return
-      }
+      if (evt.type === 'presence') return
 
-      const data = evt.data as { path?: string }
-      if (!data?.path) return
-      const path = data.path
+      const path = evt.data?.path
+      if (!path) return
 
       if (evt.type === 'item-updated') {
         const payload = evt.data
@@ -392,7 +383,6 @@ export function useAppSyncEvents({
       disconnectEvents()
     }
   }, [
-    applyPresenceCounts,
     initialEventId,
     initialEpoch,
     markRecentActivity,

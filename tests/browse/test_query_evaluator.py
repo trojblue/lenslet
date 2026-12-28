@@ -417,6 +417,20 @@ def test_anchor_preserves_significant_whitespace_in_gallery_ids() -> None:
     assert evaluate_browse_records(records, sibling).window == (records[2],)
 
 
+def test_resume_keeps_row_alignment_without_changing_centered_refreshes() -> None:
+    records = tuple(_record(f"img{i}.jpg") for i in range(9))
+    base = BrowseQuerySpec(
+        "/gallery", True, 1, 4, sort=BuiltinSortSpec("name", "asc"), anchor_path="/gallery/img4.jpg",
+    )
+    positioned = replace(base, anchor_before=3)
+    assert evaluate_browse_records(records, positioned).window == records[1:5]
+    assert evaluate_browse_records(records, base).window == records[2:6]
+    assert browse_window_request_token(base) != browse_window_request_token(positioned)
+    assert evaluate_browse_records(records, replace(positioned, anchor_path="/gallery/img0.jpg")).offset == 0
+    tail = replace(base, anchor_before=1, anchor_path="/gallery/img8.jpg")
+    assert evaluate_browse_records(records, tail).window == records[7:]
+
+
 def test_anchor_tracks_surviving_image_or_preserves_its_window_when_filtered_out() -> None:
     records = tuple(_record(f"img{i}.jpg") for i in range(8))
     base = BrowseQuerySpec(

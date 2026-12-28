@@ -605,6 +605,17 @@ def run_adaptive_geometry_checks(page: Any, timeout_ms: float) -> list[dict[str,
         )
         page.wait_for_timeout(220)
         snapshot = collect_adaptive_geometry_evidence(page, name)
+        # The panorama and the tall photo can be in opposite windows.
+        # Inspect both ends without counting overlapping rows twice.
+        if snapshot["rowCount"] > len(snapshot["rows"]):
+            grid = page.get_by_role("grid", name="Gallery")
+            grid.evaluate("grid => { grid.scrollTop = grid.scrollHeight }")
+            grid.locator(f'[role=row][aria-rowindex="{snapshot["rowCount"]}"]').wait_for(timeout=timeout_ms)
+            last = collect_adaptive_geometry_evidence(page, name)
+            seen = {row["rowIndex"] for row in snapshot["rows"]}
+            snapshot["rows"].extend(row for row in last["rows"] if row["rowIndex"] not in seen)
+            grid.evaluate("grid => { grid.scrollTop = 0 }")
+            grid.locator('[role=row][aria-rowindex="1"]').wait_for(timeout=timeout_ms)
         assert_adaptive_geometry(snapshot)
         evidence.append(snapshot)
     page.set_viewport_size({"width": 1440, "height": 920})

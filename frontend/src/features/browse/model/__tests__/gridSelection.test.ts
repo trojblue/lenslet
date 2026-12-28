@@ -32,6 +32,8 @@ describe('gallery selection gestures', () => {
   it('keeps normal browsing selection and modifier-click behavior', () => {
     const normal = { ...picks, multiSelectMode: false }
     expect(gridSelectionChange({ ...normal, source: 'move' })?.paths).toEqual(['c'])
+    expect(gridSelectionChange({ ...normal, source: 'move', additive: true })).toBeNull()
+    expect(gridSelectionChange({ ...normal, source: 'space' })?.paths).toEqual(['d', 'a', 'c'])
     expect(gridSelectionChange({ ...normal, source: 'click' })?.paths).toEqual(['c'])
     expect(gridSelectionChange({ ...normal, source: 'click', additive: true })?.paths).toEqual(['d', 'a', 'c'])
   })

@@ -2,7 +2,7 @@
 
 [Run the example notebook](examples/notebook_example.ipynb) to compare three local images without downloading a dataset. It generates the images in a temporary directory.
 
-Install Lenslet in the Python 3.10–3.13 environment that runs your notebook or script. For a checkout, follow the [source installation instructions](README.md#installation).
+Install Lenslet in the Python 3.10–3.13 environment that runs your notebook or script. For a checkout, follow the [source installation instructions](DEVELOPMENT.md#development-setup).
 
 ```bash
 pip install lenslet
@@ -90,7 +90,7 @@ with open("review.parquet", "xb") as output:
     pq.write_table(pa.Table.from_pylist(rows), output)
 ```
 
-From the same directory, open the table with the [command line](README.md#command-line-interface). Lenslet stores annotations beside the table.
+From the same directory, open the table from the [command line](docs/cli.md#local-images-and-tables). Lenslet stores annotations beside the table.
 
 ```bash
 lenslet review.parquet --source-column source --path-column path --base-dir runs
@@ -127,7 +127,7 @@ Start a new workspace on a separate port.
 lenslet picks.parquet --source-column source --path-column path --base-dir picked-images --port 7722
 ```
 
-In **All images**, sort by **Table order** ascending, then [share the review](README.md#share-a-review) using **Copy view link**. This workspace has its own annotations. The original table's scores and Lenslet edits stay in the original workspace.
+In **All images**, sort by **Table order** ascending, then [share the review](docs/review.md#share-a-review) using **Copy view link**. This workspace has its own annotations. The original table's scores and Lenslet edits stay in the original workspace.
 
 ## Options and remote files
 
@@ -142,4 +142,4 @@ pip install "lenslet[s3]"      # S3 images
 pip install "lenslet[remote]"  # Remote tables
 ```
 
-Run [the example script](examples/programmatic_api_example.py) from a directory containing `runs/*.png`. See the [Python API](README.md#programmatic-api-pythonjupyter) and [module map](README.md#module-map-post-refactor-baseline) for details.
+Run [the example script](examples/programmatic_api_example.py) from a directory containing `runs/*.png`. See the [module map](DEVELOPMENT.md#module-map) for the launchers and storage implementations.

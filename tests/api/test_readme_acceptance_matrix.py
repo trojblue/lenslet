@@ -11,6 +11,7 @@ from lenslet.web.models import EmbeddingSearchRequest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+CLI_GUIDE = REPO_ROOT / "docs" / "cli.md"
 TREE_ENTRY_RE = re.compile(r"^(?P<prefix>(?:│   |\s{4})*)(?:├──|└──) (?P<name>[^#]+)")
 AGENTS_BROWSER_SMOKE_MODULES = (
     "scripts.browser.gui_smoke.acceptance",
@@ -156,7 +157,7 @@ def test_root_docs_do_not_reference_removed_backend_modules() -> None:
 
 def test_documented_optional_extras_match_runtime_install_messages() -> None:
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    guide = CLI_GUIDE.read_text(encoding="utf-8")
     quickstart = (REPO_ROOT / "QUICKSTART_API.md").read_text(encoding="utf-8")
     cli_browse = (REPO_ROOT / "src" / "lenslet" / "cli" / "browse.py").read_text(encoding="utf-8")
     embedder = (REPO_ROOT / "src" / "lenslet" / "embeddings" / "embedder.py").read_text(
@@ -169,16 +170,16 @@ def test_documented_optional_extras_match_runtime_install_messages() -> None:
     assert '"torch>=2"' in pyproject
     assert '"torchvision>=0.17"' in pyproject
 
-    assert 'pip install "lenslet[remote]"' in readme
+    assert 'pip install "lenslet[remote]"' in guide
     assert 'pip install "lenslet[remote]"' in quickstart
     assert 'pip install "lenslet[remote]"' in cli_browse
-    assert 'pip install "lenslet[embed]"' in readme
+    assert 'pip install "lenslet[embed]"' in guide
     assert 'pip install "lenslet[embed]"' in embedder
 
 
-def test_readme_embedding_search_example_matches_request_contract() -> None:
-    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    section = readme.split("### Embedding Similarity Search", maxsplit=1)[1]
+def test_cli_guide_embedding_search_example_matches_request_contract() -> None:
+    guide = CLI_GUIDE.read_text(encoding="utf-8")
+    section = guide.split("### Search by API", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
     raw_payload = re.search(r"-d '([^']+)'", section)
     vector_request = re.search(r"request = (\{[^\n]+\})", section)
 
@@ -228,15 +229,21 @@ def test_development_documents_skip_debt_gate() -> None:
     assert "distort prioritization" in development
 
 
-def test_quickstart_local_links_reference_existing_paths() -> None:
-    quickstart = (REPO_ROOT / "QUICKSTART_API.md").read_text(encoding="utf-8")
-    missing: list[str] = []
-
-    for target in re.findall(r"\[[^\]]+\]\(([^)]+)\)", quickstart):
-        if target.startswith(("http://", "https://", "#")):
-            continue
-        path = target.split("#", 1)[0]
-        if path and not (REPO_ROOT / path).exists():
-            missing.append(target)
-
-    assert missing == []
+def test_guide_links_and_pypi_readme_assets_resolve() -> None:
+    # PyPI renders the README outside the checkout. Resolve its public links
+    # against this tree so the test also works before new guides reach main.
+    readme = REPO_ROOT / "README.md"
+    guides = [readme, REPO_ROOT / "QUICKSTART_API.md", CLI_GUIDE, REPO_ROOT / "docs/review.md"]
+    for doc in guides:
+        for target in re.findall(r"\[[^\]]*\]\(([^)]+)\)", doc.read_text(encoding="utf-8")):
+            path = target.split("#", 1)[0]
+            if not path:
+                continue
+            if doc == readme:
+                assert path.startswith("https://"), target
+            local = path.removeprefix("https://github.com/trojblue/lenslet/blob/main/")
+            local = local.removeprefix("https://raw.githubusercontent.com/trojblue/lenslet/main/")
+            if local.startswith(("http://", "https://")):
+                continue
+            base = REPO_ROOT if local != path else doc.parent
+            assert (base / local).exists(), f"{doc.name}: {target}"

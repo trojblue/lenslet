@@ -1,6 +1,6 @@
 [project]
 name = "lenslet"
-version = "0.4"
+version = "0.5.0"
 description = "Browse image folders and Parquet datasets, compare model outputs and share annotations"
 readme = "README.md"
 requires-python = ">=3.10,<3.14"
@@ -69,6 +69,8 @@ lenslet = "lenslet.cli.main:main"
 [project.urls]
 Homepage = "https://github.com/trojblue/lenslet"
 Repository = "https://github.com/trojblue/lenslet"
+Documentation = "https://github.com/trojblue/lenslet/blob/main/docs/README.md"
+Releases = "https://github.com/trojblue/lenslet/releases"
 
 [build-system]
 requires = ["hatchling"]
@@ -85,11 +87,13 @@ only-include = [
     "QUICKSTART_API.md",
     "DEVELOPMENT.md",
     "constraints/runtime-py313.txt",
+    "docs/README.md",
+    "docs/review.md",
+    "docs/cli.md",
     "docs/DESIGN_SYSTEM.md",
     "docs/images/lenslet-review.jpg",
     "examples/notebook_example.ipynb",
     "examples/programmatic_api_example.py",
-    "scorecard.png",
 ]
 artifacts = ["src/lenslet/frontend/**"]
 

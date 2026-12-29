@@ -1,14 +1,6 @@
 # Development Guide
 
-This document covers development setup, architecture, and contribution guidelines for Lenslet.
-
-Release one-liner:
-```bash
-cd frontend && npm run build && cd ..
-rsync -a --delete frontend/dist/ src/lenslet/frontend/
-python -m build
-```
-
+Start with [development setup](#development-setup). Use the [module map](#module-map) and [gallery API](#gallery-api) to trace a request. For a release, follow [publishing](#publishing).
 
 ## Project Structure
 
@@ -56,11 +48,10 @@ lenslet/
 
 ```bash
 # Clone repository
-git clone <repo-url>
+git clone https://github.com/trojblue/lenslet.git
 cd lenslet
 
 # Install the validated Python 3.13 runtime stack used in this repo
-python -m pip install -c constraints/runtime-py313.txt -e .
 python -m pip install -c constraints/runtime-py313.txt -e ".[dev]"
 ```
 
@@ -95,7 +86,7 @@ The proxy preserves the browser’s origin. Lenslet’s default write policy tre
 
 #### UI controls
 
-See [Review a dataset](README.md#review-a-dataset) and [Work from the keyboard](README.md#work-from-the-keyboard) for the gallery and viewer controls. Check both docked and temporary panels against the [presentation contract](docs/DESIGN_SYSTEM.md).
+See [Review a dataset](docs/review.md) and [Work from the keyboard](docs/review.md#work-from-the-keyboard) for the gallery and viewer controls. Check both docked and temporary panels against the [presentation contract](docs/DESIGN_SYSTEM.md).
 
 ### Running the Backend
 
@@ -113,23 +104,36 @@ python -m lenslet.cli /path/to/images --reload
 
 ## Architecture
 
-### Backend
+### Module map
 
-`src/lenslet/server.py` is intentionally a stable facade. Route, runtime, and media internals live under `src/lenslet/web/`:
-- `web/app/factory.py` composes app creation flows for directory, table, dataset, and storage launches.
-- `web/app/builder.py`, `web/app/base.py`, and `web/app/runtime.py` assemble FastAPI routes and shared runtime state.
-- `web/browse.py`, `web/media.py`, `web/metadata.py`, and `web/og/` own browse payloads, file/thumb responses, image metadata parsing, and OG data/style helpers with lazy rendering.
-- `web/routes/` owns route registration by domain.
-- `web/sync/labels.py` and `web/sync/persistence.py` restore and save annotations. `web/sync/events.py` and `web/sync/presence.py` handle event replay and presence.
+Backend paths below are relative to `src/lenslet/`. Start at the public interface for the workflow, then follow the request into the relevant domain.
 
-**Storage Layer** (`storage/`)
-- `LocalStorage`: Read-only filesystem access with path security
-- `MemoryStorage`: Wraps LocalStorage with in-memory caching
-- `TableStorage`: Table-backed browse storage using `table/schema.py`, `table/index.py`, `table/row_scan.py`, `table/launch.py`, and `table/pyarrow_runtime.py`
-- `DatasetStorage`: Programmatic dataset-map browse storage
-- Shared source-backed helpers live in `source/paths.py`, `image_media.py`, `index_assembly.py`, `source/media.py`, `source/state.py`, and `source/catalog.py`.
+| Area | Where to look |
+| --- | --- |
+| Entry points | `api.py` exposes the Python launchers. `cli/main.py` dispatches to `cli/browse.py` or `cli/rank.py`. `server.py` is the public FastAPI facade. |
+| App setup | `web/app/factory.py` selects the directory, table, dataset or storage builder. `web/app/builder.py` and `web/app/base.py` assemble the app. `web/runtime.py` creates the broker, label writer, caches and work queues. `web/lifecycle.py` manages startup and shutdown. |
+| Requests | `web/routes/common.py` registers the folder, search, export, item, media, table settings and event routes. Other modules in `web/routes/` handle presence, views, embeddings, the app shell and link previews. Check `web/auth.py` and `web/permissions.py` for write access. |
+| Folders and tables | `storage/base.py` defines storage protocols. `storage/local/` and `storage/memory/` serve directories. `storage/dataset/` handles named lists. `storage/source/` shares path resolution, catalogs, probes and media reads between datasets and tables. |
+| Parquet launch | `storage/table/launch.py`, `launch_sources.py`, `schema.py` and `pyarrow_runtime.py` select sources and prepare the schema. `index.py`, `row_scan.py` and `row_store.py` build the browse index. |
+| Ordered results | Start in `web/routes/folders.py`. Under `storage/table/`, follow requests through `query_coordinator.py`, `query_engine.py` and `query_execution.py`. Numeric filters and distributions live in `query_numeric.py` and `query_distributions.py`. |
+| Media | `web/media.py`, `web/thumbs.py` and `web/preview.py` serve originals, thumbnails and display copies. `web/metadata.py` reads metadata. `web/cache/`, `web/export/` and `web/og/` handle caches, comparisons and link previews. |
+| Shared reviews | `workspace.py` owns workspace paths and saved views. In `web/sync/`, `labels.py` and `persistence.py` handle the annotation log and snapshots. `events.py` and `presence.py` handle replay and presence. |
+| Optional workflows | `embeddings/` handles feature vectors, search and optional dependencies. `ranking/` owns ranking sessions, validation, persistence and export. |
 
-**API Endpoints:**
+The React 18 source is under `frontend/src/`. Vite packages it for the Python server.
+
+| Area | Where to look |
+| --- | --- |
+| App and requests | `app/` composes the shell, routing and shared state. `api/` handles HTTP, event streams and request budgets. TanStack Query manages server data. |
+| Gallery | `features/browse/` owns the virtualized grid, filters and folder navigation. `features/metrics/` owns distributions and derived scores. |
+| Review tools | `features/inspector/` owns annotations, metadata and comparison exports. `features/ranking/` owns the ranking board and session state. |
+| Presentation | `shared/` and `theme/` hold common controls, styles and persisted themes. Check the [design system](docs/DESIGN_SYSTEM.md) before changing what appears during a transition. |
+
+### Gallery API
+
+- `POST /folders/query` pages through ordered results. For a metric sort, pass a finite `anchor_value` to center the page on the nearest score. Ties follow gallery order. Omit `anchor_path`, `window_paths` and `offset` for that request.
+  To return to an image, pass its `anchor_path`. By default Lenslet centers the image in a full page. To restore a grid row, use `anchor_before` with the path to request the number of preceding images, from zero to `limit - 1`. The last page may be shorter.
+- `POST /folders/facets` provides counts and distributions for the full matching population. See [gallery reads and live updates](#gallery-reads-and-live-updates) for paging during concurrent edits.
 - `GET /folders?path=<path>` - List folder contents
   - Recursive mode uses `recursive=1` and returns the full recursive payload in one response.
   - `count_only=1` returns the recursive count without materializing the item payload.
@@ -150,8 +154,10 @@ python -m lenslet.cli /path/to/images --reload
   - With a live connection and an open Inspector, Lenslet also prepares the next small local photo’s details. The same subscriptions receive peer edits before that photo appears.
 - `GET /file?path=<path>` - Get the original file. Lenslet serves local files directly and streams supported remote responses. Other storage backends can return the original bytes.
   - Prefetch callers must use `x-lenslet-prefetch: viewer|compare`
-- `GET /search?q=<query>` - Search items
-- `GET /health` - Health check
+- `POST /file/archive` accepts a JSON object with a `paths` array in download order. See [export limits](docs/review.md#export-a-review).
+- `GET /search?q=<query>` searches items by text.
+- `POST /embeddings/search` accepts [queries by image path or vector](docs/cli.md#search-by-api).
+- `GET /health` reports the workspace, permissions, indexing progress and current event position.
   - Includes hotpath counters/timers under `hotpath.counters` and `hotpath.timers_ms`
 
 #### Protecting edits across column changes and restarts
@@ -159,21 +165,6 @@ python -m lenslet.cli /path/to/images --reload
 For table edits, read `source_column_id` and `source_publication` together from `GET /table/source-columns`. Send the ID when present as `X-Lenslet-Image-Column` and the publication as `X-Lenslet-Image-Publication` on PATCH and PUT. The ID stays stable for links. The publication changes on restart and on every switch, even when returning to the original column. If HTTP 409 reports `image_column_changed`, refresh the column and let the reviewer decide what to save.
 
 After a storage failure, another edit can reuse an unflushed revision number. For PATCH, include the original values of the fields being edited in `before`, such as `{"before":{"notes":"Clouds"},"set_notes":"Rain","base_version":3}`. For `set_tags`, include the entire original list. For `add_tags` and `remove_tags`, include only the affected tags that were originally present. The browser sends these optional checks automatically.
-
-### Frontend
-
-**Tech Stack:**
-- React 18
-- TanStack Query for data fetching
-- TanStack Virtual for grid virtualization
-- Radix UI for accessible components
-- Tailwind CSS for styling
-
-**Key Features:**
-- Virtualized grid for smooth scrolling with thousands of images
-- Real-time metadata editing
-- Keyboard navigation
-- Dark theme
 
 ## Building and Testing
 
@@ -195,22 +186,11 @@ python -m pip install -c constraints/runtime-py313.txt -e .
 lenslet /path/to/images --port 7070
 ```
 
-### Build the Package
-
-```bash
-# Ensure the validated runtime stack and dev extras are installed
-python -m pip install -c constraints/runtime-py313.txt -e ".[dev]"
-
-# Build wheel and source distribution
-python -m build
-
-# Check the wheel contents
-unzip -l dist/lenslet-*.whl
-```
+See [Build the release files](#build-the-release-files) for package checks.
 
 ### Update the Frontend
 
-When frontend changes are made:
+After frontend changes, rebuild and copy the bundle. With a local gallery running on port 7070, check that the server returns the HTML and manifest.
 
 ```bash
 # Build frontend
@@ -224,9 +204,6 @@ rsync -a --delete frontend/dist/ src/lenslet/frontend/
 # Smoke-check packaged shell response
 curl -fsS http://127.0.0.1:7070/index.html > /dev/null
 curl -fsS http://127.0.0.1:7070/manifest.json > /dev/null
-
-# Rebuild Python package
-python -m build
 ```
 
 Keep Vite's `manifest.json`, the HTML and the hashed assets from the same build.
@@ -246,21 +223,29 @@ the arrows used to review whitespace edits. Vite builds the font from
 [`scripts/subset_ui_font.py`](scripts/subset_ui_font.py). Normal builds
 use the checked-in WOFF2 file.
 
-### Acceptance Matrix (S7 Baseline)
+### Acceptance matrix
 
-Run this matrix before closeout/release:
+Run the focused checks below from the repository root. For releases, run the full suites with `python -m pytest -q tests` and `npm --prefix frontend test -- --run` as well.
 
 ```bash
 pytest -q tests/web/sync/test_presence_lifecycle.py tests/web/hotpath/test_hotpath_sprint_s2.py tests/web/hotpath/test_hotpath_sprint_s3.py tests/web/hotpath/test_hotpath_sprint_s4.py tests/web/app/test_refresh.py tests/web/routes/test_folder_recursive.py tests/web/sync/test_collaboration_sync.py tests/web/export/test_compare_export_endpoint.py tests/web/metadata/test_metadata_endpoint.py tests/embeddings/test_embeddings_search.py tests/embeddings/test_embeddings_cache.py tests/storage/table/test_table_security.py tests/storage/source/test_remote_worker_scaling.py tests/storage/table/test_parquet_ingestion.py
+pytest -q tests/ranking/test_ranking_backend.py tests/cli/test_ranking_cli.py
 python - <<'PY'
 import lenslet.server as server
 import lenslet.storage.table as table
+import lenslet.web.media as media
 assert hasattr(server, 'create_app')
 assert hasattr(server, 'create_app_from_datasets')
 assert hasattr(server, 'create_app_from_table')
 assert hasattr(server, 'create_app_from_storage')
 assert hasattr(server, 'HotpathTelemetry')
+assert hasattr(server, 'LocalAppOptions')
+assert hasattr(server, 'DatasetAppOptions')
+assert hasattr(server, 'TableAppOptions')
+assert hasattr(server, 'StorageAppOptions')
 assert hasattr(server, 'og')
+assert hasattr(media, 'file_response')
+assert hasattr(media, 'thumb_response_async')
 assert hasattr(table, 'TableStorage')
 assert hasattr(table, 'load_parquet_table')
 assert hasattr(table, 'load_parquet_schema')
@@ -268,10 +253,20 @@ print('import-contract-ok')
 PY
 cd frontend
 npm run test -- src/app/__tests__/appShellHelpers.test.ts src/app/__tests__/presenceActivity.test.ts src/app/__tests__/presenceUi.test.ts src/features/inspector/__tests__/exportComparison.test.tsx src/features/browse/model/__tests__/filters.test.ts src/features/browse/model/__tests__/prefetchPolicy.test.ts src/api/__tests__/client.events.test.ts src/api/__tests__/client.presence.test.ts src/api/__tests__/client.exportComparison.test.ts
+npm run test -- src/app/model/__tests__/appMode.test.ts src/features/ranking/model/__tests__/board.test.ts src/features/ranking/model/__tests__/session.test.ts
 npx tsc --noEmit
 cd ..
 python -m scripts.browser.gui_smoke.acceptance
-python -m build
+python scripts/lint_repo.py
+```
+
+With the [large-tree fixture](scripts/browser/large_tree/) available, check a gallery with 40,000 images in 10,000 folders.
+
+```bash
+python -m playwright install chromium
+python -m scripts.browser.large_tree.smoke \
+  --dataset-dir data/fixtures/large_tree_40k \
+  --output-json data/fixtures/large_tree_40k_smoke_result.json
 ```
 
 ### Measuring filters on wide Parquet tables
@@ -369,29 +364,51 @@ Following the "minimal, fast, boring (on purpose)" principles:
 
 ## Publishing
 
-### PyPI Release
+Set `project.version` in `pyproject.toml` to a new version. Choose one that is unused on both [PyPI](https://pypi.org/project/lenslet/#history) and [GitHub](https://github.com/trojblue/lenslet/releases). Check the README, screenshot, documentation links and release notes against the build.
+
+Run the [acceptance matrix](#acceptance-matrix) from the repository root. If the frontend changed, [rebuild and mirror it](#update-the-frontend) before testing. Confirm that `git status` shows only intended changes, then commit and push them.
+
+### Build the release files
+
+Use Python 3.13 with the development dependencies, [uv](https://docs.astral.sh/uv/) and a clean checkout of the intended commit. Keep the versioned output separate from previous builds.
 
 ```bash
-# Bump version in src/lenslet/__init__.py
-# Rebuild frontend if needed
-cd frontend && npm run build && cd ..
-rsync -a --delete frontend/dist/ src/lenslet/frontend/
-
-# Build and upload
-python -m build
-pip install twine
-twine upload dist/*
+version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+out="dist/$version"
+wheel="$out/lenslet-$version-py3-none-any.whl"
+sdist="$out/lenslet-$version.tar.gz"
+python -m build --outdir "$out"
+uvx twine check --strict "$wheel" "$sdist"
 ```
 
-### Release Checklist
+Check the CLI and imports in a fresh environment. Confirm the version matches and open a test gallery using the installed executable.
 
-- [ ] Frontend rebuilt and mirrored with `rsync -a --delete frontend/dist/ src/lenslet/frontend/`
-- [ ] Version bumped in `__init__.py`
-- [ ] CHANGELOG updated
-- [ ] Tests pass
-- [ ] Package builds successfully
-- [ ] Test installation in clean environment
-- [ ] Tag release in git
+```bash
+check_dir=$(mktemp -d)
+uv venv --python 3.13 "$check_dir/venv"
+uv pip install --python "$check_dir/venv/bin/python" "$wheel"
+"$check_dir/venv/bin/lenslet" --version
+"$check_dir/venv/bin/python" -c 'import lenslet, lenslet.server, lenslet.storage.table'
+"$check_dir/venv/bin/lenslet" /path/to/test/images --no-write
+```
+
+### GitHub release
+
+From the same shell, use the tested commit and attach the wheel and source archive. Use the release editor to review the notes, tag and files before publishing.
+
+```bash
+gh release create "v$version" "$wheel" "$sdist" --target "$(git rev-parse HEAD)" --draft --title "Lenslet $version" --generate-notes
+```
+
+### PyPI release
+
+Upload the same two files after verifying the GitHub release. If Twine prompts for a PyPI API token, enter it at the prompt. Keep it out of shell history.
+
+```bash
+uvx twine upload --repository pypi "$wheel" "$sdist"
+```
+
+Confirm the version, both files and the rendered project description on PyPI. Test installation by version in a new environment.
 
 ## Contributing
 

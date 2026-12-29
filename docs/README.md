@@ -1,4 +1,14 @@
-# Docs Guide
+# Lenslet documentation
+
+Start with the [gallery quick start](../README.md). For a first review without a dataset, run the [example notebook](../examples/notebook_example.ipynb).
+
+| Guide | What it covers |
+| --- | --- |
+| [Review images](review.md) | Inspect scores, navigate large galleries, resolve conflicting edits and export results. |
+| [Command line](cli.md) | Serve folders or tables, prepare thumbnails, search by embedding and rank image sets. |
+| [Python and Jupyter](../QUICKSTART_API.md) | Present ordered runs, launch a gallery from a notebook and prepare a writable review. |
+| [Development](../DEVELOPMENT.md) | Set up a checkout, locate modules, use the gallery API and test a release. |
+| [Design system](DESIGN_SYSTEM.md) | Keep media, labels and controls consistent through loading and navigation. |
 
 ## Active vs Historical
 

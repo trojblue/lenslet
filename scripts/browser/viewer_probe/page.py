@@ -21,7 +21,9 @@ def _playwright_error_types() -> tuple[type[BaseException], ...]:
 
 
 def seed_storage_script() -> str:
+    # These probes delay, corrupt or refresh /file responses and inspect original pixels.
     values = {
+        "viewerQuality": "original",
         "leftOpen": "1",
         "rightOpen": "1",
         "leftW.shared": "240",

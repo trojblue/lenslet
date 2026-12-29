@@ -1,6 +1,7 @@
 import { usePopoverDismiss } from '../../shared/hooks/usePopoverDismiss'
 import { useLatestRef } from '../../shared/hooks/useLatestRef'
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import type { LucideIcon } from 'lucide-react'
 import {
   clampMenuPosition,
   getDropdownPanelPosition,
@@ -12,8 +13,7 @@ import type { ContextMenuAnchor } from '../../lib/types'
 
 export interface MenuItem {
   label: string
-  icon?: React.ReactNode
-  danger?: boolean
+  icon: LucideIcon
   disabled?: boolean
   pending?: boolean
   onClick: () => void
@@ -53,7 +53,7 @@ export default function ContextMenu({ anchor, items, label, heading, status, bus
     if (!menuEl) return
     const viewport = getVisibleViewportBounds()
     const menuWidth = Math.min(
-      showFallback || heading ? 296 : 240,
+      showFallback || heading ? 296 : 264,
       Math.max(0, viewport.width - (2 * MENU_VIEWPORT_MARGIN_PX)),
     )
     const menuHeight = menuEl.scrollHeight + menuEl.offsetHeight - menuEl.clientHeight
@@ -177,7 +177,7 @@ export default function ContextMenu({ anchor, items, label, heading, status, bus
       ) : items.map((item, idx) => (
         <button
           key={idx}
-          className={`dropdown-item w-full ${item.danger ? 'text-danger hover:text-danger' : ''}`}
+          className="dropdown-item"
           type="button"
           tabIndex={-1}
           role="menuitem"
@@ -185,7 +185,7 @@ export default function ContextMenu({ anchor, items, label, heading, status, bus
           disabled={item.disabled && !item.pending}
           onClick={(e) => handleItemClick(item, e)}
         >
-          {item.icon && <span className="shrink-0">{item.icon}</span>}
+          <item.icon size={16} strokeWidth={1.8} className="shrink-0 text-muted" aria-hidden />
           <span className="context-menu-label" title={item.label}>{item.label}</span>
         </button>
       ))}

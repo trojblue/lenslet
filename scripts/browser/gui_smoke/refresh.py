@@ -162,7 +162,7 @@ def check_folder_refresh(browser: Browser, base_url: str, timeout_ms: float) -> 
         page = context.new_page()
         page.set_default_timeout(timeout_ms)
         page.goto(f"{base_url.rstrip('/')}/?sort=builtin:name:asc#!{_PATH}", wait_until="domcontentloaded")
-        page.locator("[data-viewer-image=full]").wait_for()
+        page.locator("[data-viewer-image=preview]").wait_for()
         page.locator('[role=grid][data-grid-loaded-count="1600"]').wait_for(state="attached")
         page.keyboard.press("Escape")
         page.locator(

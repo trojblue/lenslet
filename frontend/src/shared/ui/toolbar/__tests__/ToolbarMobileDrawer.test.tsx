@@ -29,7 +29,7 @@ describe('ToolbarMobileDrawer theme mount', () => {
     )
 
     expect(html).toContain('theme-settings-menu-trigger-mobile')
-    expect(html).toContain('Settings (Teal)')
+    expect(html).toContain('aria-label="Settings"')
   })
 
   it('keeps shared settings reachable when launch session metadata is present', () => {
@@ -50,7 +50,7 @@ describe('ToolbarMobileDrawer theme mount', () => {
     )
 
     expect(html).toContain('theme-settings-menu-trigger-mobile')
-    expect(html).toContain('Settings (Teal)')
+    expect(html).toContain('aria-label="Settings"')
   })
 
   it('keeps inline actions out of the drawer', () => {

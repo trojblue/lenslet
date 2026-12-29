@@ -70,14 +70,16 @@ def verify_hover_preview(page: Any, timeout_ms: float, media_requests: list[str]
 
     hover_requests = media_requests[request_start:]
     thumb_requests = [url for url in hover_requests if urlparse(url).path.endswith("/thumb")]
+    preview_requests = [url for url in hover_requests if urlparse(url).path.endswith("/preview")]
     file_requests = [url for url in hover_requests if urlparse(url).path.endswith("/file")]
-    if not file_requests:
-        raise OverallCleanupBrowserFailure(f"Hover preview did not request /file: {hover_requests!r}.")
+    if not preview_requests or file_requests:
+        raise OverallCleanupBrowserFailure(f"Expected a compressed preview without originals: {hover_requests!r}.")
 
     return {
         "preview_path": preview_path,
         "surface": preview_surface,
         "thumb_request_count": len(thumb_requests),
+        "preview_request_count": len(preview_requests),
         "file_request_count": len(file_requests),
         "scroll_cancel_preview_count": scroll_stale_count,
         "request_count": len(hover_requests),

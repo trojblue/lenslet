@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { QueryClient } from '@tanstack/react-query'
+import { Check } from 'lucide-react'
 import { api } from '../../../api/client'
 import { itemDetailQueryKey } from '../../../api/items'
 import { getBrowseRequestBudgetSnapshot } from '../../../api/requestBudget'
@@ -138,9 +139,11 @@ describe('context menu actions', () => {
     const filtered = { ...options, ctx: grid('/a.jpg'), filteredView: true, hasViewLink: true, run: vi.fn() }
     const links = buildMenuItems(filtered).filter(item => item.label.includes('link'))
     expect(links.map(item => item.label)).toEqual(['Copy image link in results', 'Copy image link in full folder'])
+    expect(links[0].icon).not.toBe(links[1].icon)
     links.forEach(item => item.onClick())
     expect(filtered.run.mock.calls).toEqual([['copy-view'], ['copy-link']])
-    expect(buildMenuItems({ ...filtered, copied: 'copy-view' }).map(item => item.label)).toContain('Image link copied')
+    const copied = buildMenuItems({ ...filtered, copied: 'copy-view' })
+    expect(copied.filter(item => item.icon === Check).map(item => item.label)).toEqual(['Image link copied'])
     expect(buildMenuItems({ ...filtered, ctx: grid('/a.jpg', '/b.jpg') }).some(item => item.label.includes('link')))
       .toBe(false)
   })

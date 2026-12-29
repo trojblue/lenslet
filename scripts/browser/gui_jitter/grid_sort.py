@@ -92,7 +92,7 @@ def exercise_compound_order(browser: Any, base_url: str, timeout_ms: float) -> d
 def _watch_rating_visit(page: Any) -> None:
     page.evaluate("""() => {
       const trace = window.ratingVisit = {projected: 0, refreshed: 0, frozen: 0};
-      const source = document.querySelector('img[data-viewer-image=full]').currentSrc;
+      const source = document.querySelector('img[data-viewer-image=preview]').currentSrc;
       const grid = document.querySelector('.gallery-grid');
       const remaining = Number(grid.dataset.gridLoadedCount) - 1;
       // The live acknowledgement must be enough even when PATCH arrives late.
@@ -104,7 +104,7 @@ def _watch_rating_visit(page: Any) -> None:
         return response;
       };
       const paint = () => {
-        const img = document.querySelector('img[data-viewer-image=full]');
+        const img = document.querySelector('img[data-viewer-image=preview]');
         const progress = document.querySelector('.viewer-progress')?.textContent;
         const frozen = progress?.startsWith('Previous order');
         if (!img?.complete || !img.naturalWidth || img.currentSrc !== source ||
@@ -203,9 +203,9 @@ def _peer_during_paging(page: Any, base_url: str) -> int:
         set_peer_rating(page, base_url, peer, 5)
         page.evaluate("""() => {
           const check = window.pageVisit = {frames: 0};
-          const source = document.querySelector('img[data-viewer-image=full]').currentSrc;
+          const source = document.querySelector('img[data-viewer-image=preview]').currentSrc;
           const sample = () => {
-            const img = document.querySelector('img[data-viewer-image=full]');
+            const img = document.querySelector('img[data-viewer-image=preview]');
             const label = document.querySelector('.viewer-progress')?.textContent;
             const ids = [...document.querySelectorAll('.gallery-cell[id]')].map(cell => cell.id);
             check.frames++;
@@ -280,7 +280,7 @@ def _cold_viewer_jump(page: Any) -> int:
     field = page.get_by_role("textbox", name="Go to position")
     field.fill("1,462")
     held: list[Any] = []
-    page.route("**/file?*item_0123.jpg*", lambda route: held.append(route), times=1)
+    page.route("**/preview?*item_0123.jpg*", lambda route: held.append(route), times=1)
     page.evaluate("""() => {
       const check = window.positionVisit = {before: 0, after: 0};
       // A covered gallery must not block the viewer on a neighboring thumbnail.
@@ -330,7 +330,7 @@ def _cold_viewer_jump(page: Any) -> int:
 def _viewer_position(page: Any, index: int, position: str, *, previous_order: bool = False) -> None:
     page.wait_for_function("""([path, progress, previous]) => {
         const root = document.querySelector('[data-viewer-loading-state=ready]')
-        const img = root?.querySelector('img[data-viewer-image=full]')
+        const img = root?.querySelector('img[data-viewer-image=preview]')
         const label = document.querySelector('.viewer-progress')
         const cue = label?.querySelector('small')?.textContent ?? ''
         return root?.dataset.presentedPath === path && img?.dataset.currentPath === path &&
@@ -343,7 +343,7 @@ def _filtered_viewer(page: Any, base_url: str, *, change_folder: bool = False) -
     page.goto(f"{base_url}?tool=metrics&metric=quality_score&category=custom_group&sort=builtin:row:asc")
     _wait_for_photos(page, "item_0000.jpg")
     page.locator(".gallery-media").first.dblclick()
-    page.locator('img[data-viewer-image="full"]').wait_for()
+    page.locator('img[data-viewer-image="preview"]').wait_for()
     page.evaluate("""size => {
       const check = window.reviewCheck = {previous: 0, next: 0};
       const selection = selector => {
@@ -351,6 +351,7 @@ def _filtered_viewer(page: Any, base_url: str, *, change_folder: bool = False) -
         const reading = label?.querySelector('bdi');
         return {
           value: reading?.textContent,
+          exact: label?.querySelector('.sr-only')?.textContent,
           title: label?.title,
           fits: !!reading?.clientWidth && label.scrollWidth <= label.clientWidth &&
             reading.scrollWidth <= reading.clientWidth &&
@@ -358,16 +359,17 @@ def _filtered_viewer(page: Any, base_url: str, *, change_folder: bool = False) -
         };
       };
       const sample = () => {
-        const img = document.querySelector('img[data-viewer-image="full"]');
+        const img = document.querySelector('img[data-viewer-image="preview"]');
         const path = img?.dataset.currentPath;
         const metric = selection('[data-metric-histogram-card="quality_score"]');
         const category = selection('[data-categorical-card]');
         const before = path === '/metrics/item_0000.jpg' && !check.next;
         const valid = before || path === '/metrics/item_0001.jpg';
         const score = before ? 0 : 1 / (size - 1);
+        const reading = before ? '0' : '≈' + score.toFixed(8);
         const group = before ? 'known-0' : 'known-1';
         if (!valid || !img?.complete || !img.naturalWidth || !metric.fits || !category.fits ||
-            !metric.value || Number(metric.value) !== score || metric.title !== 'Selected value: ' + score ||
+            metric.value !== reading || metric.exact !== metric.title || metric.title !== 'Selected value: ' + score ||
             category.value !== group || category.title !== 'Selected value: ' + group) {
           check.failure = {path, metric, category};
           return;
@@ -474,7 +476,7 @@ _WATCH_VIEWER_RETURN = """path => {
     const selected = JSON.parse(document.querySelector('[data-browse-shell]').dataset.selectedPaths);
     const panel = document.querySelector('[data-inspector-panel]');
     const values = counts();
-    const viewer = document.querySelector('img[data-viewer-image="full"]');
+    const viewer = document.querySelector('img[data-viewer-image="preview"]');
     if (selected.length === 1 && selected[0] === path && !check.cleared &&
         values.length === 2 && values.every((value, i) => value === expected[i]) &&
         panel.dataset.inspectorPresentedPath === path && initial && initial === snapshot() &&
@@ -527,7 +529,7 @@ def _rated_photo(page: Any, base_url: str) -> None:
         grid?.scrollTop > 0 && photo.top >= grid.getBoundingClientRect().top && photo.bottom <= innerHeight;
     }""", arg=name)
     page.keyboard.press("Enter")
-    page.locator(f'img[data-viewer-image="full"][data-current-path="/metrics/{name}"]').wait_for()
+    page.locator(f'img[data-viewer-image="preview"][data-current-path="/metrics/{name}"]').wait_for()
     page.keyboard.press("Escape")
     cell.locator(".gallery-media").wait_for()
     page.keyboard.press("Escape")
@@ -594,7 +596,7 @@ _RECORD_RATING_RETURN = """({path, viewer}) => {
   const check = window.ratingReturn = { frames: 0, ready: 0 };
   const sample = () => {
     check.frames++;
-    if (!grid.inert && !document.querySelector('img[data-viewer-image="full"]')) {
+    if (!grid.inert && !document.querySelector('img[data-viewer-image]')) {
       const cell = document.getElementById('cell-' + encodeURIComponent(path));
       const img = cell?.querySelector('img[data-thumbnail-reveal="decoded"]');
       const box = img?.getBoundingClientRect();
@@ -630,7 +632,7 @@ def _rating_return(page: Any, base_url: str) -> dict[str, int]:
         photo = page.locator(".gallery-media").first
         if viewer:
             photo.dblclick()
-            page.locator(f'img[data-viewer-image="full"][data-current-path="{path}"]').wait_for()
+            page.locator(f'img[data-viewer-image="preview"][data-current-path="{path}"]').wait_for()
             _rate(page, "0", name)
             page.wait_for_function("p => !document.getElementById('cell-' + encodeURIComponent(p))", arg=path)
         else:

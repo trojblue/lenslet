@@ -763,8 +763,7 @@
   max-height: 1lh;
 }
 
-/* A score is an exact filter bound. Use the full-value disclosure for
-   overflow instead of rounding it or wrapping a lone digit. */
+/* Don't split a score or exponent over two lines. */
 .inspector-copy-row:not([data-expanded]) .ui-kv-value:is([data-kind="path"], [data-kind="score"]) {
   display: block;
   white-space: nowrap;

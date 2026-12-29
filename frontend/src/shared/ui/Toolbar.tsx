@@ -3,8 +3,9 @@ import FitImageButton from './FitImageButton'
 import type { ViewerZoom } from '../../lib/imageTransform'
 import { usePopoverDismiss } from '../hooks/usePopoverDismiss'
 import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
-import { Calculator, ChartColumn, Check, Ellipsis, FolderTree, LayoutGrid, ListChecks, Menu, PanelLeft, PanelRight, RefreshCw, Search, SearchCheck, X } from 'lucide-react'
+import { Calculator, ChartColumn, Check, Ellipsis, FolderTree, ListChecks, Menu, PanelLeft, PanelRight, RefreshCw, Search, SearchCheck, X } from 'lucide-react'
 import GalleryScope, { type GalleryNavigation } from './toolbar/GalleryScope'
+import LayoutButtons from './toolbar/LayoutButtons'
 import SearchField, { useSearchFocus } from './toolbar/SearchField'
 import SyncIndicator, { type SyncIndicatorData } from './SyncIndicator'
 import type { ContextMenuAnchor, SortTerm, ViewerPosition, ViewMode } from '../../lib/types'
@@ -376,19 +377,7 @@ export default function Toolbar({
           !collapseSize && sizeControl && (
             <div className="toolbar-size">
               {!isNarrow && <div className="gallery-layout" role="group" aria-label="Gallery layout">
-                <button type="button" className="btn btn-icon" data-toolbar-control="layout-grid" aria-pressed={viewMode === 'grid'} aria-label="Grid"
-                  title="Grid" onClick={() => onViewMode?.('grid')}>
-                  <LayoutGrid size={16} aria-hidden />
-                </button>
-                <button type="button" className="btn btn-icon" data-toolbar-control="layout-adaptive" aria-pressed={viewMode === 'adaptive'} aria-label="Justified rows"
-                  title="Justified rows" onClick={() => onViewMode?.('adaptive')}>
-                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
-                    <rect x="2" y="3" width="12" height="7" rx="1.5" />
-                    <rect x="18" y="3" width="4" height="7" rx="1.5" />
-                    <rect x="2" y="14" width="6" height="7" rx="1.5" />
-                    <rect x="12" y="14" width="10" height="7" rx="1.5" />
-                  </svg>
-                </button>
+                <LayoutButtons viewMode={viewMode} onViewMode={onViewMode} />
               </div>}
               {sizeControl}
             </div>

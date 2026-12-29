@@ -53,8 +53,11 @@ viewer keeps its displayed image as the edit target until the user returns.
 The selected value in Metrics follows that same displayed image, even if
 the new filter excludes it. Keep the last value through a pending lookup.
 Distinguish a missing field from a failed lookup and a measured zero.
-Use a lossless numeric label for a selected value so a reader can reuse it
-as a filter bound. Rounding a chart tick must never round the selected score.
+Show metric readings and filter bounds with up to eight decimal places by
+default. Mark rounded values with ≈. Keep small nonzero scores distinct from
+zero and use more digits when needed to distinguish two bounds. Preserve the
+exact score for accessible descriptions, copying, editing and filtering.
+Focusing a bound and leaving it unchanged must never alter the range.
 Count only images with a value for that field, across the entire matching
 population. When a field request fails, retain any matching verified summary
 and offer recovery once at the owner of the failed request.
@@ -385,6 +388,9 @@ result. Prepare incoming rows with the measurements that will place them
 on screen. A change in width or layout calls for new measurements. Ratings,
 notes and captions stay live even when row geometry can be reused.
 
+Default to compressed previews for the magnifier and single-image viewer.
+Apply an explicit quality choice before the first image request. Opening a
+gallery alone must not store a quality preference.
 Treat a change between compressed preview and original as a media change,
 even for the same path. Promote the 1:1 label together with the new pixels.
 In preview mode, hover, the single-image viewer and adjacent image requests

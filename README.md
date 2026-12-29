@@ -41,7 +41,7 @@ Hover over a photo to reveal the magnifier in its lower right corner. Rest the p
 
 ### Browse large images
 
-For faster review over a slow connection, turn on **Settings → Use compressed previews**. The magnifier and single-image viewer request a still image up to 2,048 pixels on its longest side. For large originals in smaller windows, Lenslet can use a 1,280-pixel copy. Zooming to **1:1** shows the pixels of that copy. Turn the setting off to check the original pixels. The preference is local to your browser and defaults to off.
+The magnifier and single-image viewer use compressed previews by default. Each preview is a still image up to 2,048 pixels on its longest side. For large originals in smaller windows, Lenslet can use a 1,280-pixel copy. Zooming to **1:1** shows the pixels of that copy. To inspect original pixels or play animated PNG and WebP files, turn off **Settings → Use compressed previews**. Your browser remembers the choice.
 
 Lenslet reads the source on the server to prepare a preview. The first view can take longer than repeat visits. If a preview fails, the viewer lets you retry a temporary failure without silently transferring the original. Choose **Image actions → Download original** in the viewer to get the original file. Compare and ranking still use original images.
 
@@ -77,7 +77,7 @@ Sort by a metric to see its value beside each filename or below it, where space 
 
 Use the narrow chart on the right edge of the gallery to jump to a score anywhere in the filtered results. Drag to preview a value and release to see the nearest image. With the chart focused, use the arrow keys to preview, Enter to jump and Esc to cancel. If you have several images selected, a jump keeps your picks. Press Space to add the focused image.
 
-Open **Metrics** to choose a field. Drag across its histogram or enter a minimum, a maximum or both. Each chart counts images with a value for that field across the full result, so its count can differ from the gallery total. Select a single image to see the exact score. You can copy that number back into a filter.
+Open **Metrics** to choose a field. Drag across its histogram or enter a minimum, a maximum or both. Each chart counts images with a value for that field across the full result, so its count can differ from the gallery total. Select an image to see its score. The ≈ sign marks a rounded reading. Copy the score or focus an applied bound to get the exact value.
 
 To find gaps in a measurement, choose **Only missing** beside its histogram. This replaces the range for that field and keeps the other filters. A measured zero counts as a value. Choose **Show all** to clear the field’s filter.
 
@@ -262,6 +262,8 @@ Options:
 ```
 
 For a large table of S3 or HTTP images, the CLI loads missing dimensions as you browse. It can sample extensionless URLs to identify the image column. The default workspace cache also measures missing local image sizes at startup.
+
+If your browser can load a table’s images directly from web URLs, turn on **Settings → View web originals via Lenslet** to display originals through the Lenslet server. Previews and downloads always go through Lenslet.
 
 Use `--probe-dimensions` to measure missing sizes before browsing and when you switch image columns. This can take time on remote storage. Use `--write-source-dimensions` only when you want Lenslet to measure the initial image column and write those sizes into the Parquet file.
 

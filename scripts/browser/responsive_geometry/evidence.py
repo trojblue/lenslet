@@ -131,7 +131,7 @@ def _snapshot_media_images(page: Any) -> dict[str, Any]:
             };
           };
           return {
-            viewer: imageFor('[role="dialog"][aria-label="Image viewer"] img[data-viewer-image="full"]'),
+            viewer: imageFor('[role="dialog"][aria-label="Image viewer"] img[data-viewer-image="preview"]'),
             viewerThumb: imageFor('[role="dialog"][aria-label="Image viewer"] img[alt="thumb"]'),
             compareA: imageFor('[role="dialog"][aria-label="Compare images"] img[data-compare-image="a"]'),
             compareB: imageFor('[role="dialog"][aria-label="Compare images"] img[data-compare-image="b"]'),
@@ -779,7 +779,7 @@ def sample_overlay_images(
               frame,
               elapsedMs: Math.round(performance.now() - startedAt),
               images: {
-                viewer: readImage('[role="dialog"][aria-label="Image viewer"] img[data-viewer-image="full"]'),
+                viewer: readImage('[role="dialog"][aria-label="Image viewer"] img[data-viewer-image="preview"]'),
                 compareA: readImage('[role="dialog"][aria-label="Compare images"] img[data-compare-image="a"]'),
                 compareB: readImage('[role="dialog"][aria-label="Compare images"] img[data-compare-image="b"]'),
               },

@@ -2,12 +2,12 @@ import React, { useCallback, useMemo, useRef, useState } from 'react'
 import type { BrowseItemPayload } from '../../../lib/types'
 import { useEscapeCancel } from '../../../shared/hooks/useEscapeCancel'
 import { finiteMetricValue } from '../../../lib/metrics'
+import { formatMetricValue } from '../../../lib/metricDisplay'
 import { usePrepaintEffect } from '../../metrics/model/facetPresentation'
 import {
   clamp01,
   describeHistogramDomain,
   formatHistogramValue,
-  formatInputValue,
   histogramBarIndex,
   histogramValueAt,
 } from '../../metrics/model/histogram'
@@ -275,7 +275,7 @@ function MetricScrollbar({
         >
           <span aria-hidden="true">
             {preview == null ? 'Jump near ' : ''}
-            {preview != null && stops ? formatInputValue(preview) : formatHistogramValue(hoverValue, domain)}
+            {formatMetricValue(hoverValue, preview != null && stops ? undefined : formatHistogramValue(hoverValue, domain))}
             {preview != null && <kbd>Enter</kbd>}
           </span>
           {preview == null && <span className="sr-only">{hoverValue}</span>}

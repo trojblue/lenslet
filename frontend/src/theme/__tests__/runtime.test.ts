@@ -1,8 +1,8 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import Brand from '../../shared/ui/Brand'
 import { applyThemePreset, buildThemedFaviconHref } from '../runtime'
-
-const DYNAMIC_FAVICON_ATTR = 'data-lenslet-dynamic-favicon'
-const DYNAMIC_FAVICON_SELECTOR = `link[${DYNAMIC_FAVICON_ATTR}="1"]`
 
 type FakeLink = {
   attrs: Map<string, string>
@@ -47,7 +47,7 @@ function createFakeDocument(): {
     },
     head: {
       querySelector: (selector: string) => {
-        if (selector !== DYNAMIC_FAVICON_SELECTOR) return null
+        if (selector !== 'link[rel="icon"]') return null
         return dynamicLink
       },
       appendChild: (node: unknown) => {
@@ -78,10 +78,16 @@ describe('theme runtime apply contracts', () => {
     expect(fake.getRootAttribute('data-lenslet-theme')).toBe('teal')
     expect(fake.getRootToken('--accent')).toBe('#2dd4bf')
     expect(fake.links).toHaveLength(1)
+    expect(fake.links[0].getAttribute('sizes')).toBe('any')
   })
 
   it('updates favicon href when accent changes between presets', () => {
     const fake = createFakeDocument()
+    const fallback = createFakeLink()
+    fallback.setAttribute('rel', 'icon')
+    fallback.setAttribute('type', 'image/x-icon')
+    fallback.setAttribute('href', '/favicon.ico')
+    fake.doc.head.appendChild(fallback)
 
     applyThemePreset('teal', fake.doc)
     const firstHref = fake.links[0]?.getAttribute('href')
@@ -89,14 +95,20 @@ describe('theme runtime apply contracts', () => {
     const secondHref = fake.links[0]?.getAttribute('href')
 
     expect(fake.links).toHaveLength(1)
+    expect(fallback.getAttribute('type')).toBe('image/svg+xml')
+    expect(fallback.getAttribute('sizes')).toBe('any')
     expect(firstHref).not.toEqual(secondHref)
     expect(secondHref).toContain(encodeURIComponent('#86b7ff'))
   })
 
-  it('builds deterministic themed favicon href from accent color', () => {
-    const first = buildThemedFaviconHref('#2dd4bf')
-    const second = buildThemedFaviconHref('#2dd4bf')
-    expect(first).toBe(second)
-    expect(first).toContain('data:image/svg+xml,')
+  it('keeps the toolbar and tab marks identical in shape with no outlines', () => {
+    const brand = renderToStaticMarkup(createElement(Brand))
+    const href = buildThemedFaviconHref('#2dd4bf')
+    expect(href).toBe(buildThemedFaviconHref('#2dd4bf'))
+    const svg = decodeURIComponent(href.split(',')[1])
+    const paths = (markup: string) => markup.match(/ d="[^"]+"/g)
+    expect(paths(svg)).toHaveLength(2)
+    expect(paths(svg)).toEqual(paths(brand))
+    expect(svg + brand).not.toContain('stroke')
   })
 })

@@ -111,7 +111,7 @@ def _check_search_shortcuts(page: Page, timeout_ms: float) -> None:
 def _check_current_folder_navigation(page: Page) -> None:
     # A viewer and its grid have the same folder but distinct history entries.
     grid_url = page.url
-    photo = page.locator('img[data-viewer-image="full"][data-current-path="/alpha/alpha_0000.jpg"]')
+    photo = page.locator('img[data-viewer-image="preview"][data-current-path="/alpha/alpha_0000.jpg"]')
     selected = page.locator('[id="cell-%2Falpha%2Falpha_0000.jpg"][aria-selected="true"]')
     page.get_by_role("gridcell").first.press("Enter")
     photo.wait_for()
@@ -144,7 +144,7 @@ def _check_warm_image_link(page: Page, ordered: str) -> None:
     page.goto(f"{ordered}#!{path}")
     page.wait_for_function(
         """path => {
-      const photo = document.querySelector('img[data-viewer-image="full"]')
+      const photo = document.querySelector('img[data-viewer-image="preview"]')
       const previous = document.querySelector('button[aria-label="Previous image"]')
       return photo?.dataset.currentPath === path && photo.complete && photo.naturalWidth > 0
         && previous?.getAttribute('aria-disabled') === 'false'
@@ -172,7 +172,7 @@ def _check_immediate_search(page: Page) -> None:
     # Move into Search on the first frame it is available again. A delayed
     # focus restoration would send the next keystroke to the selected image.
     page.keyboard.press("Enter")
-    page.locator('img[data-viewer-image="full"]').wait_for()
+    page.locator('img[data-viewer-image="preview"]').wait_for()
     page.evaluate("""() => {
         const check = window.searchAfterEscape = {frames: 0};
         const watch = () => {
@@ -225,9 +225,9 @@ def _check_recursive_image_link(sender: Page, ordered: str, marker: str) -> None
     _check_copy_confirmation(sender, "Image")
     filtered = ordered.replace("?", "?q=599.jpg&", 1)
     result = _open_pasted_link(sender.context, f"{filtered}{marker}#!0/alpha/alpha_1599.jpg", narrow=True)
-    result.locator('img[data-viewer-image="full"][data-current-path="/alpha/alpha_1599.jpg"]').wait_for()
+    result.locator('img[data-viewer-image="preview"][data-current-path="/alpha/alpha_1599.jpg"]').wait_for()
     result.keyboard.press("ArrowRight")
-    result.locator('img[data-viewer-image="full"][data-current-path="/beta/beta_0599.jpg"]').wait_for()
+    result.locator('img[data-viewer-image="preview"][data-current-path="/beta/beta_0599.jpg"]').wait_for()
     result.keyboard.press("Escape")
     result.locator('[data-grid-loaded-count="3"] [aria-selected="true"][id="cell-%2Fbeta%2Fbeta_0599.jpg"]').wait_for()
     # A shared photo may no longer belong to a live filter. It can still
@@ -245,9 +245,9 @@ def _check_recursive_image_link(sender: Page, ordered: str, marker: str) -> None
     sender.get_by_role("menuitem", name="Copy image link in full folder", exact=True).press("Enter")
     _check_copy_confirmation(sender, "Image")
     image = _open_pasted_link(sender.context, f"{ordered}{marker}#!0/alpha/alpha_1599.jpg")
-    image.locator('img[data-viewer-image="full"][data-current-path="/alpha/alpha_1599.jpg"]').wait_for()
+    image.locator('img[data-viewer-image="preview"][data-current-path="/alpha/alpha_1599.jpg"]').wait_for()
     image.get_by_role("button", name="Next image", exact=True).click()
-    image.locator('img[data-viewer-image="full"][data-current-path="/beta/beta_0000.jpg"]').wait_for()
+    image.locator('img[data-viewer-image="preview"][data-current-path="/beta/beta_0000.jpg"]').wait_for()
     image.get_by_role("button", name="Back to grid", exact=True).click()
     image.wait_for_function("""() => {
       const selected = document.querySelector('[role="gridcell"][aria-selected="true"]')
@@ -323,7 +323,7 @@ def check_gallery_links(browser: Browser, base_url: str, timeout_ms: float) -> N
         image_search = f"{ordered}{marker}"
         image = _open_pasted_link(context, f"{image_search}#!/alpha/alpha_0000.jpg")
         image.wait_for_function("""() => {
-          const photo = document.querySelector('img[data-viewer-image="full"]')
+          const photo = document.querySelector('img[data-viewer-image="preview"]')
           return photo?.dataset.currentPath === '/alpha/alpha_0000.jpg'
             && photo.complete && photo.naturalWidth > 0 && photo.getBoundingClientRect().width > 0
             && getComputedStyle(photo).opacity === '1'

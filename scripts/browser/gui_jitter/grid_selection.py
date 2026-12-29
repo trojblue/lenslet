@@ -271,7 +271,7 @@ def _check_private_history(page: Any, paths: list[str]) -> None:
           function sample() {
             const score = document.querySelector('[aria-label="Copy Similarity"]');
             const img = document.querySelector('img[data-preview-path]');
-            const viewer = document.querySelector('img[data-viewer-image="full"]');
+            const viewer = document.querySelector('img[data-viewer-image="preview"]');
             const ready = image => !!image?.complete && image.naturalWidth > 0;
             const frame = [ready(img) && img.dataset.previewPath, score?.title, ready(viewer) && viewer.dataset.currentPath];
             window.privateFrames.push(frame);
@@ -493,7 +493,7 @@ _RECORD_VIEWER_EXIT = """({ path, picks }) => {
     const viewer = picks && document.elementFromPoint(innerWidth / 2, innerHeight / 2)
       ?.closest('[data-viewer-loading-state]');
     if (viewer) {
-      const photo = viewer.querySelector('img[data-viewer-image="full"]');
+      const photo = viewer.querySelector('img[data-viewer-image="preview"]');
       if (check.frames || !photo?.currentSrc || !photo.complete || !photo.naturalWidth ||
           photo.dataset.currentPath !== viewer.dataset.presentedPath || !photo.getBoundingClientRect().width ||
           getComputedStyle(photo).opacity !== '1' ||
@@ -538,7 +538,7 @@ def _navigate_and_close(
     def wait_for_image(path: str) -> None:
         page.wait_for_function(
             """path => {
-              const img = document.querySelector('img[data-viewer-image="full"]');
+              const img = document.querySelector('img[data-viewer-image="preview"]');
               return img?.dataset.currentPath === path && img.complete && img.naturalWidth > 0;
             }""",
             arg=path,
@@ -639,7 +639,7 @@ def exercise_anchor_removal(page: Any, base_url: str) -> dict[str, Any]:
         if frames.get("failure") or refresh.value.json()["offset"] != 585:
             raise SmokeFailure(f"Rating a filtered anchor displaced the neighboring photo: {frames}")
         page.keyboard.press("Enter")
-        page.locator(f'img[data-viewer-image="full"][data-current-path="{adjacent}"]').wait_for()
+        page.locator(f'img[data-viewer-image="preview"][data-current-path="{adjacent}"]').wait_for()
         page.keyboard.press("Escape")
         _wait_for_focused_selection(page, adjacent)
         return frames
@@ -662,13 +662,13 @@ def _step_after_rating(page: Any, base_url: str, *, peer: bool) -> None:
         field.press("Enter")
         page.locator('.gallery-cell:focus img[alt="item_0999.jpg"][data-thumbnail-reveal="decoded"]').wait_for()
         page.keyboard.press("Enter")
-        page.locator(f'img[data-viewer-image="full"][data-current-path="{rated}"]').wait_for()
+        page.locator(f'img[data-viewer-image="preview"][data-current-path="{rated}"]').wait_for()
         check = page.evaluate_handle("""peer => {
           const trace = {held: 0, settled: 0};
-          const source = document.querySelector('img[data-viewer-image="full"]').currentSrc;
+          const source = document.querySelector('img[data-viewer-image="preview"]').currentSrc;
           function paint() {
             const viewer = document.querySelector('[aria-label="Image viewer"]');
-            const img = viewer?.querySelector('img[data-viewer-image="full"]');
+            const img = viewer?.querySelector('img[data-viewer-image="preview"]');
             const path = img?.dataset.currentPath;
             const name = document.querySelector('.viewer-filename [title]')?.title;
             const progress = document.querySelector('.viewer-progress')?.textContent;
@@ -776,12 +776,12 @@ def exercise_filtered_viewer_paging(page: Any, base_url: str) -> list[str]:
     cell = grid.locator('.gallery-cell[id$="item_0295.jpg"]')
     cell.locator('img[data-thumbnail-reveal="decoded"]').wait_for()
     cell.dblclick()
-    page.locator(f'img[data-viewer-image="full"][data-current-path="{rated}"]').wait_for()
+    page.locator(f'img[data-viewer-image="preview"][data-current-path="{rated}"]').wait_for()
     order = (295, 294, 295, 294, 293, 292, 291, 290)
     visit = page.evaluate_handle("""order => {
       const trace = {visited: [], stable: 0};
       function paint() {
-        const img = document.querySelector('img[data-viewer-image="full"]');
+        const img = document.querySelector('img[data-viewer-image="preview"]');
         const path = img?.dataset.currentPath;
         if (trace.visited.at(-1) !== path) {
           trace.visited.push(path);
@@ -1124,7 +1124,7 @@ def _preview_another_image(page: Any, grid: Any, picks: list[str]) -> int:
     frames = 0
     for open_preview in (lambda: cell.press("Enter"), cell.locator(".grid-item-preview-hotspot").click):
         open_preview()
-        page.locator(f'img[data-viewer-image="full"][data-current-path="{path}"]').wait_for()
+        page.locator(f'img[data-viewer-image="preview"][data-current-path="{path}"]').wait_for()
         page.evaluate(_RECORD_VIEWER_EXIT, {"path": path, "picks": picks})
         page.keyboard.press("Escape")
         page.wait_for_function("() => viewerExit.ready || viewerExit.failure")

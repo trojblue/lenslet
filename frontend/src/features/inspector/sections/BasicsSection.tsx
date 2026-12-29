@@ -297,7 +297,7 @@ export function BasicsSection({
             <CopyRow
               id="basic:similarity"
               label="Similarity"
-              value={String(similarityScore)}
+              value={similarityScore}
               kind="score"
               highlighted
               copied={copiedField === 'similarity'}
@@ -353,7 +353,7 @@ export function BasicsSection({
                       key={key}
                       id={id}
                       label={getMetricDisplayName(key, metricDisplayNames)}
-                      value={measured ? categoryLabel ?? String(value) : metricStatus[value]}
+                      value={measured ? categoryLabel ?? value : metricStatus[value]}
                       kind={categoryLabel ? undefined : 'score'}
                       highlighted={activeMetric?.key === key}
                       busy={value === 'pending'}

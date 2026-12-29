@@ -89,12 +89,12 @@ describe('metrics histogram model utilities', () => {
       .toEqual(['1732300000000', '1732300000002'])
   })
 
-  it('uses enough inward digits for narrow score previews without rounding singletons', () => {
+  it('uses enough inward digits for narrow score previews and rounds singleton labels', () => {
     const min = 0.7057091952398952
     const max = 0.7359379967027408
     expect(formatHistogramBounds({ min, max })).toEqual(['0.70571', '0.73593'])
     expect(formatHistogramBounds({ min: -max, max: -min })).toEqual(['-0.73593', '-0.70571'])
-    expect(formatHistogramBounds({ min, max: min })).toEqual([String(min), String(min)])
+    expect(formatHistogramBounds({ min, max: min })).toEqual(['0.7057092', '0.7057092'])
   })
 
   it('keeps displayed values within their domain and resolves nearby points on the same plot', () => {
@@ -106,7 +106,7 @@ describe('metrics histogram model utilities', () => {
     expect(new Set(labels).size).toBe(labels.length)
     expect(Math.min(...labels)).toBeGreaterThanOrEqual(min)
     expect(Math.max(...labels)).toBeLessThanOrEqual(max)
-    expect(formatHistogramValue(0, { min: 0, max: 1 })).toBe('0.000')
+    expect(formatHistogramValue(0, { min: 0, max: 1 })).toBe('0')
     for (const [min, max] of [
       [0, Number.MIN_VALUE], [1, 1 + Number.EPSILON], [-Number.MAX_VALUE, Number.MAX_VALUE],
     ]) {

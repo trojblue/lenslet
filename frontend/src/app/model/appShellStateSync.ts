@@ -28,6 +28,8 @@ export type AnnotationProjection = {
   replaceMutableMetrics?: boolean
 }
 
+export type ViewerQuality = 'preview' | 'original'
+
 export type PersistedAppShellSettings = {
   viewMode: ViewMode
   gridItemSize: number
@@ -37,7 +39,7 @@ export type PersistedAppShellSettings = {
   compareOrderMode: CompareOrderMode
   compactCaptions: boolean
   showMagnifier: boolean
-  compressedPreviews: boolean
+  viewerQuality?: ViewerQuality
   preloadThumbnails: boolean
   proxyHttpOriginals: boolean
 }

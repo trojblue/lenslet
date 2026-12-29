@@ -217,7 +217,9 @@ export default function Viewer({
   const pending = waitingForImage || paging === 'pending'
   const { displayed, layers } = viewerImageLayers(request, presented, heldTarget !== undefined)
   const loadError = presented?.error
-  const failure = loadError ? mediaErrorSummary(loadError) : presented?.request.unsupported
+  const failure = loadError
+    ? mediaErrorSummary(loadError, !!presented?.request.preview)
+    : presented?.request.unsupported
   const showLoader = useViewerLoader(pending, key, heldTarget !== undefined)
   const viewerLoadingState = pending
     ? showLoader ? 'loading' : 'pending'

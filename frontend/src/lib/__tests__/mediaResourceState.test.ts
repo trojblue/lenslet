@@ -5,6 +5,7 @@ import {
   isAbortMediaError,
   mediaErrorFromUnknown,
   mediaErrorSummary,
+  previewDecodeError,
   thumbnailDecodeError,
 } from '../mediaResourceState'
 
@@ -60,6 +61,12 @@ describe('media resource error state', () => {
       expect(mediaErrorSummary(busy)).toBe('Try again in a moment.')
     }
     expect(mediaErrorSummary(failure(503, 'Storage unavailable.'))).toBe('Storage unavailable.')
+  })
+
+  it('suggests trying the original only for terminal preview decode errors', () => {
+    const error = mediaErrorFromUnknown(new FetchError(422, 'failed to decode source image', '/preview'))
+    expect(mediaErrorSummary(error, true)).toContain('Turn off “Use compressed previews” in Settings')
+    expect(mediaErrorSummary(previewDecodeError, true)).toBe('The preview may be incomplete.')
   })
 
   it('formats concise media messages for user-facing overlays', () => {

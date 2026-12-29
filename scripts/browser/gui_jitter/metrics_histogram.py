@@ -44,6 +44,12 @@ def _footer_structure(page: Any) -> dict[str, Any]:
     return result
 
 
+def _display_bound(value: str) -> str:
+    # The quality_score fixture covers [0, 1].
+    rounded = f"{float(value):.8f}".rstrip("0").rstrip(".")
+    return value if rounded == value else f"≈{rounded}"
+
+
 def _range_violations(trace: dict[str, Any]) -> list[str]:
     candidate = None
     committed = None
@@ -56,11 +62,16 @@ def _range_violations(trace: dict[str, Any]) -> list[str]:
         if any(bool(value) != active for value in values):
             return ["histogram filter and displayed bounds changed on different frames"]
         previews = [surfaces[f"preview_{bound}"] for bound in ("min", "max")]
-        guidance = "Release to filter" in surfaces["histogram_footer"]["text"]
+        guidance = surfaces["histogram_footer"]["text"].partition("Release to filter from ")[2]
         if not any(previews) and not guidance:
             if active:
                 if values != candidate:
                     return ["releasing or cancelling the brush changed the previewed filter"]
+                for bound, value in zip(("min", "max"), values, strict=True):
+                    overlay = surfaces[f"rest_{bound}"]
+                    displayed = overlay["text"] if overlay and overlay["visible"] else value
+                    if displayed != _display_bound(value):
+                        return ["a committed bound lost its rounded reading"]
                 committed = values
             continue
         if not guidance or not all(preview and preview["visible"] for preview in previews):
@@ -68,7 +79,9 @@ def _range_violations(trace: dict[str, Any]) -> list[str]:
         for control, preview in zip(controls, previews, strict=True):
             if any(abs(a - preview["rect"][axis]) > 1 for axis, a in control["rect"].items()):
                 return ["a histogram preview did not cover its input"]
-        bounds = [preview["text"] for preview in previews]
+        bounds = guidance.split(" to ")
+        if len(bounds) != 2 or [preview["text"] for preview in previews] != [_display_bound(b) for b in bounds]:
+            return ["the displayed range did not match the precise drag bounds"]
         if float(bounds[0]) > float(bounds[1]):
             return ["reverse drag preview showed the bounds in reverse order"]
         if not active:
@@ -95,10 +108,13 @@ def exercise_histogram(page: Any, max_delta_px: float, timeout_ms: float) -> dic
             **HISTOGRAM_SELECTORS,
             "preview_min": '[data-range-preview="min"]',
             "preview_max": '[data-range-preview="max"]',
+            "rest_min": HISTOGRAM_SELECTORS["histogram_min"] + " + .histogram-field-value",
+            "rest_max": HISTOGRAM_SELECTORS["histogram_max"] + " + .histogram-field-value",
         },
     )
     y = float(box["y"]) + (float(box["height"]) / 2)
-    start_x = float(box["x"]) + (float(box["width"]) * 0.25)
+    # Move a pixel off the exact quarter to exercise a rounded bound.
+    start_x = float(box["x"]) + (float(box["width"]) * 0.25) + 1
     end_x = float(box["x"]) + (float(box["width"]) * 0.75)
     page.mouse.move(start_x, y)
     card.locator('[data-histogram-cursor]').wait_for(state="visible", timeout=timeout_ms)

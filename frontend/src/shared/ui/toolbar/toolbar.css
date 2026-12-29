@@ -30,14 +30,7 @@
   font-weight: 600;
   letter-spacing: -0.55px;
 }
-.toolbar-scope .brand { gap: 9px; font-size: 17px; letter-spacing: -0.4px; }
-
-.brand svg {
-  fill: var(--accent-hover);
-  stroke: var(--panel);
-  stroke-width: 1.1;
-  stroke-linejoin: round;
-}
+.toolbar-scope .brand { gap: 7px; font-size: 17px; letter-spacing: -0.4px; }
 
 .toolbar-scope {
   container: toolbar-scope / inline-size;
@@ -748,10 +741,22 @@ button.viewer-progress:has(small)::after { inset-block: -3px; }
     white-space: nowrap;
   }
 
-  .mobile-pill.is-active, .mobile-pill[aria-expanded="true"] {
+  .mobile-pill.is-active, .mobile-pill[aria-pressed="true"], .mobile-pill[aria-expanded="true"] {
     background: var(--accent-muted);
     color: var(--accent-hover);
     border-color: var(--accent-hover);
+  }
+
+  .drawer-layout, .drawer-refresh, .theme-settings-menu-trigger-mobile {
+    container: drawer-action / inline-size;
+  }
+  /* A browser minimum font can make even the text alone need two lines. */
+  .drawer-layout { white-space: normal; line-height: 1.1; }
+  @container drawer-action (width < max(96px, 11ch + 26px)) {
+    .drawer-layout svg, .drawer-refresh svg { display: none; }
+  }
+  @container drawer-action (width < calc(7ch + 20px)) {
+    .theme-settings-menu-trigger-mobile svg { display: none; }
   }
 
   .mobile-pill-filter.is-active > svg { display: none; }
@@ -763,7 +768,8 @@ button.viewer-progress:has(small)::after { inset-block: -3px; }
 @media (min-width: 480px) and (max-width: 639px) {
   [data-short-height="true"] .mobile-drawer { padding-inline: 8px; }
   [data-short-height="true"] .mobile-drawer-row {
-    grid-template-columns: minmax(64px, 1fr) minmax(96px, 1.3fr) 1fr 1fr 1fr 1fr;
+    /* Both layouts have equal space by the time their icons can fit. */
+    grid-template-columns: 1fr minmax(96px, 1fr) minmax(80px, 1fr) repeat(3, 1fr);
     column-gap: 4px;
   }
   [data-short-height="true"] .mobile-drawer-row > * { grid-column: auto; }

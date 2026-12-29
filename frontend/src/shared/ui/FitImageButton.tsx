@@ -30,7 +30,7 @@ export default function FitImageButton({
   useEffect(() => () => press.destroy(), [press])
   const value = percent == null ? readout : `${Math.round(percent)}%`
   const unavailable = value == null
-  const description = preview ? '1:1 shows preview pixels. Downloads use the original.' : detail
+  const description = preview ? '1:1 shows pixels from a still preview. Downloads use the original.' : detail
   const hint = description ? `${description} ${shortcuts}` : shortcuts
   return (
     <>

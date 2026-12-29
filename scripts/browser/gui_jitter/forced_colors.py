@@ -41,7 +41,7 @@ def exercise_forced_colors(browser: Any, base_url: str, timeout_ms: float) -> di
             justified = page.get_by_role("button", name="Justified rows")
             grid.focus()
             layout_pixels = _changed_pixels(justified, grid, "Space")
-            page.get_by_role("button", name="Settings (").press("Enter")
+            page.get_by_role("button", name="Settings", exact=True).press("Enter")
             switch = page.get_by_role("switch", name="Show magnifier")
             switch_pixels = _changed_pixels(switch.locator("span"), switch, "Space")
             changes[scheme] = {"slider": slider_pixels, "layout": layout_pixels, "switch": switch_pixels}

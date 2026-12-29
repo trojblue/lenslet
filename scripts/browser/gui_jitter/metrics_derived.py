@@ -138,7 +138,12 @@ _WATCH_REOPEN = """({key, path, previous}) => {
       const category = group?.querySelector(selected)?.title;
       const value = get('.inspector-metrics [data-highlighted=true] button')?.title;
       const rail = get('[data-metric-rail-state=ready]')?.dataset;
-      const [min, max] = Array.from(card.querySelectorAll('input'), input => input.placeholder);
+      const fields = Array.from(card.querySelectorAll('input'));
+      const [min, max] = fields.map(input => input.title);
+      const hints = fields.every(input => {
+        const rounded = Number(Number(input.title).toFixed(8));
+        return !input.value && input.placeholder === (rounded === Number(input.title) ? input.title : '≈' + rounded);
+      });
       const image = photo();
       trace.frames++;
       trace.category ??= category;
@@ -146,10 +151,10 @@ _WATCH_REOPEN = """({key, path, previous}) => {
           !image.naturalWidth || image.dataset.thumbnailReveal !== 'decoded' ||
           getComputedStyle(image).opacity !== '1' || getComputedStyle(image).transform !== transform ||
           !rail || rail.metricRail !== key || card.dataset.metricCardHost !== key ||
-          min !== rail.metricRailMin || max !== rail.metricRailMax || !card.querySelector('svg rect') ||
+          !hints || min !== rail.metricRailMin || max !== rail.metricRailMax || !card.querySelector('svg rect') ||
           !(+value > 90) || score !== 'Selected value: ' + value || !category?.startsWith('Selected value: ') ||
           category === previous || category !== trace.category) {
-        trace.failure = {score, value, min, max, category};
+        trace.failure = {score, value, min, max, category, hints};
         return;
       }
       if (trace.frames >= 3 && !group.closest('[inert]')) {
@@ -210,7 +215,7 @@ def _inspect_ranked_photos(page: Any, key: str, items: list[dict[str, Any]]) -> 
     field = page.locator('.inspector-metrics [data-highlighted="true"]')
     field.wait_for()
     cell.press("Enter")
-    page.locator('img[data-viewer-image="full"]').wait_for()
+    page.locator('img[data-viewer-image="preview"]').wait_for()
     _watch_ranked_step(page, key, {item["path"]: item["metrics"][key] for item in items})
     page.keyboard.press("ArrowRight")
     _finish_ranked_step(page)
@@ -250,7 +255,7 @@ def _watch_ranked_step(
     page.evaluate("""({key, rows, positions}) => {
       const trace = window.rankedStep = {frames: 0, held: 0};
       const sample = () => {
-        const img = document.querySelector('img[data-viewer-image="full"]');
+        const img = document.querySelector('img[data-viewer-image="preview"]');
         const field = document.querySelector('.inspector-metrics [data-highlighted=true]');
         const path = img?.dataset.currentPath;
         const value = field?.querySelector('button')?.title;
@@ -302,7 +307,7 @@ def _reorder_in_viewer(browser: Any, base_url: str, timeout_ms: float) -> dict[s
         # first resize event. Wait for the tool to dock before targeting a cell.
         page.locator('#sidebar-left[data-temporary="false"]').wait_for()
         page.locator(".gallery-cell").first.press("Enter")
-        page.locator('img[data-viewer-image="full"][data-current-path="/metrics/item_1584.jpg"]').wait_for()
+        page.locator('img[data-viewer-image="preview"][data-current-path="/metrics/item_1584.jpg"]').wait_for()
         _select_numeric_metric(page, "zz_probe_metric_01")
         page.get_by_role("button", name="Apply score", exact=True).click()
         field = page.locator('.inspector-metrics [data-highlighted=true]')
@@ -337,12 +342,12 @@ def _reorder_in_viewer(browser: Any, base_url: str, timeout_ms: float) -> dict[s
 
 def _step_during_rank(page: Any, rank: Any) -> None:
     """A step queued during explicit sort must follow the replacement order once."""
-    page.locator('img[data-viewer-image="full"][data-current-path="/metrics/item_1583.jpg"]').wait_for()
+    page.locator('img[data-viewer-image="preview"][data-current-path="/metrics/item_1583.jpg"]').wait_for()
     _select_numeric_metric(page, "contrast_score")
     page.evaluate("""() => {
       const trace = window.rankedStep = {frames: 0, held: 0};
       const sample = () => {
-        const image = document.querySelector('img[data-viewer-image="full"]');
+        const image = document.querySelector('img[data-viewer-image="preview"]');
         const path = image?.dataset.currentPath;
         const ordinal = document.querySelector('.viewer-progress')?.textContent;
         const value = document.querySelector('.inspector-metrics [data-highlighted=true] button')?.title;
@@ -379,7 +384,7 @@ def _rank_during_lookup(page: Any, rank: Any, key: str) -> int:
     page.keyboard.press("Enter")
     current = "/metrics/item_1584.jpg"
     target = "/metrics/item_1583.jpg"
-    page.locator(f'img[data-viewer-image="full"][data-current-path="{current}"]').wait_for()
+    page.locator(f'img[data-viewer-image="preview"][data-current-path="{current}"]').wait_for()
     _select_numeric_metric(page, "zz_probe_metric_01")
     page.get_by_role("button", name="Apply score", exact=True).click()
     page.locator(".viewer-progress small").wait_for()
@@ -436,7 +441,7 @@ def _rank_outside_results(page: Any, base_url: str) -> int:
     page.evaluate("""() => {
       const trace = window.outsideRank = {held: 0, outside: 0};
       const sample = () => {
-        const img = document.querySelector('img[data-viewer-image="full"]');
+        const img = document.querySelector('img[data-viewer-image="preview"]');
         const path = img?.dataset.currentPath;
         const label = document.querySelector('.viewer-progress')?.textContent;
         const disabled = document.querySelectorAll('[data-toolbar-slot=nav] [aria-disabled=true]').length;
@@ -480,7 +485,7 @@ def _rank_outside_results(page: Any, base_url: str) -> int:
         page.keyboard.press("Escape")
     page.locator(".viewer-progress").filter(has_text="Image 2 of 793").wait_for()
     page.keyboard.press("ArrowRight")
-    page.locator('img[data-viewer-image="full"][data-current-path="/metrics/item_1582.jpg"]').wait_for()
+    page.locator('img[data-viewer-image="preview"][data-current-path="/metrics/item_1582.jpg"]').wait_for()
     page.locator(".viewer-progress").filter(has_text="Image 3 of 793").wait_for()
     _retry_compact_rank(page, opener, rank)
     page.keyboard.press("Escape")
@@ -507,7 +512,7 @@ def _retry_compact_rank(page: Any, opener: Any, rank: Any) -> None:
     retry.wait_for(state="detached")
     if not page.evaluate("""() => new Promise(resolve => requestAnimationFrame(() => {
       const focus = document.activeElement;
-      const image = document.querySelector('img[data-viewer-image="full"]');
+      const image = document.querySelector('img[data-viewer-image="preview"]');
       resolve(!!focus.closest('.sidebar-pane[role=dialog]') && focus.getClientRects().length > 0
         && image?.dataset.currentPath === '/metrics/item_1582.jpg' && image.complete && image.naturalWidth > 0
         && document.querySelector('.viewer-progress')?.textContent === 'Image 3 of 793');

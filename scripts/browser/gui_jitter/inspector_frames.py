@@ -526,7 +526,7 @@ def summarize_inspector_hard_reset_trace(
 
 def _switch_image_column(page: Any, column: str) -> str:
     # The closed mobile drawer can still be mounted as the rail returns.
-    page.get_by_role("button", name="Settings (").click()
+    page.get_by_role("button", name="Settings", exact=True).click()
     picker = page.get_by_role("dialog", name="Settings").get_by_label("Image column")
     previous = picker.get_attribute("title")
     if not previous:

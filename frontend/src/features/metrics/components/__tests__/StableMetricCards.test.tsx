@@ -25,6 +25,21 @@ describe('stable metric card regions', () => {
     expect(html).toContain('x1="2"')
   })
 
+  it('keeps empty hints compact on focus and exposes each precise endpoint', () => {
+    const values = [1.215798747233876e-6, 0.999996562346]
+    const html = renderToStaticMarkup(
+      <MetricHistogramCard metricKey="quality" populationValues={values} filteredValues={values}
+        filters={{ and: [] }} onChangeRange={() => {}} />,
+    )
+    expect(html).toContain('placeholder="≈0.00000122"')
+    expect(html).toContain('placeholder="≈0.99999656"')
+    for (const value of ['1.215798747233876e-6', '0.999996562346']) {
+      expect(html).toContain(`title="${value}"`)
+      expect(html).toContain(`aria-description="${value}"`)
+    }
+    expect(html.match(/value=""/g)).toHaveLength(2)
+  })
+
   it('clips an open highlight to the plot without supplying its missing endpoint', () => {
     const render = (max: number) => renderToStaticMarkup(
       <MetricHistogramCard
@@ -106,10 +121,15 @@ describe('stable metric card regions', () => {
     )
     expect(render(0, [])).toContain('No selection')
     expect(render(1, [])).toContain('Value: Missing')
-    for (const value of [0, 0.24016, -0.62022, 1.0000000000000002]) {
-      // A clipped middle may span inline elements. Its text remains exact.
-      const text = render(1, [value]).replace(/<span class="sr-only[^"]*">[^<]*<\/span>/g, '').replace(/<[^>]*>/g, '')
-      expect(text).toContain(`Value:${value}`)
+    for (const [value, label] of [
+      [0, '0'], [0.24016, '0.24016'], [-0.62022, '-0.62022'], [1 + Number.EPSILON, '≈1'],
+      [1.123456789, '≈1.12345679'], [-2.678987654e-13, '≈-2.67899e-13'], [Number.MIN_VALUE, '5e-324'],
+    ] as const) {
+      const html = render(1, [value])
+      const text = html.replace(/<span class="sr-only[^"]*">[^<]*<\/span>/g, '').replace(/<[^>]*>/g, '')
+      expect(text).toContain(`Value:${label}`)
+      expect(html).toContain(`title="Selected value: ${value}"`)
+      expect(html).toContain(`<span class="sr-only select-none">Selected value: ${value}</span>`)
     }
     expect(render(2, [0, 1])).toContain('2 selected')
     const partial = render(2, [1])
@@ -223,7 +243,7 @@ describe('stable metric card regions', () => {
     expect(html).toContain('data-card-action="clear"')
   })
 
-  it('marks only rounded ticks and keeps the selected score and actual endpoints exact', () => {
+  it('marks rounded ticks and readings while preserving the exact score and endpoints', () => {
     const max = 0.9999849576361131
     const html = renderToStaticMarkup(
       <MetricHistogramCard
@@ -239,7 +259,26 @@ describe('stable metric card regions', () => {
     expect(html).toContain(`score distribution from 0 to ${max}`)
     const footer = html.split('data-histogram-footer')[1]
     expect(footer).toContain(`title="${max}"`)
-    expect(footer.replace(/<[^>]+>/g, '')).toContain('0.000≈0.9999')
+    expect(footer.replace(/<[^>]+>/g, '')).toContain('0≈0.99998')
+  })
+
+  it('rounds the resting display without changing either input or hiding narrow intervals', () => {
+    const min = 0.123456789
+    const fields = (max: number) => renderToStaticMarkup(
+      <MetricHistogramCard
+        metricKey="score" populationValues={[0, 1]} filteredValues={[0, 1]}
+        filters={{ and: [{ metricRange: { key: 'score', min, max } }] }}
+        onChangeRange={() => {}}
+      />,
+    ).split('histogram-fields')[1]
+    const ordinary = fields(0.9555555555555556)
+    expect(ordinary).toContain('value="0.123456789"')
+    expect(ordinary).toContain('value="0.9555555555555556"')
+    expect(ordinary.replace(/<[^>]+>/g, '')).toContain('Min≈0.12345679Max≈0.95555556')
+    const narrow = fields(0.123456791)
+    expect(narrow).not.toContain('≈')
+    expect(narrow).toContain('value="0.123456789"')
+    expect(narrow).toContain('value="0.123456791"')
   })
 
   it('uses the supplied bin count for the plot, overlays and selection marker', () => {

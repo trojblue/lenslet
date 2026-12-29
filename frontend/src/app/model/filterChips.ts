@@ -1,5 +1,5 @@
 import type { FilterAST, FilterClause, MetricBounds, MetricDisplayNames } from '../../lib/types'
-import { getMetricDisplayName } from '../../lib/metricDisplay'
+import { getMetricDisplayName, roundedMetricValue } from '../../lib/metricDisplay'
 import { formatInputValue } from '../../features/metrics/model/histogram'
 import { formatDateRange, formatStarValues } from '../utils/appShellHelpers'
 
@@ -215,26 +215,28 @@ export function buildFilterChips(
 }
 
 function summarizeRange({ min, max }: MetricBounds) {
-  if (min === undefined || max === undefined) {
-    const operator: '<=' | '>=' = min === undefined ? '<=' : '>='
-    const value = String(min ?? max)
-    return { label: `${operator} ${value}`, operator, bounds: [value], approximate: false }
+  if (min === undefined || max === undefined || min === max) {
+    const operator: '<=' | '>=' | undefined = min === max ? undefined : min === undefined ? '<=' : '>='
+    const value = min ?? max!
+    const rounded = roundedMetricValue(value)
+    const label = operator ? `${operator} ${value}` : String(value)
+    return { label, operator, bounds: [String(rounded)], approximate: rounded !== value }
   }
   // Limit rounding relative to the selected span. A fixed precision can
   // collapse nearby thresholds, even when neither is particularly small.
   const tolerance = max / 500 - min / 500
   const compactLength = 7
-  const values = min === max ? [min] : [min, max]
+  const values = [min, max]
   const bounds = values.map(value => {
     const exact = formatInputValue(value, compactLength)
-    if (exact.length <= compactLength || min === max) return exact
+    if (exact.length <= compactLength) return exact
     for (let digits = 3; digits <= 16; digits++) {
       const rounded = Number(value.toPrecision(digits))
       if (Math.abs(rounded - value) <= tolerance) return formatInputValue(rounded, compactLength)
     }
     return exact
   })
-  const label = min === max ? String(min) : `${min}${max < 0 ? ' to ' : '–'}${max}`
+  const label = `${min}${max < 0 ? ' to ' : '–'}${max}`
   return { label, bounds, approximate: bounds.some((text, index) => Number(text) !== values[index]) }
 }
 

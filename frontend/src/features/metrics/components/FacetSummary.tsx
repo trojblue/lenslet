@@ -1,8 +1,8 @@
 import type { ComponentProps, RefObject } from 'react'
 import { X } from 'lucide-react'
+import { formatMetricValue } from '../../../lib/metricDisplay'
 import { CompactLabel } from '../../../shared/ui/CompactLabel'
 import type { FacetFieldState, FacetSelectionSize } from '../model/facetPresentation'
-import { formatInputValue } from '../model/histogram'
 import type { FacetScope } from '../model/metricValues'
 
 type SelectionValue = number | ComponentProps<typeof CompactLabel>
@@ -50,17 +50,12 @@ function missingValues(scope: FacetScope | undefined, population: number, filter
 
 function SelectedValue({ value }: { value: SelectionValue }) {
   if (typeof value !== 'number') return <bdi><CompactLabel {...value} /></bdi>
-  // Unlike the chart scale, this number can be reused as a filter bound.
-  // Announce it once without the space between two inline boxes.
-  const text = formatInputValue(value)
+  const text = formatMetricValue(value)
   return (
-    <>
-      <span className="sr-only select-none">{text}</span>
-      <bdi dir="ltr" aria-hidden="true">
-        {text.slice(0, 4)}
-        {text.length > 4 && <span dir="rtl"><bdi dir="ltr">{text.slice(4)}</bdi></span>}
-      </bdi>
-    </>
+    <bdi dir="ltr" aria-hidden="true">
+      {text.slice(0, 4)}
+      {text.length > 4 && <span dir="rtl"><bdi dir="ltr">{text.slice(4)}</bdi></span>}
+    </bdi>
   )
 }
 
@@ -130,11 +125,18 @@ export function FacetSummary({
           className={value != null ? 'facet-value' : undefined}
           title={value != null ? `Selected value: ${selectedTitle}` : selectedLabel}
           data-active={value != null || (ready && typeof selectionSize === 'number' && selectionSize > 0)}
+          onCopy={event => {
+            // A drag can begin in the gap before the score. Keep just the
+            // number pasteable as a bound and leave wider selections alone.
+            if (typeof value !== 'number' || window.getSelection()?.toString().trim() !== formatMetricValue(value)) return
+            event.clipboardData.setData('text/plain', String(value))
+            event.preventDefault()
+          }}
         >
           {value != null ? (
             <>
               <span aria-hidden="true">Value:</span>
-              <span className="sr-only">Selected value: </span>
+              <span className="sr-only select-none">Selected value: {typeof value === 'number' && value}</span>
               <SelectedValue value={value} />
             </>
           ) : selectedLabel}

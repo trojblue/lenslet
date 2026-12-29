@@ -12,9 +12,6 @@ export const THEME_PRESETS: Record<ThemePresetId, ThemePreset> = {
   charcoal: { id: 'charcoal', label: 'Charcoal', accent: '#86b7ff' },
 }
 
-const DYNAMIC_FAVICON_ATTR = 'data-lenslet-dynamic-favicon'
-const DYNAMIC_FAVICON_SELECTOR = `link[${DYNAMIC_FAVICON_ATTR}="1"]`
-
 function getDocument(doc?: Document | null): Document | null {
   if (doc !== undefined) return doc
   if (typeof document === 'undefined') return null
@@ -29,20 +26,24 @@ export function resolveThemePresetId(value: string | null | undefined): ThemePre
   return isThemePresetId(value) ? value : 'default'
 }
 
-export const APERTURE_BLADE = 'M1.2 7.75A11.6 11.6 0 0 1 10.28.53L14.45 7.75Z'
-export const BLADE_ANGLES = [0, 60, 120, 180, 240, 300]
-
-function buildFaviconSvg(fill: string): string {
-  const blades = BLADE_ANGLES.map((angle) => (
-    `<path transform="rotate(${angle} 12 12)" d="${APERTURE_BLADE}"/>`
-  )).join('')
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 -1 26 26" fill="${fill}" stroke="#111" stroke-width="1">${blades}</svg>`
+// The inside curve and the lens share a center. Their gap is one pixel at 16px.
+export const LENSLET_MARK = {
+  viewBox: '0 0 32 32',
+  frame: 'M2 12A10 10 0 0 1 12 2v8a10 10 0 0 0 10 10h8a10 10 0 0 1-10 10H8a6 6 0 0 1-6-6Z',
+  lens: 'M30 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0Z',
 }
 
 export function buildThemedFaviconHref(color: string): string {
   const fill = color.trim() || THEME_PRESETS.default.accent
-  const svg = buildFaviconSvg(fill)
-  return `data:image/svg+xml,${encodeURIComponent(svg)}#accent=${encodeURIComponent(fill)}`
+  const { viewBox, frame, lens } = LENSLET_MARK
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}" color="${fill}" fill="currentColor">
+    <style>
+      @media (prefers-color-scheme:light){path{fill:color-mix(in srgb,currentColor 70%,black)}}
+      @media (prefers-color-scheme:dark){path:last-child{fill:color-mix(in srgb,currentColor 60%,white)}}
+    </style>
+    <path d="${frame}"/><path d="${lens}"/>
+  </svg>`
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`
 }
 
 export function upsertThemedFavicon(color: string, doc?: Document | null): string {
@@ -51,15 +52,17 @@ export function upsertThemedFavicon(color: string, doc?: Document | null): strin
   if (!activeDocument) return href
   const head = activeDocument.head
   if (!head) return href
-  let link = head.querySelector(DYNAMIC_FAVICON_SELECTOR) as HTMLLinkElement | null
+  // A separate 16px ICO candidate can win over the workspace SVG in Chromium.
+  // Reuse the fallback link so the browser always has a single choice.
+  let link = head.querySelector<HTMLLinkElement>('link[rel="icon"]')
   if (!link) {
     link = activeDocument.createElement('link')
-    link.setAttribute(DYNAMIC_FAVICON_ATTR, '1')
     link.setAttribute('rel', 'icon')
-    link.setAttribute('type', 'image/svg+xml')
     head.appendChild(link)
   }
   if (link.getAttribute('href') !== href) {
+    link.setAttribute('type', 'image/svg+xml')
+    link.setAttribute('sizes', 'any')
     link.setAttribute('href', href)
   }
   return href

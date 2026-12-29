@@ -724,7 +724,7 @@ def _keyboard_pair(browser: Any, base_url: str) -> dict[str, Any]:
         page.locator(".gallery-cell").first.click()
         page.keyboard.press("ControlOrMeta+ArrowRight")
         page.keyboard.press("Enter")
-        photo = page.locator(f'img[data-viewer-image="full"][data-current-path="{paths[1]}"]')
+        photo = page.locator(f'img[data-viewer-image="preview"][data-current-path="{paths[1]}"]')
         photo.wait_for()
         page.keyboard.press("Escape")
         photo.wait_for(state="detached")
@@ -961,7 +961,7 @@ def _forward_to_viewer(page: Any) -> int:
     page.evaluate("""() => {
       const check = window.viewerReturn = {frames: 0};
       function paint() {
-        const img = document.querySelector('img[data-viewer-image="full"]');
+        const img = document.querySelector('img[data-viewer-image="preview"]');
         const progress = document.querySelector('.viewer-progress')?.textContent;
         if (img || progress || check.frames) {
           const ready = document.querySelector('.gallery-grid').dataset.gridPresentationPhase === 'steady';
@@ -986,7 +986,7 @@ def _forward_to_viewer(page: Any) -> int:
     if viewer.get("failure"):
         raise SmokeFailure(f"Forward lost the restored photo or viewer navigation: {viewer!r}")
     page.keyboard.press("ArrowRight")
-    page.locator('img[data-viewer-image="full"][data-current-path="/metrics/item_1495.jpg"]').wait_for()
+    page.locator('img[data-viewer-image="preview"][data-current-path="/metrics/item_1495.jpg"]').wait_for()
     return viewer["frames"]
 
 
@@ -1006,7 +1006,7 @@ def _viewer_history(browser: Any, base_url: str) -> dict[str, int]:
         for index in range(1500, 1493, -1):
             if index < 1500:
                 page.keyboard.press("ArrowLeft")
-            page.locator(f'img[data-viewer-image="full"][data-current-path="/metrics/item_{index}.jpg"]').wait_for()
+            page.locator(f'img[data-viewer-image="preview"][data-current-path="/metrics/item_{index}.jpg"]').wait_for()
         # An extra press before popstate must neither skip the gallery
         # nor move the image that Forward will revisit.
         page.evaluate("""() => window.addEventListener('keydown', () => {
@@ -1061,16 +1061,16 @@ def _viewer_page_step(browser: Any, base_url: str, *, fail: bool = False) -> dic
         field.press("Enter")
         page.locator('.gallery-cell:focus img[alt="item_0585.jpg"][data-thumbnail-reveal="decoded"]').wait_for()
         page.keyboard.press("Enter")
-        page.locator('img[data-viewer-image="full"][data-current-path="/metrics/item_0585.jpg"]').wait_for()
-        actual = page.get_by_role("button", name="1:1 actual size", exact=True)
+        page.locator('img[data-viewer-image="preview"][data-current-path="/metrics/item_0585.jpg"]').wait_for()
+        actual = page.get_by_role("button", name="1:1 actual size of preview", exact=True)
         actual.focus()
         actual.press("Enter")
         page.evaluate("""() => {
           const check = window.pageStep = {held: 0, promoted: 0};
-          const source = document.querySelector('img[data-viewer-image="full"]').currentSrc;
+          const source = document.querySelector('img[data-viewer-image="preview"]').currentSrc;
           const sample = () => {
             const root = document.querySelector('[aria-label="Image viewer"]');
-            const img = root?.querySelector('img[data-viewer-image="full"]');
+            const img = root?.querySelector('img[data-viewer-image="preview"]');
             const name = document.querySelector('.viewer-filename [title]')?.title;
             const progress = document.querySelector('.viewer-progress')?.textContent;
             const path = img?.dataset.currentPath;

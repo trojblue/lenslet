@@ -40,7 +40,7 @@ def verify_menu_bounds_and_roles(page: Any, timeout_ms: float) -> list[dict[str,
 
     page.set_viewport_size({"width": 1440, "height": 920})
     page.get_by_role("grid", name="Gallery").wait_for(state="visible", timeout=timeout_ms)
-    theme_trigger = page.locator('button[aria-haspopup="dialog"][aria-label^="Settings ("]').first
+    theme_trigger = page.get_by_role("button", name="Settings", exact=True)
     theme_trigger.wait_for(state="visible", timeout=timeout_ms)
     theme_trigger.click()
     theme_selector = '[role="dialog"][aria-label="Settings"]'
@@ -58,7 +58,7 @@ def verify_menu_bounds_and_roles(page: Any, timeout_ms: float) -> list[dict[str,
     # pane. Dismiss the pane before interacting with the gallery underneath.
     page.set_viewport_size({"width": 1024, "height": 480})
     folders = page.get_by_role("dialog", name="Folders and tools", exact=True)
-    folders.locator('button[aria-label^="Settings ("]:focus').wait_for(state="visible", timeout=timeout_ms)
+    folders.locator('button[aria-label="Settings"]:focus').wait_for(state="visible", timeout=timeout_ms)
     folders.get_by_role("button", name="Close folders and tools", exact=True).click()
     page.get_by_role("button", name="Open folders", exact=True).and_(page.locator(":focus")).wait_for(timeout=timeout_ms)
     evidence.append(_verify_gallery_edge_menu(page, timeout_ms))

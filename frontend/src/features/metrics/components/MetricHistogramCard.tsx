@@ -4,6 +4,7 @@ import { NumberText } from '../../../shared/ui/NumberText'
 import { Check } from 'lucide-react'
 import { memo, useId, useMemo, useRef, type ReactNode } from 'react'
 import type { FilterAST, MetricBounds, MetricFilter } from '../../../lib/types'
+import { formatMetricBound, formatMetricValue } from '../../../lib/metricDisplay'
 import { getMetricMissingFilter, getMetricRangeFilter } from '../../browse/model/filters'
 import { useMetricHistogramInteraction } from '../hooks/useMetricHistogramInteraction'
 import { useFilterDraft, type FilterDraft } from '../hooks/useFilterDraft'
@@ -158,7 +159,8 @@ export default function MetricHistogramCard({
   const missingLabel = `Only missing values for ${displayLabel}`
 
   const populationMaxBin = population ? Math.max(1, ...population.bins) : 1
-  const cursor = domain && hoverValue != null ? formatHistogramValue(hoverValue, domain) : null
+  const cursor = domain && hoverValue != null
+    ? formatMetricValue(hoverValue, formatHistogramValue(hoverValue, domain)) : null
   return (
     <div
       className={embedded ? 'flex h-full flex-col' : 'ui-card flex h-96 flex-col'}
@@ -280,12 +282,19 @@ export default function MetricHistogramCard({
           const invalid = !dragRange && (error === bound || error === 'order')
           const value = activeRange?.[bound]
           const projected = value === undefined ? '' : formatInputValue(value)
+          const other = bound === 'min' ? 'max' : 'min'
+          // An empty field has no value to edit. Keep its hint short on
+          // focus too, or a narrow editor can cut off the exponent.
           const placeholder = activeRange && value === undefined
             ? (bound === 'min' ? 'No minimum' : 'No maximum')
-            : domain ? formatInputValue(domain[bound]) : ''
+            : domain ? formatMetricBound(domain[bound], domain[other]) : ''
+          const exact = projected || (!activeRange && domain ? formatInputValue(domain[bound]) : placeholder)
           // Preview both endpoints over the native fields. Editing and
           // cancelling must preserve even an incomplete number such as "1e".
-          const restingLabel = dragRange ? formatInputValue(dragRange[bound]) : projected || placeholder
+          const reading = displayRange?.[bound]
+          const restingLabel = reading === undefined
+            ? placeholder : formatMetricBound(reading, displayRange?.[other])
+          const overlay = (restingLabel !== (projected || placeholder) || restingLabel.length > 12) && !draft?.[bound] && !invalid
           const longValue = restingLabel.length > 21 ? 'extra' : restingLabel.length >= 18 || undefined
           return (
             <label key={bound} className="relative">
@@ -294,6 +303,7 @@ export default function MetricHistogramCard({
                 ref={bound === 'min' ? minimumRef : maximumRef}
                 type="number"
                 aria-label={`${displayLabel} ${bound === 'min' ? 'minimum' : 'maximum'}`}
+                aria-description={!activeRange && !draft?.[bound] && exact !== placeholder ? exact : undefined}
                 aria-describedby={invalid ? messageId : undefined}
                 aria-invalid={invalid || undefined}
                 step="any"
@@ -301,7 +311,7 @@ export default function MetricHistogramCard({
                 data-long-value={longValue}
                 value={draft?.[bound]?.value ?? projected}
                 placeholder={placeholder}
-                title={draft?.[bound]?.value ?? restingLabel}
+                title={draft?.[bound]?.value ?? exact}
                 disabled={!domain}
                 onBlur={() => {
                   if (!replacingDraft.current) commit(bound)
@@ -320,14 +330,14 @@ export default function MetricHistogramCard({
                   }
                 }}
               />
-              {domain && (dragRange || (restingLabel.length > 12 && !draft?.[bound] && !invalid)) && (
+              {(dragRange || overlay) && (
                 <span
                   className="ui-input histogram-field-value pointer-events-none hidden items-center"
                   data-long-value={longValue}
                   data-range-preview={dragRange ? bound : undefined}
                   aria-hidden="true"
                 >
-                  <NumberText label={restingLabel} value={dragRange?.[bound] ?? value ?? domain[bound]} />
+                  <NumberText label={restingLabel} value={reading} />
                 </span>
               )}
             </label>

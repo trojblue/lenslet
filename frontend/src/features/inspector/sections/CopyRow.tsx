@@ -1,5 +1,6 @@
 import { useId } from 'react'
 import { Check, ChevronDown } from 'lucide-react'
+import { formatMetricValue } from '../../../lib/metricDisplay'
 import { useInspectorMetadataDisclosure } from '../hooks/useInspectorMetadataDisclosure'
 import { PathText } from './PathText'
 import { SelectableCopy, selectedTextOnClick } from './SelectableCopy'
@@ -7,7 +8,7 @@ import { SelectableCopy, selectedTextOnClick } from './SelectableCopy'
 interface CopyRowProps {
   id: string
   label: string
-  value: string
+  value: string | number
   copyText?: string
   copied: boolean
   onCopy: ((text: string) => void) | null
@@ -18,8 +19,9 @@ interface CopyRowProps {
 }
 
 export function CopyRow({
-  id, label, value, copyText = value, copied, onCopy, source, kind, highlighted, busy,
+  id, label, value: raw, copyText = String(raw), copied, onCopy, source, kind, highlighted, busy,
 }: CopyRowProps): JSX.Element {
+  const value = typeof raw === 'number' ? formatMetricValue(raw) : raw
   const valueId = useId()
   const actionId = `${valueId}-copy`
   const { ref, clipped, expanded, toggle } = useInspectorMetadataDisclosure(value, label)

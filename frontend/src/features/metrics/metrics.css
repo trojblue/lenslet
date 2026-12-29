@@ -181,13 +181,14 @@
 .facet-summary [data-active="true"],
 .facet-selection { color: var(--star-active); }
 
-/* Fit the exact value first. When the prefix would crowd it, let only
+/* Fit the selected value first. When the prefix would crowd it, let only
    the prefix wrap onto the clipped line, as in the toolbar count. */
 .facet-value {
+  --value-gap: 0.25em;
   display: flex;
   flex-flow: row-reverse wrap;
   justify-content: flex-end;
-  column-gap: 0.25em;
+  column-gap: var(--value-gap);
   height: 1lh;
 }
 
@@ -200,8 +201,15 @@
   user-select: all;
 }
 
-/* Keep the sign and exponent visible. Preserve inline text flow so copying
-   a precise bound never inserts a newline inside the number. */
+/* Include the gap in the draggable score without indenting it when the
+   prefix wraps. A drag starting on its edge can otherwise select nothing. */
+.facet-value > bdi[aria-hidden="true"] {
+  margin-inline-start: calc(-1 * var(--value-gap));
+  padding-inline-start: var(--value-gap);
+}
+
+/* Keep the sign and exponent visible. Preserve inline text flow so a
+   selection never inserts a newline inside the number. */
 .facet-value > bdi > span[dir="rtl"] {
   display: inline-block;
   max-width: calc(100cqi - 4ch);
@@ -358,13 +366,17 @@
   .facet-missing span::first-letter { text-transform: uppercase; }
 }
 
-.histogram-fields [data-range-preview] {
-  display: flex;
+/* Keep the native number input exact. A shorter readout covers it until
+   focus, with room for both ends of an unusually long exponent. */
+.histogram-fields .histogram-field-value {
   position: absolute;
   inset: auto 0 0;
-  border-color: var(--accent-hover);
   font-variant-numeric: tabular-nums;
 }
+
+.histogram-fields input:not(:focus) + .histogram-field-value { display: flex; }
+.histogram-fields input:placeholder-shown + .histogram-field-value:not([data-range-preview]) { color: var(--muted); }
+.histogram-fields [data-range-preview] { display: flex; border-color: var(--accent-hover); }
 
 @container fields (height < 200px) {
   [data-virtual-field-card] [data-histogram-footer] { margin-block: 0; }
@@ -394,11 +406,6 @@
     font-size: 12px;
     font-variant-numeric: tabular-nums;
   }
-
-  /* Native number fields can silently cut off an exponent. Keep both ends
-     visible at rest, yielding to the native editor on focus. */
-  .histogram-fields input:not(:focus) + .histogram-field-value { display: flex; }
-  .histogram-fields input:placeholder-shown + .histogram-field-value:not([data-range-preview]) { color: var(--muted); }
 
   [data-metrics-panel] .histogram-fields [data-long-value] {
     padding-inline: 3px;

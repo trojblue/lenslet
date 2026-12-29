@@ -1,6 +1,7 @@
 import { useLayoutEffect, useMemo, useRef } from 'react'
 import { ArrowLeft, ArrowUpToLine, CircleAlert, EqualApproximately, Search, SlidersHorizontal, X } from 'lucide-react'
 import { KEYBOARD_FOCUS } from '../../features/browse/model/gridFocus'
+import { formatMetricValue } from '../../lib/metricDisplay'
 import { CompactLabel, compactLabelParts } from '../../shared/ui/CompactLabel'
 import { FilenameText } from '../../shared/ui/FilenameText'
 import { NumberText } from '../../shared/ui/NumberText'
@@ -16,6 +17,13 @@ function rangeSeparator(upper: string) {
   return upper.startsWith('-') ? ' to ' : '–'
 }
 
+function rangeOperator({ operator, approximate }: Extract<FilterSummary, { bounds: string[] }>, symbol = false) {
+  if (!operator) return
+  // Avoid stacking two math symbols before an approximate threshold.
+  if (approximate) return operator === '>=' ? 'Min' : 'Max'
+  return symbol ? (operator === '>=' ? '≥' : '≤') : operator
+}
+
 function filterAction({ summary, label }: FilterChip) {
   const title = `Clear filter ${label}`
   if (!summary || 'term' in summary) return { title, 'aria-label': title }
@@ -24,7 +32,7 @@ function filterAction({ summary, label }: FilterChip) {
   if ('options' in summary) return { title, 'aria-description': label }
   const [lower, upper] = summary.bounds
   const value = upper ? lower + rangeSeparator(upper) + upper : lower
-  const display = [summary.field, summary.unavailable && '(unavailable)', summary.operator, value]
+  const display = [summary.field, summary.unavailable && '(unavailable)', rangeOperator(summary), value]
     .filter(Boolean).join(' ')
   return {
     title,
@@ -73,8 +81,8 @@ function FilterChipSummary({ summary, fields }: { summary: FilterSummary; fields
       </span>{' '}
       {'bounds' in summary ? (
         <span className="filter-bounds">
+          {summary.operator && `${rangeOperator(summary, true)} `}
           {summary.approximate && <EqualApproximately size={14} aria-hidden />}
-          {summary.operator && (summary.operator === '>=' ? '≥ ' : '≤ ')}
           <NumberText label={summary.bounds[0]} />
           {summary.bounds[1] && (
             <>
@@ -377,7 +385,10 @@ export default function GridTopStack({
             <span className="gallery-similarity-detail">{similarity.embedding}</span>
             <span className="gallery-similarity-detail">Limit {similarity.topK}</span>
             {similarity.minScore != null && (
-              <span className="gallery-similarity-detail">Minimum score {similarity.minScore}</span>
+              <span className="gallery-similarity-detail" title={String(similarity.minScore)}>
+                Minimum score <span aria-hidden>{formatMetricValue(similarity.minScore)}</span>
+                <span className="sr-only">{similarity.minScore}</span>
+              </span>
             )}
           </div>
         )}

@@ -244,7 +244,7 @@ export default function ThemeSettingsMenu({
   onCompactCaptionsChange,
   showMagnifier = true,
   onShowMagnifierChange,
-  compressedPreviews = false,
+  compressedPreviews = true,
   onCompressedPreviewsChange,
   preloadThumbnails = false,
   onPreloadThumbnailsChange,
@@ -268,7 +268,6 @@ export default function ThemeSettingsMenu({
   const panelRef = useRef<HTMLDivElement>(null)
   const [panelPosition, setPanelPosition] = useState<ReturnType<typeof getThemeMenuPanelPosition> | null>(null)
   const selectedThemeId = resolveThemeMenuSelection(value)
-  const selectedTheme = THEME_PRESETS[selectedThemeId]
   const panelId = useId()
   const trigger = useRef<HTMLButtonElement>(null)
   const sourceColumnState = resolveSourceColumnMenuState(sourceColumns)
@@ -343,8 +342,6 @@ export default function ThemeSettingsMenu({
     initial?.scrollIntoView({ block: 'nearest' })
   }, [visible, panelPosition?.width, panelPosition?.maxHeight])
 
-  const triggerTitle = `Settings (${selectedTheme.label})`
-
   const panelNode = visible ? (
     <div
       ref={panelRef}
@@ -405,7 +402,7 @@ export default function ThemeSettingsMenu({
         />
       )}
       {allowProxy && onProxyHttpOriginalsChange && (
-        <SettingSwitch label="Load web images via Lenslet" checked={proxyHttpOriginals} onChange={onProxyHttpOriginalsChange} />
+        <SettingSwitch label="View web originals via Lenslet" checked={proxyHttpOriginals} onChange={onProxyHttpOriginalsChange} />
       )}
       {(sourceColumnState.enabled || sourceColumnLoad) && onSourceColumnChange && (
         <ImageColumnSetting
@@ -438,8 +435,8 @@ export default function ThemeSettingsMenu({
       <button
         type="button"
         className={getTriggerClassName(placement)}
-        aria-label={triggerTitle}
-        title={triggerTitle}
+        aria-label="Settings"
+        title={placement === 'sidebar' ? 'Settings' : undefined}
         aria-expanded={open}
         aria-busy={sourceColumnSwitching || undefined}
         ref={trigger}
@@ -447,18 +444,8 @@ export default function ThemeSettingsMenu({
         aria-haspopup="dialog"
         onClick={() => setOpen(!open)}
       >
-        {placement === 'sidebar' ? (
-          <Settings size={20} strokeWidth={1.8} aria-hidden />
-        ) : (
-          <>
-            <span
-              className="theme-settings-trigger-swatch"
-              style={{ backgroundColor: selectedTheme.accent }}
-              aria-hidden="true"
-            />
-            <span>Settings</span>
-          </>
-        )}
+        <Settings size={placement === 'sidebar' ? 20 : 16} strokeWidth={1.8} aria-hidden />
+        {placement === 'mobile' && <span>Settings</span>}
       </button>
       {panelNode && typeof document !== 'undefined'
         ? createPortal(panelNode, document.body)

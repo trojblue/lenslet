@@ -99,7 +99,7 @@ export function RailStep({ rail, previous = false }: { rail: RefObject<HTMLEleme
   const Icon = previous ? ChevronLeft : ChevronRight
   return (
     <button type="button" className="gallery-rail-step" data-rail-step={previous ? 'start' : 'end'}
-      ref={ref} aria-label={label} title={label} data-dismiss-overlay
+      ref={ref} aria-label={label} title={label} data-scroll-toggle={label}
       onClick={() => rail.current && moveRail(rail.current, previous)}>
       <Icon size={18} aria-hidden />
     </button>

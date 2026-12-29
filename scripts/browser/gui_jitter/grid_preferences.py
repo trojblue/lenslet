@@ -92,7 +92,7 @@ def _check_magnifier(page: Any) -> None:
     cells.first.locator("[data-grid-action]").press("Tab")
     check(0)
     page.keyboard.press("Enter")
-    page.locator('img[data-viewer-image="full"]').first.wait_for()
+    page.locator('img[data-viewer-image="preview"]').first.wait_for()
     page.keyboard.press("Escape")
     cells.first.locator('img[data-thumbnail-reveal="decoded"]').wait_for()
     cells.nth(1).locator(".gallery-media").hover()
@@ -164,7 +164,7 @@ def exercise_grid_preferences(browser: Any, base_url: str, timeout_ms: float) ->
         default = _check_paint(page, compact=False, magnifier=True)
         _check_magnifier(page)
         _check_larger_text(page)
-        settings = page.locator('button[aria-label^="Settings ("]:visible').first
+        settings = page.get_by_role("button", name="Settings", exact=True)
         settings.click()
         theme = page.get_by_role("button", name="Charcoal", exact=True)
         theme.press("Enter")

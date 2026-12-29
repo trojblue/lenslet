@@ -472,7 +472,7 @@ def _check_image_pan(page: Any, image: Any, control: Any) -> None:
 
 
 def _check_compressed_viewer(page: Any, base_url: str, original: bytes) -> None:
-    """A saved preference covers a cold viewer link, its neighbors and 1:1."""
+    """The default covers cold viewer links, neighboring photos and 1:1."""
     preview = BytesIO()
     Image.new("RGB", (1536, 48), (24, 80, 160)).save(preview, format="JPEG")
     files: list[str] = []
@@ -499,7 +499,8 @@ def _check_compressed_viewer(page: Any, base_url: str, original: bytes) -> None:
     settings = page.locator(".theme-settings-menu-trigger-sidebar")
     switch = page.get_by_role("switch", name="Use compressed previews")
     settings.click()
-    switch.click()
+    if not switch.is_checked() or page.evaluate("localStorage.getItem('viewerQuality')") is not None:
+        raise SmokeFailure("A fresh gallery must use previews without storing a preference")
     page.get_by_role("button", name="Close settings").click()
     cells = page.get_by_role("gridcell")
     trigger = cells.first.locator(".grid-item-preview-hotspot")
@@ -606,6 +607,11 @@ def _check_compressed_viewer(page: Any, base_url: str, original: bytes) -> None:
     page.wait_for_function("qualityFrames.some(frame => frame !== 'preview')")
     if page.evaluate("qualityFrames.includes('mixed')"):
         raise SmokeFailure("Viewer quality changed out of sync with the displayed pixels")
+    preview_count = len(previews)
+    page.reload(wait_until="domcontentloaded")
+    page.locator('img[data-viewer-image="full"]').wait_for()
+    if len(previews) != preview_count or page.evaluate("localStorage.getItem('viewerQuality')") != "original":
+        raise SmokeFailure("Reload lost the explicit choice to use originals")
 
 
 def _exercise_image_detail(browser: Any, base_url: str, browser_timeout_ms: float) -> dict[str, int]:
@@ -616,6 +622,7 @@ def _exercise_image_detail(browser: Any, base_url: str, browser_timeout_ms: floa
         page = context.new_page()
         payload = BytesIO()
         Image.frombytes("L", (6144, 192), b"\x00\xff" * (3072 * 192)).save(payload, format="PNG")
+        page.add_init_script("localStorage.setItem('viewerQuality', 'original')")
         page.route("**/file?*", lambda route: route.fulfill(body=payload.getvalue(), content_type="image/png"))
         page.goto(base_url, wait_until="domcontentloaded")
         cells = page.get_by_role("gridcell")
@@ -717,7 +724,9 @@ def _exercise_image_detail(browser: Any, base_url: str, browser_timeout_ms: floa
         _check_compare_hold(page, payload.getvalue())
         compare = inspect('img[data-compare-image="a"][data-resource-kind="full"]', "Comparison divider")
         page.close()
-        _check_compressed_viewer(context.new_page(), base_url, payload.getvalue())
+        with browser.new_page(viewport={"width": 1366, "height": 768}) as fresh:
+            fresh.set_default_timeout(browser_timeout_ms)
+            _check_compressed_viewer(fresh, base_url, payload.getvalue())
         return {"viewer": viewer, "compare": compare}
     finally:
         context.close()

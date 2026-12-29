@@ -84,7 +84,7 @@ def _resize_open_dropdowns(page: Any, base_url: str) -> None:
     cell.locator('img[data-thumbnail-reveal="decoded"]').wait_for()
     cell.click()
     page.keyboard.press("Enter")
-    page.locator('img[data-viewer-image="full"]').wait_for()
+    page.locator('img[data-viewer-image="preview"]').wait_for()
     page.get_by_label("Score name", exact=True).fill("draft_score")
     for field, width in (("key", 639), ("missing", 640)):
         trigger = page.locator(f'[data-derived-numeric-{field}="0"] button')
@@ -94,7 +94,7 @@ def _resize_open_dropdowns(page: Any, base_url: str) -> None:
           const focus = document.activeElement;
           const list = document.getElementById(button.getAttribute('aria-controls'));
           const last = list.querySelector('[role=option]:last-child');
-          const image = document.querySelector('img[data-viewer-image="full"]');
+          const image = document.querySelector('img[data-viewer-image="preview"]');
           const source = image.currentSrc;
           const visible = node => {
             const box = node.getBoundingClientRect();

@@ -48,7 +48,6 @@ function makeSettings(overrides: Partial<PersistedAppShellSettings> = {}): Persi
     proxyHttpOriginals: false,
     compactCaptions: false,
     showMagnifier: true,
-    compressedPreviews: false,
     preloadThumbnails: false,
     ...overrides,
   }
@@ -134,7 +133,7 @@ describe('settings persistence view-state contract', () => {
       gridItemSize: 260,
       compactCaptions: true,
       showMagnifier: false,
-      compressedPreviews: true,
+      viewerQuality: 'original',
       preloadThumbnails: true,
       leftOpen: false,
       compareOrderMode: 'selection',
@@ -151,7 +150,7 @@ describe('settings persistence view-state contract', () => {
       gridItemSize: 260,
       compactCaptions: true,
       showMagnifier: false,
-      compressedPreviews: true,
+      viewerQuality: 'original',
       preloadThumbnails: true,
       leftOpen: false,
       rightOpen: true,
@@ -159,6 +158,19 @@ describe('settings persistence view-state contract', () => {
       compareOrderMode: 'selection',
       proxyHttpOriginals: true,
     })
+  })
+
+  it('saves viewer quality only after a choice and keeps it across writes from another tab', () => {
+    const storage = new MemoryStorage()
+    const tab = makeSettings()
+    writePersistedSettingsToStorage(storage, tab)
+    expect(storage.getItem('viewerQuality')).toBeNull()
+    const originals = makeSettings({ viewerQuality: 'original' })
+    writePersistedSettingsToStorage(storage, originals, tab)
+    expect(readPersistedSettingsFromStorage(storage).viewerQuality).toBe('original')
+    writePersistedSettingsToStorage(storage, makeSettings({ viewerQuality: 'preview' }), originals)
+    writePersistedSettingsToStorage(storage, { ...tab, compactCaptions: true }, tab)
+    expect(readPersistedSettingsFromStorage(storage).viewerQuality).toBe('preview')
   })
 
   it('only persists explicit panel choices, leaving the default layout responsive', () => {
@@ -185,7 +197,7 @@ describe('settings persistence view-state contract', () => {
     storage.setItem('gridItemSize', '9999')
     storage.setItem('leftOpen', 'sometimes')
     storage.setItem('showMagnifier', 'bad')
-    storage.setItem('compressedPreviews', 'sometimes')
+    storage.setItem('viewerQuality', 'sometimes')
     storage.setItem('preloadThumbnails', 'invalid')
     storage.setItem('compactCaptions', '')
     storage.setItem('rightOpen', '0')

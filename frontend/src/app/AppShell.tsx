@@ -158,6 +158,7 @@ import {
   patchIndexedItemQueries,
   type ItemCacheUpdatePayload,
   type ItemCacheUpdateOptions,
+  type ViewerQuality,
 } from './model/appShellStateSync'
 import { browseEntityStore, patchBrowseEntity } from './model/browseEntityStore'
 import { applyThemePreset, type ThemePresetId } from '../theme/runtime'
@@ -239,7 +240,9 @@ export default function AppShell({
   const [mobileSearchOpen, setMobileSearchOpen] = useState(() => viewportWidth <= LAYOUT_BREAKPOINTS.phoneMax && !!query)
   const [compactCaptions, setCompactCaptions] = useState(() => initialPersistedSettings.compactCaptions ?? false)
   const [showMagnifier, setShowMagnifier] = useState(() => initialPersistedSettings.showMagnifier ?? true)
-  const [compressedPreviews, setCompressedPreviews] = useState(() => initialPersistedSettings.compressedPreviews ?? false)
+  // Only a choice made in this tab belongs in its settings writes.
+  const [viewerQuality, setViewerQuality] = useState<ViewerQuality>()
+  const compressedPreviews = (viewerQuality ?? initialPersistedSettings.viewerQuality) !== 'original'
   const [preloadThumbnails, setPreloadThumbnails] = useState(() => initialPersistedSettings.preloadThumbnails ?? false)
   const [themePreset, setThemePreset] = useState(initialTheme)
   const [autoloadImageMetadata, setAutoloadImageMetadata] = useState(
@@ -302,7 +305,7 @@ export default function AppShell({
     rightOpen: rightPreference,
     compactCaptions,
     showMagnifier,
-    compressedPreviews,
+    viewerQuality,
     preloadThumbnails,
     autoloadImageMetadata,
     compareOrderMode,
@@ -1369,7 +1372,7 @@ export default function AppShell({
     showMagnifier,
     onShowMagnifierChange: setShowMagnifier,
     compressedPreviews,
-    onCompressedPreviewsChange: setCompressedPreviews,
+    onCompressedPreviewsChange: (enabled) => setViewerQuality(enabled ? 'preview' : 'original'),
     preloadThumbnails,
     onPreloadThumbnailsChange: ['http', 's3'].includes(reportedTableStatus?.media_source_kind ?? '')
       ? undefined : setPreloadThumbnails,

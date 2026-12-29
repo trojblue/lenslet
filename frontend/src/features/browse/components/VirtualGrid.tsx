@@ -1092,7 +1092,7 @@ export default function VirtualGrid({
                 <div className="media-error-title" role="status">
                   {previewFailure?.retrying ? 'Retrying preview…' : 'Preview failed'}
                 </div>
-                <div className="media-error-message">{mediaErrorSummary(previewError)}</div>
+                <div className="media-error-message">{mediaErrorSummary(previewError, compressedPreviews)}</div>
                 {previewError.retryable && (
                   <button
                     ref={previewRetryButton}

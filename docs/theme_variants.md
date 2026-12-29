@@ -25,11 +25,13 @@ Theme selection is scoped per browse workspace and stored in localStorage under 
 - Fallback seed: deterministic `mode + location` scope when `workspace_id` is absent
 - Raw workspace paths are never written to storage keys
 
-## Favicon Behavior
+## App mark and favicon
 
-The active theme also updates the browser tab favicon color:
+The gallery, ranking header and SVG favicon share `LENSLET_MARK` in
+[`runtime.ts`](../frontend/src/theme/runtime.ts). The gap between the frame
+and lens is one pixel at 16 px. Keep both shapes free of outlines.
 
-- Runtime injects/updates a dynamic SVG favicon link tagged with `data-lenslet-dynamic-favicon="1"`
-- Favicon fill uses the active preset accent (`--accent`)
-- Updates are idempotent (re-applying the same theme keeps one dynamic favicon link)
-- Static `.ico` remains available as baseline fallback in the HTML shell
+The theme runtime replaces the HTML shell’s fallback icon in the same
+`link[rel="icon"]` element. The SVG uses the workspace accent and darkens
+the mark on light browser tabs. If the shape changes, also render it at
+16, 32, 48 and 64 px into [the static fallback](../frontend/public/favicon.ico).

@@ -116,10 +116,13 @@ export function mediaErrorFromUnknown(
   }
 }
 
-export function mediaErrorSummary(error: MediaResourceError): string {
+export function mediaErrorSummary(error: MediaResourceError, compressedPreview = false): string {
   if (error.category === 'permission') return error.message || 'Permission denied.'
   if (error.category === 'timeout') return 'Remote source timed out.'
-  if (error.category === 'decode') return error.retryable ? error.message : DECODE_MESSAGE
+  if (error.category === 'decode') {
+    if (error.retryable) return error.message
+    return compressedPreview ? 'Turn off “Use compressed previews” in Settings to try the original.' : DECODE_MESSAGE
+  }
   if (error.category === 'too_large') return 'This image exceeds the download size limit.'
   if (error.status === 503 && ['thumbnail_busy', 'preview_busy'].includes(error.message)) return RETRY_LATER_MESSAGE
   if (error.category === 'local_not_found') return 'File not found.'

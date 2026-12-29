@@ -158,6 +158,18 @@ describe('filterChips', () => {
     ])
   })
 
+  it('keeps exact single thresholds behind compact bounds and equality labels', () => {
+    const value = 1.123456789
+    const [lower, equal] = buildFilterChips({ and: [
+      { metricRange: { key: 'score', min: value } },
+      { metricRange: { key: 'exact', min: value, max: value } },
+    ] }, createActions())
+    expect(lower.label).toBe('score >= 1.123456789')
+    expect(lower.summary).toMatchObject({ bounds: ['1.12345679'], approximate: true, operator: '>=' })
+    expect(equal.label).toBe('exact 1.123456789')
+    expect(equal.summary).toMatchObject({ bounds: ['1.12345679'], approximate: true })
+  })
+
   it.each([
     [0.1019915391993, 0.1019919011993],
     [1, 1 + Number.EPSILON],

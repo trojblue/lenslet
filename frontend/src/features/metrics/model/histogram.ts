@@ -1,4 +1,5 @@
 import { normalizeMetricBounds } from '../../../lib/metrics'
+import { roundedMetricValue } from '../../../lib/metricDisplay'
 import type { MetricBounds } from '../../../lib/types'
 import { formatMetricNumber } from '../../../lib/util'
 
@@ -102,9 +103,9 @@ export function describeHistogramDomain({ min, max }: Range): string {
 
 export function formatHistogramValue(value: number, domain: Range): string {
   const { min, max } = domain
-  if (min === max || value < min || value > max) return formatInputValue(value)
+  if (min === max || value < min || value > max) return formatInputValue(roundedMetricValue(value))
   const [fraction, exponent] = formatMetricNumber(value).split('e')
-  const compact = exponent == null ? fraction : `${Number(fraction)}e${Number(exponent)}`
+  const compact = exponent == null ? String(Number(fraction)) : `${Number(fraction)}e${Number(exponent)}`
   if (fitsHistogramLabel(value, Number(compact), domain)) return compact
   for (let digits = 4; digits <= 16; digits++) {
     const rounded = Number(value.toPrecision(digits))

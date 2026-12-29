@@ -1,4 +1,4 @@
-.theme-settings-trigger-swatch, .settings-theme-options button span {
+.settings-theme-options button span {
   width: 10px;
   height: 10px;
   border-radius: 50%;
@@ -94,7 +94,7 @@
 .setting-switch[aria-checked="true"] span { background: var(--accent); }
 .setting-switch[aria-checked="true"] span::after { transform: translateX(14px); }
 @media (forced-colors: active) {
-  .theme-settings-trigger-swatch, .settings-theme-options button span { forced-color-adjust: none; }
+  .settings-theme-options button span { forced-color-adjust: none; }
   .setting-switch span {
     outline: 1px solid ButtonText;
     outline-offset: -1px;

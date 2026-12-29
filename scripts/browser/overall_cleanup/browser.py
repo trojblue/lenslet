@@ -174,6 +174,7 @@ def verify_viewer_zoom_load_race(
 ) -> dict[str, Any]:
     context = browser.new_context(accept_downloads=True, viewport={"width": 1440, "height": 920})
     page = context.new_page()
+    page.add_init_script("localStorage.setItem('viewerQuality', 'original')")
     page.set_default_timeout(timeout_ms)
     try:
         page.goto(base_url, wait_until="domcontentloaded")
@@ -522,7 +523,7 @@ def verify_viewer_resize_focus(page: Any, timeout_ms: float) -> dict[str, Any]:
     page.locator(first_cell_selector).first.evaluate("(element) => element.focus()")
     page.keyboard.press("Enter")
     dialog_selector = '[role="dialog"][aria-label="Image viewer"]'
-    image_selector = f"{dialog_selector} img[data-viewer-image='full']"
+    image_selector = f"{dialog_selector} img[data-viewer-image='preview']"
     page.locator(dialog_selector).first.wait_for(state="visible", timeout=timeout_ms)
     viewer_path = path_from_grid_cell_id(first_cell_id)
     wait_for_image_ready(page, image_selector, timeout_ms, expected_path=viewer_path)

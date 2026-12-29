@@ -247,7 +247,7 @@ def assert_toolbar_focus_after_resize(page: Any, timeout_ms: float) -> None:
     wait_for_ui_settled(page, timeout_ms)
     if not toggle.evaluate("button => button === document.activeElement") or not page.evaluate(
         """paths => document.querySelector('[data-browse-shell]').dataset.selectedPaths === JSON.stringify(paths)
-          && !document.querySelector('[data-viewer-image="full"]')""", selected,
+          && !document.querySelector('[data-viewer-image]')""", selected,
     ):
         raise ResponsiveGeometryFailure("A toolbar key reached the selected photo after resize.")
 
@@ -751,7 +751,7 @@ def _assert_hover_preview_media_requests(media_requests: list[str], expected_pat
 
 def run_hover_preview_scenario(page: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
     page.set_viewport_size({"width": 1440, "height": 900})
-    page.add_init_script(seed_storage_script(scenario_storage()))
+    page.add_init_script(seed_storage_script({**scenario_storage(), "viewerQuality": "original"}))
     page.goto(base_url, wait_until="domcontentloaded")
     wait_for_shell(page, timeout_ms)
     cell_id = wait_for_visible_grid_cell_ids(page, 2, timeout_ms)[-1]

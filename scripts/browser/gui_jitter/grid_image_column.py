@@ -24,7 +24,7 @@ def prepare_column_review(page: Any, timeout_ms: float) -> tuple[Any, str, str]:
     cells = peer.locator('[role="gridcell"][id^="cell-"]')
     cells.first.press("Enter")
     peer.wait_for_function("""() => {
-      const image = document.querySelector('img[data-viewer-image="full"]')
+      const image = document.querySelector('img[data-viewer-image="preview"]')
       return image?.complete && image.naturalWidth && image.getBoundingClientRect().width
         && image.dataset.currentPath === decodeURIComponent(location.hash.replace(/^#![0-9]*/, ''))
     }""")

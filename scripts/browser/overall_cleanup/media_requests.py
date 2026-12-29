@@ -8,7 +8,7 @@ from scripts.browser.overall_cleanup.support import OverallCleanupBrowserFailure
 
 def is_media_request(url: str) -> bool:
     path = urlparse(url).path
-    return path.endswith("/thumb") or path.endswith("/file")
+    return path.endswith(("/thumb", "/preview", "/file"))
 
 
 class HeldOriginal:

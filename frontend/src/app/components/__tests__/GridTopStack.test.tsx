@@ -64,11 +64,12 @@ describe('GridTopStack rail', () => {
   })
 
   it('identifies cross-folder matches, including the run of a duplicated seed', () => {
-    const search = { embedding: 'embedding', queryPath: '/Run 2/match_7.jpg', minScore: 0.5, topK: 12 }
+    const search = { embedding: 'embedding', queryPath: '/Run 2/match_7.jpg', minScore: 0.500013579, topK: 12 }
     const html = renderGridTopStack({ similarity: search, onAdjustSearch: () => {} })
     expect(html).toContain('All folders')
     expect(html).toContain('Similar to Run 2/match_7.jpg, adjust search')
-    expect(html).toContain('Minimum score 0.5')
+    expect(html).toContain('Minimum score <span aria-hidden="true">≈0.50001358</span>')
+    expect(html).toContain('<span class="sr-only">0.500013579</span>')
     expect(html).toContain('Limit 12')
     const vector = renderGridTopStack({ similarity: { ...search, queryPath: null } })
     expect(vector).toContain('Private vector search')

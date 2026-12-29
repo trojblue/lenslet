@@ -69,7 +69,7 @@ _WATCH_RESIZE = """(selector) => {
 
 _WATCH_VIEWER = """(button) => {
   const sample = () => {
-    const image = document.querySelector('img[data-viewer-image="full"]');
+    const image = document.querySelector('img[data-viewer-image="preview"]');
     if (!image?.complete || !image.naturalWidth || !image.currentSrc ||
         getComputedStyle(image).opacity !== '1' || !image.getClientRects().length) return null;
     const canvas = document.createElement('canvas');
@@ -114,7 +114,7 @@ def _rotate_with_viewer(browser: Any, base_url: str, timeout_ms: float) -> list[
         if errors or any(frame != frames[0] for frame in frames):
             raise SmokeFailure(f"Mobile rotation lost the open image: {errors}, {frames}")
         page.keyboard.press("Escape")
-        page.locator('img[data-viewer-image="full"]').wait_for(state="detached")
+        page.locator('img[data-viewer-image]').wait_for(state="detached")
         page.locator('[role="gridcell"][aria-selected="true"]').first.wait_for()
         return frames
     finally:
@@ -139,7 +139,7 @@ def _split_desktop(browser: Any, base_url: str, timeout_ms: float) -> list[dict[
             raise SmokeFailure(f"Opening the Inspector squeezed or changed the photo: {frames}")
         page.locator('button[aria-controls="sidebar-left"]').click()
         page.reload(wait_until="domcontentloaded")
-        page.locator('img[data-viewer-image="full"]').wait_for()
+        page.locator('img[data-viewer-image="preview"]').wait_for()
         page.locator('[data-effective-left-width="260"][data-effective-right-width="280"]').wait_for()
         return frames
     finally:

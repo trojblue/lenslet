@@ -1,5 +1,8 @@
 import { useLayoutEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
+import {
+  Braces, Check, Download, Expand, FolderSymlink, Link2, LocateFixed, RefreshCw, ScanSearch, Table2,
+} from 'lucide-react'
 import { pendingSidecarStatus, subscribeSyncStatus } from '../../api/items'
 import type { ExportFormat } from '../../features/ratings/services/exportRatings'
 import { FetchError, isImageColumnError } from '../../lib/fetcher'
@@ -110,8 +113,9 @@ export function buildMenuItems({
 }: MenuOptions): MenuItem[] {
   const items: MenuItem[] = []
   const disabled = !!pending || (ctx.kind === 'grid' && !selectionReady)
-  const add = (command: Command, label: string, progress = label) => {
+  const add = (command: Command, icon: MenuItem['icon'], label: string, progress = label) => {
     items.push({
+      icon,
       label: pending === command ? progress : label,
       pending: pending === command,
       disabled: disabled || (metadataBlocked && exportsMetadata(command)),
@@ -119,10 +123,12 @@ export function buildMenuItems({
     })
   }
   const addCopy = (command: CopyCommand, prompt: string) => {
-    add(command, copied === command ? confirmation(linkKind(ctx, command), deviceOnly) : prompt, 'Copying…')
+    const fullFolder = command === 'copy-link' && (ctx.kind === 'tree' || filteredView)
+    const icon = copied === command ? Check : fullFolder ? FolderSymlink : Link2
+    add(command, icon, copied === command ? confirmation(linkKind(ctx, command), deviceOnly) : prompt, 'Copying…')
   }
   if (ctx.kind === 'tree') {
-    if (refreshEnabled) add('refresh', 'Refresh', 'Refreshing…')
+    if (refreshEnabled) add('refresh', RefreshCw, 'Refresh', 'Refreshing…')
     if (hasViewLink) addCopy('copy-view', 'Copy view link')
     // A sort-only view already links to the entire folder in the chosen order.
     if (!hasViewLink || filteredView) {
@@ -131,10 +137,10 @@ export function buildMenuItems({
   } else {
     const count = ctx.payload.paths.length
     if (!count) return []
-    if (ctx.kind === 'grid' && count === 1 && canOpenViewer) add('view', 'Open in viewer')
-    if (ctx.kind === 'grid' && count === 1 && canFindSimilar) add('similar', 'Find similar')
-    add('download', count > 1 ? `Download ZIP (${count})` : 'Download original', 'Downloading…')
-    if (ctx.kind === 'grid' && canGoToPosition) add('position', 'Go to position')
+    if (ctx.kind === 'grid' && count === 1 && canOpenViewer) add('view', Expand, 'Open in viewer')
+    if (ctx.kind === 'grid' && count === 1 && canFindSimilar) add('similar', ScanSearch, 'Find similar')
+    add('download', Download, count > 1 ? `Download ZIP (${count})` : 'Download original', 'Downloading…')
+    if (ctx.kind === 'grid' && canGoToPosition) add('position', LocateFixed, 'Go to position')
     if (count === 1) {
       const gridOrder = ctx.kind === 'viewer' && previousOrder ? 'Copy image link in grid order' : null
       if (hasViewLink) addCopy('copy-view', gridOrder ?? 'Copy image link in results')
@@ -144,8 +150,8 @@ export function buildMenuItems({
   }
   const metadata = ctx.kind === 'tree' ? 'folder metadata'
     : ctx.payload.paths.length > 1 ? 'selection metadata' : 'metadata'
-  add('csv', `Export ${metadata} (CSV)`, 'Exporting CSV…')
-  add('json', `Export ${metadata} (JSON)`, 'Exporting JSON…')
+  add('csv', Table2, `Export ${metadata} (CSV)`, 'Exporting CSV…')
+  add('json', Braces, `Export ${metadata} (JSON)`, 'Exporting JSON…')
   return items
 }
 

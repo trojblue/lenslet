@@ -20,6 +20,9 @@
 
 .grid-top-rail {
   --rail-room: 100%;
+  /* Keep offscreen labels inside this scroller. Otherwise revealing a
+     later filter can scroll the entire gallery sideways with it. */
+  position: relative;
   container: gallery-rail / inline-size;
   grid-area: 1 / 2;
   min-width: 0;
@@ -37,7 +40,9 @@
 .grid-top-rail:has(.filter-chip + .filter-chip) { gap: clamp(4px, 1%, 8px); }
 .grid-top-rail [data-rail-clipped] { clip-path: inset(50%); }
 .gallery-rail-step[data-available] ~ .grid-top-rail { --rail-room: calc(100% - 2 * var(--rail-step)); }
-.gallery-rail-step[data-available] ~ .grid-top-rail :is(.grid-top-status-list > .gallery-notice:first-child, .filter-chip:last-child) {
+.gallery-rail-step[data-available] ~ .grid-top-rail :is(
+  .grid-top-status-list > .gallery-notice:first-child, .filter-chip:first-child, .filter-chip:last-child
+) {
   --rail-room: calc(100% - var(--rail-step));
 }
 .gallery-rail-step[data-available] ~ .grid-top-rail :is(.gallery-notice, .gallery-similarity, .filter-chip) {
@@ -407,9 +412,12 @@
   @container gallery-rail (max-width: 590px) {
     /* Only shorten fields with a distinguishing word or run number. */
     &:not(:has(.compact-label)) { flex-shrink: 0; }
-    & .filter-summary { display: grid; }
-    & .filter-field { min-width: min-content; }
-    & .filter-bounds { min-width: max-content; }
+    &:has(.compact-label) { min-width: min(var(--rail-room), 15ch); }
+    & .compact-label { min-width: 0; }
+    /* Leave room for the clear button when a long interval is wider than
+       the space between the scroll arrows. NumberText preserves both ends. */
+    & .filter-summary { display: grid; grid-template-columns: minmax(0, 1fr); }
+    & .filter-field, & .filter-bounds { max-width: 100%; }
   }
   @container gallery-rail (max-width: 480px) {
     padding-inline: 4px;
@@ -417,6 +425,17 @@
   }
   @container gallery-rail (max-width: 270px) {
     padding-inline: 3px 1px;
+  }
+  /* With large text in a narrow rail, put the close icon beside the field
+     name so the interval can use the entire second line. */
+  @container gallery-rail (width < 19ch) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-content: center;
+    justify-items: center;
+    row-gap: 0;
+    & .filter-summary { display: contents; line-height: 1.1; }
+    & .filter-bounds { grid-area: 2 / 1 / 3 / -1; }
   }
 }
 
@@ -449,6 +468,15 @@
   .grid-top-stack { padding-inline: 6px; --rail-step: 28px; }
   .gallery-tool { min-width: 40px; height: 40px; }
   .gallery-tool:focus-visible { outline-offset: -2px; }
+}
+/* Keep a full threshold between the arrows on a phone, even with larger
+   text. Clear all can share the same two-line height as the count. */
+@media (width < 364px) {
+  .grid-top-stack { --rail-step: 24px; }
+}
+@container (width < max(320px, 34ch)) {
+  .grid-top-stack > .gallery-tool { width: min-content; padding-inline: 3px; white-space: normal; line-height: 1.1; }
+  .gallery-result-count { padding-inline: 2px; }
 }
 @container gallery-rail (max-width: 400px) {
   .filter-chip { padding-inline: 5px; gap: 4px; font-size: 12px; }

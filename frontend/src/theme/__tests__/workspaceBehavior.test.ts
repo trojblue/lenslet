@@ -2,9 +2,6 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { applyThemePreset } from '../runtime'
 import { loadWorkspaceThemePreset, writeStoredThemePreset } from '../storage'
 
-const DYNAMIC_FAVICON_ATTR = 'data-lenslet-dynamic-favicon'
-const DYNAMIC_FAVICON_SELECTOR = `link[${DYNAMIC_FAVICON_ATTR}="1"]`
-
 class MemoryStorage implements Storage {
   private store = new Map<string, string>()
 
@@ -75,7 +72,7 @@ function createFakeDocument(): {
     },
     head: {
       querySelector: (selector: string) => {
-        if (selector !== DYNAMIC_FAVICON_SELECTOR) return null
+        if (selector !== 'link[rel="icon"]') return null
         return dynamicLink
       },
       appendChild: (node: unknown) => {

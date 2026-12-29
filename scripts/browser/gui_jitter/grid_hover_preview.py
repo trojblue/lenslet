@@ -8,7 +8,8 @@ from urllib.parse import parse_qs, quote, urlparse
 
 from scripts.browser.gui_jitter.shared import wait_for_grid, wait_for_selectable_cell
 
-GRID_STORAGE_SCRIPT = """() => {
+GRID_STORAGE_SCRIPT = """{
+  localStorage.setItem('viewerQuality', 'original');
   localStorage.setItem('leftOpen', '1');
   localStorage.setItem('rightOpen', '1');
   localStorage.setItem('viewMode', 'grid');
@@ -568,15 +569,17 @@ def _exercise_retry(browser: Any, base_url: str, timeout_ms: float) -> dict[str,
 
     try:
         page.set_default_timeout(timeout_ms)
-        page.route("**/file?*", fail_once)
+        page.route("**/preview?*", fail_once)
         # Force two columns so the second magnifier opens a left-facing
         # preview with a real pointer gap, independent of first-run density.
         page.add_init_script("Object.assign(localStorage, {viewMode:'grid', gridItemSize:'360'})")
-        page.goto(base_url, wait_until="domcontentloaded")
-        first, path = _visible_paths(page, 2)
-        origin = page.locator(f"[id='{_cell_id(first)}']")
         popup = page.locator(".grid-hover-preview")
         for mode in ("pointer", "keyboard"):
+            # Start cold each time. A successful retry caches the decoded preview.
+            page.goto(base_url, wait_until="domcontentloaded")
+            first, path = _visible_paths(page, 2)
+            origin = page.locator(f"[id='{_cell_id(first)}']")
+            wait_for_selectable_cell(origin)
             requests.clear()
             origin.focus()
             _hover(page, path)

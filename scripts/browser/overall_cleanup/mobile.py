@@ -398,7 +398,7 @@ def verify_mobile_viewer_navigation(page: Any, timeout_ms: float) -> dict[str, A
     scroll_top = grid.evaluate("grid => grid.scrollTop")
     page.locator(f'[id="{first}"]').press("Enter")
     dialog_selector = '[role="dialog"][aria-label="Image viewer"]'
-    image_selector = f"{dialog_selector} img[data-viewer-image='full']"
+    image_selector = f"{dialog_selector} img[data-viewer-image='preview']"
     page.locator(dialog_selector).first.wait_for(state="visible", timeout=timeout_ms)
     wait_for_image_ready(page, image_selector, timeout_ms, expected_path=first_path)
     nav_display = page.locator('[data-toolbar-slot="nav"][data-image-navigation]').evaluate(

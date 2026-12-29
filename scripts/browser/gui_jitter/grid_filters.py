@@ -144,7 +144,12 @@ def exercise_filter_chips(page: Any, base_url: str) -> dict[str, Any]:
 def _check_score_filters(page: Any, base_url: str) -> None:
     """Selecting a photo puts the result count beside four previously visible filters."""
     fields = ["quality_score", "contrast_score", "zz_probe_metric_00", "zz_probe_metric_01"]
-    filters = {"and": [{"metricRange": {"key": key, "min": 0.25}} for key in fields]}
+    # The third field repeats quality_score, keeping the same 793 matches.
+    minimum = -0.36666666666666
+    filters = {"and": [
+        {"metricRange": {"key": key, "min": minimum if key == "quality_score" else 0.25}}
+        for key in fields
+    ]}
     query = urlencode({"filters": json.dumps(filters)})
     page.set_viewport_size({"width": 680, "height": 420})
     page.goto(f"{base_url}?{query}", wait_until="domcontentloaded")
@@ -168,12 +173,13 @@ def _check_score_filters(page: Any, base_url: str) -> None:
       });
       const label = chip => {
         const field = chip.querySelector('.filter-field');
+        const bounds = chip.querySelector('.filter-bounds');
         const icon = chip.querySelector(':scope > svg');
         const box = icon?.getBoundingClientRect();
-        return fits(field?.querySelector('.compact-label-key') ?? field) && fits(chip.querySelector('.filter-bounds'))
+        return fits(field?.querySelector('.compact-label-key') ?? field) && fits(bounds)
           && fits(icon) && !chip.disabled
           && chip.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2))
-          ? text(chip) : null;
+          ? field.textContent + ' ' + bounds.textContent : null;
       };
       const before = photos();
       const frames = window.scoreFilterFrames = [];
@@ -191,10 +197,34 @@ def _check_score_filters(page: Any, base_url: str) -> None:
     }""")
     row.locator(".gallery-cell").first.click()
     page.wait_for_function("window.scoreFilterFrames.length === 3")
-    labels = [f"{field} ≥ 0.25" for field in fields]
+    labels = ["quality_score Min -0.36666667", *(f"{field} ≥ 0.25" for field in fields[1:])]
     for index, frame in enumerate(page.evaluate("window.scoreFilterFrames"), 1):
         if frame["labels"] != labels or not (frame["fits"] and frame["count"] and frame["stable"]):
             raise SmokeFailure(f"Selection clipped the score filters or changed the row on frame {index}: {frame}")
+
+    page.set_viewport_size({"width": 320, "height": 540})
+    first = page.get_by_role("button", name=f"Clear filter {labels[0]}", exact=True)
+    if first.get_attribute("aria-description") != f"quality_score >= {minimum}" or not first.evaluate("""chip => {
+      const bounds = chip.querySelector('.filter-bounds');
+      const digits = bounds.querySelector('.truncate');
+      return bounds.querySelector('svg') && digits.scrollWidth <= digits.clientWidth + 1
+        && bounds.getBoundingClientRect().right < chip.querySelector(':scope > svg').getBoundingClientRect().left;
+    }"""):
+        raise SmokeFailure("The rounded minimum lost its exact value or ran into the clear icon")
+    step = page.get_by_role("button", name="Scroll controls right")
+    step.wait_for()
+    for _ in fields:
+        if not step.is_visible():
+            break
+        step.click()
+    if not page.locator(".filter-chip").last.evaluate("""chip => {
+      const rail = chip.parentElement;
+      const key = chip.querySelector('.compact-label-key').getBoundingClientRect();
+      return rail.scrollLeft > 0 && !chip.hasAttribute('data-rail-clipped')
+        && key.left >= chip.getBoundingClientRect().left && key.right < chip.querySelector(':scope > svg').getBoundingClientRect().left
+        && rail.closest('.grid-shell').scrollLeft === 0;
+    }"""):
+        raise SmokeFailure("Revealing the last metric hid its identifier or scrolled the gallery sideways")
 
 
 def _check_text_filters(page: Any, base_url: str) -> None:

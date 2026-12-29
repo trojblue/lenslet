@@ -235,7 +235,8 @@ describe('ThemeSettingsMenu mounts', () => {
     )
 
     expect(html).toContain('theme-settings-menu-trigger-sidebar')
-    expect(html).toContain('Settings (Original)')
+    expect(html).toContain('aria-label="Settings"')
+    expect(html).toContain('title="Settings"')
   })
 
   it('renders mobile trigger variant', () => {
@@ -244,7 +245,7 @@ describe('ThemeSettingsMenu mounts', () => {
     )
 
     expect(html).toContain('theme-settings-menu-trigger-mobile')
-    expect(html).toContain('Settings (Charcoal)')
+    expect(html).toContain('aria-label="Settings"')
     expect(html).toContain('>Settings</span>')
   })
 })

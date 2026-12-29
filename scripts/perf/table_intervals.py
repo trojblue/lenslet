@@ -12,7 +12,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 import json
+from multiprocessing import get_context
 from pathlib import Path
 from random import Random
 import sys
@@ -83,16 +85,16 @@ def _group(start: int, size: int) -> pa.Table:
     return pa.table(columns)
 
 
-def _fixture(path: Path, rows: int) -> None:
+def _fixture(path: Path, rows: int, group_size: int) -> None:
     Image.new("RGB", (24, 18), "navy").save(path.parent / "shared.jpg")
-    first = _group(0, min(rows, GROUP_SIZE))
+    first = _group(0, min(rows, group_size))
     with pq.ParquetWriter(
         path, first.schema, compression="zstd", use_dictionary=["source", *CATEGORIES],
     ) as writer:
         writer.write_table(first)
         del first
-        for start in range(GROUP_SIZE, rows, GROUP_SIZE):
-            writer.write_table(_group(start, min(GROUP_SIZE, rows - start)))
+        for start in range(group_size, rows, group_size):
+            writer.write_table(_group(start, min(group_size, rows - start)))
 
 
 def _requests(
@@ -235,7 +237,9 @@ async def run_probe(
         raise ValueError(f"use at least 256 rows and between 1 and rows - {ROW_WINDOW} repetitions")
     with tempfile.TemporaryDirectory(prefix="lenslet-intervals-") as root:
         path = Path(root) / "items.parquet"
-        _fixture(path, rows)
+        # A wide write primes Arrow's allocator and can hide a slow first read.
+        with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as pool:
+            await asyncio.get_running_loop().run_in_executor(pool, _fixture, path, rows, GROUP_SIZE)
         started = perf_counter()
         app = create_app(root, options=LocalAppOptions(source_column="source", path_column="path"))
         async with app.router.lifespan_context(app), httpx.AsyncClient(

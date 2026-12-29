@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import gzip
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
@@ -14,7 +12,7 @@ from zipfile import ZipFile
 
 import httpx
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import Request
 from PIL import Image
 
 from lenslet.server import TableAppOptions, create_app_from_table
@@ -23,16 +21,11 @@ from lenslet.storage.source.media import MediaReadService, RemoteMediaStream
 from lenslet.storage.table import TableStorage
 from lenslet.web.app.factory import create_app_from_storage
 from lenslet.web.export import originals
+from tests.helpers import app_client
+
+pytestmark = pytest.mark.anyio
 
 URL = "/file/archive"
-
-
-@asynccontextmanager
-async def _client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
-    async with app.router.lifespan_context(app), httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test",
-    ) as client:
-        yield client
 
 
 def _make_photo(path: Path, color: str) -> bytes:
@@ -52,7 +45,9 @@ def _assert_zip(response: httpx.Response, expected: list[tuple[str, bytes]]) -> 
         assert not archive.comment
 
 
-def test_archive_keeps_logical_paths_order_and_bytes_without_source_metadata(tmp_path: Path) -> None:
+async def test_archive_keeps_logical_paths_order_and_bytes_without_source_metadata(
+    tmp_path: Path,
+) -> None:
     red = _make_photo(tmp_path / "private-red.png", "red")
     blue = _make_photo(tmp_path / "private-blue.png", "blue")
     long = "研究" * 65
@@ -72,19 +67,16 @@ def test_archive_keeps_logical_paths_order_and_bytes_without_source_metadata(tmp
         "A/café.png", "A/cafe\u0301-2.png", f"{long[:83]}.png", f"{long[:83]}-2.png", "10% #1.png",
     ]
 
-    async def check() -> None:
-        async with _client(app) as client:
-            assert (await client.get("/health")).json()["can_write"] is False
-            # Request a different order from the rows in the source table.
-            order = [10, *range(10)]
-            archive = await client.post(URL, json={"paths": [f"/{names[i]}" for i in order]})
-            _assert_zip(archive, [(portable[i], red if i % 2 else blue) for i in order])
-            assert b"private-" not in archive.content and str(tmp_path).encode() not in archive.content
-
-    asyncio.run(check())
+    async with app_client(app) as client:
+        assert (await client.get("/health")).json()["can_write"] is False
+        # Request a different order from the rows in the source table.
+        order = [10, *range(10)]
+        archive = await client.post(URL, json={"paths": [f"/{names[i]}" for i in order]})
+        _assert_zip(archive, [(portable[i], red if i % 2 else blue) for i in order])
+        assert b"private-" not in archive.content and str(tmp_path).encode() not in archive.content
 
 
-def test_spool_is_discarded_on_error_size_limit_and_disconnect(
+async def test_spool_is_discarded_on_error_size_limit_and_disconnect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     red = _make_photo(tmp_path / "A" / "p.png", "red")
@@ -104,31 +96,28 @@ def test_spool_is_discarded_on_error_size_limit_and_disconnect(
     async def disconnected(_request: Request) -> bool:
         return True
 
-    async def check() -> None:
-        async with _client(app) as client:
-            _assert_zip(await client.post(URL, json={"paths": paths}), [("B/p.png", blue), ("A/p.png", red)])
-            assert spools[-1]._rolled
-            for invalid in (
-                "../p.png", "/A/../B/p.png", "/./p.png", "//A/p.png", "/C:/p.png",
-                "/A\\p.png", "/x\0.png", "https://example.test/p.png", paths[0],
-            ):
-                res = await client.post(URL, json={"paths": [paths[0], invalid]})
-                assert res.status_code == 400
-            assert (await client.post(URL, json={"paths": paths[:1]})).status_code == 400
-            assert (await client.post(URL, json={"paths": paths * 32_768})).status_code == 413
-            missing = await client.post(URL, json={"paths": [*paths, "/missing.png"]})
-            assert missing.status_code == 404 and missing.json() == {"detail": {"position": 3}}
-            assert spools[-1]._rolled
-            monkeypatch.setattr(originals, "ZIP64_LIMIT", len(red) + len(blue))
-            assert (await client.post(URL, json={"paths": paths})).status_code == 413
-            monkeypatch.setattr(Request, "is_disconnected", disconnected)
-            assert (await client.post(URL, json={"paths": paths})).status_code == 499
-            assert all(output.closed for output in spools)
-
-    asyncio.run(check())
+    async with app_client(app) as client:
+        _assert_zip(await client.post(URL, json={"paths": paths}), [("B/p.png", blue), ("A/p.png", red)])
+        assert spools[-1]._rolled
+        for invalid in (
+            "../p.png", "/A/../B/p.png", "/./p.png", "//A/p.png", "/C:/p.png",
+            "/A\\p.png", "/x\0.png", "https://example.test/p.png", paths[0],
+        ):
+            res = await client.post(URL, json={"paths": [paths[0], invalid]})
+            assert res.status_code == 400
+        assert (await client.post(URL, json={"paths": paths[:1]})).status_code == 400
+        assert (await client.post(URL, json={"paths": paths * 32_768})).status_code == 413
+        missing = await client.post(URL, json={"paths": [*paths, "/missing.png"]})
+        assert missing.status_code == 404 and missing.json() == {"detail": {"position": 3}}
+        assert spools[-1]._rolled
+        monkeypatch.setattr(originals, "ZIP64_LIMIT", len(red) + len(blue))
+        assert (await client.post(URL, json={"paths": paths})).status_code == 413
+        monkeypatch.setattr(Request, "is_disconnected", disconnected)
+        assert (await client.post(URL, json={"paths": paths})).status_code == 499
+        assert all(output.closed for output in spools)
 
 
-def test_remote_transfer_decoding_and_incomplete_originals(
+async def test_remote_transfer_decoding_and_incomplete_originals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source = "https://example.test/private.png?signature=private-token"
@@ -166,22 +155,18 @@ def test_remote_transfer_decoding_and_incomplete_originals(
 
     monkeypatch.setattr(MediaReadService, "_http_stream", mock_stream)
 
-    async def check() -> None:
-        nonlocal mode
-        async with _client(app) as client:
+    async with app_client(app) as client:
+        res = await client.post(URL, json={"paths": paths})
+        _assert_zip(res, [("1.png", original), ("2.png", original)])
+        assert b"private" not in res.content
+        for mode, expected in (("partial", 502), ("truncated", 502), ("short-wire", 502), ("forbidden", 403)):
             res = await client.post(URL, json={"paths": paths})
-            _assert_zip(res, [("1.png", original), ("2.png", original)])
-            assert b"private" not in res.content
-            for mode, expected in (("partial", 502), ("truncated", 502), ("short-wire", 502), ("forbidden", 403)):
-                res = await client.post(URL, json={"paths": paths})
-                assert res.status_code == expected
-                assert b"private" not in res.content and b"PK" not in res.content
-            assert len(responses) == 10 and all(r.is_closed for r in responses)
-
-    asyncio.run(check())
+            assert res.status_code == expected
+            assert b"private" not in res.content and b"PK" not in res.content
+        assert len(responses) == 10 and all(r.is_closed for r in responses)
 
 
-def test_remote_stream_limit_rejects_known_and_unannounced_oversized_sources(
+async def test_remote_stream_limit_rejects_known_and_unannounced_oversized_sources(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source = "https://example.test/private.jpg?signature=private-token"
@@ -191,7 +176,6 @@ def test_remote_stream_limit_rejects_known_and_unannounced_oversized_sources(
         options=TableAppOptions(source_column="source", path_column="path", skip_dimension_probe=True),
     )
     responses: list[httpx.Response] = []
-    known = True
 
     def open_stream(_storage: TableStorage, path: str) -> RemoteMediaStream:
         data = b"1234" if path == paths[0] else b"12345"
@@ -202,20 +186,16 @@ def test_remote_stream_limit_rejects_known_and_unannounced_oversized_sources(
 
     monkeypatch.setattr(TableStorage, "open_remote_media_stream", open_stream)
 
-    async def check() -> None:
-        nonlocal known
-        async with _client(app) as client:
-            for known in (True, False):
-                res = await client.post(URL, json={"paths": paths})
-                assert res.status_code == 413
-                assert res.json() == {"detail": {"position": 2, "limit_bytes": 4}}
-                assert responses[-1].is_stream_consumed is not known
-                assert all(r.is_closed for r in responses)
-
-    asyncio.run(check())
+    async with app_client(app) as client:
+        for known in (True, False):
+            res = await client.post(URL, json={"paths": paths})
+            assert res.status_code == 413
+            assert res.json() == {"detail": {"position": 2, "limit_bytes": 4}}
+            assert responses[-1].is_stream_consumed is not known
+            assert all(r.is_closed for r in responses)
 
 
-def test_column_change_discards_archive_even_before_client_receives_update(
+async def test_column_change_discards_archive_even_before_client_receives_update(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     red = _make_photo(tmp_path / "red.png", "red")
@@ -237,24 +217,21 @@ def test_column_change_discards_archive_even_before_client_receives_update(
 
     monkeypatch.setattr(TableStorage, "resolve_local_file_path", hold)
 
-    async def check() -> None:
-        async with _client(app) as client:
-            client.headers["Origin"] = "http://test"
-            payload = {"paths": ["/a.png", "/b.png"]}
-            wrong = await client.post(URL, json=payload, headers={"X-Lenslet-Workspace": "other"})
-            assert wrong.status_code == 409 and wrong.json()["error"] == "workspace_changed"
-            column = (await client.get("/table/source-columns")).json()["source_column_id"]
-            headers = {"X-Lenslet-Image-Column": column}
-            pending = asyncio.create_task(client.post(URL, json=payload, headers=headers))
-            try:
-                assert await asyncio.to_thread(started.wait, 5)
-                new = await client.post("/table/source-column", json={"source_column": "alternate"})
-                new.raise_for_status()
-            finally:
-                release.set()
-            for res in (await pending, await client.post(URL, json=payload, headers=headers)):
-                assert res.status_code == 409 and res.json() == {"detail": "image_column_changed"}
-            headers["X-Lenslet-Image-Column"] = new.json()["source_column_id"]
-            _assert_zip(await client.post(URL, json=payload, headers=headers), [("a.png", blue), ("b.png", red)])
-
-    asyncio.run(check())
+    async with app_client(app) as client:
+        client.headers["Origin"] = "http://test"
+        payload = {"paths": ["/a.png", "/b.png"]}
+        wrong = await client.post(URL, json=payload, headers={"X-Lenslet-Workspace": "other"})
+        assert wrong.status_code == 409 and wrong.json()["error"] == "workspace_changed"
+        column = (await client.get("/table/source-columns")).json()["source_column_id"]
+        headers = {"X-Lenslet-Image-Column": column}
+        pending = asyncio.create_task(client.post(URL, json=payload, headers=headers))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            new = await client.post("/table/source-column", json={"source_column": "alternate"})
+            new.raise_for_status()
+        finally:
+            release.set()
+        for res in (await pending, await client.post(URL, json=payload, headers=headers)):
+            assert res.status_code == 409 and res.json() == {"detail": "image_column_changed"}
+        headers["X-Lenslet-Image-Column"] = new.json()["source_column_id"]
+        _assert_zip(await client.post(URL, json=payload, headers=headers), [("a.png", blue), ("b.png", red)])

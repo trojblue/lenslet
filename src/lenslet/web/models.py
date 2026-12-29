@@ -3,13 +3,18 @@ from __future__ import annotations
 import math
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
 from ..browse.query import (
     DERIVED_METRIC_ID_RE,
     DERIVED_METRIC_PREFIX,
     BrowseFolderKind,
     BuiltinSortKey,
+    CompareOp,
+    DerivedMetricNumericMissingPolicy,
+    DerivedMetricScoreScope,
+    DerivedMetricStatusKind,
+    SortDirection,
     derived_metric_key,
     parse_query_date_bound,
 )
@@ -19,9 +24,6 @@ from ..storage.image_media import ImageMime
 JsonObject = dict[str, Any]
 ExportComparisonOutputFormat = Literal["png", "gif"]
 StarRating = Annotated[int, Field(ge=0, le=5, strict=True)]
-BrowseQuerySortDirection = Literal["asc", "desc"]
-BrowseQueryCompareOp = Literal["<", "<=", ">", ">="]
-DerivedMetricNumericMissingPolicy = Literal["zero", "invalid"]
 BROWSE_QUERY_DEFAULT_LIMIT = 1000
 BROWSE_QUERY_MAX_LIMIT = BROWSE_QUERY_DEFAULT_LIMIT
 BROWSE_PROJECTION_MAX_METRICS = 64
@@ -108,16 +110,27 @@ class BrowseQueryDateRangePayload(StrictModel):
         return value
 
 
-class BrowseQueryNumberComparePayload(StrictModel):
-    op: BrowseQueryCompareOp
-    value: float
-
-    @field_validator("value")
-    @classmethod
-    def validate_finite_value(cls, value: float) -> float:
-        if not math.isfinite(value):
-            raise ValueError("value must be finite")
+def _nonempty_text(label: str) -> AfterValidator:
+    def validate(value: str) -> str:
+        if not value.strip():
+            raise ValueError(f"{label} must be non-empty")
         return value
+
+    return AfterValidator(validate)
+
+
+def _finite_number(label: str) -> AfterValidator:
+    def validate(value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError(f"{label} must be finite")
+        return value
+
+    return AfterValidator(validate)
+
+
+class BrowseQueryNumberComparePayload(StrictModel):
+    op: CompareOp
+    value: Annotated[float, _finite_number("value")]
 
 
 class BrowseQueryMetricRangePayload(StrictModel):
@@ -154,15 +167,8 @@ class BrowseQueryMetricMissingPayload(StrictModel):
 
 
 class BrowseQueryCategoricalInPayload(StrictModel):
-    key: str
+    key: Annotated[str, _nonempty_text("categorical filter key")]
     values: list[str] = Field(default_factory=list)
-
-    @field_validator("key")
-    @classmethod
-    def validate_key(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("categorical filter key must be non-empty")
-        return value
 
 
 class BrowseQueryStarsInClausePayload(StrictModel):
@@ -246,7 +252,7 @@ class BrowseQueryFilterAstPayload(StrictModel):
 class BrowseQuerySortTermPayload(StrictModel):
     kind: Literal["builtin", "metric"]
     key: str
-    dir: BrowseQuerySortDirection
+    dir: SortDirection
 
 
 class _BrowseQuerySortPayload(BrowseQuerySortTermPayload):
@@ -277,109 +283,62 @@ class _BrowseQuerySortPayload(BrowseQuerySortTermPayload):
 class BrowseQueryBuiltinSortPayload(_BrowseQuerySortPayload):
     kind: Literal["builtin"]
     key: BuiltinSortKey
-    dir: BrowseQuerySortDirection = "desc"
+    dir: SortDirection = "desc"
 
 
 class BrowseQueryMetricSortPayload(_BrowseQuerySortPayload):
     kind: Literal["metric"]
-    dir: BrowseQuerySortDirection = "asc"
-
-    @field_validator("key")
-    @classmethod
-    def validate_key(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("metric sort key must be non-empty")
-        return value
+    key: Annotated[str, _nonempty_text("metric sort key")]
+    dir: SortDirection = "asc"
 
 
 BrowseQuerySortPayload = BrowseQueryBuiltinSortPayload | BrowseQueryMetricSortPayload
 
 
+def _derived_term_key(kind: str) -> AfterValidator:
+    def validate(value: str) -> str:
+        key = value.strip()
+        if not key:
+            raise ValueError(f"derived metric {kind} term key must be non-empty")
+        if key.startswith(DERIVED_METRIC_PREFIX):
+            raise ValueError(f"derived metric {kind} term key cannot be another derived metric")
+        return value
+
+    return AfterValidator(validate)
+
+
 class BrowseQueryDerivedMetricNumericTermPayload(StrictModel):
-    key: str
-    weight: float
+    key: Annotated[str, _derived_term_key("numeric")]
+    weight: Annotated[float, _finite_number("derived metric numeric term weight")]
     missing: DerivedMetricNumericMissingPolicy
     z_normalize: bool = Field(default=False, alias="zNormalize")
 
-    @field_validator("key")
-    @classmethod
-    def validate_key(cls, value: str) -> str:
-        key = value.strip()
-        if not key:
-            raise ValueError("derived metric numeric term key must be non-empty")
-        if key.startswith(DERIVED_METRIC_PREFIX):
-            raise ValueError("derived metric numeric term key cannot be another derived metric")
-        return value
-
-    @field_validator("weight")
-    @classmethod
-    def validate_weight(cls, value: float) -> float:
-        if not math.isfinite(value):
-            raise ValueError("derived metric numeric term weight must be finite")
-        return value
-
 
 class BrowseQueryDerivedMetricCategoricalTermPayload(StrictModel):
-    key: str
-    value: str
-    weight: float
-
-    @field_validator("key")
-    @classmethod
-    def validate_key(cls, value: str) -> str:
-        key = value.strip()
-        if not key:
-            raise ValueError("derived metric categorical term key must be non-empty")
-        if key.startswith(DERIVED_METRIC_PREFIX):
-            raise ValueError("derived metric categorical term key cannot be another derived metric")
-        return value
-
-    @field_validator("value")
-    @classmethod
-    def validate_value(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("derived metric categorical term value must be non-empty")
-        return value
-
-    @field_validator("weight")
-    @classmethod
-    def validate_weight(cls, value: float) -> float:
-        if not math.isfinite(value):
-            raise ValueError("derived metric categorical term weight must be finite")
-        return value
+    key: Annotated[str, _derived_term_key("categorical")]
+    value: Annotated[str, _nonempty_text("derived metric categorical term value")]
+    weight: Annotated[float, _finite_number("derived metric categorical term weight")]
 
 
 class BrowseQueryDerivedMetricPayload(StrictModel):
     version: Literal[1]
-    id: str
-    name: str
-    intercept: float
+    id: Annotated[str, _nonempty_text("derived metric id")]
+    name: Annotated[str, _nonempty_text("derived metric name")]
+    intercept: Annotated[float, _finite_number("derived metric intercept")]
     numeric_terms: list[BrowseQueryDerivedMetricNumericTermPayload] = Field(default_factory=list, alias="numericTerms")
     categorical_terms: list[BrowseQueryDerivedMetricCategoricalTermPayload] = Field(
         default_factory=list,
         alias="categoricalTerms",
     )
 
-    @field_validator("id")
-    @classmethod
-    def validate_id(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("derived metric id must be non-empty")
-        return value
 
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("derived metric name must be non-empty")
-        return value
-
-    @field_validator("intercept")
-    @classmethod
-    def validate_intercept(cls, value: float) -> float:
-        if not math.isfinite(value):
-            raise ValueError("derived metric intercept must be finite")
-        return value
+def _normalized_keys(values: list[str], label: str) -> list[str]:
+    normalized = [value.strip() for value in values]
+    if any(not value for value in normalized):
+        raise ValueError(f"{label} keys must be non-empty")
+    if len(set(normalized)) != len(normalized):
+        raise ValueError(f"{label} keys must be unique")
+    return sorted(normalized)
 
 
 class BrowseQueryProjectionPayload(StrictModel):
@@ -392,12 +351,7 @@ class BrowseQueryProjectionPayload(StrictModel):
     @field_validator("metric_keys", "categorical_keys")
     @classmethod
     def validate_keys(cls, values: list[str]) -> list[str]:
-        normalized = [value.strip() for value in values]
-        if any(not value for value in normalized):
-            raise ValueError("projection keys must be non-empty")
-        if len(set(normalized)) != len(normalized):
-            raise ValueError("projection keys must be unique")
-        return sorted(normalized)
+        return _normalized_keys(values, "projection")
 
 
 class HistogramDomainPayload(StrictModel):
@@ -424,12 +378,7 @@ class BrowseFacetFieldsPayload(StrictModel):
     @field_validator("metric_keys", "categorical_keys")
     @classmethod
     def validate_keys(cls, values: list[str]) -> list[str]:
-        normalized = [value.strip() for value in values]
-        if any(not value for value in normalized):
-            raise ValueError("facet field keys must be non-empty")
-        if len(set(normalized)) != len(normalized):
-            raise ValueError("facet field keys must be unique")
-        return sorted(normalized)
+        return _normalized_keys(values, "facet field")
 
     @model_validator(mode="after")
     def validate_field_count(self) -> "BrowseFacetFieldsPayload":
@@ -461,7 +410,7 @@ class BrowseQueryRequest(StrictModel):
     unsupported_metric_intent: str | None = None
     projection: BrowseQueryProjectionPayload = Field(default_factory=BrowseQueryProjectionPayload)
     facet_fields: BrowseFacetFieldsPayload | None = None
-    anchor_path: str | None = None
+    anchor_path: Annotated[str, _nonempty_text("anchor path")] | None = None
     anchor_before: int | None = Field(None, strict=True, ge=0)
     anchor_value: float | None = Field(None, strict=True, allow_inf_nan=False)
     window_paths: list[str] | None = Field(None, min_length=1, max_length=BROWSE_QUERY_MAX_LIMIT)
@@ -493,19 +442,6 @@ class BrowseQueryRequest(StrictModel):
                 raise ValueError("window paths must be non-empty and fit in one page")
         return self
 
-    @field_validator("anchor_path")
-    @classmethod
-    def validate_anchor_path(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        if not value.strip():
-            raise ValueError("anchor path must be non-empty")
-        return value
-
-
-DerivedMetricStatusKindPayload = Literal["none", "applied", "unavailable", "invalid"]
-DerivedMetricScoreScopePayload = Literal["none", "query_filtered"]
-
 
 class DerivedMetricZStatPayload(BaseModel):
     mean: float
@@ -516,8 +452,8 @@ class DerivedMetricZStatPayload(BaseModel):
 class DerivedMetricStatusPayload(BaseModel):
     key: str | None = None
     display_name: str | None = None
-    status: DerivedMetricStatusKindPayload = "none"
-    score_scope: DerivedMetricScoreScopePayload = "none"
+    status: DerivedMetricStatusKind = "none"
+    score_scope: DerivedMetricScoreScope = "none"
     score_population_count: int = 0
     valid_count: int = 0
     invalid_count: int = 0
@@ -967,20 +903,14 @@ def export_comparison_max_paths_v2_for_format(output_format: ExportComparisonOut
     return MAX_EXPORT_COMPARISON_PATHS_V2
 
 
-class _ExportComparisonRequestBase(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class ExportComparisonRequest(StrictModel):
     paths: list[str]
     labels: list[str] | None = None
     embed_metadata: bool = True
     reverse_order: bool = False
     output_format: ExportComparisonOutputFormat = "png"
     high_quality_gif: bool = False
-
-
-class ExportComparisonRequest(_ExportComparisonRequestBase):
     v: Literal[2]
-    paths: list[str]
 
     @field_validator("paths")
     @classmethod
@@ -1050,16 +980,12 @@ class EmbeddingsResponse(BaseModel):
     rejected: list[EmbeddingRejectedPayload] = Field(default_factory=list)
 
 
-class EmbeddingPathQuery(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class EmbeddingPathQuery(StrictModel):
     kind: Literal["path"]
     path: str
 
 
-class EmbeddingVectorQuery(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class EmbeddingVectorQuery(StrictModel):
     kind: Literal["vector"]
     vector_b64: str
 
@@ -1070,9 +996,7 @@ EmbeddingSearchQuery = Annotated[
 ]
 
 
-class EmbeddingSearchRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class EmbeddingSearchRequest(StrictModel):
     embedding: str
     query: EmbeddingSearchQuery
     top_k: int = 50

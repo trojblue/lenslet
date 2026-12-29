@@ -66,80 +66,18 @@ export function scheduleObjectUrlRevoke(url: string, onFinalize: () => void): Pe
   }
 }
 
-function flushPendingRevokes(pendingRevokesRef: MutableRefObject<PendingRevoke[]>): void {
+function clearObjectUrls(
+  urlRef: MutableRefObject<string | null>,
+  pendingRevokesRef: MutableRefObject<PendingRevoke[]>,
+): void {
   const pending = pendingRevokesRef.current
   pendingRevokesRef.current = []
   for (const entry of pending) {
     entry.cancel()
     revokeObjectUrl(entry.url)
   }
-}
-
-function revokeCurrentObjectUrl(urlRef: MutableRefObject<string | null>): void {
-  if (!urlRef.current) return
-  revokeObjectUrl(urlRef.current)
+  if (urlRef.current) revokeObjectUrl(urlRef.current)
   urlRef.current = null
-}
-
-function clearObjectUrls(
-  urlRef: MutableRefObject<string | null>,
-  pendingRevokesRef: MutableRefObject<PendingRevoke[]>,
-): void {
-  flushPendingRevokes(pendingRevokesRef)
-  revokeCurrentObjectUrl(urlRef)
-}
-
-function queueObjectUrlRevoke(
-  url: string,
-  pendingRevokesRef: MutableRefObject<PendingRevoke[]>,
-): void {
-  const pendingRevoke = scheduleObjectUrlRevoke(url, () => {
-    pendingRevokesRef.current = pendingRevokesRef.current.filter((entry) => entry.url !== url)
-  })
-  pendingRevokesRef.current.push(pendingRevoke)
-}
-
-export function useBlobUrl(fetcher: (() => Promise<Blob>) | null, deps: DependencyList): string | null {
-  const [url, setUrl] = useState<string | null>(null)
-  const urlRef = useRef<string | null>(null)
-  const pendingRevokesRef = useRef<PendingRevoke[]>([])
-
-  useEffect(() => {
-    if (!fetcher) {
-      clearObjectUrls(urlRef, pendingRevokesRef)
-      setUrl(null)
-      return
-    }
-
-    let alive = true
-    fetcher()
-      .then((blob) => {
-        if (!alive) return
-        const next = URL.createObjectURL(blob)
-        const previous = urlRef.current
-        urlRef.current = next
-        setUrl(next)
-        if (previous) {
-          queueObjectUrlRevoke(previous, pendingRevokesRef)
-        }
-      })
-      .catch(() => {
-        // Ignore fetch errors
-      })
-
-    return () => {
-      alive = false
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, deps)
-
-  useEffect(() => {
-    return () => {
-      clearObjectUrls(urlRef, pendingRevokesRef)
-    }
-  }, [])
-
-  return url
 }
 
 export function useBlobResource(
@@ -164,15 +102,11 @@ export function useBlobResource(
   }, [])
 
   useEffect(() => {
-    if (unsupportedReason) {
+    if (unsupportedReason || !fetcher) {
       clearObjectUrls(urlRef, pendingRevokesRef)
-      setState({ status: 'unsupported', reason: unsupportedReason, identity })
-      return
-    }
-
-    if (!fetcher) {
-      clearObjectUrls(urlRef, pendingRevokesRef)
-      setState({ status: 'idle', identity })
+      setState(unsupportedReason
+        ? { status: 'unsupported', reason: unsupportedReason, identity }
+        : { status: 'idle', identity })
       return
     }
 
@@ -181,59 +115,34 @@ export function useBlobResource(
     requestIdRef.current = requestId
     setState({ status: 'loading', requestId, source, identity })
 
-    let promise: Promise<Blob>
-    try {
-      promise = fetcher(request.signal)
-    } catch (error) {
-      if (isAbortMediaError(error)) {
-        setState({ status: 'idle', identity })
-      } else {
-        setState({
-          status: 'error',
-          requestId,
-          error: mediaErrorFromUnknown(error),
-          retry,
-          identity,
-        })
-      }
-      return
-    }
-
-    promise
-      .then((blob) => {
+    const load = async () => {
+      try {
+        const blob = await fetcher(request.signal)
         if (request.signal.aborted || requestIdRef.current !== requestId) return
         const next = URL.createObjectURL(blob)
         const previous = urlRef.current
         urlRef.current = next
         setState({ status: 'ready', requestId, source, url: next, blob, identity })
         if (previous) {
-          queueObjectUrlRevoke(previous, pendingRevokesRef)
+          const revoke = scheduleObjectUrlRevoke(previous, () => {
+            pendingRevokesRef.current = pendingRevokesRef.current.filter(entry => entry.url !== previous)
+          })
+          pendingRevokesRef.current.push(revoke)
         }
-      })
-      .catch((error) => {
+      } catch (error) {
         if (request.signal.aborted || requestIdRef.current !== requestId) return
-        if (isAbortMediaError(error)) {
-          setState({ status: 'idle', identity })
-          return
-        }
-        setState({
-          status: 'error',
-          requestId,
-          error: mediaErrorFromUnknown(error),
-          retry,
-          identity,
-        })
-      })
+        setState(isAbortMediaError(error)
+          ? { status: 'idle', identity }
+          : { status: 'error', requestId, error: mediaErrorFromUnknown(error), retry, identity })
+      }
+    }
+    void load()
 
     return () => request.abort()
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, retryToken, source, unsupportedReason, identity])
 
-  useEffect(() => {
-    return () => {
-      clearObjectUrls(urlRef, pendingRevokesRef)
-    }
-  }, [])
+  useEffect(() => () => clearObjectUrls(urlRef, pendingRevokesRef), [])
 
   return state
 }

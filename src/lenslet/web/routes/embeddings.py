@@ -26,16 +26,8 @@ from ..paths import canonical_path
 
 def _build_embeddings_payload(manager: EmbeddingManager) -> EmbeddingsResponse:
     return EmbeddingsResponse(
-        embeddings=[
-            EmbeddingSpecPayload(
-                name=spec.name,
-                dimension=spec.dimension,
-                dtype=spec.dtype,
-                metric=spec.metric,
-            )
-            for spec in manager.available
-        ],
-        rejected=[EmbeddingRejectedPayload(name=rej.name, reason=rej.reason) for rej in manager.rejected],
+        embeddings=[EmbeddingSpecPayload.model_validate(spec, from_attributes=True) for spec in manager.available],
+        rejected=[EmbeddingRejectedPayload.model_validate(spec, from_attributes=True) for spec in manager.rejected],
     )
 
 

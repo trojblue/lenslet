@@ -3,7 +3,7 @@ import { buildGalleryHash, resolveHashTargets } from './galleryPath'
 import { readSimilarityLocation, readSimilarityRoute } from './similarity'
 import { withoutImageColumn, writeHistoryEntry } from './workspaceHistory'
 
-export { buildGalleryHash, resolveHashTargets, type HashTargets } from './galleryPath'
+export { buildGalleryHash, resolveHashTargets }
 
 export function readHash(): string {
   return (window.location.hash || '').replace(/^#/, '')
@@ -103,8 +103,4 @@ export function replaceImageHash(p: string): void {
 export function getPathName(path: string): string {
   const normalized = sanitizePath(path)
   return normalized.split('/').filter(Boolean).pop() || ''
-}
-
-export function isTrashPath(path: string): boolean {
-  return path.endsWith('/_trash_')
 }

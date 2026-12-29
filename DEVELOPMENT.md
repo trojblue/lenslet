@@ -51,7 +51,7 @@ lenslet/
 git clone https://github.com/trojblue/lenslet.git
 cd lenslet
 
-# Install the validated Python 3.13 runtime stack used in this repo
+# Install the reviewed runtime and development tools on Python 3.11–3.13
 python -m pip install -c constraints/runtime-py313.txt -e ".[dev]"
 ```
 
@@ -61,7 +61,24 @@ For a fresh checkout that also needs frontend dependencies and browser smoke sup
 python scripts/setup_dev.py
 ```
 
-The setup script installs `.[dev]`, runs `npm ci` in `frontend/`, and installs Playwright Chromium. On Linux it uses Playwright's `--with-deps` mode by default so headless Chromium has its required system libraries; pass `--skip-browser-system-deps` when those packages are already managed elsewhere.
+The setup script installs `.[dev]`, runs `npm ci --ignore-scripts` in `frontend/`, and installs Playwright Chromium. On Linux it uses Playwright's `--with-deps` mode by default. Pass `--skip-browser-system-deps` when those packages are already managed elsewhere.
+
+### Updating dependencies
+
+Keep the supported Python ranges in `pyproject.toml`. The exact versions in
+[`constraints/runtime-py313.txt`](constraints/runtime-py313.txt) reproduce the
+runtime and development tools tested on Linux with Python 3.11–3.13. The
+setup script uses this file by default. It does not pin optional extras.
+Regenerate the list on Python 3.13 with
+`uv pip compile pyproject.toml --extra dev --no-header --no-annotate`. Use
+`--exclude-newer YYYY-MM-DD` to review a dated set of releases. Check the
+diff, publisher records and advisories before installing. Run the tests on
+each supported Python minor, including a clean install without optional extras.
+
+The gallery uses HTTPX for remote media. [Starlette's TestClient](https://www.starlette.dev/testclient/)
+uses HTTPX2 in the development environment. Keep both test paths covered.
+For frontend updates, review the lockfile diff, run `npm ci --ignore-scripts`,
+`npm audit` and `npm audit signatures` in `frontend/`, then rebuild the packaged UI.
 
 ### Frontend Development
 
@@ -71,7 +88,7 @@ Start the [Lenslet backend](#running-the-backend) in a separate terminal, then r
 cd frontend
 
 # Install dependencies
-npm ci
+npm ci --ignore-scripts
 
 # Start dev server (with proxy to backend)
 npm run dev
@@ -179,7 +196,7 @@ Permanent skips and wontfix entries in the Desloppify plan should stay rare and 
 ### Test the CLI
 
 ```bash
-# Install the validated Python 3.13 runtime stack used in this repo
+# Install the reviewed runtime on Python 3.11–3.13
 python -m pip install -c constraints/runtime-py313.txt -e .
 
 # Test with sample data
@@ -278,6 +295,8 @@ python -m scripts.perf.table_intervals --rows 250000 --repetitions 20 --expanded
 The probe builds a temporary gallery with 90 numeric fields and 10 strings, including eight text fields varying from 5 to 500 characters. It moves an inclusive 118-row window, narrows a metric interval, combines the interval with a category and exercises a four-field sort with ties. `--expanded` also tests 23 charts and one category in a single request.
 
 Each sample times two consecutive in-process requests for the page and its distributions. A Python reference checks the returned paths, projected values, match counts, category totals and every histogram bin outside the timer. Compare `latency_ms.combined` across runs on the same machine. Startup and the first request pair for each case are reported separately. Network transfer, image decoding and browser rendering need a live browser run.
+
+The probe writes the fixture in a separate process so the writer cannot warm Arrow's allocator before `startup_ms` starts. Compare startup in fresh processes when reviewing PyArrow upgrades. On Linux, the first read of this wide table was substantially slower with PyArrow 25.0.1 and 26.0.1 than with 24.0.0. Repeated reads hid the difference.
 
 Use 256 to measure the first page after a fresh metric or category filter in an open gallery of more than 1,000 images with no selected photo or saved position. Omit `--page-size` to measure a full 1,000-item page. Both sizes use the entire filtered population for counts and charts.
 

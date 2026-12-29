@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { BrowseItemPayload } from '../../../../lib/types'
+import { makeDerivedMetricSpec, makeItem } from '../../../../lib/__tests__/fixtures'
 import {
   applyDerivedMetricFormulaCode,
   buildDerivedMetricFormulaCode,
@@ -26,24 +26,6 @@ describe('categorical bonus case', () => {
     expect(suggestCategoricalCase('yes', [])).toBeUndefined()
   })
 })
-
-function makeItem(path: string, options: {
-  metrics?: BrowseItemPayload['metrics']
-  categoricals?: BrowseItemPayload['categoricals']
-} = {}): BrowseItemPayload {
-  return {
-    path,
-    name: path.split('/').pop() ?? path,
-    mime: 'image/jpeg',
-    width: 10,
-    height: 10,
-    size: 1,
-    has_thumbnail: true,
-    has_metadata: true,
-    metrics: options.metrics,
-    categoricals: options.categoricals,
-  }
-}
 
 describe('derived metric drafts', () => {
   it('suggests unused metrics in menu order without excluding repeated terms', () => {
@@ -291,62 +273,33 @@ describe('derived metric drafts', () => {
   it('uses semantic spec and schema identity for editor resets', () => {
     const draft = createDerivedMetricDraft(null, ['q1'])
     const spec = buildDerivedMetricSpecFromDraft(draft).spec!
-    const evaluation = evaluateDerivedMetric({
-      items: [],
-      metricKeys: ['q1', 'q2'],
-      categoricalKeys: ['source'],
-      spec,
+    const inputs = { items: [], metricKeys: ['q1', 'q2'], categoricalKeys: ['source'], spec }
+    const evaluation = evaluateDerivedMetric(inputs)
+    const reordered = ['q2', 'q1']
+    const equivalent = evaluateDerivedMetric({
+      ...inputs,
+      metricKeys: reordered,
+      spec: structuredClone(spec),
     })
-    const equivalentEvaluation = evaluateDerivedMetric({
-      items: [],
-      metricKeys: ['q2', 'q1'],
-      categoricalKeys: ['source'],
-      spec: {
-        ...spec,
-        numericTerms: spec.numericTerms.map((term) => ({ ...term })),
-        categoricalTerms: spec.categoricalTerms.map((term) => ({ ...term })),
-      },
-    })
+    const renamed = evaluateDerivedMetric({ ...inputs, spec: { ...spec, name: 'Changed score' } })
     const baseline = derivedMetricDraftResetToken(evaluation, ['q1', 'q2'], ['source'])
 
-    expect(derivedMetricDraftResetToken(
-      equivalentEvaluation,
-      ['q2', 'q1'],
-      ['source'],
-    )).toBe(baseline)
+    expect(derivedMetricDraftResetToken(equivalent, reordered, ['source'])).toBe(baseline)
     expect(derivedMetricDraftResetToken(evaluation, ['q1', 'q2', 'q3'], ['source'])).not.toBe(baseline)
-    expect(derivedMetricDraftResetToken(
-      evaluateDerivedMetric({
-        items: [],
-        metricKeys: ['q1', 'q2'],
-        categoricalKeys: ['source'],
-        spec: { ...spec, name: 'Changed score' },
-      }),
-      ['q1', 'q2'],
-      ['source'],
-    )).not.toBe(baseline)
+    expect(derivedMetricDraftResetToken(renamed, ['q1', 'q2'], ['source'])).not.toBe(baseline)
+  })
+
+  const singleInput = { items: [], metricKeys: ['q1'], categoricalKeys: [] }
+  const brokenScore = makeDerivedMetricSpec({
+    id: 'broken_score',
+    name: 'Broken score',
+    intercept: Number.NaN,
+    numericTerms: [],
   })
 
   it('distinguishes invalid saved definitions from an absent draft identity', () => {
-    const invalid = evaluateDerivedMetric({
-      items: [],
-      metricKeys: ['q1'],
-      categoricalKeys: [],
-      spec: {
-        version: 1,
-        id: 'broken_score',
-        name: 'Broken score',
-        intercept: Number.NaN,
-        numericTerms: [],
-        categoricalTerms: [],
-      },
-    })
-    const absent = evaluateDerivedMetric({
-      items: [],
-      metricKeys: ['q1'],
-      categoricalKeys: [],
-      spec: null,
-    })
+    const invalid = evaluateDerivedMetric({ ...singleInput, spec: brokenScore })
+    const absent = evaluateDerivedMetric({ ...singleInput, spec: null })
 
     expect(invalid.status).toBe('invalid')
     expect(derivedMetricDraftResetToken(invalid, ['q1'], [])).not.toBe(
@@ -356,17 +309,9 @@ describe('derived metric drafts', () => {
 
   it('ignores backend status changes for the same valid saved definition', () => {
     const spec = buildDerivedMetricSpecFromDraft(createDerivedMetricDraft(null, ['q1'])).spec!
-    const pending = evaluateBackendDerivedMetric({
-      items: [],
-      metricKeys: ['q1'],
-      categoricalKeys: [],
-      spec,
-      backendStatus: null,
-    })
+    const pending = evaluateBackendDerivedMetric({ ...singleInput, spec, backendStatus: null })
     const invalid = evaluateBackendDerivedMetric({
-      items: [],
-      metricKeys: ['q1'],
-      categoricalKeys: [],
+      ...singleInput,
       spec,
       backendStatus: {
         key: '@derived/score_v1',
@@ -388,12 +333,7 @@ describe('derived metric drafts', () => {
   })
 
   it('shares the presentation hard-reset boundary with the Derived editor owner', () => {
-    const evaluation = evaluateDerivedMetric({
-      items: [],
-      metricKeys: ['q1'],
-      categoricalKeys: [],
-      spec: null,
-    })
+    const evaluation = evaluateDerivedMetric({ ...singleInput, spec: null })
 
     expect(derivedMetricEditorResetToken(evaluation, 'workspace-a')).toBe(
       derivedMetricEditorResetToken(evaluation, 'workspace-a'),
@@ -407,35 +347,13 @@ describe('derived metric drafts', () => {
   })
 
   it('keys malformed saved definitions by their canonical raw content', () => {
-    const evaluateInvalid = (spec: Record<string, unknown>) => evaluateDerivedMetric({
-      items: [],
-      metricKeys: ['q1'],
-      categoricalKeys: [],
-      spec,
-    })
-    const first = evaluateInvalid({
-      version: 1,
-      id: 'broken_score',
-      name: 'Broken score',
-      intercept: 'not-a-number',
-      numericTerms: [],
-      categoricalTerms: [],
-    })
-    const reordered = evaluateInvalid({
-      categoricalTerms: [],
-      numericTerms: [],
-      intercept: 'not-a-number',
-      name: 'Broken score',
-      id: 'broken_score',
-      version: 1,
-    })
-    const changed = evaluateInvalid({
-      version: 1,
-      id: 'broken_score',
-      name: 'Broken score',
-      intercept: 'still-not-a-number',
-      numericTerms: [],
-      categoricalTerms: [],
+    const malformed = { ...brokenScore, intercept: 'not-a-number' }
+    const first = evaluateDerivedMetric({ ...singleInput, spec: malformed })
+    const reverseEntries = Object.entries(structuredClone(malformed)).reverse()
+    const reordered = evaluateDerivedMetric({ ...singleInput, spec: Object.fromEntries(reverseEntries) })
+    const changed = evaluateDerivedMetric({
+      ...singleInput,
+      spec: { ...structuredClone(malformed), intercept: 'still-not-a-number' },
     })
 
     expect(derivedMetricDraftResetToken(reordered, ['q1'], [])).toBe(

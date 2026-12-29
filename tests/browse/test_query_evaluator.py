@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from unittest.mock import call, patch
 
-import lenslet.browse.query as query_module
 import pytest
 
+import lenslet.browse.query as query_module
 from lenslet.browse.query import (
-    BrowseFilterAst,
     BrowseFacetFields,
+    BrowseFilterClause,
     BrowseQueryRecord,
     BrowseQuerySpec,
     BrowseWindowProjection,
+    BuiltinSortKey,
     BuiltinSortSpec,
     CategoricalInFilter,
     DateRangeFilter,
@@ -40,6 +42,7 @@ from lenslet.browse.query import (
     derived_metric_key,
     evaluate_browse_records,
 )
+from tests.browse.fixtures import GALLERY, GALLERY_BY_NAME, TARGET_FILTER, all_of
 
 
 def _record(
@@ -55,7 +58,6 @@ def _record(
     categoricals: dict[str, str] | None = None,
     star: int | None = None,
     notes: str | None = "",
-    search_text: str | None = None,
 ) -> BrowseQueryRecord[str]:
     record_path = path or f"/gallery/{name}"
     return BrowseQueryRecord(
@@ -72,19 +74,12 @@ def _record(
         categoricals=categoricals or {},
         star=star,
         notes=notes,
-        search_text=search_text if search_text is not None else f"{name} {record_path}",
+        search_text=f"{name} {record_path}",
     )
 
 
-def _matches(clause, record: BrowseQueryRecord[str]) -> bool:
-    spec = BrowseQuerySpec(
-        path="/gallery",
-        recursive=True,
-        offset=0,
-        limit=10,
-        filters=BrowseFilterAst(and_clauses=(clause,)),
-        sort=BuiltinSortSpec(key="name", direction="asc"),
-    )
+def _matches(clause: BrowseFilterClause, record: BrowseQueryRecord[str]) -> bool:
+    spec = replace(GALLERY_BY_NAME, filters=all_of(clause))
     return bool(evaluate_browse_records((record,), spec).window)
 
 
@@ -147,57 +142,39 @@ def test_backend_text_filter_variants() -> None:
     assert _matches(NotesNotContainsFilter("missing"), record)
 
 
-def test_date_filter_parses_bounds_once_per_evaluation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[tuple[str | None, bool]] = []
-    original = query_module.parse_query_date_bound
-
-    def counting_parse(value: str | None, *, as_end: bool) -> float | None:
-        calls.append((value, as_end))
-        return original(value, as_end=as_end)
-
-    monkeypatch.setattr(query_module, "parse_query_date_bound", counting_parse)
+def test_date_filter_parses_bounds_once_per_evaluation() -> None:
     records = tuple(
         _record(f"{index}.jpg", added_at=f"2026-06-{index + 10:02d}T12:00:00+00:00")
         for index in range(3)
     )
-    spec = BrowseQuerySpec(
-        path="/gallery",
-        recursive=True,
-        offset=0,
-        limit=10,
-        filters=BrowseFilterAst((DateRangeFilter("2026-06-01", "2026-06-30"),)),
-    )
-
-    evaluate_browse_records(records, spec)
-
-    assert calls.count(("2026-06-01", False)) == 1
-    assert calls.count(("2026-06-30", True)) == 1
+    bounds = DateRangeFilter("2026-06-01", "2026-06-30")
+    spec = replace(GALLERY, filters=all_of(bounds))
+    with patch.object(
+        query_module, "parse_query_date_bound", wraps=query_module.parse_query_date_bound,
+    ) as parse:
+        evaluate_browse_records(records, spec)
+    assert parse.call_args_list.count(call("2026-06-01", as_end=False)) == 1
+    assert parse.call_args_list.count(call("2026-06-30", as_end=True)) == 1
 
 
-def test_filename_sort_reverses_prefix_names_and_preserves_added_date_ties() -> None:
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [("name", ["b", "aa", "a"]), ("added", ["b", "a", "aa"])],
+    ids=["name", "added"],
+)
+def test_filename_sort_reverses_prefix_names_and_preserves_added_date_ties(
+    key: BuiltinSortKey, expected: list[str],
+) -> None:
     records = tuple(
         _record(name, added_at="2026-06-10T00:00:00+00:00") for name in ("a", "aa", "b")
     )
-
-    for key, expected in (("name", ["b", "aa", "a"]), ("added", ["b", "a", "aa"])):
-        result = evaluate_browse_records(
-            records,
-            BrowseQuerySpec(
-                path="/gallery",
-                recursive=True,
-                offset=0,
-                limit=10,
-                sort=BuiltinSortSpec(key=key, direction="desc"),
-            ),
-        )
-        assert [record.name for record in result.window] == expected
+    result = evaluate_browse_records(records, replace(GALLERY, sort=BuiltinSortSpec(key, "desc")))
+    assert [record.name for record in result.window] == expected
 
 
 def test_row_order_uses_input_order_before_windowing() -> None:
     records = [_record(name) for name in ("c", "a", "b", "d")]
-    spec = BrowseQuerySpec("/gallery", True, 1, 2, sort=BuiltinSortSpec("row", "asc"))
+    spec = replace(GALLERY, offset=1, limit=2, sort=BuiltinSortSpec("row", "asc"))
     assert list(evaluate_browse_records(records, spec).window) == records[1:3]
     reverse = replace(spec, sort=BuiltinSortSpec("row", "desc"))
     assert list(evaluate_browse_records(records, reverse).window) == records[2:0:-1]
@@ -216,7 +193,7 @@ def test_numeric_filename_order_preserves_unicode_and_long_sample_ids() -> None:
     ]
     result = evaluate_browse_records(
         tuple(_record(name) for name in reversed(names)),
-        BrowseQuerySpec("/gallery", True, 0, len(names), sort=BuiltinSortSpec("name", "asc")),
+        replace(GALLERY_BY_NAME, limit=len(names)),
     )
     assert [record.name for record in result.window] == names
 
@@ -228,13 +205,7 @@ def test_descending_builtin_sorts_preserve_unicode_identity_and_missing_date_ord
     )
     name_result = evaluate_browse_records(
         same_name,
-        BrowseQuerySpec(
-            path="/gallery",
-            recursive=True,
-            offset=0,
-            limit=10,
-            sort=BuiltinSortSpec(key="name", direction="desc"),
-        ),
+        replace(GALLERY, sort=BuiltinSortSpec("name", "desc")),
     )
     assert [record.path for record in name_result.window] == ["/gallery/aa", "/gallery/a"]
 
@@ -246,29 +217,15 @@ def test_descending_builtin_sorts_preserve_unicode_identity_and_missing_date_ord
     )
     added_result = evaluate_browse_records(
         dates,
-        BrowseQuerySpec(
-            path="/gallery",
-            recursive=True,
-            offset=0,
-            limit=10,
-            sort=BuiltinSortSpec(key="added", direction="desc"),
-        ),
+        replace(GALLERY, sort=BuiltinSortSpec("added", "desc")),
     )
     assert [record.name for record in added_result.window] == ["a", "z", "é", "m"]
 
 
 def test_malformed_date_filter_bounds_match_no_records() -> None:
-    result = evaluate_browse_records(
-        (_record("a", added_at="2026-06-10T00:00:00+00:00"),),
-        BrowseQuerySpec(
-            path="/gallery",
-            recursive=True,
-            offset=0,
-            limit=10,
-            filters=BrowseFilterAst((DateRangeFilter("invalid", "2026-06-30"),)),
-        ),
-    )
-
+    bounds = DateRangeFilter("invalid", "2026-06-30")
+    records = (_record("a", added_at="2026-06-10T00:00:00+00:00"),)
+    result = evaluate_browse_records(records, replace(GALLERY, filters=all_of(bounds)))
     assert result.window == ()
 
 
@@ -283,45 +240,13 @@ def test_metric_sort_keeps_invalid_values_after_valid_values_in_both_directions(
         _record("missing.jpg"),
     )
 
-    asc = evaluate_browse_records(
-        records,
-        BrowseQuerySpec(
-            path="/gallery",
-            recursive=True,
-            offset=0,
-            limit=10,
-            sort=MetricSortSpec("score", "asc"),
-        ),
-    )
-    desc = evaluate_browse_records(
-        records,
-        BrowseQuerySpec(
-            path="/gallery",
-            recursive=True,
-            offset=0,
-            limit=10,
-            sort=MetricSortSpec("score", "desc"),
-        ),
-    )
-
-    assert [record.name for record in asc.window] == [
-        "b.jpg",
-        "a.jpg",
-        "invalid-a.jpg",
-        "invalid-b.jpg",
-        "invalid-c.jpg",
-        "invalid-d.jpg",
-        "missing.jpg",
-    ]
-    assert [record.name for record in desc.window] == [
-        "a.jpg",
-        "b.jpg",
-        "invalid-a.jpg",
-        "invalid-b.jpg",
-        "invalid-c.jpg",
-        "invalid-d.jpg",
-        "missing.jpg",
-    ]
+    invalid = ["invalid-a.jpg", "invalid-b.jpg", "invalid-c.jpg", "invalid-d.jpg", "missing.jpg"]
+    ascending = replace(GALLERY, sort=MetricSortSpec("score", "asc"))
+    descending = replace(GALLERY, sort=MetricSortSpec("score", "desc"))
+    asc = evaluate_browse_records(records, ascending)
+    desc = evaluate_browse_records(records, descending)
+    assert [record.name for record in asc.window] == ["b.jpg", "a.jpg", *invalid]
+    assert [record.name for record in desc.window] == ["a.jpg", "b.jpg", *invalid]
 
 
 def test_multiple_sort_fields_break_exact_and_missing_ties_then_use_the_primary_tie_rule() -> None:
@@ -345,7 +270,7 @@ def test_multiple_sort_fields_break_exact_and_missing_ties_then_use_the_primary_
         (metric_first, ["image10", "image2", "e", "d", "c", "h", "g", "f"]),
         (rating_first, ["f", "image2", "image10", "c", "g", "h", "d", "e"]),
     ):
-        spec = BrowseQuerySpec(path="/gallery", recursive=True, offset=0, limit=8, sort=sort)
+        spec = replace(GALLERY, limit=8, sort=sort)
         for source in (records, records[::-1]):
             assert [row.name for row in evaluate_browse_records(source, spec).window] == expected
 
@@ -357,16 +282,8 @@ def test_sort_ties_have_stable_path_tiebreakers() -> None:
         _record("same.jpg", path="/gallery/c.jpg", metrics={"score": 1.0}),
     )
 
-    result = evaluate_browse_records(
-        records,
-        BrowseQuerySpec(
-            path="/gallery",
-            recursive=True,
-            offset=0,
-            limit=10,
-            sort=MetricSortSpec("score", "desc"),
-        ),
-    )
+    spec = replace(GALLERY, sort=MetricSortSpec("score", "desc"))
+    result = evaluate_browse_records(records, spec)
 
     assert [record.path for record in result.window] == [
         "/gallery/a.jpg",
@@ -377,14 +294,7 @@ def test_sort_ties_have_stable_path_tiebreakers() -> None:
 
 def test_seeded_random_sort_is_stable_across_offset_windows() -> None:
     records = tuple(_record(f"img{i}.jpg") for i in range(6))
-    base = BrowseQuerySpec(
-        path="/gallery",
-        recursive=True,
-        offset=0,
-        limit=6,
-        sort=BuiltinSortSpec("random", "asc"),
-        random_seed="seed-1",
-    )
+    base = replace(GALLERY, limit=6, sort=BuiltinSortSpec("random", "asc"), random_seed="seed-1")
     full = evaluate_browse_records(records, base)
     first = evaluate_browse_records(records, replace(base, offset=0, limit=2))
     second = evaluate_browse_records(records, replace(base, offset=2, limit=2))
@@ -400,9 +310,9 @@ def test_seeded_random_sort_is_stable_across_offset_windows() -> None:
 
 def test_sparse_window_uses_the_full_filtered_order_and_its_own_request_token() -> None:
     records = tuple(_record(f"img{i}.jpg") for i in range(8))
-    base = BrowseQuerySpec(
-        path="/gallery", recursive=True, offset=0, limit=3,
-        filters=BrowseFilterAst(and_clauses=(NameNotContainsFilter("img5"),)),
+    base = replace(
+        GALLERY, limit=3,
+        filters=all_of(NameNotContainsFilter("img5")),
         sort=BuiltinSortSpec("name", "desc"),
     )
     paths = ("/gallery/img0.jpg", "/gallery/img5.jpg", "/gallery/img4.jpg")
@@ -421,17 +331,8 @@ def test_sparse_window_uses_the_full_filtered_order_and_its_own_request_token() 
 
 def test_anchor_centers_the_initial_filtered_ordered_window() -> None:
     records = tuple(_record(f"img{i}.jpg") for i in range(8))
-    result = evaluate_browse_records(
-        records,
-        BrowseQuerySpec(
-            path="/gallery",
-            recursive=True,
-            offset=0,
-            limit=4,
-            sort=BuiltinSortSpec("name", "asc"),
-            anchor_path="/gallery/img6.jpg",
-        ),
-    )
+    spec = replace(GALLERY_BY_NAME, limit=4, anchor_path="/gallery/img6.jpg")
+    result = evaluate_browse_records(records, spec)
 
     assert result.offset == 4
     assert [record.path for record in result.window] == [
@@ -444,9 +345,7 @@ def test_anchor_centers_the_initial_filtered_ordered_window() -> None:
 
 def test_anchor_preserves_significant_whitespace_in_gallery_ids() -> None:
     records = tuple(_record(name) for name in ("a", "b", "b ", "c"))
-    base = BrowseQuerySpec(
-        "/gallery", True, 0, 1, sort=BuiltinSortSpec("name", "asc"), anchor_path="/gallery/b",
-    )
+    base = replace(GALLERY_BY_NAME, limit=1, anchor_path="/gallery/b")
     sibling = replace(base, anchor_path="/gallery/b ")
     assert browse_window_request_token(base) != browse_window_request_token(sibling)
     assert evaluate_browse_records(records, sibling).window == (records[2],)
@@ -454,9 +353,7 @@ def test_anchor_preserves_significant_whitespace_in_gallery_ids() -> None:
 
 def test_resume_keeps_row_alignment_without_changing_centered_refreshes() -> None:
     records = tuple(_record(f"img{i}.jpg") for i in range(9))
-    base = BrowseQuerySpec(
-        "/gallery", True, 1, 4, sort=BuiltinSortSpec("name", "asc"), anchor_path="/gallery/img4.jpg",
-    )
+    base = replace(GALLERY_BY_NAME, offset=1, limit=4, anchor_path="/gallery/img4.jpg")
     positioned = replace(base, anchor_before=3)
     assert evaluate_browse_records(records, positioned).window == records[1:5]
     assert evaluate_browse_records(records, base).window == records[2:6]
@@ -467,21 +364,12 @@ def test_resume_keeps_row_alignment_without_changing_centered_refreshes() -> Non
 
 
 def test_anchor_tracks_surviving_image_or_preserves_its_window_when_filtered_out() -> None:
-    records = tuple(_record(f"img{i}.jpg") for i in range(8))
-    base = BrowseQuerySpec(
-        path="/gallery",
-        recursive=True,
-        offset=0,
-        limit=3,
-        filters=BrowseFilterAst(
-            and_clauses=(CategoricalInFilter("source_column", ("target",)),)
-        ),
-        sort=BuiltinSortSpec("name", "asc"),
-        anchor_path="/gallery/img6.jpg",
+    base = replace(
+        GALLERY_BY_NAME, limit=3, filters=all_of(TARGET_FILTER), anchor_path="/gallery/img6.jpg",
     )
     filtered_records = tuple(
-        replace(record, categoricals={"source_column": "target" if index < 4 else "other"})
-        for index, record in enumerate(records)
+        _record(f"img{i}.jpg", categoricals={"source_column": "target" if i < 4 else "other"})
+        for i in range(8)
     )
 
     missing = evaluate_browse_records(filtered_records, base)
@@ -506,42 +394,27 @@ def test_anchor_tracks_surviving_image_or_preserves_its_window_when_filtered_out
 
 
 def test_analysis_query_key_excludes_window_fields() -> None:
-    base = BrowseQuerySpec(
-        path="/gallery",
-        recursive=True,
-        offset=0,
-        limit=10,
-        filters=BrowseFilterAst(and_clauses=(CategoricalInFilter("source_column", ("target",)),)),
-        sort=BuiltinSortSpec("name", "asc"),
+    base = replace(
+        GALLERY_BY_NAME,
+        filters=all_of(TARGET_FILTER),
         text_query="cat",
         random_seed="inactive-seed",
     )
-
-    assert browse_analysis_query_key(base) == browse_analysis_query_key(
-        replace(base, offset=20, limit=50, random_seed="ignored-seed")
-    )
-    assert browse_analysis_query_key(base) == browse_analysis_query_key(
-        replace(base, projection=BrowseWindowProjection(metric_keys=("score",)))
-    )
-    assert browse_analysis_query_key(base) == browse_analysis_query_key(
-        replace(base, anchor_path="/gallery/img5.jpg")
-    )
-    assert browse_analysis_query_key(base) != browse_analysis_query_key(
-        replace(base, text_query="dog")
-    )
-    assert browse_analysis_query_key(base) != browse_analysis_query_key(
-        replace(base, unsupported_metric_intent="derived-filter")
-    )
-    assert browse_analysis_query_key(
-        replace(base, unsupported_metric_intent=" derived-filter ")
-    ) == browse_analysis_query_key(
-        replace(base, unsupported_metric_intent="derived-filter")
-    )
-    assert browse_analysis_query_key(
-        replace(base, sort=BuiltinSortSpec("random", "asc"), random_seed="seed-a")
-    ) != browse_analysis_query_key(
-        replace(base, sort=BuiltinSortSpec("random", "asc"), random_seed="seed-b")
-    )
+    key = browse_analysis_query_key(base)
+    for window in (
+        replace(base, offset=20, limit=50, random_seed="ignored-seed"),
+        replace(base, projection=BrowseWindowProjection(metric_keys=("score",))),
+        replace(base, anchor_path="/gallery/img5.jpg"),
+    ):
+        assert browse_analysis_query_key(window) == key
+    assert browse_analysis_query_key(replace(base, text_query="dog")) != key
+    derived = browse_analysis_query_key(replace(base, unsupported_metric_intent="derived-filter"))
+    assert derived != key
+    padded = replace(base, unsupported_metric_intent=" derived-filter ")
+    assert browse_analysis_query_key(padded) == derived
+    random = replace(base, sort=BuiltinSortSpec("random", "asc"), random_seed="seed-a")
+    reseeded = replace(random, random_seed="seed-b")
+    assert browse_analysis_query_key(random) != browse_analysis_query_key(reseeded)
 
 
 def test_all_sort_terms_affect_order_and_request_identity_but_preserve_filter_reuse() -> None:
@@ -562,51 +435,25 @@ def test_all_sort_terms_affect_order_and_request_identity_but_preserve_filter_re
 
 
 def test_window_request_token_includes_window_fields_and_generation() -> None:
-    base = BrowseQuerySpec(
-        path="/gallery",
-        recursive=True,
-        offset=0,
-        limit=10,
-        sort=BuiltinSortSpec("name", "asc"),
-    )
-
-    assert browse_window_request_token(base) == browse_query_request_token(base)
-    assert browse_window_request_token(base) != browse_window_request_token(
-        replace(base, offset=10)
-    )
-    assert browse_window_request_token(base) != browse_window_request_token(replace(base, limit=20))
-    assert browse_window_request_token(base) != browse_window_request_token(
-        replace(base, projection=BrowseWindowProjection(metric_keys=("score",)))
-    )
-    assert browse_window_request_token(base) != browse_window_request_token(
-        replace(base, anchor_path="/gallery/img5.jpg")
-    )
-    assert browse_window_request_token(
-        base, generation_token="gen-a"
-    ) != browse_window_request_token(
-        base,
-        generation_token="gen-b",
-    )
+    base = GALLERY_BY_NAME
+    token = browse_window_request_token(base)
+    assert token == browse_query_request_token(base)
+    for window in (
+        replace(base, offset=10),
+        replace(base, limit=20),
+        replace(base, projection=BrowseWindowProjection(metric_keys=("score",))),
+        replace(base, anchor_path="/gallery/img5.jpg"),
+    ):
+        assert browse_window_request_token(window) != token
+    generated = browse_window_request_token(base, generation_token="gen-a")
+    assert generated != browse_window_request_token(base, generation_token="gen-b")
 
 
 def test_facet_request_token_separates_projection_from_analysis_identity() -> None:
-    base = BrowseQuerySpec(
-        path="/gallery",
-        recursive=True,
-        offset=0,
-        limit=10,
-        sort=BuiltinSortSpec("name", "asc"),
-    )
-    score = replace(
-        base,
-        facet_fields=BrowseFacetFields(metric_keys=("score",)),
-    )
-    category = replace(
-        base,
-        facet_fields=BrowseFacetFields(categorical_keys=("split",)),
-    )
+    score = replace(GALLERY_BY_NAME, facet_fields=BrowseFacetFields(metric_keys=("score",)))
+    category = replace(GALLERY_BY_NAME, facet_fields=BrowseFacetFields(categorical_keys=("split",)))
     overlay = replace(
-        base,
+        GALLERY_BY_NAME,
         facet_fields=BrowseFacetFields(metric_keys=("score",), histogram_domains=(("score", (0.0, 1.0)),)),
     )
 
@@ -628,19 +475,8 @@ def test_filtered_window_is_sliced_after_full_scope_filtering() -> None:
         )
         for i in range(6)
     )
-    result = evaluate_browse_records(
-        records,
-        BrowseQuerySpec(
-            path="/gallery",
-            recursive=True,
-            offset=0,
-            limit=2,
-            filters=BrowseFilterAst(
-                and_clauses=(CategoricalInFilter("source_column", ("target",)),)
-            ),
-            sort=BuiltinSortSpec("name", "asc"),
-        ),
-    )
+    spec = replace(GALLERY_BY_NAME, limit=2, filters=all_of(TARGET_FILTER))
+    result = evaluate_browse_records(records, spec)
 
     assert result.filtered_total == 2
     assert [record.name for record in result.window] == ["img4.jpg", "img5.jpg"]
@@ -667,12 +503,9 @@ def test_derived_metric_sort_and_filter_run_before_windowing() -> None:
 
     result = evaluate_browse_records(
         records,
-        BrowseQuerySpec(
-            path="/gallery",
-            recursive=True,
-            offset=0,
-            limit=2,
-            filters=BrowseFilterAst(and_clauses=(MetricRangeFilter(key, 4.0, 10.0),)),
+        replace(
+            GALLERY, limit=2,
+            filters=all_of(MetricRangeFilter(key, 4.0, 10.0)),
             sort=MetricSortSpec(key, "desc"),
             derived_metric=spec,
         ),
@@ -706,17 +539,9 @@ def test_derived_metric_z_normalize_uses_query_filtered_population() -> None:
 
     result = evaluate_browse_records(
         records,
-        BrowseQuerySpec(
-            path="/gallery",
-            recursive=True,
-            offset=0,
-            limit=2,
-            filters=BrowseFilterAst(
-                and_clauses=(
-                    CategoricalInFilter("source_column", ("target",)),
-                    MetricRangeFilter(key, 0.5, 2.0),
-                )
-            ),
+        replace(
+            GALLERY, limit=2,
+            filters=all_of(TARGET_FILTER, MetricRangeFilter(key, 0.5, 2.0)),
             sort=MetricSortSpec(key, "desc"),
             derived_metric=spec,
         ),
@@ -745,14 +570,7 @@ def test_derived_metric_is_not_applied_when_inputs_are_unavailable() -> None:
     key = derived_metric_key(spec)
     result = evaluate_browse_records(
         (_record("a.jpg", metrics={"q1": 0.9}),),
-        BrowseQuerySpec(
-            path="/gallery",
-            recursive=True,
-            offset=0,
-            limit=10,
-            sort=MetricSortSpec(key, "desc"),
-            derived_metric=spec,
-        ),
+        replace(GALLERY, sort=MetricSortSpec(key, "desc"), derived_metric=spec),
         metric_keys=("q1",),
     )
 

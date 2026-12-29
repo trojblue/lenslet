@@ -10,7 +10,7 @@ export type GridStatusInput = {
   filteredCount?: number
 }
 
-export type GridStatusKind = 'ready' | 'loading' | 'updating' | 'empty' | 'failed' | 'unsupported'
+type GridStatusKind = 'ready' | 'loading' | 'updating' | 'empty' | 'failed' | 'unsupported'
 
 export type GridStatus = {
   kind: GridStatusKind

@@ -2,7 +2,9 @@ import type { FilterAST, FilterClause, BrowseItemPayload, MetricBounds, MetricFi
 import { finiteMetricValue, isDerivedMetricKey, normalizeMetricBounds, withinMetricBounds } from '../../../lib/metrics'
 import { getImageLabel } from '../../../lib/paths'
 
-type CompareOp = '<' | '<=' | '>' | '>='
+type ClauseValues = { [C in FilterClause as keyof C]: C[keyof C] }
+export type Comparison = ClauseValues['widthCompare']
+type CompareOp = Comparison['op']
 
 const STAR_VALUES = new Set([0, 1, 2, 3, 4, 5])
 const COMPARE_OPS = new Set<CompareOp>(['<', '<=', '>', '>='])
@@ -43,46 +45,13 @@ export function matchesRating(star: BrowseItemPayload['star'], clause: RatingCla
 
 function matchesClause(item: BrowseItemPayload, clause: FilterClause): boolean {
   if (isRatingClause(clause)) return matchesRating(item.star, clause)
-  if ('nameContains' in clause) {
-    const value = clause.nameContains.value?.trim()
-    if (!value) return true
-    const name = getImageLabel(item.path)
-    return name.toLowerCase().includes(value.toLowerCase())
-  }
-  if ('nameNotContains' in clause) {
-    const value = clause.nameNotContains.value?.trim()
-    if (!value) return true
-    const name = getImageLabel(item.path)
-    return !name.toLowerCase().includes(value.toLowerCase())
-  }
-  if ('notesContains' in clause) {
-    const value = clause.notesContains.value?.trim()
-    if (!value) return true
-    const notes = item.notes ?? ''
-    if (!notes) return false
-    return notes.toLowerCase().includes(value.toLowerCase())
-  }
-  if ('notesNotContains' in clause) {
-    const value = clause.notesNotContains.value?.trim()
-    if (!value) return true
-    const notes = item.notes ?? ''
-    if (!notes) return false
-    return !notes.toLowerCase().includes(value.toLowerCase())
-  }
-  if ('urlContains' in clause) {
-    const value = clause.urlContains.value?.trim()
-    if (!value) return true
-    const url = item.source ?? item.url ?? ''
-    if (!url) return false
-    return url.toLowerCase().includes(value.toLowerCase())
-  }
-  if ('urlNotContains' in clause) {
-    const value = clause.urlNotContains.value?.trim()
-    if (!value) return true
-    const url = item.source ?? item.url ?? ''
-    if (!url) return false
-    return !url.toLowerCase().includes(value.toLowerCase())
-  }
+  if ('nameContains' in clause) return matchesText(getImageLabel(item.path), clause.nameContains.value, true)
+  if ('nameNotContains' in clause) return matchesText(getImageLabel(item.path), clause.nameNotContains.value, false)
+  // A missing note or source satisfies neither inclusion nor exclusion.
+  if ('notesContains' in clause) return matchesText(item.notes || null, clause.notesContains.value, true)
+  if ('notesNotContains' in clause) return matchesText(item.notes || null, clause.notesNotContains.value, false)
+  if ('urlContains' in clause) return matchesText((item.source ?? item.url) || null, clause.urlContains.value, true)
+  if ('urlNotContains' in clause) return matchesText((item.source ?? item.url) || null, clause.urlNotContains.value, false)
   if ('dateRange' in clause) {
     const { from, to } = clause.dateRange
     if (!from && !to) return true
@@ -95,20 +64,8 @@ function matchesClause(item: BrowseItemPayload, clause: FilterClause): boolean {
     if (toMs != null && itemMs > toMs) return false
     return true
   }
-  if ('widthCompare' in clause) {
-    const { op, value } = clause.widthCompare
-    if (!Number.isFinite(value)) return true
-    const w = item.width
-    if (!Number.isFinite(w) || w <= 0) return false
-    return compareNumber(w, op, value)
-  }
-  if ('heightCompare' in clause) {
-    const { op, value } = clause.heightCompare
-    if (!Number.isFinite(value)) return true
-    const h = item.height
-    if (!Number.isFinite(h) || h <= 0) return false
-    return compareNumber(h, op, value)
-  }
+  if ('widthCompare' in clause) return matchesDimension(item.width, clause.widthCompare)
+  if ('heightCompare' in clause) return matchesDimension(item.height, clause.heightCompare)
   if ('metricRange' in clause) {
     const value = finiteMetricValue(item.metrics?.[clause.metricRange.key])
     return value != null && withinMetricBounds(value, clause.metricRange)
@@ -126,6 +83,12 @@ function matchesClause(item: BrowseItemPayload, clause: FilterClause): boolean {
   return true
 }
 
+function matchesText(text: string | null, raw: string, include: boolean) {
+  const value = raw?.trim()
+  if (!value) return true
+  return text !== null && text.toLowerCase().includes(value.toLowerCase()) === include
+}
+
 export function normalizeFilterAst(raw: unknown): FilterAST | null {
   if (!raw || typeof raw !== 'object') return null
   const and = (raw as FilterAST).and
@@ -138,29 +101,31 @@ export function normalizeFilterAst(raw: unknown): FilterAST | null {
   return { and: normalized }
 }
 
-export function getStarsInFilter(filters: FilterAST): number[] {
-  const clause = filters.and.find((c) => 'starsIn' in c) as { starsIn: { values: number[] } } | undefined
-  return clause?.starsIn?.values ?? []
+// These predicates have one editable value per kind. Replacing one leaves
+// unrelated clauses in their original order, including repeated metric keys.
+function filterAccessors<Key extends keyof ClauseValues, Value>(
+  key: Key,
+  valueOf: (entry: ClauseValues[Key] | undefined) => Value,
+  clauseFor: (value: Value) => FilterClause | null,
+) {
+  function read(filters: FilterAST) {
+    const clause: Partial<ClauseValues> | undefined = filters.and.find(entry => key in entry)
+    return valueOf(clause?.[key])
+  }
+  function write(filters: FilterAST, value: Value): FilterAST {
+    const rest = filters.and.filter(entry => !(key in entry))
+    const next = clauseFor(value)
+    return { and: next ? [next, ...rest] : rest }
+  }
+  return [read, write] as const
 }
 
-export function setStarsInFilter(filters: FilterAST, values: number[]): FilterAST {
-  const normalized = normalizeStarValues(values)
-  const rest = filters.and.filter((c) => !('starsIn' in c))
-  if (!normalized.length) return { and: rest }
-  return { and: [{ starsIn: { values: normalized } }, ...rest] }
+function ratingFilter(key: 'starsIn' | 'starsNotIn') {
+  return filterAccessors(key, entry => entry?.values ?? [], values => ratingClause(key, values))
 }
 
-export function getStarsNotInFilter(filters: FilterAST): number[] {
-  const clause = filters.and.find((c) => 'starsNotIn' in c) as { starsNotIn: { values: number[] } } | undefined
-  return clause?.starsNotIn?.values ?? []
-}
-
-export function setStarsNotInFilter(filters: FilterAST, values: number[]): FilterAST {
-  const normalized = normalizeStarValues(values)
-  const rest = filters.and.filter((c) => !('starsNotIn' in c))
-  if (!normalized.length) return { and: rest }
-  return { and: [{ starsNotIn: { values: normalized } }, ...rest] }
-}
+export const [getStarsInFilter, setStarsInFilter] = ratingFilter('starsIn')
+export const [getStarsNotInFilter, setStarsNotInFilter] = ratingFilter('starsNotIn')
 
 export function withoutRatings(filters: FilterAST): FilterAST {
   return { and: filters.and.filter((clause) => !isRatingClause(clause)) }
@@ -176,122 +141,52 @@ export function toggleRating(filters: FilterAST, mode: 'include' | 'exclude', va
   return setStarsNotInFilter(setStarsInFilter(filters, [...included]), [...excluded])
 }
 
-export function getNameContainsFilter(filters: FilterAST): string | null {
-  const clause = filters.and.find((c) => 'nameContains' in c) as { nameContains: { value: string } } | undefined
-  return clause?.nameContains?.value ?? null
+function textClause(build: (value: string) => FilterClause) {
+  return (input: unknown) => {
+    const value = typeof input === 'string' ? input.trim() : ''
+    return value ? build(value) : null
+  }
 }
 
-export function setNameContainsFilter(filters: FilterAST, value: string | null): FilterAST {
-  const normalized = normalizeTextValue(value)
-  const rest = filters.and.filter((c) => !('nameContains' in c))
-  if (!normalized) return { and: rest }
-  return { and: [{ nameContains: { value: normalized } }, ...rest] }
+const textClauses = {
+  nameContains: textClause(value => ({ nameContains: { value } })),
+  nameNotContains: textClause(value => ({ nameNotContains: { value } })),
+  notesContains: textClause(value => ({ notesContains: { value } })),
+  notesNotContains: textClause(value => ({ notesNotContains: { value } })),
+  urlContains: textClause(value => ({ urlContains: { value } })),
+  urlNotContains: textClause(value => ({ urlNotContains: { value } })),
 }
 
-export function getNameNotContainsFilter(filters: FilterAST): string | null {
-  const clause = filters.and.find((c) => 'nameNotContains' in c) as { nameNotContains: { value: string } } | undefined
-  return clause?.nameNotContains?.value ?? null
+function textFilter(key: keyof typeof textClauses) {
+  return filterAccessors(key, entry => entry?.value ?? null, textClauses[key])
 }
 
-export function setNameNotContainsFilter(filters: FilterAST, value: string | null): FilterAST {
-  const normalized = normalizeTextValue(value)
-  const rest = filters.and.filter((c) => !('nameNotContains' in c))
-  if (!normalized) return { and: rest }
-  return { and: [{ nameNotContains: { value: normalized } }, ...rest] }
-}
-
-export function getNotesContainsFilter(filters: FilterAST): string | null {
-  const clause = filters.and.find((c) => 'notesContains' in c) as { notesContains: { value: string } } | undefined
-  return clause?.notesContains?.value ?? null
-}
-
-export function setNotesContainsFilter(filters: FilterAST, value: string | null): FilterAST {
-  const normalized = normalizeTextValue(value)
-  const rest = filters.and.filter((c) => !('notesContains' in c))
-  if (!normalized) return { and: rest }
-  return { and: [{ notesContains: { value: normalized } }, ...rest] }
-}
-
-export function getNotesNotContainsFilter(filters: FilterAST): string | null {
-  const clause = filters.and.find((c) => 'notesNotContains' in c) as { notesNotContains: { value: string } } | undefined
-  return clause?.notesNotContains?.value ?? null
-}
-
-export function setNotesNotContainsFilter(filters: FilterAST, value: string | null): FilterAST {
-  const normalized = normalizeTextValue(value)
-  const rest = filters.and.filter((c) => !('notesNotContains' in c))
-  if (!normalized) return { and: rest }
-  return { and: [{ notesNotContains: { value: normalized } }, ...rest] }
-}
-
-export function getUrlContainsFilter(filters: FilterAST): string | null {
-  const clause = filters.and.find((c) => 'urlContains' in c) as { urlContains: { value: string } } | undefined
-  return clause?.urlContains?.value ?? null
-}
-
-export function setUrlContainsFilter(filters: FilterAST, value: string | null): FilterAST {
-  const normalized = normalizeTextValue(value)
-  const rest = filters.and.filter((c) => !('urlContains' in c))
-  if (!normalized) return { and: rest }
-  return { and: [{ urlContains: { value: normalized } }, ...rest] }
-}
-
-export function getUrlNotContainsFilter(filters: FilterAST): string | null {
-  const clause = filters.and.find((c) => 'urlNotContains' in c) as { urlNotContains: { value: string } } | undefined
-  return clause?.urlNotContains?.value ?? null
-}
-
-export function setUrlNotContainsFilter(filters: FilterAST, value: string | null): FilterAST {
-  const normalized = normalizeTextValue(value)
-  const rest = filters.and.filter((c) => !('urlNotContains' in c))
-  if (!normalized) return { and: rest }
-  return { and: [{ urlNotContains: { value: normalized } }, ...rest] }
-}
+export const [getNameContainsFilter, setNameContainsFilter] = textFilter('nameContains')
+export const [getNameNotContainsFilter, setNameNotContainsFilter] = textFilter('nameNotContains')
+export const [getNotesContainsFilter, setNotesContainsFilter] = textFilter('notesContains')
+export const [getNotesNotContainsFilter, setNotesNotContainsFilter] = textFilter('notesNotContains')
+export const [getUrlContainsFilter, setUrlContainsFilter] = textFilter('urlContains')
+export const [getUrlNotContainsFilter, setUrlNotContainsFilter] = textFilter('urlNotContains')
 
 export function getDateRangeFilter(filters: FilterAST): { from?: string; to?: string } | null {
-  const clause = filters.and.find((c) => 'dateRange' in c) as { dateRange: { from?: string; to?: string } } | undefined
-  return clause?.dateRange ?? null
+  return filters.and.find(entry => 'dateRange' in entry)?.dateRange ?? null
 }
 
 export function setDateRangeFilter(
   filters: FilterAST,
-  range: { from?: string | null; to?: string | null } | null
+  range: { from?: string | null; to?: string | null } | null,
 ): FilterAST {
-  const from = normalizeDateValue(range?.from ?? null)
-  const to = normalizeDateValue(range?.to ?? null)
-  const rest = filters.and.filter((c) => !('dateRange' in c))
-  if (!from && !to) return { and: rest }
-  return { and: [{ dateRange: { ...(from ? { from } : {}), ...(to ? { to } : {}) } }, ...rest] }
+  const rest = filters.and.filter(entry => !('dateRange' in entry))
+  const next = dateClause(range)
+  return { and: next ? [next, ...rest] : rest }
 }
 
-export function getWidthCompareFilter(filters: FilterAST): { op: CompareOp; value: number } | null {
-  const clause = filters.and.find((c) => 'widthCompare' in c) as
-    | { widthCompare: { op: CompareOp; value: number } }
-    | undefined
-  return clause?.widthCompare ?? null
+function dimensionFilter(key: 'widthCompare' | 'heightCompare') {
+  return filterAccessors(key, entry => entry ?? null, value => dimensionClause(key, value?.op, value?.value))
 }
 
-export function setWidthCompareFilter(filters: FilterAST, compare: { op: CompareOp; value: number } | null): FilterAST {
-  const rest = filters.and.filter((c) => !('widthCompare' in c))
-  if (!compare || !Number.isFinite(compare.value) || !COMPARE_OPS.has(compare.op)) return { and: rest }
-  return { and: [{ widthCompare: { op: compare.op, value: compare.value } }, ...rest] }
-}
-
-export function getHeightCompareFilter(filters: FilterAST): { op: CompareOp; value: number } | null {
-  const clause = filters.and.find((c) => 'heightCompare' in c) as
-    | { heightCompare: { op: CompareOp; value: number } }
-    | undefined
-  return clause?.heightCompare ?? null
-}
-
-export function setHeightCompareFilter(
-  filters: FilterAST,
-  compare: { op: CompareOp; value: number } | null
-): FilterAST {
-  const rest = filters.and.filter((c) => !('heightCompare' in c))
-  if (!compare || !Number.isFinite(compare.value) || !COMPARE_OPS.has(compare.op)) return { and: rest }
-  return { and: [{ heightCompare: { op: compare.op, value: compare.value } }, ...rest] }
-}
+export const [getWidthCompareFilter, setWidthCompareFilter] = dimensionFilter('widthCompare')
+export const [getHeightCompareFilter, setHeightCompareFilter] = dimensionFilter('heightCompare')
 
 export function metricFilterKey(clause: FilterClause): string | undefined {
   if ('metricRange' in clause) return clause.metricRange.key
@@ -325,10 +220,10 @@ export function setMetricRangeFilter(
 }
 
 export function getCategoricalInFilter(filters: FilterAST, key: string): string[] {
-  const clause = filters.and.find((c) => 'categoricalIn' in c && c.categoricalIn.key === key) as
-    | { categoricalIn: { key: string; values: string[] } }
-    | undefined
-  return clause?.categoricalIn?.values ?? []
+  for (const clause of filters.and) {
+    if ('categoricalIn' in clause && clause.categoricalIn.key === key) return clause.categoricalIn.values ?? []
+  }
+  return []
 }
 
 export function setCategoricalInFilter(
@@ -343,8 +238,7 @@ export function setCategoricalInFilter(
 }
 
 export function countActiveFilters(filters: FilterAST): number {
-  const normalized = normalizeFilterAst(filters)
-  return normalized ? normalized.and.length : 0
+  return normalizeFilterAst(filters)?.and.length ?? 0
 }
 
 function normalizeClause(clause: unknown): FilterClause | null {
@@ -356,132 +250,76 @@ function normalizeClause(clause: unknown): FilterClause | null {
     const key = typeof raw.key === 'string' ? raw.key.trim() : ''
     return key ? { metricMissing: { key } } : null
   }
-  if ('starsIn' in clause) {
-    const values = normalizeStarValues((clause as { starsIn?: { values?: unknown } }).starsIn?.values)
-    if (!values.length) return null
-    return { starsIn: { values } }
-  }
-  if ('starsNotIn' in clause) {
-    const values = normalizeStarValues((clause as { starsNotIn?: { values?: unknown } }).starsNotIn?.values)
-    if (!values.length) return null
-    return { starsNotIn: { values } }
-  }
-  if ('nameContains' in clause) {
-    const value = normalizeTextValue((clause as { nameContains?: { value?: unknown } }).nameContains?.value)
-    if (!value) return null
-    return { nameContains: { value } }
-  }
-  if ('nameNotContains' in clause) {
-    const value = normalizeTextValue((clause as { nameNotContains?: { value?: unknown } }).nameNotContains?.value)
-    if (!value) return null
-    return { nameNotContains: { value } }
-  }
-  if ('notesContains' in clause) {
-    const value = normalizeTextValue((clause as { notesContains?: { value?: unknown } }).notesContains?.value)
-    if (!value) return null
-    return { notesContains: { value } }
-  }
-  if ('notesNotContains' in clause) {
-    const value = normalizeTextValue((clause as { notesNotContains?: { value?: unknown } }).notesNotContains?.value)
-    if (!value) return null
-    return { notesNotContains: { value } }
-  }
-  if ('urlContains' in clause) {
-    const value = normalizeTextValue((clause as { urlContains?: { value?: unknown } }).urlContains?.value)
-    if (!value) return null
-    return { urlContains: { value } }
-  }
-  if ('urlNotContains' in clause) {
-    const value = normalizeTextValue((clause as { urlNotContains?: { value?: unknown } }).urlNotContains?.value)
-    if (!value) return null
-    return { urlNotContains: { value } }
-  }
-  if ('dateRange' in clause) {
-    const raw = (clause as { dateRange?: { from?: unknown; to?: unknown } }).dateRange
-    const from = normalizeDateValue(raw?.from ?? null)
-    const to = normalizeDateValue(raw?.to ?? null)
-    if (!from && !to) return null
-    return { dateRange: { ...(from ? { from } : {}), ...(to ? { to } : {}) } }
-  }
-  if ('widthCompare' in clause) {
-    const raw = (clause as { widthCompare?: { op?: unknown; value?: unknown } }).widthCompare
-    const compare = normalizeCompare(raw?.op, raw?.value)
-    if (!compare) return null
-    return { widthCompare: compare }
-  }
-  if ('heightCompare' in clause) {
-    const raw = (clause as { heightCompare?: { op?: unknown; value?: unknown } }).heightCompare
-    const compare = normalizeCompare(raw?.op, raw?.value)
-    if (!compare) return null
-    return { heightCompare: compare }
+  const raw = clause as Record<string, Record<string, unknown> | null>
+  if ('starsIn' in clause) return ratingClause('starsIn', raw.starsIn?.values)
+  if ('starsNotIn' in clause) return ratingClause('starsNotIn', raw.starsNotIn?.values)
+  if ('nameContains' in clause) return textClauses.nameContains(raw.nameContains?.value)
+  if ('nameNotContains' in clause) return textClauses.nameNotContains(raw.nameNotContains?.value)
+  if ('notesContains' in clause) return textClauses.notesContains(raw.notesContains?.value)
+  if ('notesNotContains' in clause) return textClauses.notesNotContains(raw.notesNotContains?.value)
+  if ('urlContains' in clause) return textClauses.urlContains(raw.urlContains?.value)
+  if ('urlNotContains' in clause) return textClauses.urlNotContains(raw.urlNotContains?.value)
+  if ('dateRange' in clause) return dateClause(raw.dateRange)
+  if ('widthCompare' in clause || 'heightCompare' in clause) {
+    const key = 'widthCompare' in clause ? 'widthCompare' : 'heightCompare'
+    const value = raw[key]?.value
+    return dimensionClause(key, raw[key]?.op, typeof value === 'string' ? Number(value) : value)
   }
   if ('metricRange' in clause) {
-    const raw = (clause as { metricRange?: { key?: unknown; min?: unknown; max?: unknown } }).metricRange
-    if (!raw || typeof raw !== 'object') return null
-    const key = typeof raw.key === 'string' ? raw.key : ''
-    const bounds = normalizeMetricBounds(raw.min, raw.max)
+    const range = raw.metricRange
+    if (!range || typeof range !== 'object') return null
+    const key = typeof range.key === 'string' ? range.key : ''
+    const bounds = normalizeMetricBounds(range.min, range.max)
     return key && bounds ? { metricRange: { key, ...bounds } } : null
   }
   if ('categoricalIn' in clause) {
-    const raw = (clause as { categoricalIn?: { key?: unknown; values?: unknown } }).categoricalIn
-    if (!raw || typeof raw !== 'object') return null
-    const key = typeof raw.key === 'string' ? raw.key.trim() : ''
-    const values = normalizeCategoricalValues(raw.values)
+    const category = raw.categoricalIn
+    if (!category || typeof category !== 'object') return null
+    const key = typeof category.key === 'string' ? category.key.trim() : ''
+    const values = normalizeCategoricalValues(category.values)
     if (!key || !values.length) return null
     return { categoricalIn: { key, values } }
   }
   return null
 }
 
-function normalizeStarValues(values: unknown): number[] {
-  if (!Array.isArray(values)) return []
-  const out: number[] = []
-  const seen = new Set<number>()
-  for (const raw of values) {
-    const num = typeof raw === 'number' ? raw : (typeof raw === 'string' ? Number(raw) : NaN)
-    if (!Number.isInteger(num) || !STAR_VALUES.has(num)) continue
-    if (!seen.has(num)) {
-      seen.add(num)
-      out.push(num)
-    }
+function ratingClause(key: 'starsIn' | 'starsNotIn', input: unknown): RatingClause | null {
+  if (!Array.isArray(input)) return null
+  const values: number[] = []
+  for (const raw of input) {
+    const value = typeof raw === 'string' ? Number(raw) : raw
+    if (STAR_VALUES.has(value) && !values.includes(value)) values.push(value)
   }
-  return out
+  if (!values.length) return null
+  return key === 'starsIn' ? { starsIn: { values } } : { starsNotIn: { values } }
 }
 
-function normalizeTextValue(value: unknown): string | null {
-  if (typeof value !== 'string') return null
-  const trimmed = value.trim()
-  return trimmed ? trimmed : null
+function dateClause(range?: { from?: unknown; to?: unknown } | null): FilterClause | null {
+  const from = normalizeDateValue(range?.from)
+  const to = normalizeDateValue(range?.to)
+  if (!from && !to) return null
+  return { dateRange: { ...(from ? { from } : {}), ...(to ? { to } : {}) } }
+}
+
+function dimensionClause(key: 'widthCompare' | 'heightCompare', op: unknown, value: unknown): FilterClause | null {
+  if (!COMPARE_OPS.has(op as CompareOp) || typeof value !== 'number' || !Number.isFinite(value)) return null
+  const compare = { op: op as CompareOp, value }
+  return key === 'widthCompare' ? { widthCompare: compare } : { heightCompare: compare }
 }
 
 function normalizeCategoricalValues(values: unknown): string[] {
   if (!Array.isArray(values)) return []
-  const out: string[] = []
   const seen = new Set<string>()
   for (const raw of values) {
-    if (typeof raw !== 'string') continue
-    const value = raw.trim()
-    if (!value || seen.has(value)) continue
-    seen.add(value)
-    out.push(value)
+    const value = typeof raw === 'string' ? raw.trim() : ''
+    if (value) seen.add(value)
   }
-  return out
+  return [...seen]
 }
 
 function normalizeDateValue(value: unknown): string | null {
-  if (typeof value !== 'string') return null
-  const trimmed = value.trim()
-  if (!trimmed) return null
-  const ms = Date.parse(trimmed)
-  if (Number.isNaN(ms)) return null
-  return trimmed
-}
-
-function normalizeCompare(op: unknown, value: unknown): { op: CompareOp; value: number } | null {
-  if (typeof op !== 'string' || !COMPARE_OPS.has(op as CompareOp)) return null
-  const num = toNumber(value)
-  if (num == null) return null
-  return { op: op as CompareOp, value: num }
+  const trimmed = typeof value === 'string' ? value.trim() : ''
+  return trimmed && !Number.isNaN(Date.parse(trimmed)) ? trimmed : null
 }
 
 function parseDateBound(value: string | undefined, asEnd: boolean): number | null {
@@ -496,7 +334,9 @@ function parseDateBound(value: string | undefined, asEnd: boolean): number | nul
   return ms
 }
 
-function compareNumber(value: number, op: CompareOp, target: number): boolean {
+function matchesDimension(value: number, { op, value: target }: Comparison): boolean {
+  if (!Number.isFinite(target)) return true
+  if (!Number.isFinite(value) || value <= 0) return false
   switch (op) {
     case '<':
       return value < target
@@ -509,13 +349,4 @@ function compareNumber(value: number, op: CompareOp, target: number): boolean {
     default:
       return true
   }
-}
-
-function toNumber(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value)) return value
-  if (typeof value === 'string') {
-    const num = Number(value)
-    if (Number.isFinite(num)) return num
-  }
-  return null
 }

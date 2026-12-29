@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { deferred } from '../../lib/__tests__/fixtures'
+import { mockAbortableFetch } from './browser'
 import { api } from '../client'
 import { BlobLRUCache, fileCache, previewCache, thumbCache } from '../../lib/blobCache'
 import { mediaErrorFromUnknown } from '../../lib/mediaResourceState'
@@ -12,11 +14,19 @@ function resetPrefetchTestState(): void {
   vi.restoreAllMocks()
 }
 
-function requireAbortSignal(signal: AbortSignal | null): AbortSignal {
-  if (signal === null) {
-    throw new Error('expected fetch to receive an abort signal')
-  }
-  return signal
+function trackTransfers() {
+  const started: string[] = []
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+    started.push(new URL(String(url), 'http://localhost').searchParams.get('path')!)
+    return new Response('image')
+  })
+  return started
+}
+
+function stallSupersededTransfers() {
+  return vi.spyOn(globalThis, 'fetch').mockImplementation(url =>
+    String(url).includes('next.jpg') ? Promise.resolve(new Response('next')) : new Promise(() => {}),
+  )
 }
 
 describe('file prefetch api contract', () => {
@@ -73,11 +83,7 @@ describe('file prefetch api contract', () => {
   })
 
   it('prioritizes a chosen photo and promotes its queued neighbor request without a second transfer', async () => {
-    const started: string[] = []
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
-      started.push(new URL(String(url), 'http://localhost').searchParams.get('path')!)
-      return new Response('image')
-    })
+    const started = trackTransfers()
     const occupied = Array.from({ length: getBrowseRequestBudgetSnapshot().limits.file }, (_, i) =>
       api.getFile(`/active-${i}.jpg`),
     )
@@ -186,10 +192,8 @@ describe('file prefetch api contract', () => {
   })
 
   it.each(['compare', 'download'])('keeps a shared %s and cached hover when Viewer leaves', async (owner) => {
-    let finish!: (response: Response) => void
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
-      () => new Promise((resolve) => { finish = resolve }),
-    )
+    const transfer = deferred<Response>()
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockReturnValue(transfer.promise)
     const viewer = new AbortController()
     const prefetch = api.prefetchFile('/one.jpg', 'viewer', viewer.signal)
     const stale = api.getFile('/one.jpg', viewer.signal)
@@ -199,7 +203,7 @@ describe('file prefetch api contract', () => {
     await prefetch
     expect(fetchSpy.mock.calls[0][1]?.signal?.aborted).toBe(false)
 
-    finish(new Response('shared'))
+    transfer.resolve(new Response('shared'))
     const file = await current
     expect(await file.text()).toBe('shared')
     expect(await api.getHoverPreview('/one.jpg').promise).toBe(file)
@@ -207,9 +211,7 @@ describe('file prefetch api contract', () => {
   })
 
   it('releases superseded files without starting their queued prefetches', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((url) =>
-      String(url).includes('next.jpg') ? Promise.resolve(new Response('next')) : new Promise(() => {}),
-    )
+    const fetchSpy = stallSupersededTransfers()
     const old = new AbortController()
     const limit = getBrowseRequestBudgetSnapshot().limits.file
     const stale = api.getFile('/old.jpg', old.signal)
@@ -281,13 +283,13 @@ describe('blob cache promise contract', () => {
     const cache = new BlobLRUCache(100)
     const old = cache.prefetch('/one', async () => new Blob(['old']))
     cache.evictPrefix('/')
-    let finish!: (blob: Blob) => void
-    const replacement = cache.getOrFetch('/one', () => new Promise((resolve) => { finish = resolve }))
+    const transfer = deferred<Blob>()
+    const replacement = cache.getOrFetch('/one', () => transfer.promise)
     await old
     expect(cache.has('/one')).toBe(false)
     expect(cache.getOrFetch('/one', async () => new Blob())).toBe(replacement)
     const fresh = new Blob(['new'])
-    finish(fresh)
+    transfer.resolve(fresh)
     await expect(replacement).resolves.toBe(fresh)
     expect(cache.get('/one')).toBe(fresh)
   })
@@ -360,11 +362,7 @@ describe('thumb prefetch api contract', () => {
   })
 
   it('keeps focus first as visible and spare rows trade places without restarting shared downloads', async () => {
-    const started: string[] = []
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
-      started.push(new URL(String(url), 'http://localhost').searchParams.get('path')!)
-      return new Response('image')
-    })
+    const started = trackTransfers()
     const { thumb: limit } = getBrowseRequestBudgetSnapshot().limits
     const occupied = Array.from({ length: limit }, (_, i) => api.getThumb(`/active-${i}.jpg`))
     const previous = api.getThumb('/previous.jpg')
@@ -389,10 +387,8 @@ describe('thumb prefetch api contract', () => {
   })
 
   it('shares a transfer through prefetch, a row remount and independent Inspector cancellation', async () => {
-    let finish!: (response: Response) => void
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
-      () => new Promise((resolve) => { finish = resolve }),
-    )
+    const transfer = deferred<Response>()
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockReturnValue(transfer.promise)
     const prefetch = new AbortController()
     const inspector = new AbortController()
     const row = new AbortController()
@@ -407,15 +403,13 @@ describe('thumb prefetch api contract', () => {
     await expect(visible).rejects.toMatchObject({ name: 'AbortError' })
     expect(fetchSpy).toHaveBeenCalledTimes(1)
     expect(fetchSpy.mock.calls[0][1]?.signal?.aborted).toBe(false)
-    finish(new Response('shared'))
+    transfer.resolve(new Response('shared'))
     expect(await (await replacement).text()).toBe('shared')
     expect(thumbCache.has('/same.jpg')).toBe(true)
   })
 
   it('releases an entire superseded grid even if its transports never resolve', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((url) =>
-      String(url).includes('next.jpg') ? Promise.resolve(new Response('next')) : new Promise(() => {}),
-    )
+    const fetchSpy = stallSupersededTransfers()
     const grid = new AbortController()
     const limit = getBrowseRequestBudgetSnapshot().limits.thumb
     const stale = Array.from({ length: limit + 2 }, (_, i) => api.getThumb(`/old-${i}.jpg`, grid.signal))
@@ -571,27 +565,17 @@ describe('thumb prefetch api contract', () => {
   })
 
   it('aborts uncached hover file requests without writing to shared caches', async () => {
-    let requestSignal: AbortSignal | null = null
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
-      requestSignal = init?.signal instanceof AbortSignal ? init.signal : null
-      return new Promise<Response>((_resolve, reject) => {
-        requestSignal?.addEventListener('abort', () => {
-          reject(new DOMException('request aborted', 'AbortError'))
-        })
-      })
-    })
+    const fetchSpy = mockAbortableFetch()
 
     const request = api.getHoverPreview('/abort-hover.jpg')
-    request.promise.catch(() => {
-      // Expected abort path.
-    })
+    const aborted = expect(request.promise).rejects.toMatchObject({ name: 'AbortError' })
     await Promise.resolve()
     request.abort?.()
 
     expect(fetchSpy).toHaveBeenCalledTimes(1)
     expect(String(fetchSpy.mock.calls[0][0])).toContain('/file?path=%2Fabort-hover.jpg')
-    expect(requireAbortSignal(requestSignal).aborted).toBe(true)
-    await expect(request.promise).rejects.toMatchObject({ name: 'AbortError' })
+    expect(fetchSpy.mock.calls[0][1]?.signal?.aborted).toBe(true)
+    await aborted
     expect(fileCache.has('/abort-hover.jpg')).toBe(false)
     expect(thumbCache.has('/abort-hover.jpg')).toBe(false)
   })

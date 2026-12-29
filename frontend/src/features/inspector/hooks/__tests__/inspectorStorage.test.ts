@@ -6,53 +6,18 @@ import {
   writeInspectorStoredBool,
   writeInspectorStoredJson,
 } from '../inspectorStorage'
-
-class MemoryStorage implements Storage {
-  private store = new Map<string, string>()
-
-  get length(): number {
-    return this.store.size
-  }
-
-  clear(): void {
-    this.store.clear()
-  }
-
-  getItem(key: string): string | null {
-    return this.store.has(key) ? this.store.get(key) ?? null : null
-  }
-
-  key(index: number): string | null {
-    return Array.from(this.store.keys())[index] ?? null
-  }
-
-  removeItem(key: string): void {
-    this.store.delete(key)
-  }
-
-  setItem(key: string, value: string): void {
-    this.store.set(key, value)
-  }
-}
-
-function setWindow(localStorage: Storage): void {
-  Object.defineProperty(globalThis, 'window', {
-    configurable: true,
-    writable: true,
-    value: { localStorage },
-  })
-}
+import { MemoryStorage } from '../../../../lib/__tests__/fixtures'
 
 afterEach(() => {
   vi.restoreAllMocks()
-  delete (globalThis as { window?: unknown }).window
+  vi.unstubAllGlobals()
 })
 
 describe('inspectorStorage', () => {
   it('rewrites malformed stored payloads through the shared loader', () => {
     const storage = new MemoryStorage()
     storage.setItem('lenslet.inspector.sections', '{"legacy":true}')
-    setWindow(storage)
+    vi.stubGlobal('window', { localStorage: storage })
 
     const result = readInspectorStoredValue(
       'lenslet.inspector.sections',
@@ -70,7 +35,7 @@ describe('inspectorStorage', () => {
   it('handles boolean reads and writes without duplicating storage guards', () => {
     const storage = new MemoryStorage()
     storage.setItem('lenslet.inspector.metricsExpanded', 'true')
-    setWindow(storage)
+    vi.stubGlobal('window', { localStorage: storage })
 
     expect(parseInspectorStoredBool('0', true)).toBe(false)
     expect(parseInspectorStoredBool('invalid', true)).toBe(true)

@@ -1,20 +1,19 @@
 from __future__ import annotations
 
-from collections import Counter
-from dataclasses import replace
-from datetime import datetime, timezone
 import math
 import random
 import sys
-from unittest.mock import patch
+from collections import Counter
+from dataclasses import replace
+from datetime import datetime, timezone
+from unittest.mock import Mock, call, patch
 
-import lenslet.storage.table.query_engine as query_engine_module
 import pytest
 
+import lenslet.storage.table.query_engine as query_engine_module
 from lenslet.browse.names import natural_name_key
 from lenslet.browse.query import (
     BrowseFacetFields,
-    BrowseFilterAst,
     BrowseQueryRecord,
     BrowseQuerySpec,
     BuiltinSortSpec,
@@ -44,31 +43,14 @@ from lenslet.browse.query import (
 from lenslet.metrics import histogram_summary, normalize_metric_mapping
 from lenslet.storage.search_text import build_search_haystack, sidecar_source_fields
 from lenslet.storage.source.paths import normalize_item_path
-from lenslet.storage.table import TableStorage, TableStorageOptions
+from lenslet.storage.table import TableStorage
 from lenslet.storage.table.query_engine import (
     TableQueryCancelled,
     TableQueryEngine,
     TableQueryStale,
 )
-
-
-def _storage(
-    rows: list[dict[str, object]],
-    *,
-    categorical_keys: tuple[str, ...] = (),
-    include_source_in_search: bool = True,
-) -> TableStorage:
-    return TableStorage(
-        rows,
-        options=TableStorageOptions(
-            source_column="source",
-            path_column="path",
-            categorical_columns=categorical_keys,
-            include_source_in_search=include_source_in_search,
-            skip_dimension_probe=True,
-            allow_local=False,
-        ),
-    )
+from tests.browse.fixtures import GALLERY, GALLERY_BY_NAME, all_of
+from tests.storage.table.fixtures import gallery_storage
 
 
 def _scope_rows(storage: TableStorage) -> tuple[int, ...]:
@@ -76,7 +58,7 @@ def _scope_rows(storage: TableStorage) -> tuple[int, ...]:
     return row_store.rows_in_scope("gallery")
 
 
-def _generic_records(storage: TableStorage):
+def _generic_records(storage: TableStorage) -> list[BrowseQueryRecord[int]]:
     row_store = storage._require_row_store()
     records: list[BrowseQueryRecord[int]] = []
     for row_id in _scope_rows(storage):
@@ -182,9 +164,9 @@ def _annotate_parity_rows(storage: TableStorage) -> None:
 @pytest.mark.parametrize("ties", [(), (SortTerm("metric", "q2", "desc"),)])
 def test_metric_anchor_uses_logarithmic_reads_on_a_cached_order(ties: tuple[SortTerm, ...]) -> None:
     rows = _parity_rows(2048)
-    storage = _storage(rows)
+    storage = gallery_storage(rows)
     engine = storage.query_engine
-    base = BrowseQuerySpec("/gallery", True, 0, 3, sort=MetricSortSpec("q1", "asc", ties))
+    base = replace(GALLERY, limit=3, sort=MetricSortSpec("q1", "asc", ties))
     analysis = engine.analyze_filter(_scope_rows(storage), base)
     order = engine.order(analysis, base.sort, key=engine.order_key(analysis, base))
     seek = replace(base, anchor_value=9.5)
@@ -203,15 +185,8 @@ def test_metric_anchor_uses_logarithmic_reads_on_a_cached_order(ties: tuple[Sort
 
 
 def test_filter_order_and_window_keys_invalidate_only_their_semantic_layer() -> None:
-    storage = _storage(_parity_rows(12), categorical_keys=("category",))
-    base = BrowseQuerySpec(
-        "/gallery",
-        True,
-        0,
-        5,
-        BrowseFilterAst((MetricRangeFilter("q1", 1.0, 8.0),)),
-        BuiltinSortSpec("name", "asc"),
-    )
+    storage = gallery_storage(_parity_rows(12), categorical_keys=("category",))
+    base = replace(GALLERY_BY_NAME, limit=5, filters=all_of(MetricRangeFilter("q1", 1.0, 8.0)))
     engine = storage.query_engine
     base_filter_key = engine.filter_key(base)
     assert engine.filter_key(replace(base, offset=5, limit=2)) == base_filter_key
@@ -240,40 +215,41 @@ def test_filter_order_and_window_keys_invalidate_only_their_semantic_layer() -> 
     sidecar["star"] = 5
     storage.set_sidecar("/gallery/batch-0/image-000.jpg", sidecar)
     assert engine.filter_key(base) == base_filter_key
-    star_spec = replace(base, filters=BrowseFilterAst((StarsInFilter((5,)),)))
+    star_spec = replace(base, filters=all_of(StarsInFilter((5,))))
     star_key = engine.filter_key(star_spec)
     sidecar["star"] = 4
     storage.set_sidecar("/gallery/batch-0/image-000.jpg", sidecar)
     assert engine.filter_key(star_spec) != star_key
 
 
-def test_date_filter_parses_bounds_once_per_analysis(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    storage = _storage(_parity_rows(80))
-    calls: list[tuple[str | None, bool]] = []
-    original = query_engine_module.parse_query_date_bound
+def test_date_filter_parses_bounds_once_per_analysis() -> None:
+    storage = gallery_storage(_parity_rows(80))
+    bounds = DateRangeFilter("2023-11-20", "2023-12-15")
+    spec = replace(GALLERY, limit=100, filters=all_of(bounds))
+    with patch.object(
+        query_engine_module, "parse_query_date_bound",
+        wraps=query_engine_module.parse_query_date_bound,
+    ) as parse:
+        storage.query_engine.analyze_filter(_scope_rows(storage), spec)
 
-    def counting_parse(value: str | None, *, as_end: bool) -> float | None:
-        calls.append((value, as_end))
-        return original(value, as_end=as_end)
+    assert parse.call_args_list == [
+        call("2023-11-20", as_end=False),
+        call("2023-12-15", as_end=True),
+    ]
 
-    monkeypatch.setattr(query_engine_module, "parse_query_date_bound", counting_parse)
-    spec = BrowseQuerySpec(
-        "/gallery",
-        True,
-        0,
-        100,
-        BrowseFilterAst((DateRangeFilter("2023-11-20", "2023-12-15"),)),
-    )
 
-    storage.query_engine.analyze_filter(_scope_rows(storage), spec)
-
-    assert calls == [("2023-11-20", False), ("2023-12-15", True)]
+def _ordered_paths(storage: TableStorage, spec: BrowseQuerySpec) -> list[str]:
+    engine = storage.query_engine
+    analysis = engine.analyze_filter(_scope_rows(storage), spec)
+    expected_key = engine.order_key(analysis, spec)
+    ordered = engine.order(analysis, spec.sort, key=expected_key)
+    assert ordered.key == expected_key
+    columns = engine.columns
+    return [columns.stable_identities[columns.slot_for_row(row)] for row in ordered.ordered_row_ids]
 
 
 def test_descending_builtin_sorts_match_prefix_name_semantics() -> None:
-    storage = _storage(
+    storage = gallery_storage(
         [
             {
                 "source": f"https://example.test/{name}.jpg",
@@ -285,25 +261,9 @@ def test_descending_builtin_sorts_match_prefix_name_semantics() -> None:
     )
 
     for key in ("name", "added"):
-        spec = BrowseQuerySpec(
-            "/gallery",
-            True,
-            0,
-            3,
-            sort=BuiltinSortSpec(key, "desc"),
-        )
+        spec = replace(GALLERY, limit=3, sort=BuiltinSortSpec(key, "desc"))
         _assert_query_parity(storage, spec)
-        analysis = storage.query_engine.analyze_filter(_scope_rows(storage), spec)
-        expected_key = storage.query_engine.order_key(analysis, spec)
-        ordered = storage.query_engine.order(analysis, spec.sort, key=expected_key)
-        assert ordered.key == expected_key
-        paths = [
-            storage.query_engine.columns.stable_identities[
-                storage.query_engine.columns.slot_for_row(row_id)
-            ]
-            for row_id in ordered.ordered_row_ids
-        ]
-        assert paths == ["/gallery/b", "/gallery/aa", "/gallery/a"]
+        assert _ordered_paths(storage, spec) == ["/gallery/b", "/gallery/aa", "/gallery/a"]
 
 
 def test_visible_filenames_drive_filtering_numeric_order_and_page_boundaries() -> None:
@@ -319,14 +279,10 @@ def test_visible_filenames_drive_filtering_numeric_order_and_page_boundaries() -
         {"source": f"https://example.test/raw-{i}.jpg", "path": f"gallery/{path}"}
         for i, path in enumerate(reversed([*expected, "frame/frame13.jpg", "frame/unrelated.jpg"]))
     ]
-    storage = _storage(rows)
-    spec = BrowseQuerySpec(
-        "/gallery",
-        True,
-        0,
-        2,
-        BrowseFilterAst((NameContainsFilter("FRAME"), NameNotContainsFilter("13"))),
-        BuiltinSortSpec("name", "asc"),
+    storage = gallery_storage(rows)
+    spec = replace(
+        GALLERY_BY_NAME, limit=2,
+        filters=all_of(NameContainsFilter("FRAME"), NameNotContainsFilter("13")),
     )
     for direction, order in (("asc", expected), ("desc", list(reversed(expected)))):
         request = replace(spec, sort=BuiltinSortSpec("name", direction))
@@ -337,18 +293,16 @@ def test_visible_filenames_drive_filtering_numeric_order_and_page_boundaries() -
         assert [item.path for page in pages for item in page.items] == [f"gallery/{path}" for path in order]
 
     # Free text still finds the original source, even when the displayed name differs.
-    search = storage.query_browse_scope(replace(spec, filters=BrowseFilterAst(), text_query="raw-2.jpg"))
+    search = storage.query_browse_scope(replace(spec, filters=all_of(), text_query="raw-2.jpg"))
     assert [item.path for item in search.items] == ["gallery/run 2/frame12.jpg"]
 
 
 def test_rating_only_change_reuses_membership_but_invalidates_order_and_rating_counts() -> None:
-    storage = _storage(_parity_rows(20))
+    storage = gallery_storage(_parity_rows(20))
     _annotate_parity_rows(storage)
     engine = storage.query_engine
     notes = NotesContainsFilter("blue")
-    spec = BrowseQuerySpec(
-        "/gallery", True, 0, 10, BrowseFilterAst((notes,)), BuiltinSortSpec("rating", "desc"),
-    )
+    spec = replace(GALLERY, filters=all_of(notes), sort=BuiltinSortSpec("rating", "desc"))
     rows = _scope_rows(storage)
     before = engine.analyze_filter(rows, spec)
     order = engine.order(before, spec.sort, key=engine.order_key(before, spec))
@@ -356,7 +310,7 @@ def test_rating_only_change_reuses_membership_but_invalidates_order_and_rating_c
     counts = replace(spec, facet_fields=BrowseFacetFields(include_ratings=True))
     count_key = engine.filter_key(counts)
     filters = [
-        replace(spec, filters=BrowseFilterAst((notes, stars)))
+        replace(spec, filters=all_of(notes, stars))
         for stars in (StarsInFilter((0,)), StarsNotInFilter((5,)))
     ]
     previous = [(request, engine.analyze_filter(rows, request)) for request in filters]
@@ -387,12 +341,12 @@ def test_rating_edits_reuse_natural_filename_order_across_large_filtered_views()
     paths = ("run 10/frame2", "run 2/frame10", "run 2/frame2", "run 2/frame02", "run 2/frame3")
     for index, path in enumerate(paths, 1):
         rows[index]["path"] = f"gallery/{path}.jpg"
-    storage = _storage(rows)
+    storage = gallery_storage(rows)
     for path, star in zip(paths, (4, 4, 4, 1, 0), strict=True):
         storage.set_sidecar(f"/gallery/{path}.jpg", {"star": star})
 
-    spec = BrowseQuerySpec("/gallery", True, 0, 10, sort=BuiltinSortSpec("rating", "desc"))
-    filtered = replace(spec, filters=BrowseFilterAst((MetricRangeFilter("q1", 1.0),)))
+    spec = replace(GALLERY, sort=BuiltinSortSpec("rating", "desc"))
+    filtered = replace(spec, filters=all_of(MetricRangeFilter("q1", 1.0)))
     _assert_query_parity(storage, spec)
     storage.set_sidecar("/gallery/run 2/frame3.jpg", {"star": 5})
     engine = storage.query_engine
@@ -407,15 +361,15 @@ def test_rating_edits_reuse_natural_filename_order_across_large_filtered_views()
 def test_large_rating_filters_keep_ranges_and_normalized_scores_on_packed_slots() -> None:
     rows = _parity_rows(3000)
     rows[0]["source"] = None  # Source row IDs differ from packed slots.
-    storage = _storage(rows)
+    storage = gallery_storage(rows)
     score = DerivedMetricSpec("apply", "Combined", 0.0, (DerivedMetricNumericTerm("q2", 0.5, "zero", True),))
     key = derived_metric_key(score)
-    base = BrowseQuerySpec("/gallery", True, 0, 10, sort=MetricSortSpec("q1", "desc"), derived_metric=score)
+    base = replace(GALLERY, sort=MetricSortSpec("q1", "desc"), derived_metric=score)
     include = StarsInFilter((0, 4))
     exclude = StarsNotInFilter((4, 5))
     metric = MetricRangeFilter("q1", 0.0)
     cutoff = MetricRangeFilter(key, 0.0)
-    unrated = replace(base, filters=BrowseFilterAst((StarsInFilter((0,)),)))
+    unrated = replace(base, filters=all_of(StarsInFilter((0,))))
     engine = storage.query_engine
     initial = engine.analyze_filter(_scope_rows(storage), unrated)
     assert len(initial.row_ids) == len(rows) - 1
@@ -429,8 +383,8 @@ def test_large_rating_filters_keep_ranges_and_normalized_scores_on_packed_slots(
             (include, MetricMissingFilter("q1")), (exclude, MetricMissingFilter("unknown")),
             (StarsInFilter((5,)),), (StarsInFilter((4,)), exclude),
         ):
-            _assert_query_parity(storage, replace(base, filters=BrowseFilterAst(clauses)))
-        missing = BrowseFilterAst((include, MetricMissingFilter(key)))
+            _assert_query_parity(storage, replace(base, filters=all_of(*clauses)))
+        missing = all_of(include, MetricMissingFilter(key))
         invalid = replace(score, numeric_terms=(DerivedMetricNumericTerm("q2", 0.5, "invalid", True),))
         for formula in (invalid, score):
             _assert_query_parity(storage, replace(base, filters=missing, derived_metric=formula))
@@ -447,11 +401,11 @@ def test_large_rating_filters_keep_ranges_and_normalized_scores_on_packed_slots(
 
 
 def test_narrowed_order_ranks_only_visible_names_until_full_ranks_are_cached() -> None:
-    storage = _storage(_parity_rows(17_000))
+    storage = gallery_storage(_parity_rows(17_000))
     engine = storage.query_engine
     rows = _scope_rows(storage)
     sort = BuiltinSortSpec("rating", "desc", (SortTerm("metric", "q1", "asc"),))
-    spec = BrowseQuerySpec("/gallery", True, 0, 2, sort=sort)
+    spec = replace(GALLERY, limit=2, sort=sort)
     narrow = engine.analyze_filter(rows[:2048], spec)
     full = engine.analyze_filter(rows, spec)
     with patch("lenslet.browse.names.natural_name_key", wraps=natural_name_key) as rank:
@@ -466,7 +420,7 @@ def test_narrowed_order_ranks_only_visible_names_until_full_ranks_are_cached() -
 
 def test_row_order_tracks_physical_rows_through_gaps_and_interleaved_folders() -> None:
     paths = ["b/frame5", "a/missing", "a/frame3", "a/out", "b/frame2", "a/frame8"]
-    storage = _storage([
+    storage = gallery_storage([
         {
             "source": None if i == 1 else f"https://example.test/{7 - i}.jpg",
             "path": f"gallery/{path}.jpg",
@@ -474,9 +428,7 @@ def test_row_order_tracks_physical_rows_through_gaps_and_interleaved_folders() -
         }
         for i, path in enumerate(paths)
     ])
-    spec = BrowseQuerySpec(
-        "/gallery", True, 0, 2, BrowseFilterAst((NameContainsFilter("frame"),)),
-    )
+    spec = replace(GALLERY, limit=2, filters=all_of(NameContainsFilter("frame")))
     for direction, expected in (("asc", [0, 2, 4, 5]), ("desc", [5, 4, 2, 0])):
         ordered = replace(spec, sort=BuiltinSortSpec("row", direction))
         pages = [storage.query_browse_scope(replace(ordered, offset=offset)) for offset in (0, 2)]
@@ -488,50 +440,25 @@ def test_row_order_tracks_physical_rows_through_gaps_and_interleaved_folders() -
 
 
 def test_malformed_date_filter_bounds_match_no_table_rows() -> None:
-    storage = _storage(_parity_rows(8))
-    spec = BrowseQuerySpec(
-        "/gallery",
-        True,
-        0,
-        8,
-        BrowseFilterAst((DateRangeFilter("invalid", "2026-06-30"),)),
-    )
-
+    storage = gallery_storage(_parity_rows(8))
+    bounds = DateRangeFilter("invalid", "2026-06-30")
+    spec = replace(GALLERY, limit=8, filters=all_of(bounds))
     analysis = storage.query_engine.analyze_filter(_scope_rows(storage), spec)
 
     assert analysis.row_ids == ()
 
 
 def test_descending_table_order_handles_identity_prefix_unicode_and_missing_dates() -> None:
-    storage = _storage(
-        [
-            {
-                "source": "https://example.test/group-a/item.jpg",
-                "path": "gallery/a",
-                "mtime": 0,
-            },
-            {
-                "source": "https://example.test/group-aa/item.jpg",
-                "path": "gallery/aa",
-                "mtime": None,
-            },
-            {
-                "source": "https://example.test/z.jpg",
-                "path": "gallery/unicode-z",
-                "mtime": 0,
-            },
-            {
-                "source": "https://example.test/é.jpg",
-                "path": "gallery/unicode-é",
-                "mtime": None,
-            },
-            {
-                "source": "https://example.test/a.jpg",
-                "path": "gallery/recent",
-                "mtime": 1_700_000_000,
-            },
-        ]
-    )
+    storage = gallery_storage([
+        {"source": f"https://example.test/{source}", "path": f"gallery/{path}", "mtime": mtime}
+        for source, path, mtime in (
+            ("group-a/item.jpg", "a", 0),
+            ("group-aa/item.jpg", "aa", None),
+            ("z.jpg", "unicode-z", 0),
+            ("é.jpg", "unicode-é", None),
+            ("a.jpg", "recent", 1_700_000_000),
+        )
+    ])
     expectations = {
         "name": [
             "/gallery/unicode-é",
@@ -550,25 +477,8 @@ def test_descending_table_order_handles_identity_prefix_unicode_and_missing_date
     }
 
     for key, expected_paths in expectations.items():
-        spec = BrowseQuerySpec(
-            "/gallery",
-            True,
-            0,
-            5,
-            sort=BuiltinSortSpec(key, "desc"),
-        )
-        analysis = storage.query_engine.analyze_filter(_scope_rows(storage), spec)
-        expected_key = storage.query_engine.order_key(analysis, spec)
-        ordered = storage.query_engine.order(analysis, spec.sort, key=expected_key)
-        paths = [
-            storage.query_engine.columns.stable_identities[
-                storage.query_engine.columns.slot_for_row(row_id)
-            ]
-            for row_id in ordered.ordered_row_ids
-        ]
-
-        assert ordered.key == expected_key
-        assert paths == expected_paths
+        spec = replace(GALLERY, limit=5, sort=BuiltinSortSpec(key, "desc"))
+        assert _ordered_paths(storage, spec) == expected_paths
 
 
 def test_column_store_normalizes_once_with_stable_rows_and_bounded_buffers() -> None:
@@ -581,27 +491,21 @@ def test_column_store_normalizes_once_with_stable_rows_and_bounded_buffers() -> 
         }
         for index in range(2_000)
     ]
-    storage = _storage(rows)
+    storage = gallery_storage(rows)
     row_store = storage._require_row_store()
-    metric_calls: dict[int, int] = {}
-    categorical_calls: dict[int, int] = {}
+    metric_calls: Counter[int] = Counter()
+    categorical_calls: Counter[int] = Counter()
     metric_keys = tuple(f"q{index}" for index in range(300))
 
     def metrics_for_row(row_id: int) -> dict[str, float]:
-        metric_calls[row_id] = metric_calls.get(row_id, 0) + 1
-        return {
-            key: (
-                math.nan
-                if row_id == 0 and index == 0
-                else math.inf
-                if row_id == 0 and index == 1
-                else float(row_id + index)
-            )
-            for index, key in enumerate(metric_keys)
-        }
+        metric_calls[row_id] += 1
+        values = {key: float(row_id + index) for index, key in enumerate(metric_keys)}
+        if row_id == 0:
+            values.update(q0=math.nan, q1=math.inf)
+        return values
 
     def categoricals_for_row(row_id: int) -> dict[str, str]:
-        categorical_calls[row_id] = categorical_calls.get(row_id, 0) + 1
+        categorical_calls[row_id] += 1
         return {"split": "even" if row_id % 2 == 0 else "odd"}
 
     engine = TableQueryEngine.from_row_store(
@@ -625,29 +529,14 @@ def test_column_store_normalizes_once_with_stable_rows_and_bounded_buffers() -> 
 
 
 def test_sidecar_updates_change_only_relevant_dependency_generations() -> None:
-    storage = _storage(_parity_rows(10), categorical_keys=("category",))
+    storage = gallery_storage(_parity_rows(10), categorical_keys=("category",))
     engine = storage.query_engine
     rows = _scope_rows(storage)
     path = "/gallery/batch-0/image-000.jpg"
-    star_spec = BrowseQuerySpec(
-        path="/gallery",
-        recursive=True,
-        offset=0,
-        limit=10,
-        filters=BrowseFilterAst((StarsInFilter((5,)),)),
-    )
-    notes_spec = replace(
-        star_spec,
-        filters=BrowseFilterAst((NotesContainsFilter("blue"),)),
-    )
-    metric_spec = replace(
-        star_spec,
-        filters=BrowseFilterAst((MetricRangeFilter("dynamic", 0.0, 1.0),)),
-    )
-    name_spec = replace(
-        star_spec,
-        filters=BrowseFilterAst((NameContainsFilter("item"),)),
-    )
+    star_spec = replace(GALLERY, filters=all_of(StarsInFilter((5,))))
+    notes_spec = replace(GALLERY, filters=all_of(NotesContainsFilter("blue")))
+    metric_spec = replace(GALLERY, filters=all_of(MetricRangeFilter("dynamic", 0.0, 1.0)))
+    name_spec = replace(GALLERY, filters=all_of(NameContainsFilter("item")))
     unknown_spec = replace(name_spec, unsupported_metric_intent="future-clause")
     baseline = {
         "star": engine.dependency_stamp(star_spec),
@@ -692,107 +581,76 @@ def test_sidecar_updates_change_only_relevant_dependency_generations() -> None:
     assert engine.analyze_filter(rows, metric_spec).row_ids == ()
 
 
+_PARITY_QUERY = replace(GALLERY, limit=100)
+
+
 @pytest.mark.parametrize(
     "spec",
     [
-        BrowseQuerySpec("/gallery", True, 0, 100, text_query="tag-needle"),
-        BrowseQuerySpec(
-            "/gallery",
-            True,
-            0,
-            100,
-            BrowseFilterAst((StarsInFilter((0, 5)), NameContainsFilter("image-0"))),
-            BuiltinSortSpec("name", "asc"),
+        replace(_PARITY_QUERY, text_query="tag-needle"),
+        replace(
+            _PARITY_QUERY,
+            filters=all_of(StarsInFilter((0, 5)), NameContainsFilter("image-0")),
+            sort=BuiltinSortSpec("name", "asc"),
         ),
-        BrowseQuerySpec(
-            "/gallery",
-            True,
-            0,
-            100,
-            BrowseFilterAst((NotesNotContainsFilter("blue"),)),
-            BuiltinSortSpec("name", "desc"),
+        replace(
+            _PARITY_QUERY,
+            filters=all_of(NotesNotContainsFilter("blue")),
+            sort=BuiltinSortSpec("name", "desc"),
         ),
-        BrowseQuerySpec(
-            "/gallery",
-            True,
-            0,
-            100,
-            BrowseFilterAst((UrlContainsFilter("bucket-1"),)),
+        replace(_PARITY_QUERY, filters=all_of(UrlContainsFilter("bucket-1"))),
+        replace(_PARITY_QUERY, filters=all_of(DateRangeFilter("2023-11-20", "2023-12-15"))),
+        replace(
+            _PARITY_QUERY,
+            filters=all_of(WidthCompareFilter(">=", 120), HeightCompareFilter("<", 150)),
         ),
-        BrowseQuerySpec(
-            "/gallery",
-            True,
-            0,
-            100,
-            BrowseFilterAst((DateRangeFilter("2023-11-20", "2023-12-15"),)),
-        ),
-        BrowseQuerySpec(
-            "/gallery",
-            True,
-            0,
-            100,
-            BrowseFilterAst((WidthCompareFilter(">=", 120), HeightCompareFilter("<", 150))),
-        ),
-        BrowseQuerySpec(
-            "/gallery",
-            True,
-            0,
-            100,
-            BrowseFilterAst((
+        replace(
+            _PARITY_QUERY,
+            filters=all_of(
                 MetricRangeFilter("q1", 2.0, 8.0),
                 MetricRangeFilter("q2", 3.0, 14.0),
                 CategoricalInFilter("category", ("group-1", "group-2")),
-            )),
-            MetricSortSpec("q2", "desc"),
+            ),
+            sort=MetricSortSpec("q2", "desc"),
         ),
     ],
+    ids=["tag", "stars-name", "notes", "url", "date", "dimensions", "metrics-category"],
 )
 def test_column_filters_match_generic_evaluator(spec: BrowseQuerySpec) -> None:
-    storage = _storage(_parity_rows(), categorical_keys=("category",))
+    storage = gallery_storage(_parity_rows(), categorical_keys=("category",))
     _annotate_parity_rows(storage)
     _assert_query_parity(storage, spec)
 
 
 def test_column_filtering_does_not_materialize_generic_query_records() -> None:
-    storage = _storage(_parity_rows(), categorical_keys=("category",))
+    storage = gallery_storage(_parity_rows(), categorical_keys=("category",))
     assert not hasattr(storage, "_query_record_for_row")
-    result = storage.query_engine.analyze_filter(
-        _scope_rows(storage),
-        BrowseQuerySpec(
-            "/gallery",
-            True,
-            0,
-            80,
-            filters=BrowseFilterAst((MetricRangeFilter("q1", 2.0, 8.0),)),
-        ),
-    )
+    spec = replace(GALLERY, limit=80, filters=all_of(MetricRangeFilter("q1", 2.0, 8.0)))
+    result = storage.query_engine.analyze_filter(_scope_rows(storage), spec)
     assert result.row_ids
 
 
 def test_randomized_metric_and_categorical_filters_match_generic_evaluator() -> None:
-    storage = _storage(_parity_rows(), categorical_keys=("category",))
+    storage = gallery_storage(_parity_rows(), categorical_keys=("category",))
     rng = random.Random(20260717)
     for _index in range(24):
         low = rng.randint(0, 7)
         high = rng.randint(low, 12)
         categories = tuple(rng.sample(("group-0", "group-1", "group-2"), rng.randint(1, 3)))
-        spec = BrowseQuerySpec(
-            path="/gallery",
-            recursive=True,
-            offset=0,
-            limit=100,
-            filters=BrowseFilterAst((
+        spec = replace(
+            _PARITY_QUERY,
+            filters=all_of(
                 MetricRangeFilter("q1", float(low), float(high)),
                 CategoricalInFilter("category", categories),
-            )),
+            ),
             sort=MetricSortSpec("q1", rng.choice(("asc", "desc"))),
         )
         _assert_query_parity(storage, spec)
 
 
 def test_text_search_source_toggle_and_sidecar_source_match_generic_evaluator() -> None:
-    storage = _storage(_parity_rows(5), include_source_in_search=False)
-    spec = BrowseQuerySpec("/gallery", True, 0, 10, text_query="bucket-0")
+    storage = gallery_storage(_parity_rows(5), include_source_in_search=False)
+    spec = replace(GALLERY, text_query="bucket-0")
     _assert_query_parity(storage, spec)
     assert storage.query_engine.analyze_filter(_scope_rows(storage), spec).row_ids == ()
 
@@ -805,19 +663,13 @@ def test_text_search_source_toggle_and_sidecar_source_match_generic_evaluator() 
 
 
 def test_filter_cancellation_checks_row_and_time_bounds() -> None:
-    storage = _storage(_parity_rows(600), categorical_keys=("category",))
-    spec = BrowseQuerySpec("/gallery", True, 0, 600)
-    calls = 0
-
-    def cancel_at_row_checkpoint() -> bool:
-        nonlocal calls
-        calls += 1
-        return calls >= 2
-
+    storage = gallery_storage(_parity_rows(600), categorical_keys=("category",))
+    spec = replace(GALLERY, limit=600)
+    cancel = Mock(side_effect=[False, True])
     rows = iter(_scope_rows(storage))
     with pytest.raises(TableQueryCancelled):
-        storage.query_engine.analyze_filter(rows, spec, cancel_at_row_checkpoint)
-    assert calls == 2
+        storage.query_engine.analyze_filter(rows, spec, cancel)
+    assert cancel.call_count == 2
     assert next(rows, None) is not None
 
     class TickClock:
@@ -828,16 +680,10 @@ def test_filter_cancellation_checks_row_and_time_bounds() -> None:
             return self.value
 
     timed_engine = TableQueryEngine(storage.query_engine.columns, clock=TickClock())
-    calls = 0
-
-    def cancel_at_time_checkpoint() -> bool:
-        nonlocal calls
-        calls += 1
-        return calls >= 2
-
+    cancel = Mock(side_effect=[False, True])
     with pytest.raises(TableQueryCancelled):
-        timed_engine.analyze_filter(_scope_rows(storage), spec, cancel_at_time_checkpoint)
-    assert calls == 2
+        timed_engine.analyze_filter(_scope_rows(storage), spec, cancel)
+    assert cancel.call_count == 2
 
 
 @pytest.mark.parametrize("count", [40, 1_057])
@@ -883,7 +729,7 @@ def test_derived_analysis_matches_generic_evaluator(derived: DerivedMetricSpec, 
     rows = _parity_rows(count)
     for row in rows:
         row["constant"] = 3.0
-    storage = _storage(rows, categorical_keys=("category",))
+    storage = gallery_storage(rows, categorical_keys=("category",))
     records = _generic_records(storage)
     generic = evaluate_derived_metric_for_records(
         records,
@@ -891,13 +737,7 @@ def test_derived_analysis_matches_generic_evaluator(derived: DerivedMetricSpec, 
         metric_keys=storage.metric_keys(),
         categorical_keys=storage.categorical_keys(),
     )
-    spec = BrowseQuerySpec(
-        path="/gallery",
-        recursive=True,
-        offset=0,
-        limit=100,
-        derived_metric=derived,
-    )
+    spec = replace(_PARITY_QUERY, derived_metric=derived)
     analysis = storage.query_engine.analyze_filter(_scope_rows(storage), spec)
     expected_scores: dict[int, float] = {}
     expected_key = generic.status.key
@@ -913,14 +753,15 @@ def test_derived_bonus_for_explicit_categories_beyond_byte_range() -> None:
     rows = _parity_rows(1_057)
     for index, row in enumerate(rows):
         row["category"] = f"group-{index % 315}" if index % 17 else None
-    storage = _storage(rows, categorical_keys=("category",))
+    storage = gallery_storage(rows, categorical_keys=("category",))
     score = DerivedMetricSpec(
         "rank", "Rank", 0.5,
         (DerivedMetricNumericTerm("q1", 1.0, "zero"),),
         (DerivedMetricCategoricalTerm("category", "group-300", 20.0),),
     )
-    spec = BrowseQuerySpec(
-        "/gallery", True, 0, 30, sort=MetricSortSpec(derived_metric_key(score), "desc"), derived_metric=score,
+    spec = replace(
+        GALLERY, limit=30, derived_metric=score,
+        sort=MetricSortSpec(derived_metric_key(score), "desc"),
     )
     analysis = storage.query_engine.analyze_filter(_scope_rows(storage), spec)
     assert analysis.derived_scores[300] == 20.5
@@ -929,33 +770,19 @@ def test_derived_bonus_for_explicit_categories_beyond_byte_range() -> None:
 
 
 def test_derived_analysis_checks_cancellation_around_population_passes() -> None:
-    storage = _storage(_parity_rows(20), categorical_keys=("category",))
-    spec = BrowseQuerySpec(
-        "/gallery",
-        True,
-        0,
-        20,
-        derived_metric=DerivedMetricSpec(
-            "cancel",
-            "Cancel",
-            0.0,
-            (DerivedMetricNumericTerm("q1", 1.0, "zero", True),),
-        ),
+    storage = gallery_storage(_parity_rows(20), categorical_keys=("category",))
+    derived = DerivedMetricSpec(
+        "cancel", "Cancel", 0.0, (DerivedMetricNumericTerm("q1", 1.0, "zero", True),),
     )
-    calls = 0
-
-    def cancel_between_passes() -> bool:
-        nonlocal calls
-        calls += 1
-        return calls >= 3
-
+    spec = replace(GALLERY, limit=20, derived_metric=derived)
+    cancel = Mock(side_effect=[False, False, True])
     with pytest.raises(TableQueryCancelled):
-        storage.query_engine.analyze_filter(_scope_rows(storage), spec, cancel_between_passes)
-    assert calls == 3
+        storage.query_engine.analyze_filter(_scope_rows(storage), spec, cancel)
+    assert cancel.call_count == 3
 
 
 def test_derived_filter_and_sort_match_generic_evaluator() -> None:
-    storage = _storage(_parity_rows(40), categorical_keys=("category",))
+    storage = gallery_storage(_parity_rows(40), categorical_keys=("category",))
     derived = DerivedMetricSpec(
         "filtered",
         "Filtered",
@@ -964,30 +791,29 @@ def test_derived_filter_and_sort_match_generic_evaluator() -> None:
         (DerivedMetricCategoricalTerm("category", "group-2", 2.0),),
     )
     key = derived_metric_key(derived)
-    _assert_query_parity(
-        storage,
-        BrowseQuerySpec(
-            "/gallery",
-            True,
-            0,
-            40,
-            filters=BrowseFilterAst((MetricRangeFilter(key, -0.5, 3.0),)),
-            sort=MetricSortSpec(key, "desc"),
-            derived_metric=derived,
-        ),
+    spec = replace(
+        GALLERY,
+        limit=40,
+        filters=all_of(MetricRangeFilter(key, -0.5, 3.0)),
+        sort=MetricSortSpec(key, "desc"),
+        derived_metric=derived,
     )
+    _assert_query_parity(storage, spec)
 
 
 def test_ordering_matches_generic_semantics_and_random_pages_are_stable() -> None:
     rows = _parity_rows(30)
     for index, row in enumerate(rows):
         row["name"] = "duplicate.jpg" if index < 8 else row["name"]
-    storage = _storage(rows, categorical_keys=("category",))
+    storage = gallery_storage(rows, categorical_keys=("category",))
     derived = DerivedMetricSpec(
         "rank",
         "Rank",
         0.0,
         (DerivedMetricNumericTerm("q1", 1.0, "zero"),),
+    )
+    spec = replace(
+        GALLERY, limit=30, sort=BuiltinSortSpec("random", "asc"), random_seed="stable-seed",
     )
     for sort in (
         BuiltinSortSpec("added", "asc"),
@@ -997,29 +823,10 @@ def test_ordering_matches_generic_semantics_and_random_pages_are_stable() -> Non
         MetricSortSpec("q1", "asc"),
         MetricSortSpec("q1", "desc"),
         MetricSortSpec(derived_metric_key(derived), "desc"),
-        BuiltinSortSpec("random", "asc"),
+        spec.sort,
     ):
-        _assert_query_parity(
-            storage,
-            BrowseQuerySpec(
-                "/gallery",
-                True,
-                0,
-                30,
-                sort=sort,
-                random_seed="stable-seed",
-                derived_metric=derived,
-            ),
-        )
+        _assert_query_parity(storage, replace(spec, sort=sort, derived_metric=derived))
 
-    spec = BrowseQuerySpec(
-        "/gallery",
-        True,
-        0,
-        30,
-        sort=BuiltinSortSpec("random", "asc"),
-        random_seed="stable-seed",
-    )
     analysis = storage.query_engine.analyze_filter(_scope_rows(storage), spec)
     first = storage.query_engine.order(analysis, spec.sort, random_seed=spec.random_seed)
     second = storage.query_engine.order(analysis, spec.sort, random_seed=spec.random_seed)
@@ -1033,7 +840,7 @@ def test_tied_fields_match_generic_order_with_missing_values_and_stars(count: in
     for i, row in enumerate(rows):
         # A source column named rating is independent of Lenslet's star rating.
         row["rating"] = None if i % 7 == 0 else float(i % 3)
-    storage = _storage(rows)
+    storage = gallery_storage(rows)
     _annotate_parity_rows(storage)
     score = DerivedMetricSpec("rank", "Rank", 0.0, (DerivedMetricNumericTerm("q2", -0.5, "invalid"),))
     q1 = SortTerm("metric", "q1", "asc")
@@ -1045,7 +852,7 @@ def test_tied_fields_match_generic_order_with_missing_values_and_stars(count: in
         BuiltinSortSpec("rating", "desc", (derived, q1, raw)),
         MetricSortSpec(derived.key, "desc", (raw, q1, stars)),
     ):
-        _assert_query_parity(storage, BrowseQuerySpec("/gallery", True, 0, 30, sort=sort, derived_metric=score))
+        _assert_query_parity(storage, replace(GALLERY, limit=30, sort=sort, derived_metric=score))
 
 
 def test_complete_ties_keep_the_primary_filename_rule_across_pages() -> None:
@@ -1057,7 +864,7 @@ def test_complete_ties_keep_the_primary_filename_rule_across_pages() -> None:
     rows[999].update(path="gallery/frame2.jpg", name="frame2.jpg", q1=0.0, q2=2.0)
     rows[1000].update(path="gallery/frame10.jpg", name="frame10.jpg", q1=-0.0, q2=2.0)
     rows[1001].update(q1=0.0, q2=1.0)
-    storage = _storage(rows)
+    storage = gallery_storage(rows)
     q1 = SortTerm("metric", "q1", "desc")
     q2 = SortTerm("metric", "q2", "desc")
     stars = SortTerm("builtin", "rating", "desc")
@@ -1065,7 +872,7 @@ def test_complete_ties_keep_the_primary_filename_rule_across_pages() -> None:
         (MetricSortSpec("q1", "desc", (q2, stars)), (1000, 999)),
         (BuiltinSortSpec("rating", "desc", (q1, q2)), (999, 1000)),
     ):
-        spec = BrowseQuerySpec("/gallery", True, 998, 2, sort=sort)
+        spec = replace(GALLERY, offset=998, limit=2, sort=sort)
         pages = [storage.query_browse_scope(replace(spec, offset=i)) for i in (998, 1000)]
         expected = [rows[i]["path"] for i in (998, *middle, 1001)]
         assert [item.path for page in pages for item in page.items] == expected
@@ -1078,12 +885,12 @@ def test_secondary_edits_and_direction_change_only_reuse_compatible_results() ->
     rows = _parity_rows(4)
     for row in rows:
         row.update(q1=1.0, q2=1.0)
-    storage = _storage(rows)
+    storage = gallery_storage(rows)
     engine = storage.query_engine
     stars = SortTerm("builtin", "rating", "desc")
     quality = SortTerm("metric", "q2", "asc")
     primary = MetricSortSpec("q1", "desc", (quality, stars))
-    spec = BrowseQuerySpec("/gallery", True, 0, 2, sort=primary)
+    spec = replace(GALLERY, limit=2, sort=primary)
     scope = _scope_rows(storage)
     before = engine.analyze_filter(scope, spec)
     order = engine.order(before, primary)
@@ -1117,23 +924,17 @@ def test_secondary_edits_and_direction_change_only_reuse_compatible_results() ->
 
 
 def test_ordering_checks_cancellation_before_and_after_sort() -> None:
-    storage = _storage(_parity_rows(30), categorical_keys=("category",))
-    spec = BrowseQuerySpec("/gallery", True, 0, 30, sort=MetricSortSpec("q1", "asc"))
+    storage = gallery_storage(_parity_rows(30), categorical_keys=("category",))
+    spec = replace(GALLERY, limit=30, sort=MetricSortSpec("q1", "asc"))
     analysis = storage.query_engine.analyze_filter(_scope_rows(storage), spec)
 
     with pytest.raises(TableQueryCancelled):
         storage.query_engine.order(analysis, spec.sort, cancel=lambda: True)
 
-    calls = 0
-
-    def cancel_after_sort() -> bool:
-        nonlocal calls
-        calls += 1
-        return calls >= 2
-
+    cancel = Mock(side_effect=[False, True])
     with pytest.raises(TableQueryCancelled):
-        storage.query_engine.order(analysis, spec.sort, cancel=cancel_after_sort)
-    assert calls == 2
+        storage.query_engine.order(analysis, spec.sort, cancel=cancel)
+    assert cancel.call_count == 2
 
 
 def test_table_metric_ranges_preserve_population_scores_bins_and_stable_order() -> None:
@@ -1145,7 +946,7 @@ def test_table_metric_ranges_preserve_population_scores_bins_and_stable_order() 
             row["source"] = None
     for index, leaf in enumerate(("a", "aa", "é", "éé", "𠮷"), 2):
         rows[index].update(path=f"gallery/{leaf}", name="same.jpg", mtime=1_700_000_000.0)
-    storage = _storage(rows)
+    storage = gallery_storage(rows)
     engine = storage.query_engine
     score = DerivedMetricSpec("combine", "Combined", 0.125, (
         DerivedMetricNumericTerm("q1", 0.4, "invalid", True),
@@ -1154,9 +955,9 @@ def test_table_metric_ranges_preserve_population_scores_bins_and_stable_order() 
         DerivedMetricNumericTerm("q4", 0.1, "zero", True),
     ))
     key = derived_metric_key(score)
-    spec = BrowseQuerySpec(
-        "/gallery", True, 0, 1,
-        filters=BrowseFilterAst((MetricRangeFilter("q1", 1.0), MetricRangeFilter("q3", 0.0, 0.98))),
+    spec = replace(
+        GALLERY, limit=1,
+        filters=all_of(MetricRangeFilter("q1", 1.0), MetricRangeFilter("q3", 0.0, 0.98)),
         sort=MetricSortSpec(key, "desc"), derived_metric=score,
     )
     _assert_query_parity(storage, spec)
@@ -1172,9 +973,9 @@ def test_table_metric_ranges_preserve_population_scores_bins_and_stable_order() 
     _assert_query_parity(storage, replace(spec, sort=MetricSortSpec(key, "asc")))
     _assert_query_parity(storage, replace(spec, sort=MetricSortSpec("q2", "desc")))
     _assert_query_parity(storage, replace(spec, sort=BuiltinSortSpec("added", "desc")))
-    narrowed = replace(spec, filters=BrowseFilterAst((*spec.filters.and_clauses, MetricRangeFilter(key, 0.0))))
+    narrowed = replace(spec, filters=all_of(*spec.filters.and_clauses, MetricRangeFilter(key, 0.0)))
     _assert_query_parity(storage, narrowed)
-    empty = replace(spec, filters=BrowseFilterAst((MetricRangeFilter("q1", 100.0),)))
+    empty = replace(spec, filters=all_of(MetricRangeFilter("q1", 100.0)))
     _assert_query_parity(storage, empty)
 
     source = "/gallery/batch-1/image-001.jpg"
@@ -1195,7 +996,7 @@ def test_table_metric_ranges_preserve_population_scores_bins_and_stable_order() 
 
 
 def test_reordered_folders_and_changing_categories_keep_their_own_slot_order() -> None:
-    storage = _storage(_parity_rows(3200), categorical_keys=("category",))
+    storage = gallery_storage(_parity_rows(3200), categorical_keys=("category",))
     engine = storage.query_engine
     # Identical first and last slots alone do not make a contiguous slice.
     forward = tuple(range(100, 3100))
@@ -1204,10 +1005,10 @@ def test_reordered_folders_and_changing_categories_keep_their_own_slot_order() -
     for rows in (forward, flipped, forward[1:]):
         for groups in ((), ("group-0", "group-1"), ("group-2",), ("unknown",)):
             clauses = (CategoricalInFilter("category", groups),) if groups else ()
-            spec = BrowseQuerySpec("/gallery", True, 0, 10, filters=BrowseFilterAst((
+            spec = replace(GALLERY, filters=all_of(
                 *clauses, MetricRangeFilter("q1", 1, 7), MetricRangeFilter("q2", 2, 16),
                 StarsNotInFilter((5,)),
-            )))
+            ))
             result = engine.analyze_filter(rows, spec)
             expected = [
                 i for i in rows
@@ -1222,17 +1023,17 @@ def test_reordered_folders_and_changing_categories_keep_their_own_slot_order() -
 
 def test_fixed_scale_and_category_counts_follow_changing_intervals_and_overrides() -> None:
     rows = _parity_rows(6400)
-    storage = _storage(rows, categorical_keys=("category",))
+    storage = gallery_storage(rows, categorical_keys=("category",))
     engine = storage.query_engine
     scope = _scope_rows(storage)
     domain = (2.0, 12.0)
     codes = query_engine_module.query_numeric.bucket_codes
     with patch.object(query_engine_module.query_numeric, "bucket_codes", wraps=codes) as build:
         for low in (0.0, 1.0, 2.0):
-            spec = BrowseQuerySpec("/gallery", True, 0, 10, filters=BrowseFilterAst((
+            spec = replace(GALLERY, filters=all_of(
                 CategoricalInFilter("category", ("group-1", "group-2")),
                 MetricRangeFilter("q1", low),
-            )))
+            ))
             result = engine.analyze_filter(scope, spec)
             expected = [
                 i for i in scope if i % 3 and i % 13 and i % 10 >= low
@@ -1263,9 +1064,9 @@ def test_fixed_scale_and_category_counts_follow_changing_intervals_and_overrides
 
 
 def test_histogram_tracks_projected_edits_without_reordering_a_different_metric() -> None:
-    storage = _storage(_parity_rows(2400))
+    storage = gallery_storage(_parity_rows(2400))
     engine = storage.query_engine
-    spec = BrowseQuerySpec("/gallery", True, 0, 1, sort=MetricSortSpec("q1", "asc"))
+    spec = replace(GALLERY, limit=1, sort=MetricSortSpec("q1", "asc"))
     analysis = engine.analyze_filter(_scope_rows(storage), spec)
     original = engine.metric_histogram(analysis, "q2", 40, None)
     assert original is not None

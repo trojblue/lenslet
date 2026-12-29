@@ -351,8 +351,6 @@ def _reduce_for_display(
     image: PILImage, target: tuple[int, int], *, thumbnail_source: BinaryIO | None = None,
 ) -> tuple[PILImage, tuple[int, int]]:
     """Reduce before rotating or correcting color, retaining the original display size."""
-    from PIL import Image
-
     thumbnail = thumbnail_source is not None
     width, height = image.size
     source_mode = image.mode

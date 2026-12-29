@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from io import BytesIO
 from pathlib import Path
 
@@ -15,9 +14,12 @@ from lenslet.storage.source import cache_policy, media
 from lenslet.storage.thumbnail_cache import DEFAULT_THUMBNAIL, ReducedImage
 from lenslet.web.context import get_app_context
 from lenslet.workspace import Workspace
+from tests.helpers import app_client
 
 
-def test_origin_cache_policy_accounts_for_age_and_invalid_directives(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_origin_cache_policy_accounts_for_age_and_invalid_directives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(cache_policy, "time", lambda: 10)
     lifetime = cache_policy.remote_cache_lifetime
     assert lifetime({}) is None
@@ -44,7 +46,8 @@ def _photo(color: str, fmt: str = "PNG") -> bytes:
 
 
 @pytest.mark.parametrize("route", ["thumb", "preview", "og-image"])
-def test_aliases_stop_using_remote_pixels_and_headers_at_expiry(
+@pytest.mark.anyio
+async def test_aliases_stop_using_remote_pixels_and_headers_at_expiry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str,
 ) -> None:
     clock = [100.0]
@@ -76,10 +79,9 @@ def test_aliases_stop_using_remote_pixels_and_headers_at_expiry(
         reads.append(color)
         return httpx.Response(200, content=_photo(color), headers=headers)
 
-    async def check() -> None:
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test",
-        ) as client:
+    with httpx.Client(transport=httpx.MockTransport(fetch)) as upstream:
+        monkeypatch.setattr(media.MediaReadService, "_ensure_http_client", lambda self: upstream)
+        async with app_client(app) as client:
             for second, folder, channel in ((0, "A", 0), (1, "B", 0), (2, "B", 2), (3, "A", 1)):
                 clock[0] = 100.0 + second
                 path = f"/{folder}" if route == "og-image" else f"/{folder}/frame.png"
@@ -98,7 +100,3 @@ def test_aliases_stop_using_remote_pixels_and_headers_at_expiry(
                     assert context.storage.cached_image_header("/A/frame.png") is None
         assert reads == ["red", "blue", "lime"]
         assert len(list(cache.root.rglob("*.thumb"))) == 1
-
-    with httpx.Client(transport=httpx.MockTransport(fetch)) as upstream:
-        monkeypatch.setattr(media.MediaReadService, "_ensure_http_client", lambda self: upstream)
-        asyncio.run(check())

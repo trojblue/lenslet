@@ -1,10 +1,6 @@
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
 from io import StringIO
-from pathlib import Path
 
 import pytest
 
@@ -12,26 +8,7 @@ import lenslet.cli.browse_args as cli_browse_args
 import lenslet.cli.common as cli_common
 import lenslet.cli.rank as cli_rank
 import lenslet.degraded as degraded
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-def _run_cli_import_probe(script: str) -> None:
-    env = os.environ.copy()
-    src_path = str(REPO_ROOT / "src")
-    existing_pythonpath = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = (
-        f"{src_path}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else src_path
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=REPO_ROOT,
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr + result.stdout
+from tests.api.import_probe import run_import_probe
 
 
 def test_cli_common_find_available_port_rejects_empty_range() -> None:
@@ -52,116 +29,62 @@ def test_thumbnail_cache_budget_is_explicit_and_bounded() -> None:
 
 
 def test_browse_cli_import_keeps_optional_runtime_dependencies_lazy() -> None:
-    _run_cli_import_probe(
-        """
-import sys
-import lenslet.cli.browse as browse
-
-assert hasattr(browse, "_main_browse")
-for name in (
-    "unibox",
-    "uvicorn",
-    "watchfiles",
-    "lenslet.web.serve",
-    "lenslet.embeddings.embedder",
-    "lenslet.storage.local.preindex",
-    "lenslet.web.og.rendering",
-    "pyarrow",
-    "pyarrow.parquet",
-):
-    assert name not in sys.modules, name
-pil_modules = [name for name in sys.modules if name == "PIL" or name.startswith("PIL.")]
-assert pil_modules == [], pil_modules
-"""
+    run_import_probe(
+        "import lenslet.cli.browse as browse\nassert callable(browse._main_browse)",
+        "PIL", "huggingface_hub", "boto3", "uvicorn", "watchfiles", "pyarrow",
+        "lenslet.web.serve", "lenslet.embeddings.embedder",
+        "lenslet.storage.local.preindex", "lenslet.web.og.rendering",
     )
+
+
+def _parse(*argv: str) -> cli_browse_args.BrowseCliArgs:
+    parser = cli_browse_args._build_browse_parser()
+    return cli_browse_args.BrowseCliArgs.from_namespace(parser.parse_args(argv))
 
 
 def test_browse_parser_uses_thumbnail_defaults_and_respects_overrides() -> None:
-    parser = cli_browse_args._build_browse_parser()
-    defaults = cli_browse_args.BrowseCliArgs.from_namespace(parser.parse_args(["/tmp/gallery"]))
-    custom = cli_browse_args.BrowseCliArgs.from_namespace(
-        parser.parse_args(["/tmp/gallery", "--thumb-size", "256", "--thumb-quality", "86"])
-    )
+    defaults = _parse("/tmp/gallery")
+    custom = _parse("/tmp/gallery", "--thumb-size", "256", "--thumb-quality", "86")
     assert (defaults.thumb_size, defaults.thumb_quality) == (384, 70)
     assert (custom.thumb_size, custom.thumb_quality) == (256, 86)
 
 
 def test_browse_parser_populates_table_path_column() -> None:
-    parser = cli_browse_args._build_browse_parser()
-    namespace = parser.parse_args(
-        [
-            "/tmp/items.parquet",
-            "--source-column",
-            "image_uri",
-            "--path-column",
-            "display_path",
-        ]
-    )
-
-    args = cli_browse_args.BrowseCliArgs.from_namespace(namespace)
-
+    args = _parse("/tmp/items.parquet", "--source-column", "image_uri", "--path-column", "display_path")
     assert args.source_column == "image_uri"
     assert args.path_column == "display_path"
 
 
 def test_browse_parser_populates_trust_remote_paths() -> None:
-    parser = cli_browse_args._build_browse_parser()
-    namespace = parser.parse_args(["hf://owner/repo", "--trust-remote-paths"])
-
-    args = cli_browse_args.BrowseCliArgs.from_namespace(namespace)
-
-    assert args.trust_remote_paths is True
+    assert _parse("hf://owner/repo", "--trust-remote-paths").trust_remote_paths is True
 
 
 def test_browse_parser_populates_allow_remote_writes() -> None:
-    parser = cli_browse_args._build_browse_parser()
-    namespace = parser.parse_args(["/tmp/items.parquet", "--allow-remote-writes"])
-
-    args = cli_browse_args.BrowseCliArgs.from_namespace(namespace)
-
-    assert args.allow_remote_writes is True
+    assert _parse("/tmp/items.parquet", "--allow-remote-writes").allow_remote_writes is True
 
 
 def test_browse_parser_uses_dimension_probe_vocabulary() -> None:
-    parser = cli_browse_args._build_browse_parser()
-    namespace = parser.parse_args(
-        [
-            "/tmp/items.parquet",
-            "--no-cache-dimensions",
-            "--probe-dimensions",
-        ]
-    )
-
-    args = cli_browse_args.BrowseCliArgs.from_namespace(namespace)
-
+    args = _parse("/tmp/items.parquet", "--no-cache-dimensions", "--probe-dimensions")
     assert args.dimension_cache == "none"
     assert args.cache_dimensions is False
     assert args.skip_dimension_probe is False
 
 
 def test_browse_parser_exposes_source_dimension_write_opt_in() -> None:
-    parser = cli_browse_args._build_browse_parser()
-    namespace = parser.parse_args(["/tmp/items.parquet", "--write-source-dimensions"])
-
-    args = cli_browse_args.BrowseCliArgs.from_namespace(namespace)
-
+    args = _parse("/tmp/items.parquet", "--write-source-dimensions")
     assert args.dimension_cache == "source"
     assert args.cache_dimensions is True
 
 
 def test_browse_parser_only_exposes_state_changing_embedding_cache_flag() -> None:
-    parser = cli_browse_args._build_browse_parser()
-
-    disabled = cli_browse_args.BrowseCliArgs.from_namespace(
-        parser.parse_args(["/tmp/items.parquet", "--no-embedding-cache"])
-    )
-
-    assert disabled.embedding_cache is False
+    assert _parse("/tmp/items.parquet", "--no-embedding-cache").embedding_cache is False
     with pytest.raises(SystemExit):
-        parser.parse_args(["/tmp/items.parquet", "--embedding-cache"])
+        _parse("/tmp/items.parquet", "--embedding-cache")
 
 
-def test_browse_parser_version_uses_explicit_version_resolver(monkeypatch, capsys) -> None:
+def test_browse_parser_version_uses_explicit_version_resolver(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     import lenslet.version as version_module
 
     monkeypatch.setattr(version_module, "get_version", lambda: "9.8.7-test")
@@ -173,7 +96,9 @@ def test_browse_parser_version_uses_explicit_version_resolver(monkeypatch, capsy
     assert capsys.readouterr().out == "lenslet 9.8.7-test\n"
 
 
-def test_rank_cli_exits_before_server_start_for_missing_dataset(capsys) -> None:
+def test_rank_cli_exits_before_server_start_for_missing_dataset(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     with pytest.raises(SystemExit) as exc_info:
         cli_rank._main_rank(["/definitely/missing/ranking.json"])
 

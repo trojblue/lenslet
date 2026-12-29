@@ -1,91 +1,20 @@
-import SmartFolders, { type SmartFolderControls } from './SmartFolders'
+import type { ReactNode } from 'react'
 import { Calculator, ChartColumn, Folder } from 'lucide-react'
-import FolderTree from '../../features/folders/FolderTree'
-import DerivedScorePanel from '../../features/metrics/DerivedScorePanel'
-import MetricsPanel from '../../features/metrics/MetricsPanel'
-import type {
-  DerivedMetricSpec,
-  FilterAST,
-  BrowseFacetsPayload,
-  BrowseFacetFields,
-  BrowseFolderPayload,
-  BrowseItemPayload,
-  MetricFilter,
-  MetricDisplayNames,
-  OpenFolderActions,
-} from '../../lib/types'
-import type { DerivedMetricEvaluation } from '../../features/metrics/model/derivedMetric'
-import type { Histogram } from '../../features/metrics/model/histogram'
-import type {
-  FacetFieldQueryStates,
-  FacetQueryState,
-  FacetResultKey,
-  FacetSchemaRequest,
-  FacetSelection,
-} from '../../features/metrics/model/facetPresentation'
-import type {
-  MetricsFacetDemand,
-  MetricsFacetDemandAction,
-} from '../../features/metrics/model/facetDemand'
 import ThemeSettingsMenu, { type GallerySettings } from '../../shared/ui/ThemeSettingsMenu'
 import type { LeftTool } from '../layout/sidebarLayout'
 
-type LeftSidebarProps = {
+const TOOLS = [
+  { id: 'folders', title: 'Folders', label: 'Folders', Icon: Folder },
+  { id: 'metrics', title: 'Metrics and filters', label: 'Metrics and Filters', Icon: ChartColumn },
+  { id: 'derived', title: 'Derived score', label: 'Derived Score', Icon: Calculator },
+] as const
+
+type LeftSidebarProps = Record<LeftTool, ReactNode> & {
   visible: boolean
   leftTool: LeftTool
   contentOpen: boolean
   onToolChange: (tool: LeftTool) => void
-  smartFolders: SmartFolderControls
-  canSaveView: boolean
-  hasSelection: boolean
-  resultCount: number | null
-  current: string
-  data?: BrowseFolderPayload
-  initialRootCount?: number
-  onOpenFolder: (path: string) => void
-  onOpenFolderActions: OpenFolderActions
-  folderMenuPath?: string
-  onPullRefreshFolders?: () => Promise<void>
-  items: BrowseItemPayload[]
-  filteredItems: BrowseItemPayload[]
-  metricKeys: string[]
-  categoricalKeys: string[]
-  metricDisplayNames?: MetricDisplayNames | null
-  metricsFacets?: BrowseFacetsPayload | null
-  metricsFilteredFacets?: BrowseFacetsPayload | null
-  metricsFacetsState?: FacetQueryState
-  metricsSchema?: FacetSchemaRequest
-  metricsFacetFieldStates?: FacetFieldQueryStates
-  onRetryMetrics?: () => void
-  metricsPopulationItemsComplete?: boolean
-  metricsFilteredItemsComplete?: boolean
-  metricsPresentationResetKey: string
-  metricsResultKey: FacetResultKey
-  derivedPresentationResetKey: string
-  derivedDraftResetKey: string
-  derivedMetric: DerivedMetricEvaluation
-  appliedScoreHistogram?: Histogram | null
-  derivedRankDisabledReason?: string | null
-  sortedByScore: boolean
-  derivedMetricBackendAuthoritative?: boolean
-  metricsSelection?: FacetSelection
-  selectedMetric?: string
-  metricsFacetDemand: MetricsFacetDemand
-  onSelectMetric: (key: string) => void
-  onApplyDerivedMetric: (spec: DerivedMetricSpec | null) => void
-  onRankByDerivedMetric: (spec: DerivedMetricSpec) => void
-  filters: FilterAST
-  onChangeRange: (key: string, range: MetricFilter) => void
-  onChangeCategoricalValues: (key: string, values: string[] | null) => void
-  onChangeFilters: (filters: FilterAST) => void
-  onMetricsFacetDemandAction: (action: MetricsFacetDemandAction) => void
-  onDerivedFacetFieldsChange?: (fields: BrowseFacetFields) => void
   settings: GallerySettings
-}
-
-const ROOTS = [{ label: 'All images', path: '/' }]
-function setInert(element: HTMLDivElement | null, inert: boolean): void {
-  element?.toggleAttribute('inert', inert)
 }
 
 export default function LeftSidebar({
@@ -93,55 +22,9 @@ export default function LeftSidebar({
   leftTool,
   contentOpen,
   onToolChange,
-  smartFolders,
-  canSaveView,
-  hasSelection,
-  resultCount,
-  current,
-  data,
-  initialRootCount,
-  onOpenFolder,
-  onOpenFolderActions,
-  folderMenuPath,
-  onPullRefreshFolders,
-  items,
-  filteredItems,
-  metricKeys,
-  categoricalKeys,
-  metricDisplayNames,
-  metricsFacets,
-  metricsFilteredFacets,
-  metricsFacetsState = 'settled',
-  metricsSchema,
-  metricsFacetFieldStates,
-  onRetryMetrics,
-  metricsPopulationItemsComplete,
-  metricsFilteredItemsComplete,
-  metricsPresentationResetKey,
-  metricsResultKey,
-  derivedPresentationResetKey,
-  derivedDraftResetKey,
-  derivedMetric,
-  appliedScoreHistogram,
-  derivedRankDisabledReason,
-  sortedByScore,
-  derivedMetricBackendAuthoritative = false,
-  metricsSelection,
-  selectedMetric,
-  metricsFacetDemand,
-  onSelectMetric,
-  onApplyDerivedMetric,
-  onRankByDerivedMetric,
-  filters,
-  onChangeRange,
-  onChangeCategoricalValues,
-  onChangeFilters,
-  onMetricsFacetDemandAction,
-  onDerivedFacetFieldsChange,
   settings,
-}: LeftSidebarProps): JSX.Element {
-  const metricsActive = visible && contentOpen && leftTool === 'metrics'
-  const derivedActive = visible && contentOpen && leftTool === 'derived'
+  ...panels
+}: LeftSidebarProps) {
   return (
     <div
       className="app-left-panel col-start-1 row-start-2 relative border-r border-border bg-panel overflow-visible"
@@ -149,36 +32,21 @@ export default function LeftSidebar({
       data-left-rail-visible={visible ? 'true' : 'false'}
       hidden={!visible}
       aria-hidden={!visible || undefined}
-      ref={(element) => setInert(element, !visible)}
+      ref={element => element?.toggleAttribute('inert', !visible)}
     >
       <div className="tool-rail" role="group" aria-label="Gallery tools">
-        <button
-          className="rail-button"
-          title="Folders"
-          aria-label="Folders"
-          aria-pressed={contentOpen && leftTool === 'folders'}
-          onClick={() => onToolChange('folders')}
-        >
-          <Folder size={20} strokeWidth={1.8} aria-hidden />
-        </button>
-        <button
-          className="rail-button"
-          title="Metrics and filters"
-          aria-label="Metrics and Filters"
-          aria-pressed={contentOpen && leftTool === 'metrics'}
-          onClick={() => onToolChange('metrics')}
-        >
-          <ChartColumn size={20} strokeWidth={1.8} aria-hidden />
-        </button>
-        <button
-          className="rail-button"
-          title="Derived score"
-          aria-label="Derived Score"
-          aria-pressed={contentOpen && leftTool === 'derived'}
-          onClick={() => onToolChange('derived')}
-        >
-          <Calculator size={20} strokeWidth={1.8} aria-hidden="true" />
-        </button>
+        {TOOLS.map(({ id, title, label, Icon }) => (
+          <button
+            key={id}
+            className="rail-button"
+            title={title}
+            aria-label={label}
+            aria-pressed={contentOpen && leftTool === id}
+            onClick={() => onToolChange(id)}
+          >
+            <Icon size={20} strokeWidth={1.8} aria-hidden />
+          </button>
+        ))}
         <div className="flex-1" />
         <a
           className="rail-button"
@@ -198,103 +66,21 @@ export default function LeftSidebar({
         className="ml-12 h-full overflow-hidden"
         hidden={!contentOpen}
         aria-hidden={!contentOpen || undefined}
-        ref={(element) => setInert(element, !contentOpen)}
+        ref={element => element?.toggleAttribute('inert', !contentOpen)}
       >
-        <div
-          className="h-full flex flex-col"
-          hidden={leftTool !== 'folders'}
-          aria-hidden={leftTool !== 'folders' || undefined}
-          ref={(element) => setInert(element, leftTool !== 'folders')}
-          data-left-tool-panel="folders"
-        >
-          <SmartFolders
-            controls={smartFolders}
-            canCreate={canSaveView}
-            hasSelection={hasSelection}
-            resultCount={resultCount}
-          />
-          <FolderTree
-            active={visible && contentOpen && leftTool === 'folders'}
-            current={current}
-            roots={ROOTS}
-            data={data}
-            initialRootCount={initialRootCount}
-            onOpen={onOpenFolder}
-            onPullRefresh={onPullRefreshFolders}
-            onOpenActions={onOpenFolderActions}
-            menuPath={folderMenuPath}
-            className="flex-1 min-h-0 overflow-auto scrollbar-thin"
-          />
-        </div>
-        <div
-          className="h-full"
-          hidden={leftTool !== 'metrics'}
-          aria-hidden={leftTool !== 'metrics' || undefined}
-          ref={(element) => setInert(element, leftTool !== 'metrics')}
-          data-left-tool-panel="metrics"
-        >
-          <MetricsPanel
-            active={metricsActive}
-            validScoreKey={derivedMetric.status === 'valid' ? derivedMetric.key : null}
-            resultCount={resultCount}
-            folder={current}
-            schemaRequest={metricsSchema}
-            items={items}
-            filteredItems={filteredItems}
-            metricKeys={metricKeys}
-            categoricalKeys={categoricalKeys}
-            metricDisplayNames={metricDisplayNames}
-            facets={metricsFacets}
-            facetsState={metricsFacetsState}
-            facetFieldStates={metricsFacetFieldStates}
-            onRetry={onRetryMetrics}
-            populationItemsComplete={metricsPopulationItemsComplete}
-            filteredItemsComplete={metricsFilteredItemsComplete}
-            selection={metricsSelection}
-            selectedMetric={selectedMetric}
-            filteredFacets={metricsFilteredFacets}
-            facetDemand={metricsFacetDemand}
-            presentationResetKey={metricsPresentationResetKey}
-            resultKey={metricsResultKey}
-            onSelectMetric={onSelectMetric}
-            filters={filters}
-            onChangeRange={onChangeRange}
-            onChangeCategoricalValues={onChangeCategoricalValues}
-            onChangeFilters={onChangeFilters}
-            onFacetDemandAction={onMetricsFacetDemandAction}
-          />
-        </div>
-        <div
-          className="h-full"
-          hidden={leftTool !== 'derived'}
-          aria-hidden={leftTool !== 'derived' || undefined}
-          ref={(element) => setInert(element, leftTool !== 'derived')}
-          data-left-tool-panel="derived"
-        >
-          <DerivedScorePanel
-            active={derivedActive}
-            items={derivedMetricBackendAuthoritative ? items : derivedMetric.items}
-            metricKeys={metricKeys}
-            categoricalKeys={categoricalKeys}
-            metricDisplayNames={metricDisplayNames}
-            facets={metricsFacets}
-            facetsState={metricsFacetsState}
-            facetFieldStates={metricsFacetFieldStates}
-            onRetry={onRetryMetrics}
-            populationItemsComplete={metricsPopulationItemsComplete}
-            presentationResetKey={derivedPresentationResetKey}
-            resultKey={metricsResultKey.score}
-            draftResetKey={derivedDraftResetKey}
-            derivedMetric={derivedMetric}
-            appliedScoreHistogram={appliedScoreHistogram}
-            backendAuthoritative={derivedMetricBackendAuthoritative}
-            rankDisabledReason={derivedRankDisabledReason}
-            sortedByScore={sortedByScore}
-            onApplyDerivedMetric={onApplyDerivedMetric}
-            onRankByDerivedMetric={onRankByDerivedMetric}
-            onFacetFieldsChange={onDerivedFacetFieldsChange}
-          />
-        </div>
+        {/* Each hidden tool keeps its drafts, selection and scroll position. */}
+        {TOOLS.map(({ id }) => (
+          <div
+            key={id}
+            className={id === 'folders' ? 'h-full flex flex-col' : 'h-full'}
+            hidden={leftTool !== id}
+            aria-hidden={leftTool !== id || undefined}
+            ref={element => element?.toggleAttribute('inert', leftTool !== id)}
+            data-left-tool-panel={id}
+          >
+            {panels[id]}
+          </div>
+        ))}
       </div>
     </div>
   )

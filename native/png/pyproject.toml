@@ -1,10 +1,10 @@
 [build-system]
-requires = ["maturin==1.17.3"]
+requires = ["maturin==1.16.0"]
 build-backend = "maturin"
 
 [project]
 name = "lenslet-png"
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.14"
 description = "Optional RGB8 PNG decoder for Lenslet"
 dynamic = ["version"]
 

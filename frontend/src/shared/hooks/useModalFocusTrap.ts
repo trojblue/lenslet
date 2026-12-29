@@ -28,7 +28,7 @@ type RestorableFocusTarget = {
   isConnected?: boolean
 }
 
-export function isModalFocusTargetEnabled(target: ModalFocusTarget): boolean {
+function isModalFocusTargetEnabled(target: ModalFocusTarget): boolean {
   if (target.disabled) return false
   if (target.ariaHidden) return false
   if (target.rendered === false) return false

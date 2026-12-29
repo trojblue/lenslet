@@ -35,15 +35,6 @@ export function formatDateRange(from?: string, to?: string): string {
   return ''
 }
 
-export function formatScopeLabel(path: string): string {
-  if (path === '/' || path === '') return 'Root'
-  const segments = path.split('/').filter(Boolean)
-  if (!segments.length) return 'Root'
-  if (segments.length <= 2) return `/${segments.join('/')}`
-  const tail = segments.slice(-2).join('/')
-  return `.../${tail}`
-}
-
 export function resolveExplicitViewerForScope(
   currentScope: string,
   folderTarget: string,

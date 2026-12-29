@@ -161,7 +161,7 @@ def _validate_results_path(results_path: Path, image_paths: Iterable[Path]) -> N
         resolved_image = image_path.resolve()
         if resolved_image == results_path:
             raise RankingPersistenceError("results path cannot point to a served image file")
-        if _is_relative_to(resolved_image, parent):
+        if resolved_image.is_relative_to(parent):
             raise RankingPersistenceError(
                 f"results directory must not contain served image files: {parent}",
             )
@@ -254,14 +254,6 @@ def _coerce_rank_groups(value: object) -> list[list[str]] | None:
             return None
         groups.append(coerced_group)
     return groups
-
-
-def _is_relative_to(path: Path, other: Path) -> bool:
-    try:
-        path.relative_to(other)
-        return True
-    except ValueError:
-        return False
 
 
 def _ensure_line_boundary(handle: TextIO) -> None:

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
+  type Point,
+  type Size,
   captureNormalizedImageCenter,
   clampImageScale,
   clampImageTransform,
@@ -14,22 +16,14 @@ import {
 } from '../imageTransform'
 
 describe('image transform math', () => {
-  it('fits wide, tall, and square images inside the container without upscaling', () => {
-    expect(fitImageToContainer({ width: 800, height: 600 }, { width: 1600, height: 400 })).toMatchObject({
-      base: 0.5,
-      tx: 0,
-      ty: 200,
-    })
-    expect(fitImageToContainer({ width: 800, height: 600 }, { width: 200, height: 1200 })).toMatchObject({
-      base: 0.5,
-      tx: 350,
-      ty: 0,
-    })
-    expect(fitImageToContainer({ width: 800, height: 600 }, { width: 300, height: 300 })).toMatchObject({
-      base: 1,
-      tx: 250,
-      ty: 150,
-    })
+  const stage = { width: 500, height: 400 }
+
+  it.each([
+    [{ width: 1600, height: 400 }, { base: 0.5, tx: 0, ty: 200 }],
+    [{ width: 200, height: 1200 }, { base: 0.5, tx: 350, ty: 0 }],
+    [{ width: 300, height: 300 }, { base: 1, tx: 250, ty: 150 }],
+  ])('fits %j inside the container without upscaling', (image, expected) => {
+    expect(fitImageToContainer({ width: 800, height: 600 }, image)).toMatchObject(expected)
   })
 
   it('clamps scale and offsets so the rendered image cannot leave blank space while zoomed', () => {
@@ -37,7 +31,7 @@ describe('image transform math', () => {
     expect(clampImageScale(0.001, 1)).toBe(0.05)
 
     const transform = clampImageTransform(
-      { width: 500, height: 400 },
+      stage,
       { width: 1000, height: 800 },
       { base: 1, scale: 1, tx: 120, ty: -900 },
     )
@@ -77,13 +71,13 @@ describe('image transform math', () => {
 
   it('keeps strict clamping as the default for centered and zoomed images', () => {
     expect(clampImageTransform(
-      { width: 500, height: 400 },
+      stage,
       { width: 100, height: 100 },
       { base: 1, scale: 1, tx: 260, ty: 10 },
     )).toMatchObject({ tx: 200, ty: 150 })
 
     expect(panImageTransform({
-      container: { width: 500, height: 400 },
+      container: stage,
       image: { width: 1000, height: 800 },
       transform: { base: 1, scale: 1, tx: 0, ty: 0 },
       dx: 160,
@@ -91,51 +85,18 @@ describe('image transform math', () => {
     })).toMatchObject({ tx: 0, ty: -400 })
   })
 
-  it('allows bounded slack when the rendered image matches the container', () => {
-    const next = clampImageTransform(
-      { width: 500, height: 400 },
-      { width: 500, height: 400 },
-      { base: 1, scale: 1, tx: 120, ty: -120 },
-      { panSlack: 'always' },
-    )
+  it.each([
+    { image: { width: 500, height: 400 }, tx: 120, ty: -120, slack: 50, x: 50, y: -48 },
+    { image: { width: 100, height: 100 }, tx: 260, ty: 110, slack: 25, x: 225, y: 125 },
+    { image: { width: 1000, height: 800 }, tx: 90, ty: 80, slack: 50, x: 50, y: 48 },
+    { image: { width: 1000, height: 800 }, tx: -590, ty: -480, slack: 50, x: -550, y: -448 },
+  ])('bounds pan slack on $image at ($tx, $ty)', ({ image, tx, ty, slack, x, y }) => {
+    const transform = { base: 1, scale: 1, tx, ty }
+    const next = clampImageTransform(stage, image, transform, { panSlack: 'always' })
 
-    expect(computeImagePanSlack(500, 500)).toBe(50)
-    expect(next.tx).toBe(50)
-    expect(next.ty).toBe(-48)
-  })
-
-  it('allows bounded slack when the rendered image is smaller than the container', () => {
-    const next = clampImageTransform(
-      { width: 500, height: 400 },
-      { width: 100, height: 100 },
-      { base: 1, scale: 1, tx: 260, ty: 110 },
-      { panSlack: 'always' },
-    )
-
-    expect(computeImagePanSlack(500, 100)).toBe(25)
-    expect(next.tx).toBe(225)
-    expect(next.ty).toBe(125)
-  })
-
-  it('allows bounded slack beyond strict zoomed-image edges', () => {
-    const right = clampImageTransform(
-      { width: 500, height: 400 },
-      { width: 1000, height: 800 },
-      { base: 1, scale: 1, tx: 90, ty: 80 },
-      { panSlack: 'always' },
-    )
-    const left = clampImageTransform(
-      { width: 500, height: 400 },
-      { width: 1000, height: 800 },
-      { base: 1, scale: 1, tx: -590, ty: -480 },
-      { panSlack: 'always' },
-    )
-
-    expect(computeImagePanSlack(500, 1000)).toBe(50)
-    expect(right.tx).toBe(50)
-    expect(right.ty).toBe(48)
-    expect(left.tx).toBe(-550)
-    expect(left.ty).toBe(-448)
+    expect(computeImagePanSlack(stage.width, image.width)).toBe(slack)
+    expect(next.tx).toBe(x)
+    expect(next.ty).toBe(y)
   })
 
   it('zooms around the pointer while preserving the pointed image pixel', () => {
@@ -159,29 +120,12 @@ describe('image transform math', () => {
 
   it('captures and restores normalized center across container resize', () => {
     const image = { width: 1600, height: 900 }
-    const beforeContainer = { width: 1000, height: 700 }
-    const before = {
-      ...fitImageToContainer(beforeContainer, image),
-      scale: 2,
-      tx: -300,
-      ty: -120,
-    }
-    const center = captureNormalizedImageCenter({
-      container: beforeContainer,
-      image,
-      transform: before,
-    })
-    const after = restoreImageTransformForCenter({
-      container: { width: 640, height: 420 },
-      image,
-      center,
-      scale: before.scale,
-    })
-    const restoredCenter = captureNormalizedImageCenter({
-      container: { width: 640, height: 420 },
-      image,
-      transform: after,
-    })
+    const container = { width: 1000, height: 700 }
+    const target = { container: { width: 640, height: 420 }, image }
+    const before = { ...fitImageToContainer(container, image), scale: 2, tx: -300, ty: -120 }
+    const center = captureNormalizedImageCenter({ container, image, transform: before })
+    const after = restoreImageTransformForCenter({ ...target, center, scale: before.scale })
+    const restoredCenter = captureNormalizedImageCenter({ ...target, transform: after })
 
     expect(restoredCenter.x).toBeCloseTo(center.x, 4)
     expect(restoredCenter.y).toBeCloseTo(center.y, 4)
@@ -197,59 +141,41 @@ describe('image transform math', () => {
     const wideCenter = captureNormalizedImageCenter({ container, image: wideImage, transform: wide })
     const tallCenter = captureNormalizedImageCenter({ container, image: tallImage, transform: tall })
 
-    const nextWide = restoreImageTransformForCenter({
+    const restore = (image: Size, center: Point) => restoreImageTransformForCenter({
       container: nextContainer,
-      image: wideImage,
-      center: wideCenter,
+      image,
+      center,
       scale: 2,
     })
-    const nextTall = restoreImageTransformForCenter({
-      container: nextContainer,
-      image: tallImage,
-      center: tallCenter,
-      scale: 2,
-    })
-
-    expect(captureNormalizedImageCenter({
+    const nextWide = restore(wideImage, wideCenter)
+    const nextTall = restore(tallImage, tallCenter)
+    const restoredWide = captureNormalizedImageCenter({
       container: nextContainer,
       image: wideImage,
       transform: nextWide,
-    }).x).toBeCloseTo(wideCenter.x, 4)
-    expect(captureNormalizedImageCenter({
+    })
+    const restoredTall = captureNormalizedImageCenter({
       container: nextContainer,
       image: tallImage,
       transform: nextTall,
-    }).y).toBeCloseTo(tallCenter.y, 4)
+    })
+    expect(restoredWide.x).toBeCloseTo(wideCenter.x, 4)
+    expect(restoredTall.y).toBeCloseTo(tallCenter.y, 4)
   })
 
   it('restores centers with optional pan slack for resize-sensitive viewer images', () => {
-    const strictWide = restoreImageTransformForCenter({
-      container: { width: 500, height: 400 },
-      image: { width: 1000, height: 400 },
-      center: { x: 0, y: 0.5 },
-      scale: 1,
-    })
-    const slackWide = restoreImageTransformForCenter({
-      container: { width: 500, height: 400 },
-      image: { width: 1000, height: 400 },
-      center: { x: 0, y: 0.5 },
+    const wide = { image: { width: 1000, height: 400 }, center: { x: 0, y: 0.5 } }
+    const strictWide = restoreImageTransformForCenter({ ...wide, container: stage, scale: 1 })
+    const withSlack = (image: Size, center: Point) => restoreImageTransformForCenter({
+      container: stage,
+      image,
+      center,
       scale: 1,
       clampOptions: { panSlack: 'always' },
     })
-    const slackTall = restoreImageTransformForCenter({
-      container: { width: 500, height: 400 },
-      image: { width: 250, height: 1200 },
-      center: { x: 0.5, y: 0 },
-      scale: 1,
-      clampOptions: { panSlack: 'always' },
-    })
-    const slackSmall = restoreImageTransformForCenter({
-      container: { width: 500, height: 400 },
-      image: { width: 120, height: 120 },
-      center: { x: 1, y: 1 },
-      scale: 1,
-      clampOptions: { panSlack: 'always' },
-    })
+    const slackWide = withSlack(wide.image, wide.center)
+    const slackTall = withSlack({ width: 250, height: 1200 }, { x: 0.5, y: 0 })
+    const slackSmall = withSlack({ width: 120, height: 120 }, { x: 1, y: 1 })
 
     expect(strictWide.tx).toBe(0)
     expect(slackWide.tx).toBe(50)

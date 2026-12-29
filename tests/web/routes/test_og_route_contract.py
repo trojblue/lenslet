@@ -1,20 +1,26 @@
 from __future__ import annotations
 
-import asyncio
 import os
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
-import httpx
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from lenslet.server import LocalAppOptions, StorageAppOptions, TableAppOptions, create_app, create_app_from_table
+from lenslet.server import (
+    LocalAppOptions,
+    StorageAppOptions,
+    TableAppOptions,
+    create_app,
+    create_app_from_table,
+)
 from lenslet.storage.memory import MemoryStorage
 from lenslet.web import og
 from lenslet.web.app.factory import create_app_from_storage
 from lenslet.workspace import Workspace
+from tests.helpers import app_client
 
 
 def _make_image(path: Path) -> None:
@@ -33,7 +39,8 @@ def test_og_preview_composites_thumbnail_alpha_on_the_mosaic_background() -> Non
     assert pixels[0] == [(18, 22, 26), (19, 22, 26), (137, 11, 13), (255, 0, 0)]
 
 
-def test_cached_og_preview_follows_the_folder_and_active_image_column(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_cached_og_preview_follows_the_folder_and_active_image_column(tmp_path: Path) -> None:
     for color in ("red", "blue"):
         Image.new("RGB", (32, 24), color).save(tmp_path / f"{color}.png")
     app = create_app_from_table(
@@ -51,34 +58,31 @@ def test_cached_og_preview_follows_the_folder_and_active_image_column(tmp_path: 
         ),
     )
 
-    async def check() -> None:
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test", headers={"Origin": "http://test"},
-        ) as client:
-            for column, channel in (("original", 0), ("alternate", 2), ("original", 0)):
-                switch = await client.post("/table/source-column", json={"source_column": column})
-                switch.raise_for_status()
-                for path, expected in (("/Album", channel), ("/Album ", 2 - channel)):
-                    response = await client.get("/og-image", params={"path": path})
-                    response.raise_for_status()
-                    with Image.open(BytesIO(response.content)) as mosaic:
-                        assert mosaic.getchannel(expected).getextrema()[1] > 200
-                        assert mosaic.getchannel(2 - expected).getextrema()[1] < 50
-
-    asyncio.run(check())
+    async with app_client(app, headers={"Origin": "http://test"}) as client:
+        for column, channel in (("original", 0), ("alternate", 2), ("original", 0)):
+            switch = await client.post("/table/source-column", json={"source_column": column})
+            switch.raise_for_status()
+            for path, expected in (("/Album", channel), ("/Album ", 2 - channel)):
+                response = await client.get("/og-image", params={"path": path})
+                response.raise_for_status()
+                with Image.open(BytesIO(response.content)) as mosaic:
+                    assert mosaic.getchannel(expected).getextrema()[1] > 200
+                    assert mosaic.getchannel(2 - expected).getextrema()[1] < 50
 
 
-def test_cached_og_preview_revalidates_sampled_files_without_rescanning(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_cached_og_preview_revalidates_sampled_files_without_rescanning(tmp_path: Path) -> None:
     source = tmp_path / "photo.png"
     replacement = tmp_path / "next.png"
     Image.new("RGB", (32, 24), "red").save(source, compress_level=0)
     before = source.stat()
     app = create_app(str(tmp_path), options=LocalAppOptions(og_preview=True))
 
-    async def check() -> None:
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test",
-        ) as client:
+    with (
+        patch.object(og, "sample_paths", wraps=og.sample_paths) as sample,
+        patch.object(og, "render_pixel_mosaic", wraps=og.render_pixel_mosaic) as render,
+    ):
+        async with app_client(app) as client:
             first = await client.get("/og-image")
             first.raise_for_status()
 
@@ -93,12 +97,6 @@ def test_cached_og_preview_revalidates_sampled_files_without_rescanning(tmp_path
             with Image.open(BytesIO(changed.content)) as mosaic:
                 assert mosaic.getchannel("B").getextrema()[1] > 200
                 assert mosaic.getchannel("R").getextrema()[1] < 50
-
-    with (
-        patch.object(og, "sample_paths", wraps=og.sample_paths) as sample,
-        patch.object(og, "render_pixel_mosaic", wraps=og.render_pixel_mosaic) as render,
-    ):
-        asyncio.run(check())
     assert sample.call_count == 1
     assert render.call_count == 2
 

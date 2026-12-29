@@ -89,7 +89,7 @@ export function useImageStageResize(
 }
 
 // All pan, pinch and wheel anchors are measured from the same image stage.
-export function stagePoint(event: Pick<MouseEvent, 'clientX' | 'clientY'>, bounds: Pick<DOMRect, 'left' | 'top'>): Point {
+function stagePoint(event: Pick<MouseEvent, 'clientX' | 'clientY'>, bounds: Pick<DOMRect, 'left' | 'top'>): Point {
   return { x: event.clientX - bounds.left, y: event.clientY - bounds.top }
 }
 

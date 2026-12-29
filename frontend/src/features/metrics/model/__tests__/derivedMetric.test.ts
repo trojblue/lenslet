@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { makeDerivedMetricSpec, makeItem } from '../../../../lib/__tests__/fixtures'
 import type { BrowseItemPayload, DerivedMetricSpec } from '../../../../lib/types'
 import {
   derivedMetricKey,
@@ -21,42 +22,26 @@ it('keeps the applied score with its own photo and leaves raw details intact', (
   expect(details.metrics).toEqual({ quality: 0.91 })
 })
 
-function makeSpec(overrides: Partial<DerivedMetricSpec> = {}): DerivedMetricSpec {
-  return {
-    version: 1,
-    id: 'rubric_1',
-    name: 'Rubric score',
+const rubricInputs = { metricKeys: ['q1', 'q2'], categoricalKeys: ['dataset_from'] }
+const singleInput = { metricKeys: ['q1'], categoricalKeys: [] }
+
+function makeRubric(overrides: Partial<DerivedMetricSpec> = {}) {
+  return makeDerivedMetricSpec({
     intercept: 1,
     numericTerms: [
       { key: 'q1', weight: 0.5, missing: 'zero', zNormalize: false },
       { key: 'q2', weight: 2, missing: 'invalid', zNormalize: false },
     ],
-    categoricalTerms: [
-      { key: 'dataset_from', value: 'gt', weight: 5 },
-    ],
+    categoricalTerms: [{ key: 'dataset_from', value: 'gt', weight: 5 }],
     ...overrides,
-  }
+  })
 }
 
-function makeItem(
-  path: string,
-  options: {
-    metrics?: BrowseItemPayload['metrics']
-    categoricals?: BrowseItemPayload['categoricals']
-  } = {},
-): BrowseItemPayload {
-  return {
-    path,
-    name: path.split('/').pop() ?? path,
-    mime: 'image/jpeg',
-    width: 10,
-    height: 10,
-    size: 1,
-    has_thumbnail: true,
-    has_metadata: true,
-    metrics: options.metrics,
-    categoricals: options.categoricals,
-  }
+function evaluateNormalized(items: BrowseItemPayload[]) {
+  const spec = makeDerivedMetricSpec({
+    numericTerms: [{ key: 'q1', weight: 1, missing: 'invalid', zNormalize: true }],
+  })
+  return evaluateDerivedMetric({ ...singleInput, items, spec })
 }
 
 describe('derived metric normalization', () => {
@@ -65,42 +50,39 @@ describe('derived metric normalization', () => {
       filters: { and: [] },
       sort: { kind: 'metric', key: ' @derived/rubric_1 ', dir: 'desc' },
       selectedMetric: ' @derived/rubric_1 ',
-      derivedMetric: makeSpec({ name: '  New score  ' }),
+      derivedMetric: makeRubric({ name: '  New score  ' }),
     })
 
     expect(normalized.derivedMetric?.name).toBe('New score')
     expect(normalized.sort).toEqual({ kind: 'metric', key: '@derived/rubric_1', dir: 'desc' })
     expect(normalized.selectedMetric).toBe('@derived/rubric_1')
     expect(derivedMetricKey(normalizeDerivedMetricSpec(normalized.derivedMetric)!)).toBe('@derived/rubric_1')
-    expect(derivedMetricKey(makeSpec({ name: 'Renamed score' }))).toBe('@derived/rubric_1')
+    expect(derivedMetricKey(makeRubric({ name: 'Renamed score' }))).toBe('@derived/rubric_1')
   })
 
   it('rejects unsupported numeric missing policies', () => {
-    const raw = makeSpec({
-      numericTerms: [
-        { key: 'q1', weight: 1, missing: 'zero', zNormalize: false },
-      ],
-    }) as unknown as { numericTerms: Array<Record<string, unknown>> }
-    raw.numericTerms[0].missing = 'omit'
-
+    const raw = {
+      ...makeRubric(),
+      numericTerms: [{ key: 'q1', weight: 1, missing: 'omit', zNormalize: false }],
+    }
     expect(normalizeDerivedMetricSpec(raw)).toBeNull()
   })
 
   it('rejects non-finite weights and intercepts', () => {
-    expect(normalizeDerivedMetricSpec(makeSpec({ intercept: Number.NaN }))).toBeNull()
-    expect(normalizeDerivedMetricSpec(makeSpec({
+    expect(normalizeDerivedMetricSpec(makeRubric({ intercept: Number.NaN }))).toBeNull()
+    expect(normalizeDerivedMetricSpec(makeRubric({
       numericTerms: [{ key: 'q1', weight: Number.POSITIVE_INFINITY, missing: 'zero', zNormalize: false }],
     }))).toBeNull()
-    expect(normalizeDerivedMetricSpec(makeSpec({
+    expect(normalizeDerivedMetricSpec(makeRubric({
       categoricalTerms: [{ key: 'dataset_from', value: 'gt', weight: Number.NEGATIVE_INFINITY }],
     }))).toBeNull()
   })
 
   it('rejects derived metric keys as numeric or categorical inputs', () => {
-    expect(normalizeDerivedMetricSpec(makeSpec({
+    expect(normalizeDerivedMetricSpec(makeRubric({
       numericTerms: [{ key: '@derived/other', weight: 1, missing: 'zero', zNormalize: false }],
     }))).toBeNull()
-    expect(normalizeDerivedMetricSpec(makeSpec({
+    expect(normalizeDerivedMetricSpec(makeRubric({
       categoricalTerms: [{ key: '@derived/other', value: 'gt', weight: 1 }],
     }))).toBeNull()
   })
@@ -139,13 +121,7 @@ describe('derived metric evaluation', () => {
       }),
     ]
 
-    const result = evaluateDerivedMetric({
-      items,
-      metricKeys: ['q1', 'q2'],
-      categoricalKeys: ['dataset_from'],
-      spec: makeSpec(),
-      totalItems: 2,
-    })
+    const result = evaluateDerivedMetric({ ...rubricInputs, items, spec: makeRubric(), totalItems: 2 })
 
     expect(result.status).toBe('valid')
     expect(result.key).toBe('@derived/rubric_1')
@@ -160,26 +136,19 @@ describe('derived metric evaluation', () => {
   })
 
   it('treats missing categorical keys as unavailable and absent item values as no bonus', () => {
-    const items = [
-      makeItem('/a.jpg', { metrics: { q1: 2, q2: 3 } }),
-    ]
+    const items = [makeItem('/a.jpg', { metrics: { q1: 2, q2: 3 } })]
     const unavailable = evaluateDerivedMetric({
+      ...rubricInputs,
       items,
-      metricKeys: ['q1', 'q2'],
       categoricalKeys: [],
-      spec: makeSpec(),
+      spec: makeRubric(),
     })
 
     expect(unavailable.status).toBe('unavailable')
     expect(unavailable.missingCategoricalKeys).toEqual(['dataset_from'])
     expect(unavailable.items).toBe(items)
 
-    const available = evaluateDerivedMetric({
-      items,
-      metricKeys: ['q1', 'q2'],
-      categoricalKeys: ['dataset_from'],
-      spec: makeSpec(),
-    })
+    const available = evaluateDerivedMetric({ ...rubricInputs, items, spec: makeRubric() })
 
     expect(available.status).toBe('valid')
     expect(available.items[0].metrics?.['@derived/rubric_1']).toBe(8)
@@ -191,13 +160,9 @@ describe('derived metric evaluation', () => {
       makeItem('/b.jpg', { metrics: {} }),
     ]
     const result = evaluateDerivedMetric({
+      ...singleInput,
       items,
-      metricKeys: ['q1'],
-      categoricalKeys: [],
-      spec: makeSpec({
-        numericTerms: [{ key: 'q1', weight: 1, missing: 'invalid', zNormalize: false }],
-        categoricalTerms: [],
-      }),
+      spec: makeDerivedMetricSpec({ intercept: 1 }),
     })
 
     expect(result.status).toBe('valid')
@@ -213,16 +178,7 @@ describe('derived metric evaluation', () => {
       makeItem('/mid.jpg', { metrics: { q1: 10 } }),
       makeItem('/high.jpg', { metrics: { q1: 20 } }),
     ]
-    const result = evaluateDerivedMetric({
-      items,
-      metricKeys: ['q1'],
-      categoricalKeys: [],
-      spec: makeSpec({
-        intercept: 0,
-        numericTerms: [{ key: 'q1', weight: 1, missing: 'invalid', zNormalize: true }],
-        categoricalTerms: [],
-      }),
-    })
+    const result = evaluateNormalized(items)
 
     expect(result.status).toBe('valid')
     expect(result.items[0].metrics?.['@derived/rubric_1']).toBeCloseTo(-Math.sqrt(3 / 2))
@@ -239,16 +195,7 @@ describe('derived metric evaluation', () => {
     [[1e308, 1e308, 1e308], [0, 0, 0]],
   ])('normalizes finite values %j and excludes missing inputs', (values, expected) => {
     const items = values.map((value, i) => makeItem(`/${i}.jpg`, { metrics: { q1: value } }))
-    const result = evaluateDerivedMetric({
-      items: [...items, makeItem('/missing.jpg')],
-      metricKeys: ['q1'],
-      categoricalKeys: [],
-      spec: makeSpec({
-        intercept: 0,
-        numericTerms: [{ key: 'q1', weight: 1, missing: 'invalid', zNormalize: true }],
-        categoricalTerms: [],
-      }),
-    })
+    const result = evaluateNormalized([...items, makeItem('/missing.jpg')])
     expect(result.validCount).toBe(values.length)
     expect(result.invalidCount).toBe(1)
     const scores = result.items.map((item) => item.metrics?.['@derived/rubric_1'] ?? NaN)
@@ -266,7 +213,7 @@ describe('derived metric evaluation', () => {
       items,
       metricKeys: ['q1'],
       categoricalKeys: ['dataset_from'],
-      spec: makeSpec(),
+      spec: makeRubric(),
       loadedCount: 1,
       totalItems: 5,
     })
@@ -283,20 +230,9 @@ describe('derived metric evaluation', () => {
       metrics: { q1: 1, q2: 2 },
       categoricals: { dataset_from: 'gt' },
     })]
-    const spec = makeSpec()
-
-    const unavailable = evaluateDerivedMetric({
-      items,
-      metricKeys: ['q1'],
-      categoricalKeys: ['dataset_from'],
-      spec,
-    })
-    const available = evaluateDerivedMetric({
-      items,
-      metricKeys: ['q1', 'q2'],
-      categoricalKeys: ['dataset_from'],
-      spec,
-    })
+    const input = { ...rubricInputs, items, spec: makeRubric() }
+    const unavailable = evaluateDerivedMetric({ ...input, metricKeys: ['q1'] })
+    const available = evaluateDerivedMetric(input)
 
     expect(unavailable.status).toBe('unavailable')
     expect(unavailable.missingMetricKeys).toEqual(['q2'])
@@ -306,20 +242,8 @@ describe('derived metric evaluation', () => {
 
   it('distinguishes malformed saved specs from an absent derived metric', () => {
     const items = [makeItem('/a.jpg', { metrics: { q1: 1 } })]
-    const invalidSpec = {
-      version: 1,
-      id: 'rubric_1',
-      name: 'Saved score',
-      intercept: Number.NaN,
-      numericTerms: [],
-      categoricalTerms: [],
-    }
-    const result = evaluateDerivedMetric({
-      items,
-      metricKeys: ['q1'],
-      categoricalKeys: [],
-      spec: invalidSpec,
-    })
+    const spec = makeDerivedMetricSpec({ name: 'Saved score', intercept: Number.NaN, numericTerms: [] })
+    const result = evaluateDerivedMetric({ ...singleInput, items, spec })
 
     expect(result.status).toBe('invalid')
     expect(result.key).toBe('@derived/rubric_1')
@@ -357,9 +281,9 @@ describe('derived metric evaluation', () => {
       items,
       metricKeys: ['q1', '@derived/raw'],
       categoricalKeys: [],
-      spec: makeSpec({
+      spec: makeDerivedMetricSpec({
+        intercept: 1,
         numericTerms: [{ key: 'q1', weight: 1, missing: 'invalid', zNormalize: true }],
-        categoricalTerms: [],
       }),
       backendStatus: {
         key: '@derived/rubric_1',
@@ -390,18 +314,11 @@ describe('derived metric evaluation', () => {
   })
 
   it('preserves a pending backend-derived key without synthesizing browse scores', () => {
-    const items = [
-      makeItem('/a.jpg', { metrics: { q1: 1 } }),
-    ]
-
+    const items = [makeItem('/a.jpg', { metrics: { q1: 1 } })]
     const result = evaluateBackendDerivedMetric({
+      ...singleInput,
       items,
-      metricKeys: ['q1'],
-      categoricalKeys: [],
-      spec: makeSpec({
-        numericTerms: [{ key: 'q1', weight: 1, missing: 'invalid', zNormalize: false }],
-        categoricalTerms: [],
-      }),
+      spec: makeDerivedMetricSpec({ intercept: 1 }),
       backendStatus: null,
       loadedCount: 1,
       totalItems: 50,
@@ -418,16 +335,13 @@ describe('derived metric evaluation', () => {
   it('preserves invalid saved definitions while backend status is absent', () => {
     const result = evaluateBackendDerivedMetric({
       items: [makeItem('/a.jpg', { metrics: { q1: 1 } })],
-      metricKeys: ['q1'],
-      categoricalKeys: [],
-      spec: {
-        version: 1,
+      ...singleInput,
+      spec: makeDerivedMetricSpec({
         id: 'broken_score',
         name: 'Broken score',
         intercept: Number.NaN,
         numericTerms: [],
-        categoricalTerms: [],
-      },
+      }),
       backendStatus: null,
     })
 

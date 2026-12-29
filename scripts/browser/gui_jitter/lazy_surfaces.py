@@ -78,12 +78,15 @@ def exercise_tool_retry(
     page.set_default_timeout(timeout_ms)
     violations: list[str] = []
 
-    def fail_once(route: Any) -> None:
+    def unavailable(route: Any) -> None:
         route.fulfill(status=503, headers={"Cache-Control": "no-store"}, body="")
 
     try:
-        page.route("**/Inspector-*.css", fail_once, times=1)
-        page.route("**/CompareViewer-*.js", fail_once, times=1)
+        page.route("**/Inspector-*.css", unavailable, times=1)
+        # Chromium can retry a failed module preload during the same import.
+        # Simulate an outage until the user explicitly retries the operation.
+        compare_script = "**/CompareViewer-*.js"
+        page.route(compare_script, unavailable)
         page.goto(gallery_url, wait_until="domcontentloaded")
         wait_for_grid(page, timeout_ms)
         first = page.locator(f'[id="cell-{quote(first_path, safe="")}"]')
@@ -123,6 +126,7 @@ def exercise_tool_retry(
         if not page.evaluate("window.retryFocused"):
             violations.append("Compare moved focus away from Retry before Enter")
             return violations
+        page.unroute(compare_script, unavailable)
         page.keyboard.press("Enter")
         page.locator('[data-compare-image="b"]').wait_for()
         paths = page.locator("[data-compare-image]").evaluate_all(

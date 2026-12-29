@@ -1,5 +1,3 @@
-export type PointerType = 'mouse' | 'touch' | 'pen' | 'unknown'
-
 export interface TapOpenCheckInput {
   pointerType: string | null | undefined
   multiSelectMode: boolean

@@ -4,12 +4,23 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
-from PIL import Image
 
 from lenslet.web.app.factory import create_app
 from lenslet.web.sync.labels import _load_label_state
 from lenslet.workspace import Workspace
+from tests.helpers import app_client, make_image
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> Workspace:
+    return Workspace(root=tmp_path / ".lenslet", can_write=True)
+
+
+@pytest.fixture
+def gallery(tmp_path: Path) -> Path:
+    root = tmp_path / "gallery"
+    make_image(root / "sample.jpg", (4, 4), (32, 64, 128))
+    return root
 
 
 def test_workspace_for_parquet_uses_sidecar_and_cache_paths(tmp_path: Path) -> None:
@@ -25,9 +36,7 @@ def test_workspace_for_parquet_uses_sidecar_and_cache_paths(tmp_path: Path) -> N
     assert workspace.labels_snapshot_path() == tmp_path / "items.parquet.lenslet.labels.snapshot.json"
 
 
-def test_workspace_views_round_trip(tmp_path: Path) -> None:
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
-
+def test_workspace_views_round_trip(workspace: Workspace) -> None:
     assert workspace.load_views() == {"version": 1, "views": []}
 
     payload = {
@@ -42,8 +51,7 @@ def test_workspace_views_round_trip(tmp_path: Path) -> None:
     assert workspace.load_views() == payload
 
 
-def test_workspace_labels_snapshot_round_trip(tmp_path: Path) -> None:
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
+def test_workspace_labels_snapshot_round_trip(workspace: Workspace) -> None:
     payload = {
         "version": 1,
         "last_event_id": 7,
@@ -66,9 +74,7 @@ def test_workspace_labels_snapshot_round_trip(tmp_path: Path) -> None:
     assert workspace.read_labels_snapshot() == payload
 
 
-def test_workspace_labels_log_compaction_keeps_newer_entries(tmp_path: Path) -> None:
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
-
+def test_workspace_labels_log_compaction_keeps_newer_entries(workspace: Workspace) -> None:
     workspace.append_labels_log({"id": 1, "path": "/shots/first.jpg", "version": 2})
     workspace.append_labels_log({"id": 2, "path": "/shots/second.jpg", "version": 4})
 
@@ -102,7 +108,7 @@ def test_temp_workspace_key_is_stable_for_same_dataset_root(tmp_path: Path) -> N
 
 
 def test_temp_workspace_root_resolves_gettempdir_lazily(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     temp_root = tmp_path / "runtime-temp"
@@ -117,9 +123,7 @@ def test_temp_workspace_root_resolves_gettempdir_lazily(
     assert workspace.is_temp_workspace() is True
 
 
-def test_workspace_read_results_distinguish_missing_and_invalid_views(tmp_path: Path) -> None:
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
-
+def test_workspace_read_results_distinguish_missing_and_invalid_views(workspace: Workspace) -> None:
     missing = workspace.load_views_result()
     assert missing.status == "missing"
     assert missing.value == {"version": 1, "views": []}
@@ -133,72 +137,45 @@ def test_workspace_read_results_distinguish_missing_and_invalid_views(tmp_path: 
     assert invalid.value == {"version": 1, "views": []}
 
 
-def test_workspace_read_results_distinguish_missing_and_invalid_snapshot(tmp_path: Path) -> None:
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
-
-    missing = workspace.read_labels_snapshot_result()
-    assert missing.status == "missing"
-    assert missing.value is None
-
-    workspace.ensure()
-    snapshot_path = workspace.labels_snapshot_path()
-    assert snapshot_path is not None
-    snapshot_path.write_text("{invalid json", encoding="utf-8")
-
-    invalid = workspace.read_labels_snapshot_result()
-    assert invalid.status == "invalid"
-    assert invalid.value is None
-
-
-def test_workspace_read_results_report_partial_log_corruption(tmp_path: Path) -> None:
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
-    workspace.ensure()
-    log_path = workspace.labels_log_path()
-    assert log_path is not None
-    log_path.write_text(
-        "\n".join(
-            [
-                '{"id":1,"path":"/shots/first.jpg","version":2}',
-                "not-json",
-                '{"id":2,"path":"/shots/second.jpg","version":3}',
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    result = workspace.read_labels_log_result()
-
-    assert result.status == "partial"
-    assert result.invalid_entries == 1
-    assert [entry["id"] for entry in result.value] == [1, 2]
-
-
-def test_workspace_read_results_recover_durable_prefix_before_unterminated_tail(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("tail", "status", "ids"),
+    [
+        ('not-json\n{"id":2,"path":"/shots/second.jpg","version":3}\n', "partial", [1, 2]),
+        ('{"id":2,"path":"/shots/second.jpg"', "recoverable_tail", [1]),
+    ],
+    ids=["corrupt-line", "unterminated-tail"],
+)
+def test_workspace_reads_valid_log_entries_around_corruption(
+    workspace: Workspace, tail: str, status: str, ids: list[int],
 ) -> None:
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
     workspace.ensure()
     log_path = workspace.labels_log_path()
     assert log_path is not None
-    log_path.write_text(
-        '{"id":1,"path":"/shots/first.jpg","version":2}\n'
-        '{"id":2,"path":"/shots/second.jpg"',
-        encoding="utf-8",
-    )
+    first = '{"id":1,"path":"/shots/first.jpg","version":2}\n'
+    log_path.write_text(first + tail, encoding="utf-8")
 
     result = workspace.read_labels_log_result()
 
-    assert result.status == "recoverable_tail"
-    assert [entry["id"] for entry in result.value] == [1]
+    assert result.status == status
+    if status == "partial":
+        assert result.invalid_entries == 1
+    assert [entry["id"] for entry in result.value] == ids
 
 
-def test_load_label_state_fails_on_corrupt_workspace_persistence(tmp_path: Path) -> None:
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
+@pytest.mark.parametrize(
+    "damaged", [b"{invalid json", b'{"items":"\xff"}', b'{"items":[]}'],
+    ids=["json", "utf8", "schema"],
+)
+def test_unreadable_snapshot_is_not_an_empty_workspace(workspace: Workspace, damaged: bytes) -> None:
+    missing = workspace.read_labels_snapshot_result()
+    assert missing.status == "missing" and missing.value is None
+
     workspace.ensure()
-    snapshot_path = workspace.labels_snapshot_path()
-    assert snapshot_path is not None
-    snapshot_path.write_text("{invalid json", encoding="utf-8")
+    path = workspace.labels_snapshot_path()
+    assert path is not None
+    path.write_bytes(damaged)
+    invalid = workspace.read_labels_snapshot_result()
+    assert invalid.status == "invalid" and invalid.value is None
 
     class _Storage:
         def ensure_sidecar(self, _path: str) -> dict:
@@ -209,19 +186,17 @@ def test_load_label_state_fails_on_corrupt_workspace_persistence(tmp_path: Path)
 
     with pytest.raises(RuntimeError, match="workspace labels snapshot is unreadable"):
         _load_label_state(_Storage(), workspace)
+    assert path.read_bytes() == damaged
 
 
-def test_views_route_fails_when_workspace_views_are_corrupt(tmp_path: Path) -> None:
-    root = tmp_path / "gallery"
-    root.mkdir()
-    Image.new("RGB", (4, 4), color=(32, 64, 128)).save(root / "sample.jpg", format="JPEG")
-    views_path = root / ".lenslet" / "views.json"
+@pytest.mark.anyio
+async def test_views_route_fails_when_workspace_views_are_corrupt(gallery: Path) -> None:
+    views_path = gallery / ".lenslet" / "views.json"
     views_path.parent.mkdir(parents=True, exist_ok=True)
     views_path.write_text("{invalid json", encoding="utf-8")
 
-    client = TestClient(create_app(str(root)))
-
-    response = client.get("/views")
+    async with app_client(create_app(str(gallery)), lifespan=False) as client:
+        response = await client.get("/views")
 
     assert response.status_code == 500
     assert response.json() == {
@@ -230,12 +205,8 @@ def test_views_route_fails_when_workspace_views_are_corrupt(tmp_path: Path) -> N
     }
 
 
-def test_views_routes_publish_error_response_contracts(tmp_path: Path) -> None:
-    root = tmp_path / "gallery"
-    root.mkdir()
-    Image.new("RGB", (4, 4), color=(32, 64, 128)).save(root / "sample.jpg", format="JPEG")
-
-    schema = create_app(str(root)).openapi()
+def test_views_routes_publish_error_response_contracts(gallery: Path) -> None:
+    schema = create_app(str(gallery)).openapi()
     get_responses = schema["paths"]["/views"]["get"]["responses"]
     put_responses = schema["paths"]["/views"]["put"]["responses"]
 

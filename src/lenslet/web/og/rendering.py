@@ -4,17 +4,7 @@ import io
 
 from PIL import Image, ImageDraw, ImageFont
 
-from .style import (
-    OG_IMAGE_HEIGHT,
-    OG_IMAGE_WIDTH,
-    OG_IMAGES_X,
-    OG_IMAGES_Y,
-    OG_PIXELS_PER_IMAGE,
-    OG_STYLE,
-    OG_STYLES,
-    OG_TILE_GAP,
-    resolve_style,
-)
+from .style import OG_IMAGE_HEIGHT, OG_IMAGE_WIDTH
 
 _IMAGE_TILE_ERRORS = (Image.DecompressionBombError, OSError, SyntaxError, TypeError, ValueError)
 _FONT_LOAD_ERRORS = (OSError, TypeError, ValueError)

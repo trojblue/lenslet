@@ -5,6 +5,7 @@ import type { ExportComparisonOutputFormat } from '../../../lib/types'
 import { api } from '../../../api/client'
 import {
   type ExportComparisonPayloadResult,
+  type ExportComparisonPayloadV2Args,
   DEFAULT_EXPORT_COMPARISON_EMBED_METADATA,
   EXPORT_COMPARISON_MIN_SELECTIONS_MESSAGE,
   buildComparisonExportFilename,
@@ -38,7 +39,7 @@ export type ComparisonExportFailure = {
   field?: 'labels' | 'metadata'
 }
 
-type UseInspectorCompareExportResult = {
+export type ComparisonExportControls = {
   compareExportLabelsText: string
   compareExportEmbedMetadata: boolean
   compareExportReverseOrder: boolean
@@ -46,38 +47,17 @@ type UseInspectorCompareExportResult = {
   compareExportMode: 'png' | 'gif' | null
   compareExportError: ComparisonExportFailure | null
   compareExportBusy: boolean
-  handleCompareExportLabelsTextChange: (value: string) => void
-  handleCompareExportEmbedMetadataChange: (checked: boolean) => void
-  handleCompareExportReverseOrderChange: (checked: boolean) => void
-  handleCompareExportHighQualityGifChange: (checked: boolean) => void
-  runComparisonExport: (outputFormat: ExportComparisonOutputFormat) => Promise<void>
-}
-
-type BuildInspectorComparisonExportPayloadArgs = {
-  selectedPaths: string[]
-  labelsText: string
-  embedMetadata: boolean
-  reverseOrder: boolean
-  outputFormat: ExportComparisonOutputFormat
-  highQualityGif: boolean
+  onCompareExportLabelsTextChange: (value: string) => void
+  onCompareExportEmbedMetadataChange: (checked: boolean) => void
+  onCompareExportReverseOrderChange: (checked: boolean) => void
+  onCompareExportHighQualityGifChange: (checked: boolean) => void
+  onComparisonExport: (outputFormat: ExportComparisonOutputFormat) => void
 }
 
 export function buildInspectorComparisonExportPayload({
-  selectedPaths,
-  labelsText,
-  embedMetadata,
-  reverseOrder,
-  outputFormat,
-  highQualityGif,
-}: BuildInspectorComparisonExportPayloadArgs): ExportComparisonPayloadResult {
-  return buildExportComparisonPayload({
-    paths: selectedPaths,
-    labelsText,
-    embedMetadata,
-    reverseOrder,
-    outputFormat,
-    highQualityGif,
-  })
+  selectedPaths, ...options
+}: Omit<ExportComparisonPayloadV2Args, 'paths'> & { selectedPaths: string[] }): ExportComparisonPayloadResult {
+  return buildExportComparisonPayload({ ...options, paths: selectedPaths })
 }
 
 export function labelsForOrderedPaths(paths: string[], text: string, next: string[]): string {
@@ -139,7 +119,7 @@ export function useInspectorCompareExport({
   scopeKey,
   presentationPending,
   onActionStart,
-}: UseInspectorCompareExportParams): UseInspectorCompareExportResult {
+}: UseInspectorCompareExportParams): ComparisonExportControls {
   const [stored, setLabels] = useState<ExportLabelState>({ scopeKey })
   const labels = reconcileExportLabels(stored, scopeKey, gallerySelection, presentationPending)
   if (labels !== stored) setLabels(labels)
@@ -149,8 +129,8 @@ export function useInspectorCompareExport({
   const [compareExportEmbedMetadata, setCompareExportEmbedMetadata] = useExportPreference(
     'embedMetadata', DEFAULT_EXPORT_COMPARISON_EMBED_METADATA,
   )
-  const [compareExportReverseOrder, handleCompareExportReverseOrderChange] = useExportPreference('reverseOrder', false)
-  const [compareExportHighQualityGif, handleCompareExportHighQualityGifChange] = useExportPreference('highQualityGif', false)
+  const [compareExportReverseOrder, onCompareExportReverseOrderChange] = useExportPreference('reverseOrder', false)
+  const [compareExportHighQualityGif, onCompareExportHighQualityGifChange] = useExportPreference('highQualityGif', false)
   const [compareExportMode, setCompareExportMode] = useState<'png' | 'gif' | null>(null)
   const [compareExportError, setCompareExportError] = useState<ComparisonExportFailure | null>(null)
   const compareExportBusy = compareExportMode !== null
@@ -166,18 +146,18 @@ export function useInspectorCompareExport({
     }
   }, [scopeKey, selectionKey])
 
-  const handleCompareExportLabelsTextChange = useCallback((value: string) => {
+  const onCompareExportLabelsTextChange = useCallback((value: string) => {
     const draft = value ? { paths: selectedPaths, text: value } : undefined
     setLabels({ scopeKey, draft, presented: draft })
     setCompareExportError((error) => error?.field === 'labels' ? null : error)
   }, [scopeKey, selectedPaths])
 
-  const handleCompareExportEmbedMetadataChange = useCallback((checked: boolean) => {
+  const onCompareExportEmbedMetadataChange = useCallback((checked: boolean) => {
     setCompareExportEmbedMetadata(checked)
     setCompareExportError((error) => error?.field === 'metadata' ? null : error)
   }, [setCompareExportEmbedMetadata])
 
-  const runComparisonExport = useCallback(
+  const onComparisonExport = useCallback(
     async (outputFormat: ExportComparisonOutputFormat) => {
       if (request.current) return
       onActionStart?.()
@@ -237,10 +217,10 @@ export function useInspectorCompareExport({
     compareExportMode,
     compareExportError,
     compareExportBusy,
-    handleCompareExportLabelsTextChange,
-    handleCompareExportEmbedMetadataChange,
-    handleCompareExportReverseOrderChange,
-    handleCompareExportHighQualityGifChange,
-    runComparisonExport,
+    onCompareExportLabelsTextChange,
+    onCompareExportEmbedMetadataChange,
+    onCompareExportReverseOrderChange,
+    onCompareExportHighQualityGifChange,
+    onComparisonExport,
   }
 }

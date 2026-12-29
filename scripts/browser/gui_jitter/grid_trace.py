@@ -62,48 +62,47 @@ def install_browse_query_controller(page: Any) -> None:
     )
 
 
-def configure_browse_queries(page: Any, **updates: Any) -> None:
-    page.evaluate(
+def configure_browse_queries(page: Any, **updates: Any) -> int:
+    return page.evaluate(
         """updates => {
           const controller = window.__lensletBrowseQueryController;
           if (!controller) throw new Error('browse query controller is not installed');
           Object.assign(controller, updates);
+          return controller.requests.length;
         }""",
         updates,
     )
 
 
-def browse_query_request_count(page: Any) -> int:
-    return int(page.evaluate("() => window.__lensletBrowseQueryController?.requests.length || 0"))
+def begin_browse_transition(page: Any, **updates: Any) -> int:
+    """Record the current request count and pre-action paint before the caller acts."""
+    count = configure_browse_queries(page, **updates)
+    start_browse_frame_trace(page)
+    return count
 
 
-def wait_for_browse_query(page: Any, previous_count: int, timeout_ms: float) -> None:
+def wait_for_browse_query(page: Any, previous_count: int) -> None:
     page.wait_for_function(
-        """previous => (
-          (window.__lensletBrowseQueryController?.requests.length || 0) > previous
-        )""",
+        "previous => window.__lensletBrowseQueryController.requests.length > previous",
         arg=previous_count,
-        timeout=timeout_ms,
     )
 
 
-def check_compare_during_search(page: Any, search: Any, button: Any, timeout_ms: float) -> None:
+def check_compare_during_search(page: Any, search: Any, button: Any) -> None:
     """New comparisons wait for the membership check, even during typing."""
-    request_count = browse_query_request_count(page)
-    configure_browse_queries(page, textDelays={"sample_": 450})
-    start_browse_frame_trace(page)
+    request_count = begin_browse_transition(page, textDelays={"sample_": 450})
     search.fill("sample_")
     if button.is_enabled():
         raise SmokeFailure("Compare opened to a stale pair during search debounce")
-    wait_for_browse_query(page, request_count, timeout_ms)
-    wait_for_steady_presentation(page, timeout_ms)
+    wait_for_browse_query(page, request_count)
+    wait_for_steady_presentation(page)
     frames = stop_browse_frame_trace(page)
     pending = [frame for frame in frames if frame["phase"] in {"grace", "loading"}]
     if not pending or not all(frame["compareDisabled"] for frame in pending) or not button.is_enabled():
         raise SmokeFailure("Compare must stay disabled only until both photos match the new search")
 
 
-def restore_compare_search(page: Any, button: Any, query: str, timeout_ms: float) -> None:
+def restore_compare_search(page: Any, button: Any, query: str) -> None:
     """Back can restore an existing comparison and a different search together."""
     dialog = page.get_by_role("dialog", name="Compare images")
     button.click()
@@ -120,12 +119,10 @@ def restore_compare_search(page: Any, button: Any, query: str, timeout_ms: float
         history.pushState({ ...workspace, compare }, '', address);
         history.pushState({ ...workspace, localView }, '', current);
     }""", query)
-    request_count = browse_query_request_count(page)
-    configure_browse_queries(page, textDelays={query: 1_100})
-    start_browse_frame_trace(page)
+    request_count = begin_browse_transition(page, textDelays={query: 1_100})
     page.go_back()
     dialog.wait_for()
-    wait_for_browse_query(page, request_count, timeout_ms)
+    wait_for_browse_query(page, request_count)
 
 
 # When the menu is open, check its visible ratings independently of the
@@ -246,37 +243,69 @@ def stop_browse_frame_trace(page: Any) -> list[dict[str, Any]]:
           return frames;
         }"""
     )
-    if not isinstance(frames, list):
+    if not isinstance(frames, list) or not frames or not all(isinstance(frame, dict) for frame in frames):
         raise SmokeFailure("Failed to capture browse presentation frames.")
-    return [frame for frame in frames if isinstance(frame, dict)]
+    return frames
 
 
-def wait_for_steady_count(page: Any, current: int, timeout_ms: float) -> None:
+def wait_for_steady_presentation(page: Any, count: int | None = None) -> None:
     page.wait_for_function(
         """expected => {
           const grid = document.querySelector('[role="grid"][aria-label="Gallery"]');
+          if (grid?.dataset.gridPresentationPhase !== 'steady' || grid.ariaBusy === 'true') return false;
+          if (expected === null) return true;
           const label = (document.querySelector('.toolbar-count')?.textContent || '').trim();
-          const parsed = Number.parseInt(label.replaceAll(',', ''), 10);
-          return grid?.getAttribute('data-grid-presentation-phase') === 'steady'
-            && grid.getAttribute('aria-busy') !== 'true'
-            && parsed === expected;
+          return Number.parseInt(label.replaceAll(',', ''), 10) === expected;
         }""",
-        arg=current,
-        timeout=timeout_ms,
-    )
-
-
-def wait_for_steady_presentation(page: Any, timeout_ms: float) -> None:
-    page.wait_for_function(
-        """() => {
-          const grid = document.querySelector('[role="grid"][aria-label="Gallery"]');
-          return grid?.getAttribute('data-grid-presentation-phase') === 'steady'
-            && grid.getAttribute('aria-busy') !== 'true';
-        }""",
-        timeout=timeout_ms,
+        arg=count,
     )
 
 
 def read_filter_rating_counts(page: Any) -> dict[str, int]:
     result = page.evaluate(_FILTER_RATING_COUNTS) or {}
     return {str(key): int(value) for key, value in result.items()}
+
+
+def _phase_frames(frames: list[dict[str, Any]], *phases: str) -> list[dict[str, Any]]:
+    return [frame for frame in frames if frame.get("phase") in phases]
+
+
+def _transition_identity_violations(
+    name: str,
+    frames: list[dict[str, Any]],
+) -> list[str]:
+    violations: list[str] = []
+    pending_indexes = [
+        index for index, frame in enumerate(frames) if frame.get("phase") in {"grace", "loading"}
+    ]
+    if not pending_indexes:
+        return violations
+    before = _phase_frames(frames[:pending_indexes[0]], "steady")
+    after = _phase_frames(frames[pending_indexes[-1] + 1:], "steady")
+    if not before:
+        return [f"{name}: missing pre-transition steady identity frame"]
+    prior = before[-1]
+    terminal = after[0] if after else None
+    pending = [frames[index] for index in pending_indexes]
+    for key, message in (
+        ("paths", "changed retained visible membership"),
+        ("presentedTarget", "changed the presented target identity"),
+        ("epoch", "advanced the presentation epoch"),
+        ("railIdentity", "reshaped the retained metric rail"),
+    ):
+        if any(frame.get(key) != prior.get(key) for frame in pending):
+            violations.append(f"{name}: pending {message}")
+    if any(frame.get("requestedTarget") == frame.get("presentedTarget") for frame in pending):
+        violations.append(f"{name}: pending did not distinguish requested and presented targets")
+    if any(not frame.get("interactionDisabled") for frame in pending):
+        violations.append(f"{name}: retained membership remained interactive while pending")
+    if any(frame.get("railActive") and not frame.get("railInteractionDisabled") for frame in pending):
+        violations.append(f"{name}: active metric rail remained interactive while pending")
+    if terminal is None or terminal.get("presentedTarget") != terminal.get("requestedTarget"):
+        violations.append(f"{name}: terminal steady identity did not match the requested target")
+    elif (
+        terminal.get("presentedTarget") != prior.get("presentedTarget")
+        and int(terminal.get("epoch") or 0) <= int(prior.get("epoch") or 0)
+    ):
+        violations.append(f"{name}: terminal target did not advance the presentation epoch")
+    return violations

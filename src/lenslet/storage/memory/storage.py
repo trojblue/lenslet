@@ -4,6 +4,7 @@ from collections.abc import Iterable
 import hashlib
 import logging
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Any
@@ -12,7 +13,6 @@ from ..local.storage import LocalStorage
 from .cache import MemoryCacheInvalidationMixin
 from .index import (
     BuiltMemoryItem,
-    IndexBuildState,
     MemoryBrowseIndex,
     MemoryBrowseItem,
     MemoryIndexBuildError,
@@ -74,9 +74,6 @@ class MemoryStorage(SidecarStateMixin, MemoryCacheInvalidationMixin, MemoryMedia
     def _normalize_path(self, path: str) -> str:
         return path.strip("/") if path else ""
 
-    def _normalize_item_path(self, path: str) -> str:
-        return self._normalize_path(path)
-
     _canonical_sidecar_key = staticmethod(canonical_sidecar_key)
 
     def _sidecar_replace_key(self, path: str) -> str:
@@ -102,13 +99,6 @@ class MemoryStorage(SidecarStateMixin, MemoryCacheInvalidationMixin, MemoryMedia
         if recursive:
             return self._recursive_indexes.get(norm)
         return None
-
-    def _store_index(self, norm: str, index: MemoryBrowseIndex, *, lightweight: bool) -> None:
-        if lightweight:
-            self._recursive_indexes[norm] = index
-        else:
-            self._indexes[norm] = index
-            self._recursive_indexes.pop(norm, None)
 
     def _compute_browse_signature(self) -> str:
         root = self.local.root_real
@@ -168,24 +158,20 @@ class MemoryStorage(SidecarStateMixin, MemoryCacheInvalidationMixin, MemoryMedia
         return self.local.etag(path)
 
     def load_index(self, path: str) -> MemoryBrowseIndex | None:
-        """Load a full folder index, building and caching it when absent."""
-        norm = self._normalize_path(path)
-        cached = self._cached_index(norm, recursive=False)
-        if cached is not None:
-            return cached
-        try:
-            return self._build_index(path, lightweight=False)
-        except (FileNotFoundError, ValueError):
-            return None
+        """Build a full index even if a lightweight copy exists."""
+        return self._load_index(path, lightweight=False)
 
     def load_recursive_index(self, path: str) -> MemoryBrowseIndex | None:
-        """Load a lightweight recursive index, building and caching it when absent."""
+        """Reuse full indexes when available and skip per-file I/O otherwise."""
+        return self._load_index(path, lightweight=True)
+
+    def _load_index(self, path: str, *, lightweight: bool) -> MemoryBrowseIndex | None:
         norm = self._normalize_path(path)
-        cached = self._cached_index(norm, recursive=True)
+        cached = self._cached_index(norm, recursive=lightweight)
         if cached is not None:
             return cached
         try:
-            return self._build_index(path, lightweight=True)
+            return self._build_index(path, norm, lightweight=lightweight)
         except (FileNotFoundError, ValueError):
             return None
 
@@ -205,74 +191,35 @@ class MemoryStorage(SidecarStateMixin, MemoryCacheInvalidationMixin, MemoryMedia
             raise ValueError("empty path")
         if not self._is_supported_image(path):
             raise ValueError("unsupported file type")
-        # Resolve to catch traversal attempts even if file is missing
-        self._abs_path(path)
-        if not self.exists(path):
+        # Resolve first so a traversal attempt raises even for a missing file.
+        if not os.path.exists(self._abs_path(path)):
             raise FileNotFoundError(path)
 
-    def _resolve_build_item_path(
-        self,
-        full: str,
-        *,
-        include_dimensions: bool,
-        include_file_stat: bool,
-    ) -> str | None:
-        if not (include_dimensions or include_file_stat):
-            return None
-        try:
-            return self._abs_path(full)
-        except (OSError, ValueError) as exc:
-            raise MemoryIndexBuildError.from_exception(full, "path resolution", exc) from exc
-
-    def _build_item_file_state(self, full: str, abs_path: str | None, *, include_file_stat: bool) -> tuple[int, float]:
-        if not include_file_stat or abs_path is None:
-            return 0, 0.0
-        try:
-            stat = os.stat(abs_path)
-        except OSError as exc:
-            raise MemoryIndexBuildError.from_exception(full, "stat", exc) from exc
-        return stat.st_size, stat.st_mtime
-
-    def _build_item_dimensions(
-        self,
-        full: str,
-        abs_path: str | None,
-        *,
-        include_dimensions: bool,
-    ) -> tuple[int, int, tuple[int, int] | None]:
-        width, height = self._dimensions.get(full, (0, 0))
-        if not include_dimensions or (width and height) or abs_path is None:
-            return width, height, None
-        try:
-            dims = self._read_dimensions_fast(abs_path)
-        except (OSError, ValueError) as exc:
-            raise MemoryIndexBuildError.from_exception(full, "dimension probe", exc) from exc
-        if dims is None:
-            return width, height, None
-        return dims[0], dims[1], dims
-
-    def _build_item(
-        self,
-        path: str,
-        name: str,
-        idx: int,
-        *,
-        include_dimensions: bool,
-        include_file_stat: bool,
-    ) -> BuiltMemoryItem:
-        """Build a browse item for a single image file."""
+    def _build_item(self, path: str, name: str, idx: int, *, lightweight: bool) -> BuiltMemoryItem:
         full = self.join(path, name)
-        abs_path = self._resolve_build_item_path(
-            full,
-            include_dimensions=include_dimensions,
-            include_file_stat=include_file_stat,
-        )
-        size, mtime = self._build_item_file_state(full, abs_path, include_file_stat=include_file_stat)
-        width, height, dims = self._build_item_dimensions(
-            full,
-            abs_path,
-            include_dimensions=include_dimensions,
-        )
+        size, mtime = 0, 0.0
+        abs_path = None
+        if not lightweight:
+            try:
+                abs_path = self._abs_path(full)
+            except (OSError, ValueError) as exc:
+                raise MemoryIndexBuildError.from_exception(full, "path resolution", exc) from exc
+            try:
+                stat = os.stat(abs_path)
+            except OSError as exc:
+                raise MemoryIndexBuildError.from_exception(full, "stat", exc) from exc
+            size, mtime = stat.st_size, stat.st_mtime
+
+        width, height = self._dimensions.get(full, (0, 0))
+        dims = None
+        if abs_path is not None and not (width and height):
+            try:
+                dims = self._read_dimensions_fast(abs_path)
+            except (OSError, ValueError) as exc:
+                raise MemoryIndexBuildError.from_exception(full, "dimension probe", exc) from exc
+            if dims is not None:
+                width, height = dims
+
         item = MemoryBrowseItem(
             path=full,
             name=name,
@@ -288,150 +235,100 @@ class MemoryStorage(SidecarStateMixin, MemoryCacheInvalidationMixin, MemoryMedia
     def browse_generation(self) -> int:
         return self._browse_generation
 
-    def _effective_workers(self, total: int) -> int:
-        return local_index_worker_count(
-            total,
-            max_workers=self.LOCAL_INDEX_WORKERS,
-            cpu_count=os.cpu_count,
-        )
+    def _index_results(self, path: str, names: list[str], *, lightweight: bool) -> Iterable[BuiltMemoryItem]:
+        if lightweight or len(names) < self.LOCAL_INDEX_PARALLEL_MIN_IMAGES:
+            for idx, name in enumerate(names):
+                yield self._build_item(path, name, idx, lightweight=lightweight)
+            return
 
-    def _prepare_leaf_batch(self, path: str, norm: str, dirs: list[str], *, lightweight: bool) -> bool:
-        # Avoid expensive eager probing when a folder has very high fanout.
-        # The probe only drives progress-bar grouping and should not block indexing.
-        if (not lightweight) and len(dirs) <= self.LEAF_BATCH_MAX_DIRS:
-            self._leaf_batch.maybe_prepare(path, dirs)
-        return (not lightweight) and self._leaf_batch.use_batch(norm, dirs)
-
-    def _show_local_index_progress(self, *, lightweight: bool, total: int, use_leaf_batch: bool) -> bool:
-        return (not lightweight) and total >= self.LOCAL_PROGRESS_MIN_IMAGES and not use_leaf_batch
-
-    def _index_worker_count(self, *, lightweight: bool, total: int) -> int:
-        if lightweight or total < self.LOCAL_INDEX_PARALLEL_MIN_IMAGES:
-            return 0
-        return self._effective_workers(total)
-
-    def _build_index_item_result(self, path: str, name: str, idx: int, *, lightweight: bool) -> BuiltMemoryItem:
-        return self._build_item(
-            path,
-            name,
-            idx,
-            include_dimensions=not lightweight,
-            include_file_stat=not lightweight,
-        )
-
-    def _consume_index_item(self, state: IndexBuildState, result: BuiltMemoryItem) -> None:
-        state.consume(
-            result,
-            dimensions=self._dimensions,
-            progress=self._progress,
-        )
-
-    def _build_index_items_serial(self, path: str, image_files: list[str], *, lightweight: bool, state: IndexBuildState) -> None:
-        for idx, name in enumerate(image_files):
-            self._consume_index_item(
-                state,
-                self._build_index_item_result(path, name, idx, lightweight=lightweight),
-            )
-
-    def _build_index_items_parallel(
-        self,
-        path: str,
-        image_files: list[str],
-        *,
-        lightweight: bool,
-        workers: int,
-        state: IndexBuildState,
-    ) -> None:
+        workers = local_index_worker_count(len(names), max_workers=self.LOCAL_INDEX_WORKERS, cpu_count=os.cpu_count)
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = [
-                executor.submit(self._build_index_item_result, path, name, idx, lightweight=lightweight)
-                for idx, name in enumerate(image_files)
+                executor.submit(self._build_item, path, name, idx, lightweight=False)
+                for idx, name in enumerate(names)
             ]
             for future in as_completed(futures):
-                self._consume_index_item(state, future.result())
+                yield future.result()
 
-    def _build_index_items(self, path: str, image_files: list[str], *, lightweight: bool, show_progress: bool) -> list[MemoryBrowseItem]:
-        state = IndexBuildState.create(len(image_files), show_progress=show_progress)
+    def _build_index_items(
+        self, path: str, names: list[str], *, lightweight: bool, show_progress: bool,
+    ) -> list[MemoryBrowseItem]:
+        total = len(names)
         if show_progress:
-            self._progress(0, state.total, "local")
-        workers = self._index_worker_count(lightweight=lightweight, total=state.total)
-        if workers:
-            self._build_index_items_parallel(path, image_files, lightweight=lightweight, workers=workers, state=state)
-        else:
-            self._build_index_items_serial(path, image_files, lightweight=lightweight, state=state)
-        return state.completed_items()
+            self._progress(0, total, "local")
+        if not names:
+            return []
+        last_print = 0.0
+        # Only the caller mutates shared dimensions. Keep directory order regardless of completion order.
+        items: list[MemoryBrowseItem | None] = [None] * total
+        results = self._index_results(path, names, lightweight=lightweight)
+        for done, (idx, item, dims) in enumerate(results, start=1):
+            items[idx] = item
+            if dims:
+                self._dimensions[item.path] = dims
+            if show_progress:
+                now = time.monotonic()
+                if done == total or now - last_print > 0.1:
+                    self._progress(done, total, "local")
+                    last_print = now
+        return [item for item in items if item is not None]
 
-    def _build_index(self, path: str, *, lightweight: bool) -> MemoryBrowseIndex:
-        """Build and cache folder index. Fast - no image reading."""
-        norm = self._normalize_path(path)
+    def _build_index(self, path: str, norm: str, *, lightweight: bool) -> MemoryBrowseIndex:
         files, dirs = self.list_dir(path)
-        use_leaf_batch = self._prepare_leaf_batch(path, norm, dirs, lightweight=lightweight)
-
-        image_files = [f for f in files if self._is_supported_image(f)]
-        total = len(image_files)
-        show_progress = self._show_local_index_progress(
-            lightweight=lightweight,
-            total=total,
-            use_leaf_batch=use_leaf_batch,
-        )
-        items = self._build_index_items(path, image_files, lightweight=lightweight, show_progress=show_progress)
-
+        # Progress grouping should never trigger eager probes of high-fanout folders.
+        if not lightweight and len(dirs) <= self.LEAF_BATCH_MAX_DIRS:
+            self._leaf_batch.maybe_prepare(path, dirs)
+        use_leaf_batch = not lightweight and self._leaf_batch.use_batch(norm, dirs)
+        names = [f for f in files if self._is_supported_image(f)]
+        show_progress = not lightweight and not use_leaf_batch and len(names) >= self.LOCAL_PROGRESS_MIN_IMAGES
+        items = self._build_index_items(path, names, lightweight=lightweight, show_progress=show_progress)
         index = MemoryBrowseIndex(
             path=path,
             generated_at=datetime.now(timezone.utc).isoformat(),
             items=items,
             dirs=dirs,
         )
-        self._store_index(norm, index, lightweight=lightweight)
+        if lightweight:
+            self._recursive_indexes[norm] = index
+        else:
+            self._indexes[norm] = index
+            self._recursive_indexes.pop(norm, None)
         if use_leaf_batch:
             self._leaf_batch.update(norm)
         return index
 
-    def _all_items(self) -> list[MemoryBrowseItem]:
-        """Return cached items; build root index if nothing is cached yet."""
-        if self._indexes:
-            return [it for idx in self._indexes.values() for it in idx.items]
-        index = self.load_index("/")
-        if index is None:
-            return []
-        return list(index.items)
-
     def search(self, query: str = "", path: str = "/", limit: int = 100) -> list[MemoryBrowseItem]:
-        """Simple in-memory search over cached indexes."""
+        """Search cached folders without assembling all their items up front."""
         q = (query or "").lower()
         scope_norm = normalize_search_path(path)
+        indexes = tuple(self._indexes.values())
+        if not indexes:
+            root = self.load_index("/")
+            if root is None:
+                return []
+            indexes = (root,)
 
         results: list[MemoryBrowseItem] = []
-        for item in self._all_items():
-            if not path_in_scope(logical_path=item.path, scope_norm=scope_norm):
-                continue
-            sidecar_state = self.get_sidecar_readonly(item.path)
-            source, url = sidecar_source_fields(sidecar_state)
-            haystack = build_search_haystack(
-                logical_path=item.path,
-                name=item.name,
-                tags=sidecar_state.get("tags", []),
-                notes=sidecar_state.get("notes", ""),
-                source=source,
-                url=url,
-                include_source_fields=bool(source or url),
-            )
-            if q in haystack:
-                results.append(item)
-                if len(results) >= limit:
-                    break
+        for index in indexes:
+            for item in index.items:
+                if scope_norm and not path_in_scope(logical_path=item.path, scope_norm=scope_norm):
+                    continue
+                sidecar = self.get_sidecar_readonly(item.path)
+                source, url = sidecar_source_fields(sidecar)
+                haystack = build_search_haystack(
+                    logical_path=item.path,
+                    name=item.name,
+                    tags=sidecar.get("tags", []),
+                    notes=sidecar.get("notes", ""),
+                    source=source,
+                    url=url,
+                    include_source_fields=bool(source or url),
+                )
+                if q in haystack:
+                    results.append(item)
+                    if len(results) >= limit:
+                        return results
         return results
-
-    def ensure_sidecar(self, path: str) -> SidecarState:
-        """Get or create sidecar state for an image (in-memory only)."""
-        key = self._canonical_sidecar_key(path)
-        sidecar = self._sidecars.get(key)
-        if sidecar is not None:
-            return sidecar
-
-        sidecar = self.get_sidecar_readonly(path)
-        self._sidecars[key] = sidecar
-        return sidecar
 
     def get_sidecar_readonly(self, path: str) -> SidecarState:
         key = self._canonical_sidecar_key(path)
@@ -442,13 +339,8 @@ class MemoryStorage(SidecarStateMixin, MemoryCacheInvalidationMixin, MemoryMedia
         w, h = self.get_dimensions(path)
         return default_sidecar_state(width=w, height=h)
 
-    def set_sidecar(self, path: str, sidecar: SidecarState) -> None:
-        """Update in-memory sidecar state (session-only, lost on restart)."""
-        key = self._canonical_sidecar_key(path)
-        self._sidecars[key] = copy_sidecar_state(sidecar)
-
     def get_source_path(self, logical_path: str) -> str:
-        norm = self._normalize_item_path(logical_path)
+        norm = self._normalize_path(logical_path)
         if not self.exists(norm):
             raise FileNotFoundError(logical_path)
         return norm
@@ -470,7 +362,7 @@ class MemoryStorage(SidecarStateMixin, MemoryCacheInvalidationMixin, MemoryMedia
                 pending.append(self.join(current, child))
 
     def total_items(self) -> int:
-        return sum(len(index.items) for index in self._walk_scope_indexes("/"))
+        return self.count_in_scope("/")
 
     def items_in_scope(self, path: str) -> list[MemoryBrowseItem]:
         items: list[MemoryBrowseItem] = []
@@ -480,17 +372,17 @@ class MemoryStorage(SidecarStateMixin, MemoryCacheInvalidationMixin, MemoryMedia
         return items
 
     def count_in_scope(self, path: str) -> int:
-        return len(self.items_in_scope(path))
+        return sum(len(index.items) for index in self._walk_scope_indexes(path))
 
     def _rebuild_row_index(self) -> None:
         self._path_to_row = {
-            self._normalize_item_path(item.path): idx
+            self._normalize_path(item.path): idx
             for idx, item in enumerate(self.items_in_scope("/"))
         }
         self._row_index_generation = self._browse_generation
 
     def row_index_for_path(self, path: str) -> int | None:
-        norm = self._normalize_item_path(path)
+        norm = self._normalize_path(path)
         if not norm:
             return None
         if self._row_index_generation != self._browse_generation:

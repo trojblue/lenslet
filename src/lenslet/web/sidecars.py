@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-from fastapi import Request
-
 from ..metrics import normalize_metric_mapping
 from ..storage.base import SidecarPayload, SidecarState
 from ..storage.sidecar_state import ensure_sidecar_fields
-from .auth import request_actor_id
 from .models import Sidecar, SidecarPatch
 from .paths import canonical_path
 
@@ -53,10 +50,6 @@ def sidecar_payload(path: str, sidecar: SidecarState) -> SidecarPayload:
         if metrics is not None:
             payload["metrics"] = metrics
     return payload
-
-
-def updated_by_from_request(request: Request | None) -> str:
-    return request_actor_id(request)
 
 
 def apply_patch_to_sidecar(sidecar: SidecarState, body: SidecarPatch) -> bool:

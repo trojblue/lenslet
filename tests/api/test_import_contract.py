@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import os
+import ast
 import re
-import subprocess
-import sys
+import tomllib
 from pathlib import Path
 from typing import get_type_hints
 
@@ -15,6 +14,7 @@ from lenslet.web.app.builder import BrowseAppContextInputs
 from lenslet.web.app.options import StorageMode
 from lenslet.web.app.storage import StorageAppIdentity
 from lenslet.web.context import AppContext
+from tests.api.import_probe import REPO_ROOT, run_import_probe
 
 
 SERVER_SYMBOLS = (
@@ -45,9 +45,10 @@ TABLE_SYMBOLS = (
     "load_parquet_schema",
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+PACKAGE = REPO_ROOT / "src" / "lenslet"
+WEB = PACKAGE / "web"
 FRONTEND_SRC_ROOT = REPO_ROOT / "frontend" / "src"
-FRONTEND_APP_ROOT = FRONTEND_SRC_ROOT / "app"
+FRONTEND_APP_ROOT = (FRONTEND_SRC_ROOT / "app").resolve()
 FRONTEND_DOWNSTREAM_ROOTS = (
     FRONTEND_SRC_ROOT / "features",
     FRONTEND_SRC_ROOT / "shared",
@@ -95,153 +96,16 @@ IMPORT_SPECIFIER_PATTERN = re.compile(
 DYNAMIC_IMPORT_PATTERN = re.compile(
     r"""import\(\s*["'](?P<dynamic>[^"']+)["']\s*\)"""
 )
-SPRINT1_ROUTE_FILES = (
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "common.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "events.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "export.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "folders.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "index.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "items.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "media.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "og.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "views.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "search.py",
-)
-LEGACY_WEB_ROOT_FILES = (
-    REPO_ROOT / "src" / "lenslet" / "app_base.py",
-    REPO_ROOT / "src" / "lenslet" / "browse_app_builder.py",
-    REPO_ROOT / "src" / "lenslet" / "browse_cache.py",
-    REPO_ROOT / "src" / "lenslet" / "frontend_serving.py",
-    REPO_ROOT / "src" / "lenslet" / "og_cache.py",
-    REPO_ROOT / "src" / "lenslet" / "server_auth.py",
-    REPO_ROOT / "src" / "lenslet" / "server_browse.py",
-    REPO_ROOT / "src" / "lenslet" / "server_context.py",
-    REPO_ROOT / "src" / "lenslet" / "server_factory.py",
-    REPO_ROOT / "src" / "lenslet" / "server_media.py",
-    REPO_ROOT / "src" / "lenslet" / "server_models.py",
-    REPO_ROOT / "src" / "lenslet" / "server_permissions.py",
-    REPO_ROOT / "src" / "lenslet" / "server_routes_common.py",
-    REPO_ROOT / "src" / "lenslet" / "server_routes_embeddings.py",
-    REPO_ROOT / "src" / "lenslet" / "server_routes_index.py",
-    REPO_ROOT / "src" / "lenslet" / "server_routes_og.py",
-    REPO_ROOT / "src" / "lenslet" / "server_routes_presence.py",
-    REPO_ROOT / "src" / "lenslet" / "server_routes_views.py",
-    REPO_ROOT / "src" / "lenslet" / "server_runtime.py",
-    REPO_ROOT / "src" / "lenslet" / "server_sync.py",
-    REPO_ROOT / "src" / "lenslet" / "thumb_cache.py",
-)
-LEGACY_WEB_APP_ASSEMBLY_FILES = (
-    REPO_ROOT / "src" / "lenslet" / "web" / "app_base.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "app_builder.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "app_options.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "factory.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "factory_health.py",
-)
-LEGACY_ROOT_IMPLEMENTATION_FILES = (
-    REPO_ROOT / "src" / "lenslet" / "cli.py",
-    REPO_ROOT / "src" / "lenslet" / "cli_browse.py",
-    REPO_ROOT / "src" / "lenslet" / "cli_browse_args.py",
-    REPO_ROOT / "src" / "lenslet" / "cli_common.py",
-    REPO_ROOT / "src" / "lenslet" / "cli_rank.py",
-    REPO_ROOT / "src" / "lenslet" / "cli_share.py",
-    REPO_ROOT / "src" / "lenslet" / "preindex.py",
-)
-CLI_PREINDEX_PACKAGE_FILES = (
-    REPO_ROOT / "src" / "lenslet" / "cli" / "__init__.py",
-    REPO_ROOT / "src" / "lenslet" / "cli" / "__main__.py",
-    REPO_ROOT / "src" / "lenslet" / "cli" / "main.py",
-    REPO_ROOT / "src" / "lenslet" / "cli" / "browse.py",
-    REPO_ROOT / "src" / "lenslet" / "cli" / "browse_args.py",
-    REPO_ROOT / "src" / "lenslet" / "cli" / "common.py",
-    REPO_ROOT / "src" / "lenslet" / "cli" / "rank.py",
-    REPO_ROOT / "src" / "lenslet" / "cli" / "share.py",
-    REPO_ROOT / "src" / "lenslet" / "storage" / "local" / "__init__.py",
-    REPO_ROOT / "src" / "lenslet" / "storage" / "local" / "preindex.py",
-)
-WEB_RUNTIME_FILES = (
-    REPO_ROOT / "src" / "lenslet" / "web" / "app" / "__init__.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "app" / "base.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "app" / "builder.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "app" / "factory.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "app" / "health.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "app" / "options.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "browse.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "context.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "export" / "__init__.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "export" / "rendering.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "export" / "response.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "frontend.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "generation.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "lifecycle.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "media.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "paths.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "og" / "__init__.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "og" / "data.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "og" / "rendering.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "og" / "style.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "presence_runtime.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "record_update.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "request_headers.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "runtime.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "sidecars.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "time.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "sync" / "__init__.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "sync" / "events.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "sync" / "labels.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "sync" / "presence.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "common.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "index.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "events.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "export.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "folders.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "items.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "media.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "og.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "presence.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "search.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "routes" / "views.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "cache" / "browse.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "cache" / "og.py",
-    REPO_ROOT / "src" / "lenslet" / "web" / "cache" / "thumbs.py",
-)
-
-
-def _run_import_probe(script: str) -> None:
-    env = os.environ.copy()
-    src_path = str(REPO_ROOT / "src")
-    existing_pythonpath = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = (
-        f"{src_path}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else src_path
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=REPO_ROOT,
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr + result.stdout
 
 
 def _iter_import_specifiers(file_path: Path) -> list[str]:
     text = file_path.read_text(encoding="utf-8")
-    specifiers: list[str] = []
-    for match in IMPORT_SPECIFIER_PATTERN.finditer(text):
-        specifier = match.group("from") or match.group("side")
-        if specifier:
-            specifiers.append(specifier)
-    for match in DYNAMIC_IMPORT_PATTERN.finditer(text):
-        specifier = match.group("dynamic")
-        if specifier:
-            specifiers.append(specifier)
-    return specifiers
+    static = [source or side for source, side in IMPORT_SPECIFIER_PATTERN.findall(text)]
+    return static + DYNAMIC_IMPORT_PATTERN.findall(text)
 
 
 def _is_ranking_test_file(file_path: Path) -> bool:
-    if "__tests__" in file_path.parts:
-        return True
-    return file_path.name.endswith(".test.ts") or file_path.name.endswith(".test.tsx")
+    return "__tests__" in file_path.parts or file_path.name.endswith((".test.ts", ".test.tsx"))
 
 
 def _iter_frontend_source_files(root: Path) -> list[Path]:
@@ -253,10 +117,8 @@ def _route_methods(app: object) -> set[tuple[str, str]]:
     for route in getattr(app, "routes", []):
         path = getattr(route, "path", None)
         methods = getattr(route, "methods", None)
-        if not path or not methods:
-            continue
-        for method in methods:
-            route_methods.add((method, path))
+        if path and methods:
+            route_methods.update((method, path) for method in methods)
     return route_methods
 
 
@@ -267,61 +129,36 @@ def test_server_import_contract_symbols() -> None:
 
 
 def test_server_facade_import_does_not_load_optional_rendering_stack() -> None:
-    _run_import_probe(
+    run_import_probe(
         """
-import sys
-import lenslet.server as server
-
-assert hasattr(server, "create_app")
-assert hasattr(server, "og")
-assert "lenslet.web.og.rendering" not in sys.modules
-assert "lenslet.web.app.local" not in sys.modules
-assert "lenslet.storage.local.preindex" not in sys.modules
-assert "lenslet.storage.table.storage" not in sys.modules
-pil_modules = [name for name in sys.modules if name == "PIL" or name.startswith("PIL.")]
-assert pil_modules == [], pil_modules
-"""
+        import lenslet.server as server
+        assert callable(server.create_app) and server.og
+        """,
+        "PIL", "lenslet.web.og.rendering", "lenslet.web.app.local",
+        "lenslet.storage.local.preindex", "lenslet.storage.table.storage",
     )
 
 
 def test_programmatic_api_import_promotes_server_dependencies_without_rendering_stack() -> None:
-    _run_import_probe(
+    run_import_probe(
         """
-import sys
-import lenslet.api as api
-
-assert callable(api.launch)
-assert callable(api.launch_table)
-assert "lenslet.server" in sys.modules
-assert "lenslet.web.og.rendering" not in sys.modules
-pil_modules = [name for name in sys.modules if name == "PIL" or name.startswith("PIL.")]
-assert pil_modules == [], pil_modules
-"""
+        import lenslet.api as api
+        assert callable(api.launch) and callable(api.launch_table)
+        assert "lenslet.server" in sys.modules
+        """,
+        "PIL", "lenslet.web.og.rendering",
     )
 
 
 def test_optional_dependency_boundary_modules_import_without_heavy_runtime_imports() -> None:
-    _run_import_probe(
+    run_import_probe(
         """
-import sys
-import lenslet.embeddings.cache
-import lenslet.embeddings.detect
-import lenslet.embeddings.index
-import lenslet.embeddings.io
-import lenslet.storage.table.launch
-import lenslet.storage.table.launch_sources
-import lenslet.storage.source.media
-import lenslet.ranking.persistence
-
-blocked_prefixes = ("numpy", "faiss", "pyarrow")
-loaded = [
-    name
-    for name in sys.modules
-    if any(name == prefix or name.startswith(f"{prefix}.") for prefix in blocked_prefixes)
-]
-assert loaded == [], loaded
-assert "boto3" not in sys.modules
-"""
+        from lenslet.embeddings import cache, detect, index, io
+        from lenslet.storage.table import launch, launch_sources
+        from lenslet.storage.source import media
+        from lenslet.ranking import persistence
+        """,
+        "numpy", "faiss", "pyarrow", "boto3",
     )
 
 
@@ -337,7 +174,7 @@ def test_table_import_contract_symbols() -> None:
 
 
 def test_public_init_uses_future_annotations() -> None:
-    init_text = (REPO_ROOT / "src" / "lenslet" / "__init__.py").read_text(encoding="utf-8")
+    init_text = (PACKAGE / "__init__.py").read_text(encoding="utf-8")
     assert "from __future__ import annotations" in init_text
 
 
@@ -354,7 +191,7 @@ def test_media_import_contract_symbols() -> None:
 
 def test_ranking_frontend_import_contract() -> None:
     feature_root = RANKING_FEATURE_ROOT.resolve()
-    ranking_files = sorted(feature_root.rglob("*.ts")) + sorted(feature_root.rglob("*.tsx"))
+    ranking_files = _iter_frontend_source_files(RANKING_FEATURE_ROOT)
     assert ranking_files, "expected ranking frontend sources to exist for import contract check"
 
     violations: list[str] = []
@@ -363,26 +200,16 @@ def test_ranking_frontend_import_contract() -> None:
         for specifier in _iter_import_specifiers(source_file):
             if specifier in ALLOWED_RANKING_SHARED_IMPORTS:
                 continue
+            edge = f"{source_file.relative_to(REPO_ROOT)} -> {specifier}"
             if specifier.startswith("."):
                 resolved = (source_file.parent / specifier).resolve()
-                if resolved.is_relative_to(feature_root):
-                    continue
-                violations.append(
-                    f"{source_file.relative_to(REPO_ROOT)} -> {specifier} resolves outside ranking feature"
-                )
-                continue
-            if specifier == "vitest":
-                if is_test_file:
-                    continue
-                violations.append(
-                    f"{source_file.relative_to(REPO_ROOT)} -> vitest import is only allowed in ranking test files"
-                )
-                continue
-            if specifier in ALLOWED_RANKING_BARE_IMPORTS:
-                continue
-            violations.append(
-                f"{source_file.relative_to(REPO_ROOT)} -> {specifier} not in ranking import allowlist"
-            )
+                if not resolved.is_relative_to(feature_root):
+                    violations.append(f"{edge} resolves outside ranking feature")
+            elif specifier == "vitest":
+                if not is_test_file:
+                    violations.append(f"{edge} import is only allowed in ranking test files")
+            elif specifier not in ALLOWED_RANKING_BARE_IMPORTS:
+                violations.append(f"{edge} not in ranking import allowlist")
 
     assert not violations, "ranking import contract violations:\n" + "\n".join(sorted(violations))
 
@@ -393,17 +220,13 @@ def test_frontend_features_and_shared_do_not_import_app_layer() -> None:
         assert root.exists(), f"expected frontend source root to exist: {root.relative_to(REPO_ROOT)}"
         for source_file in _iter_frontend_source_files(root):
             for specifier in _iter_import_specifiers(source_file):
+                edge = f"{source_file.relative_to(REPO_ROOT)} -> {specifier}"
                 if specifier.startswith("."):
                     resolved = (source_file.parent / specifier).resolve()
                     if resolved.is_relative_to(FRONTEND_APP_ROOT):
-                        violations.append(
-                            f"{source_file.relative_to(REPO_ROOT)} -> {specifier} resolves into app layer"
-                        )
-                    continue
-                if specifier == "app" or specifier.startswith("app/"):
-                    violations.append(
-                        f"{source_file.relative_to(REPO_ROOT)} -> {specifier} imports app layer"
-                    )
+                        violations.append(f"{edge} resolves into app layer")
+                elif specifier == "app" or specifier.startswith("app/"):
+                    violations.append(f"{edge} imports app layer")
 
     assert not violations, "frontend downstream import-contract violations:\n" + "\n".join(
         sorted(violations)
@@ -434,35 +257,30 @@ def test_frontend_client_does_not_advertise_unregistered_file_mutations(tmp_path
     assert not violations, "frontend/backend file mutation route drift:\n" + "\n".join(violations)
 
 
-def test_sprint1_route_modules_do_not_depend_on_server_facade() -> None:
-    violations: list[str] = []
-    for file_path in SPRINT1_ROUTE_FILES:
-        text = file_path.read_text(encoding="utf-8")
-        if "from . import server" in text or "from .server import" in text:
-            violations.append(str(file_path.relative_to(REPO_ROOT)))
-    assert not violations, "route modules still depend on lenslet.server:\n" + "\n".join(violations)
+def test_routes_do_not_import_the_server_facade() -> None:
+    routes = sorted((WEB / "routes").glob("*.py"))
+    assert routes
+    for path in routes:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                assert all(alias.name != "lenslet.server" for alias in node.names), path
+            elif isinstance(node, ast.ImportFrom):
+                assert node.module not in {"lenslet.server", "server"}, path
+                if node.module in {"lenslet", None}:
+                    assert all(alias.name != "server" for alias in node.names), path
 
 
-def test_web_runtime_package_structure_contract() -> None:
-    lingering = [
-        path.relative_to(REPO_ROOT)
-        for path in (*LEGACY_WEB_ROOT_FILES, *LEGACY_WEB_APP_ASSEMBLY_FILES)
-        if path.exists()
-    ]
-    assert not lingering, "root package still exposes moved web implementation files:\n" + "\n".join(map(str, lingering))
-
-    missing = [path.relative_to(REPO_ROOT) for path in WEB_RUNTIME_FILES if not path.exists()]
-    assert not missing, "expected web runtime package files are missing:\n" + "\n".join(map(str, missing))
+def test_runtime_modules_do_not_shadow_packages_or_duplicate_entrypoints() -> None:
+    collisions = [init.parent.with_suffix(".py") for init in PACKAGE.rglob("__init__.py")]
+    assert not [module for module in collisions if module.exists()]
+    for pattern in ("server_*.py", "cli_*.py", "preindex.py"):
+        assert not list(PACKAGE.glob(pattern))
 
 
 def test_presence_prune_runtime_dependency_is_injected_from_app_assembly() -> None:
-    presence_runtime = (REPO_ROOT / "src" / "lenslet" / "web" / "presence_runtime.py").read_text(
-        encoding="utf-8"
-    )
-    app_builder = (REPO_ROOT / "src" / "lenslet" / "web" / "app" / "builder.py").read_text(
-        encoding="utf-8"
-    )
-    runtime = (REPO_ROOT / "src" / "lenslet" / "web" / "runtime.py").read_text(encoding="utf-8")
+    presence_runtime = (WEB / "presence_runtime.py").read_text(encoding="utf-8")
+    app_builder = (WEB / "app" / "builder.py").read_text(encoding="utf-8")
+    runtime = (WEB / "runtime.py").read_text(encoding="utf-8")
 
     assert "from .context import" not in presence_runtime
     assert "get_app_context" not in presence_runtime
@@ -471,16 +289,9 @@ def test_presence_prune_runtime_dependency_is_injected_from_app_assembly() -> No
     assert "from .presence_runtime import PresenceMetrics" not in runtime
 
 
-def test_cli_and_preindex_package_structure_contract() -> None:
-    lingering = [
-        path.relative_to(REPO_ROOT)
-        for path in LEGACY_ROOT_IMPLEMENTATION_FILES
-        if path.exists()
-    ]
-    assert not lingering, "package root still exposes moved CLI/preindex files:\n" + "\n".join(map(str, lingering))
+def test_cli_entrypoint_resolves_to_the_public_command() -> None:
+    from lenslet.cli.main import main
 
-    missing = [path.relative_to(REPO_ROOT) for path in CLI_PREINDEX_PACKAGE_FILES if not path.exists()]
-    assert not missing, "expected CLI/preindex package files are missing:\n" + "\n".join(map(str, missing))
-
-    pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'lenslet = "lenslet.cli.main:main"' in pyproject
+    with (REPO_ROOT / "pyproject.toml").open("rb") as stream:
+        scripts = tomllib.load(stream)["project"]["scripts"]
+    assert scripts["lenslet"] == f"{main.__module__}:{main.__name__}"

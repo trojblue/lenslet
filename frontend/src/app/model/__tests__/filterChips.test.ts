@@ -73,20 +73,10 @@ describe('filterChips', () => {
 
     for (const chip of chips) chip.onRemove()
 
-    expect(actions.clearStarsIn).toHaveBeenCalledTimes(1)
-    expect(actions.clearStarsNotIn).toHaveBeenCalledTimes(1)
-    expect(actions.clearNameContains).toHaveBeenCalledTimes(1)
-    expect(actions.clearNameNotContains).toHaveBeenCalledTimes(1)
-    expect(actions.clearNotesContains).toHaveBeenCalledTimes(1)
-    expect(actions.clearNotesNotContains).toHaveBeenCalledTimes(1)
-    expect(actions.clearUrlContains).toHaveBeenCalledTimes(1)
-    expect(actions.clearUrlNotContains).toHaveBeenCalledTimes(1)
-    expect(actions.clearDateRange).toHaveBeenCalledTimes(1)
-    expect(actions.clearWidthCompare).toHaveBeenCalledTimes(1)
-    expect(actions.clearHeightCompare).toHaveBeenCalledTimes(1)
-    expect(actions.clearMetricRange).toHaveBeenCalledTimes(1)
+    for (const [name, clear] of Object.entries(actions)) {
+      expect(clear, name).toHaveBeenCalledOnce()
+    }
     expect(actions.clearMetricRange).toHaveBeenCalledWith('aesthetic')
-    expect(actions.clearCategoricalIn).toHaveBeenCalledTimes(1)
     expect(actions.clearCategoricalIn).toHaveBeenCalledWith('l0r_viewpoint_family')
   })
 

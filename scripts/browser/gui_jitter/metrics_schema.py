@@ -13,6 +13,7 @@ from scripts.browser.gui_jitter.metrics_controller import (
     install_facet_controller,
     release_facet,
 )
+from scripts.browser.gui_jitter.metrics_controls import switch_left_tool, wait_for_left_tool
 from scripts.browser.gui_jitter.metrics_trace import summarize_trace
 from scripts.browser.gui_jitter.painted_frames import (
     arm_painted_frame_attribute_change,
@@ -353,8 +354,7 @@ def _projection_summary(trace: dict[str, Any], max_delta_px: float) -> dict[str,
 def exercise_metric_schema_transitions(page: Any, timeout_ms: float) -> dict[str, Any]:
     schema_a = _metric_schema(page)
     bottom_initial = _scroll_metric_list_to_bottom(page, timeout_ms)
-    page.get_by_role("button", name="Derived Score", exact=True).click()
-    _wait_for_tool(page, "derived", timeout_ms)
+    switch_left_tool(page, "derived", timeout_ms)
     hidden_b_trace = _trace_action(
         page,
         "schema-hidden-b",
@@ -376,8 +376,7 @@ def exercise_metric_schema_transitions(page: Any, timeout_ms: float) -> dict[str
         timeout_ms,
     )
     bottom_before_hidden = _scroll_metric_list_to_bottom(page, timeout_ms)
-    page.get_by_role("button", name="Folders", exact=True).click()
-    _wait_for_tool(page, "folders", timeout_ms)
+    switch_left_tool(page, "folders", timeout_ms)
     transitions["hidden_b_again"] = _trace_schema_action(
         page,
         schema_b,
@@ -432,7 +431,7 @@ def _trace_tool_reopen(page: Any, schema: list[str], timeout_ms: float) -> dict[
         page,
         "schema-reopen",
         lambda: page.get_by_role("button", name="Metrics and Filters", exact=True).click(),
-        lambda: _wait_for_tool(page, "metrics", timeout_ms),
+        lambda: wait_for_left_tool(page, "metrics", timeout_ms),
     )
     return _schema_transition_summary(trace, schema, True)
 
@@ -495,37 +494,36 @@ def _metric_schema(page: Any) -> list[str]:
     return value
 
 
-def _wait_for_tool(page: Any, tool: str, timeout_ms: float) -> None:
-    page.wait_for_function(
-        "tool => document.querySelector(`[data-left-tool-panel=\"${tool}\"]`)?.hidden === false",
-        arg=tool,
-        timeout=timeout_ms,
-    )
-
-
 def _scroll_metric_list_to_bottom(page: Any, timeout_ms: float) -> dict[str, Any]:
     boundary = _metric_schema(page)[-1]
     page.locator('[data-virtual-field-list="metric"]').evaluate(
         "list => { list.scrollTop = list.scrollHeight; }"
     )
-    page.wait_for_function(
-        """boundary => {
+    state = wait_for_metric_range(page, boundary, timeout_ms)
+    return {"scrollTop": state["scrollTop"], "rendered": state["rendered"]}
+
+
+def wait_for_metric_range(
+    page: Any, field: str, timeout_ms: float, *, reset: bool = False,
+) -> dict[str, Any]:
+    """Capture the rendered range and its query ownership on the same frame."""
+    return page.wait_for_function(
+        """([field, reset]) => {
           const list = document.querySelector('[data-virtual-field-list="metric"]');
-          const rendered = JSON.parse(list?.getAttribute('data-rendered-field-keys') || '[]');
-          return (list?.scrollTop || 0) > 0 && rendered.includes(boundary);
+          const panel = document.querySelector('[data-metrics-panel]');
+          if (!(list instanceof HTMLElement) || !(panel instanceof HTMLElement)) return false;
+          const rendered = JSON.parse(list.dataset.renderedFieldKeys || '[]');
+          const requested = JSON.parse(panel.dataset.requestedMetricFields || '[]');
+          const scrollTop = list.scrollTop;
+          if (!rendered.includes(field) || !requested.includes(field)) return false;
+          if (reset) {
+            if (scrollTop !== 0 || !rendered.every(key => requested.includes(key))) return false;
+          } else if (scrollTop <= 0) return false;
+          return {scrollTop, rendered, requested};
         }""",
-        arg=boundary,
+        arg=[field, reset],
         timeout=timeout_ms,
-    )
-    return page.evaluate(
-        """() => {
-          const list = document.querySelector('[data-virtual-field-list="metric"]');
-          return {
-            scrollTop: list?.scrollTop || 0,
-            rendered: JSON.parse(list?.getAttribute('data-rendered-field-keys') || '[]'),
-          };
-        }"""
-    )
+    ).json_value()
 
 
 def _schema_transition_summary(

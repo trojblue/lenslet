@@ -7,7 +7,7 @@ import json
 import math
 from operator import attrgetter
 import re
-from typing import Callable, Collection, Generic, Iterable, Literal, Mapping, NamedTuple, Sequence, TypeVar
+from typing import Callable, Collection, Generic, Iterable, Literal, Mapping, NamedTuple, Protocol, Sequence, TypeVar
 
 from ..diagnostics import request_phase
 from ..metrics import DerivedMetricZStat, HistogramDomain, z_score_stats
@@ -43,62 +43,86 @@ class DescendingTextSortKey:
         return len(self.value) < len(other.value)
 
 
+# Keep each scalar filter's wire name and invalidation fields beside its data.
+# Both are class attributes, outside the values stored in a query.
 @dataclass(frozen=True, slots=True)
 class StarsInFilter:
     values: tuple[int, ...]
+    token = "starsIn"
+    dependencies = ("star",)
 
 
 @dataclass(frozen=True, slots=True)
 class StarsNotInFilter:
     values: tuple[int, ...]
+    token = "starsNotIn"
+    dependencies = ("star",)
 
 
 @dataclass(frozen=True, slots=True)
 class NameContainsFilter:
     value: str
+    token = "nameContains"
+    dependencies = ("path",)
 
 
 @dataclass(frozen=True, slots=True)
 class NameNotContainsFilter:
     value: str
+    token = "nameNotContains"
+    dependencies = ("path",)
 
 
 @dataclass(frozen=True, slots=True)
 class NotesContainsFilter:
     value: str
+    token = "notesContains"
+    dependencies = ("notes",)
 
 
 @dataclass(frozen=True, slots=True)
 class NotesNotContainsFilter:
     value: str
+    token = "notesNotContains"
+    dependencies = ("notes",)
 
 
 @dataclass(frozen=True, slots=True)
 class UrlContainsFilter:
     value: str
+    token = "urlContains"
+    dependencies = ("source", "url")
 
 
 @dataclass(frozen=True, slots=True)
 class UrlNotContainsFilter:
     value: str
+    token = "urlNotContains"
+    dependencies = ("source", "url")
 
 
 @dataclass(frozen=True, slots=True)
 class DateRangeFilter:
     from_value: str | None = None
     to_value: str | None = None
+    token = "dateRange"
+    dependencies = ("added_at",)
 
 
 @dataclass(frozen=True, slots=True)
 class WidthCompareFilter:
     op: CompareOp
     value: float
+    token = "widthCompare"
+    dependencies = ("width",)
 
 
 @dataclass(frozen=True, slots=True)
 class HeightCompareFilter:
     op: CompareOp
     value: float
+    token = "heightCompare"
+    dependencies = ("height",)
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,21 +194,14 @@ class DerivedMetricStatus:
     z_stats: Mapping[str, DerivedMetricZStat] = field(default_factory=dict)
 
 
-BrowseFilterClause = (
-    StarsInFilter
-    | StarsNotInFilter
-    | NameContainsFilter
-    | NameNotContainsFilter
-    | NotesContainsFilter
-    | NotesNotContainsFilter
-    | UrlContainsFilter
-    | UrlNotContainsFilter
-    | DateRangeFilter
-    | WidthCompareFilter
-    | HeightCompareFilter
-    | MetricFilter
-    | CategoricalInFilter
+StarsFilter = StarsInFilter | StarsNotInFilter
+TextFilter = (
+    NameContainsFilter | NameNotContainsFilter | NotesContainsFilter
+    | NotesNotContainsFilter | UrlContainsFilter | UrlNotContainsFilter
 )
+DimensionFilter = WidthCompareFilter | HeightCompareFilter
+ScalarFilter = StarsFilter | TextFilter | DateRangeFilter | DimensionFilter
+BrowseFilterClause = ScalarFilter | MetricFilter | CategoricalInFilter
 
 
 @dataclass(frozen=True, slots=True)
@@ -376,12 +393,11 @@ class BrowseQueryResult(Generic[T]):
 
 
 def normalize_filter_ast(ast: BrowseFilterAst) -> BrowseFilterAst:
-    clauses = tuple(
-        clause
-        for clause in (_normalize_clause(clause) for clause in ast.and_clauses)
-        if clause is not None
-    )
-    return BrowseFilterAst(and_clauses=clauses)
+    if not ast.and_clauses:
+        return ast
+    return BrowseFilterAst(tuple(
+        clause for raw in ast.and_clauses if (clause := _normalize_clause(raw)) is not None
+    ))
 
 
 def evaluate_browse_records(
@@ -398,44 +414,31 @@ def evaluate_browse_records(
             or any(isinstance(c, MetricMissingFilter) for c in spec.filters.and_clauses)
         ):
             if source_keys is None:
-                source_keys = _available_metric_keys(records)
+                source_keys = _normalized_key_set({key for record in records for key in record.metrics or ()})
             validate_sort_metrics(spec.sort, source_keys)
         normalized = replace(
             spec,
             filters=normalize_filter_ast(spec.filters),
-            text_query=_normalize_text(spec.text_query),
+            text_query=normalize_query_text(spec.text_query),
             derived_metric=normalize_derived_metric_spec(spec.derived_metric),
-            unsupported_metric_intent=_normalize_text(spec.unsupported_metric_intent),
         )
-        date_bounds = _prepare_date_bounds(normalized.filters)
         base_filters, derived_filters = split_derived_metric_filters(normalized.filters)
-        base_filtered = []
-        if missing_fields_available(base_filters, source_keys or ()):
-            base_filtered = [
-                record for record in records
-                if _matches_text_query(record, normalized.text_query)
-                and _matches_filter_ast(record, base_filters, date_bounds)
-            ]
+        filtered = (
+            _filter_records(records, base_filters, normalized.text_query)
+            if missing_fields_available(base_filters, source_keys or ()) else []
+        )
         derived_metric_status = DerivedMetricStatus()
         if normalized.derived_metric is not None or query_references_derived_metric(normalized):
-            derived_result = evaluate_derived_metric_for_records(
-                base_filtered,
-                normalized.derived_metric,
-                metric_keys=source_keys,
-                categorical_keys=categorical_keys,
+            result = evaluate_derived_metric_for_records(
+                filtered, normalized.derived_metric,
+                metric_keys=source_keys, categorical_keys=categorical_keys,
             )
-            query_records = derived_result.records
-            derived_metric_status = derived_result.status
-        else:
-            query_records = base_filtered
-        filtered = query_records
+            filtered = result.records
+            derived_metric_status = result.status
         if not missing_fields_available(derived_filters, (), derived_metric_status):
             filtered = []
         elif derived_filters.and_clauses:
-            filtered = [
-                record for record in query_records
-                if _matches_filter_ast(record, derived_filters, date_bounds)
-            ]
+            filtered = _filter_records(filtered, derived_filters)
     with request_phase("ordering"):
         ordered = sort_browse_records(filtered, normalized.sort, random_seed=normalized.random_seed)
     with request_phase("projection"):
@@ -454,42 +457,28 @@ def evaluate_browse_records(
                 parts = adjusted_order_segments(paths, normalized.order_check, lambda path: path)
                 if parts:
                     adjusted_token = _query_payload_token("rows", {"paths": [p for part in parts for p in part]})
+        positions: tuple[int, ...] = ()
         if normalized.window_paths:
-            positions = selected_window_positions(
-                paths, set(normalized.window_paths), normalized.limit,
-            )
-            return BrowseQueryEvaluation(
-                filtered_total=len(ordered),
-                window=tuple(ordered[index] for index in positions),
-                window_positions=positions,
-                derived_metric_status=derived_metric_status,
-                order_token=order_token,
-                adjusted_order_token=adjusted_token,
-            )
-        anchor_index = None
-        if normalized.anchor_path is not None:
-            anchor_index = next(
-                (
-                    index
-                    for index, record in enumerate(ordered)
-                    if record.path == normalized.anchor_path
-                ),
-                None,
-            )
-        elif normalized.anchor_value is not None and isinstance(normalized.sort, MetricSortSpec):
-            anchor_index = nearest_metric_index(
-                ordered,
-                normalized.anchor_value,
-                descending=normalized.sort.direction == "desc",
-                score=lambda record: _finite_number((record.metrics or {}).get(normalized.sort.key)),
-            )
-        start = resolve_browse_window_offset(normalized, len(ordered), anchor_index)
-        end = start + max(0, normalized.limit)
-        window = tuple(ordered[start:end])
+            positions = selected_window_positions(paths, set(normalized.window_paths), normalized.limit)
+            start = 0
+            window = tuple(ordered[index] for index in positions)
+        else:
+            anchor_index = None
+            if normalized.anchor_path is not None:
+                anchor_index = next((i for i, path in enumerate(paths) if path == normalized.anchor_path), None)
+            elif normalized.anchor_value is not None and isinstance(normalized.sort, MetricSortSpec):
+                anchor_index = nearest_metric_index(
+                    ordered, normalized.anchor_value,
+                    descending=normalized.sort.direction == "desc",
+                    score=lambda record: _record_metric(record, normalized.sort.key),
+                )
+            start = resolve_browse_window_offset(normalized, len(ordered), anchor_index)
+            window = tuple(ordered[start:start + max(0, normalized.limit)])
     return BrowseQueryEvaluation(
         filtered_total=len(ordered),
         window=window,
         offset=start,
+        window_positions=positions,
         derived_metric_status=derived_metric_status,
         order_token=order_token,
         adjusted_order_token=adjusted_token,
@@ -503,79 +492,79 @@ def evaluate_derived_metric_for_records(
     metric_keys: Iterable[str] | None = None,
     categorical_keys: Iterable[str] | None = None,
 ) -> DerivedMetricApplyResult[T]:
-    stripped = [_record_without_derived_metrics(record) for record in records]
-    score_population_count = len(stripped)
-    raw_spec = spec
-    spec = normalize_derived_metric_spec(raw_spec)
-    if raw_spec is None:
-        return DerivedMetricApplyResult(records=stripped, status=DerivedMetricStatus())
     if spec is None:
-        raw_id = _normalize_text(raw_spec.id)
-        raw_name = _normalize_text(raw_spec.name)
-        return DerivedMetricApplyResult(
-            records=stripped,
-            status=DerivedMetricStatus(
-                key=(
-                    derived_metric_key(raw_id)
-                    if raw_id and DERIVED_METRIC_ID_RE.fullmatch(raw_id)
-                    else None
-                ),
-                display_name=raw_name,
-                status="invalid",
-                score_population_count=score_population_count,
-                invalid_count=score_population_count,
-            ),
-        )
+        return DerivedMetricApplyResult([_scored_record(row) for row in records], DerivedMetricStatus())
 
-    key = derived_metric_key(spec)
-    missing_numeric, missing_categorical = _missing_derived_metric_inputs(
-        stripped,
-        spec,
-        metric_keys=metric_keys,
-        categorical_keys=categorical_keys,
+    # A source schema, when available, includes fields absent from this population.
+    if metric_keys is None:
+        metric_keys = {key for row in records for key in row.metrics or ()} if spec.numeric_terms else ()
+    if categorical_keys is None:
+        categorical_keys = {key for row in records for key in row.categoricals or ()} if spec.categorical_terms else ()
+    prepared = prepare_derived_metric(
+        spec, len(records),
+        metric_keys=_normalized_key_set(metric_keys),
+        categorical_keys=_normalized_key_set(categorical_keys),
     )
-    if missing_numeric or missing_categorical:
-        return DerivedMetricApplyResult(
-            records=stripped,
-            status=DerivedMetricStatus(
-                key=key,
-                display_name=spec.name,
-                status="unavailable",
-                score_scope="query_filtered",
-                score_population_count=score_population_count,
-                valid_count=0,
-                invalid_count=score_population_count,
-                missing_numeric_inputs=missing_numeric,
-                unavailable_categorical_inputs=missing_categorical,
-            ),
-        )
+    if isinstance(prepared, DerivedMetricStatus):
+        return DerivedMetricApplyResult([_scored_record(row) for row in records], prepared)
 
-    z_stats = _derived_metric_z_stats(stripped, spec)
-    out: list[BrowseQueryRecord[T]] = []
+    key = derived_metric_key(prepared)
+    z_stats = _derived_metric_z_stats(records, prepared)
     valid_count = 0
-    invalid_count = 0
-    for record in stripped:
-        score = _derived_metric_score(record, spec, z_stats)
-        if score is None:
-            invalid_count += 1
-            out.append(record)
-            continue
-        valid_count += 1
-        metrics = dict(record.metrics or {})
-        metrics[key] = score
-        out.append(_record_with_metrics(record, metrics))
-    return DerivedMetricApplyResult(
-        records=out,
-        status=DerivedMetricStatus(
-            key=key,
-            display_name=spec.name,
-            status="applied",
-            score_scope="query_filtered",
-            score_population_count=score_population_count,
-            valid_count=valid_count,
-            invalid_count=invalid_count,
-            z_stats=z_stats,
-        ),
+    scored = []
+    for row in records:
+        score = derived_metric_score(row, prepared, z_stats, _record_metric, _record_category)
+        score = _finite_number(score)
+        if score is not None:
+            valid_count += 1
+        scored.append(_scored_record(row, key, score))
+    status = applied_derived_metric(prepared, len(records), valid_count, z_stats)
+    return DerivedMetricApplyResult(scored, status)
+
+
+def prepare_derived_metric(
+    raw: DerivedMetricSpec, population: int, *,
+    metric_keys: Collection[str], categorical_keys: Collection[str],
+) -> DerivedMetricSpec | DerivedMetricStatus:
+    """Return a score ready to evaluate, or the reason it cannot be applied."""
+    spec = normalize_derived_metric_spec(raw)
+    if spec is None:
+        raw_id = normalize_query_text(raw.id)
+        return DerivedMetricStatus(
+            key=derived_metric_key(raw_id) if raw_id and DERIVED_METRIC_ID_RE.fullmatch(raw_id) else None,
+            display_name=normalize_query_text(raw.name),
+            status="invalid",
+            score_population_count=population,
+            invalid_count=population,
+        )
+    missing = {term.key for term in spec.numeric_terms if term.key not in metric_keys}
+    unavailable = {term.key for term in spec.categorical_terms if term.key not in categorical_keys}
+    if not missing and not unavailable:
+        return spec
+    return DerivedMetricStatus(
+        key=derived_metric_key(spec),
+        display_name=spec.name,
+        status="unavailable",
+        score_scope="query_filtered",
+        score_population_count=population,
+        invalid_count=population,
+        missing_numeric_inputs=tuple(sorted(missing)),
+        unavailable_categorical_inputs=tuple(sorted(unavailable)),
+    )
+
+
+def applied_derived_metric(
+    spec: DerivedMetricSpec, population: int, valid: int, z_stats: Mapping[str, DerivedMetricZStat],
+) -> DerivedMetricStatus:
+    return DerivedMetricStatus(
+        key=derived_metric_key(spec),
+        display_name=spec.name,
+        status="applied",
+        score_scope="query_filtered",
+        score_population_count=population,
+        valid_count=valid,
+        invalid_count=population - valid,
+        z_stats=z_stats,
     )
 
 
@@ -617,30 +606,21 @@ def normalize_derived_metric_spec(spec: DerivedMetricSpec | None) -> DerivedMetr
         return None
     numeric_terms: list[DerivedMetricNumericTerm] = []
     for term in spec.numeric_terms:
-        key = _normalize_text(term.key)
+        key = normalize_query_text(term.key)
         if key is None or is_derived_metric_key(key):
             return None
         if not math.isfinite(term.weight) or term.missing not in {"zero", "invalid"}:
             return None
-        numeric_terms.append(
-            DerivedMetricNumericTerm(
-                key=key,
-                weight=term.weight,
-                missing=term.missing,
-                z_normalize=term.z_normalize,
-            )
-        )
+        numeric_terms.append(replace(term, key=key))
     categorical_terms: list[DerivedMetricCategoricalTerm] = []
     for term in spec.categorical_terms:
-        key = _normalize_text(term.key)
-        value = _normalize_text(term.value)
+        key = normalize_query_text(term.key)
+        value = normalize_query_text(term.value)
         if key is None or value is None or is_derived_metric_key(key):
             return None
         if not math.isfinite(term.weight):
             return None
-        categorical_terms.append(
-            DerivedMetricCategoricalTerm(key=key, value=value, weight=term.weight)
-        )
+        categorical_terms.append(replace(term, key=key, value=value))
     name = spec.name.strip() or "Derived score"
     return DerivedMetricSpec(
         id=metric_id,
@@ -663,23 +643,11 @@ def query_dependency_manifest(
         fields.add("star")
     metric_keys = {key for key in facet_metric_keys if key}
     categorical_keys = {key for key in facet_categorical_keys if key}
-    unknown = bool(_normalize_text(spec.unsupported_metric_intent))
+    unknown = bool(normalize_query_text(spec.unsupported_metric_intent))
 
     for clause in normalize_filter_ast(spec.filters).and_clauses:
-        if isinstance(clause, (StarsInFilter, StarsNotInFilter)):
-            fields.add("star")
-        elif isinstance(clause, (NameContainsFilter, NameNotContainsFilter)):
-            fields.add("path")
-        elif isinstance(clause, (NotesContainsFilter, NotesNotContainsFilter)):
-            fields.add("notes")
-        elif isinstance(clause, (UrlContainsFilter, UrlNotContainsFilter)):
-            fields.update(("source", "url"))
-        elif isinstance(clause, DateRangeFilter):
-            fields.add("added_at")
-        elif isinstance(clause, WidthCompareFilter):
-            fields.add("width")
-        elif isinstance(clause, HeightCompareFilter):
-            fields.add("height")
+        if isinstance(clause, ScalarFilter):
+            fields.update(clause.dependencies)
         elif isinstance(clause, MetricFilter):
             metric_keys.add(clause.key)
         elif isinstance(clause, CategoricalInFilter):
@@ -687,7 +655,7 @@ def query_dependency_manifest(
         else:
             unknown = True
 
-    if _normalize_text(spec.text_query):
+    if normalize_query_text(spec.text_query):
         fields.update(("name", "path", "tags", "notes", "source", "url"))
 
     for term in sort_terms(spec.sort):
@@ -717,10 +685,21 @@ def query_dependency_manifest(
     )
 
 
-def _record_with_metrics(
-    record: BrowseQueryRecord[T],
-    metrics: Mapping[str, object] | None,
+def _scored_record(
+    record: BrowseQueryRecord[T], key: str | None = None, score: float | None = None,
 ) -> BrowseQueryRecord[T]:
+    # Scores cannot depend on other scores. Drop the previous derived fields
+    # and insert the new result together, without copying the record twice.
+    original = record.metrics or {}
+    stale = [name for name in original if is_derived_metric_key(name)]
+    if not stale and (key is None or score is None):
+        return record
+    metrics = dict(original)
+    for name in stale:
+        del metrics[name]
+    if key is not None and score is not None:
+        metrics[key] = score
+    # Avoid dataclasses.replace introspection on each scored row.
     return BrowseQueryRecord(
         payload=record.payload,
         stable_identity=record.stable_identity,
@@ -731,7 +710,7 @@ def _record_with_metrics(
         height=record.height,
         source=record.source,
         url=record.url,
-        metrics=metrics,
+        metrics=metrics or None,
         categoricals=record.categoricals,
         star=record.star,
         notes=record.notes,
@@ -739,93 +718,44 @@ def _record_with_metrics(
     )
 
 
-def _record_without_derived_metrics(record: BrowseQueryRecord[T]) -> BrowseQueryRecord[T]:
-    metrics = record.metrics
-    if not metrics:
-        return record
-    if not any(is_derived_metric_key(key) for key in metrics):
-        return record
-    filtered = {key: value for key, value in metrics.items() if not is_derived_metric_key(key)}
-    return _record_with_metrics(record, filtered or None)
-
-
-def _missing_derived_metric_inputs(
-    records: list[BrowseQueryRecord[T]],
-    spec: DerivedMetricSpec,
-    *,
-    metric_keys: Iterable[str] | None,
-    categorical_keys: Iterable[str] | None,
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    available_metrics = (
-        _available_metric_keys(records) if metric_keys is None else _normalized_key_set(metric_keys)
-    )
-    available_categoricals = (
-        _available_categorical_keys(records)
-        if categorical_keys is None
-        else _normalized_key_set(categorical_keys)
-    )
-    missing_metrics: set[str] = set()
-    missing_categoricals: set[str] = set()
-    for term in spec.numeric_terms:
-        if term.key not in available_metrics:
-            missing_metrics.add(term.key)
-    for term in spec.categorical_terms:
-        if term.key not in available_categoricals:
-            missing_categoricals.add(term.key)
-    return tuple(sorted(missing_metrics)), tuple(sorted(missing_categoricals))
-
-
 def _normalized_key_set(values: Iterable[str]) -> set[str]:
-    keys: set[str] = set()
-    for value in values:
-        key = _normalize_text(value)
-        if key is not None and not is_derived_metric_key(key):
-            keys.add(key)
-    return keys
+    return {
+        key for raw in values
+        if (key := normalize_query_text(raw)) is not None and not is_derived_metric_key(key)
+    }
 
 
-def _available_metric_keys(records: Iterable[BrowseQueryRecord[T]]) -> set[str]:
-    keys: set[str] = set()
-    for record in records:
-        for key in record.metrics or {}:
-            normalized = _normalize_text(key)
-            if normalized is not None and not is_derived_metric_key(normalized):
-                keys.add(normalized)
-    return keys
+def _record_metric(record: BrowseQueryRecord[object], key: str) -> float | None:
+    return _finite_number((record.metrics or {}).get(key))
 
 
-def _available_categorical_keys(records: list[BrowseQueryRecord[T]]) -> set[str]:
-    keys: set[str] = set()
-    for record in records:
-        for key in record.categoricals or {}:
-            normalized = _normalize_text(key)
-            if normalized is not None:
-                keys.add(normalized)
-    return keys
+def _record_category(record: BrowseQueryRecord[object], key: str) -> str | None:
+    return (record.categoricals or {}).get(key)
 
 
 def _derived_metric_z_stats(
-    records: list[BrowseQueryRecord[T]],
+    records: Sequence[BrowseQueryRecord[T]],
     spec: DerivedMetricSpec,
 ) -> dict[str, DerivedMetricZStat]:
     z_keys = {term.key for term in spec.numeric_terms if term.z_normalize}
     result = {}
     for key in z_keys:
-        values = (_finite_number((record.metrics or {}).get(key)) for record in records)
+        values = (_record_metric(record, key) for record in records)
         if (stats := z_score_stats(values)) is not None:
             result[key] = stats
     return result
 
 
-def _derived_metric_score(
-    record: BrowseQueryRecord[object],
+def derived_metric_score(
+    row: T,
     spec: DerivedMetricSpec,
     z_stats: Mapping[str, DerivedMetricZStat],
+    metric: Callable[[T, str], float | None],
+    category: Callable[[T, str], str | None],
 ) -> float | None:
     score = spec.intercept
-    metrics = record.metrics or {}
     for term in spec.numeric_terms:
-        value = _finite_number(metrics.get(term.key))
+        value = metric(row, term.key)
         if value is None:
             if term.missing == "invalid":
                 return None
@@ -834,11 +764,10 @@ def _derived_metric_score(
             stats = z_stats.get(term.key)
             value = stats.normalize(value) if stats else 0.0
         score += value * term.weight
-    categoricals = record.categoricals or {}
     for term in spec.categorical_terms:
-        if categoricals.get(term.key) == term.value:
+        if category(row, term.key) == term.value:
             score += term.weight
-    return _finite_number(score)
+    return score if math.isfinite(score) else None
 
 
 def query_references_derived_metric(spec: BrowseQuerySpec) -> bool:
@@ -899,7 +828,7 @@ def sort_by_terms(
 def _record_sort_value(record: BrowseQueryRecord[object], term: SortTerm) -> float | None:
     if term.kind == "builtin":
         return rating_bucket(record.star) or None
-    return _finite_number((record.metrics or {}).get(term.key))
+    return _record_metric(record, term.key)
 
 
 def sort_browse_records(
@@ -916,11 +845,7 @@ def sort_browse_records(
     if isinstance(sort, MetricSortSpec):
         return sorted(records, key=lambda record: _metric_sort_key(record, sort))
     if sort.key == "random":
-        seed = str(random_seed if random_seed is not None else "")
-        return sorted(
-            records,
-            key=lambda record: (_random_key(seed, record.stable_identity), record.stable_identity),
-        )
+        return sorted(records, key=lambda record: random_order_key(random_seed, record.stable_identity))
     if sort.key == "name":
         return sort_by_filename(records, lambda record: record.path, descending=sort.direction == "desc")
     if sort.key == "row":
@@ -1029,19 +954,11 @@ def _analysis_query_payload(
     *,
     unsupported_metric_intent: str | None = None,
 ) -> dict[str, object]:
-    unsupported_intent = _normalize_text(
-        unsupported_metric_intent
-        if unsupported_metric_intent is not None
-        else spec.unsupported_metric_intent
-    )
-    payload = {
-        "path": spec.path,
-        "recursive": spec.recursive,
-        **_filter_query_payload(spec),
-        "sort": _sort_token(spec.sort),
-        "random_seed": _active_random_seed_token(spec.sort, spec.random_seed),
-        "unsupported_metric_intent": unsupported_intent,
-    }
+    payload = _filter_query_payload(spec)
+    payload["sort"] = _sort_token(spec.sort)
+    payload["random_seed"] = _active_random_seed_token(spec.sort, spec.random_seed)
+    if unsupported_metric_intent is not None:
+        payload["unsupported_metric_intent"] = normalize_query_text(unsupported_metric_intent)
     return payload
 
 
@@ -1052,9 +969,9 @@ def _filter_query_payload(spec: BrowseQuerySpec) -> dict[str, object]:
         "filters": [
             _clause_token(clause) for clause in normalize_filter_ast(spec.filters).and_clauses
         ],
-        "text_query": _normalize_text(spec.text_query),
+        "text_query": normalize_query_text(spec.text_query),
         "derived_metric": _derived_metric_token(spec.derived_metric),
-        "unsupported_metric_intent": _normalize_text(spec.unsupported_metric_intent),
+        "unsupported_metric_intent": normalize_query_text(spec.unsupported_metric_intent),
     }
 
 
@@ -1065,7 +982,7 @@ def _active_random_seed_token(sort: BrowseSortSpec, random_seed: str | None) -> 
 
 
 def parse_query_date_bound(value: str | None, *, as_end: bool) -> float | None:
-    normalized = _normalize_text(value)
+    normalized = normalize_query_text(value)
     if normalized is None:
         return None
     if DATE_ONLY_RE.match(normalized):
@@ -1083,40 +1000,28 @@ def parse_query_date_bound(value: str | None, *, as_end: bool) -> float | None:
 
 
 def _normalize_clause(clause: BrowseFilterClause) -> BrowseFilterClause | None:
-    if isinstance(clause, (StarsInFilter, StarsNotInFilter)):
+    if isinstance(clause, StarsFilter):
         values = _normalize_star_values(clause.values)
         if not values:
             return None
         return type(clause)(values=values)
-    if isinstance(
-        clause,
-        (
-            NameContainsFilter,
-            NameNotContainsFilter,
-            NotesContainsFilter,
-            NotesNotContainsFilter,
-            UrlContainsFilter,
-            UrlNotContainsFilter,
-        ),
-    ):
-        value = _normalize_text(clause.value)
+    if isinstance(clause, TextFilter):
+        value = normalize_query_text(clause.value)
         if value is None:
             return None
-        return type(clause)(value=value)
+        return clause if value == clause.value else type(clause)(value=value)
     if isinstance(clause, DateRangeFilter):
-        from_value = _normalize_text(clause.from_value)
-        to_value = _normalize_text(clause.to_value)
+        from_value = normalize_query_text(clause.from_value)
+        to_value = normalize_query_text(clause.to_value)
         if from_value is None and to_value is None:
             return None
         return DateRangeFilter(from_value=from_value, to_value=to_value)
-    if isinstance(clause, (WidthCompareFilter, HeightCompareFilter)):
-        if not math.isfinite(clause.value):
-            return None
-        return clause
+    if isinstance(clause, DimensionFilter):
+        return clause if math.isfinite(clause.value) else None
     if isinstance(clause, MetricMissingFilter):
-        return MetricMissingFilter(_normalize_text(clause.key) or "")
+        return MetricMissingFilter(normalize_query_text(clause.key) or "")
     if isinstance(clause, MetricRangeFilter):
-        key = _normalize_text(clause.key)
+        key = normalize_query_text(clause.key)
         low, high = clause.min_value, clause.max_value
         if (
             key is None
@@ -1126,9 +1031,9 @@ def _normalize_clause(clause: BrowseFilterClause) -> BrowseFilterClause | None:
             or (low is not None and high is not None and low > high)
         ):
             return None
-        return MetricRangeFilter(key=key, min_value=low, max_value=high)
+        return clause if key == clause.key else MetricRangeFilter(key, low, high)
     if isinstance(clause, CategoricalInFilter):
-        key = _normalize_text(clause.key)
+        key = normalize_query_text(clause.key)
         values = _normalize_categorical_values(clause.values)
         if key is None or not values:
             return None
@@ -1136,144 +1041,115 @@ def _normalize_clause(clause: BrowseFilterClause) -> BrowseFilterClause | None:
     return clause
 
 
-def _matches_filter_ast(
-    record: BrowseQueryRecord[object],
-    filters: BrowseFilterAst,
-    date_bounds: Mapping[
-        DateRangeFilter,
-        tuple[float | None, float | None] | None,
-    ],
-) -> bool:
-    for clause in filters.and_clauses:
-        if not _matches_clause(record, clause, date_bounds):
-            return False
-    return True
+def _filter_records(
+    records: Sequence[BrowseQueryRecord[T]], filters: BrowseFilterAst, text_query: str | None = None,
+) -> list[BrowseQueryRecord[T]]:
+    needle = text_query.lower() if text_query else None
+    if not filters.and_clauses:
+        return list(records) if needle is None else [row for row in records if needle in row.search_text.lower()]
+    matches: Callable[[BrowseQueryRecord[T]], bool] = compile_filters(
+        filters,
+        star=lambda row: rating_bucket(row.star),
+        path=attrgetter("path"),
+        notes=attrgetter("notes"),
+        url=lambda row: row.source if row.source is not None else row.url,
+        added_ms=lambda row: _record_date(row.added_at),
+        width=lambda row: _finite_number(row.width),
+        height=lambda row: _finite_number(row.height),
+        metric=_record_metric,
+        category=_record_category,
+        parse_bound=parse_query_date_bound,
+    )
+    return [row for row in records if (needle is None or needle in row.search_text.lower()) and matches(row)]
 
 
-def _matches_clause(
-    record: BrowseQueryRecord[object],
-    clause: BrowseFilterClause,
-    date_bounds: Mapping[
-        DateRangeFilter,
-        tuple[float | None, float | None] | None,
-    ],
-) -> bool:
-    if isinstance(clause, StarsInFilter):
-        return rating_bucket(record.star) in clause.values
-    if isinstance(clause, StarsNotInFilter):
-        return rating_bucket(record.star) not in clause.values
-    if isinstance(clause, NameContainsFilter):
-        return filename_contains(record.path, clause.value)
-    if isinstance(clause, NameNotContainsFilter):
-        return not filename_contains(record.path, clause.value)
-    if isinstance(clause, NotesContainsFilter):
-        return _matches_notes_contains(record, clause.value)
-    if isinstance(clause, NotesNotContainsFilter):
-        return _matches_notes_not_contains(record, clause.value)
-    if isinstance(clause, UrlContainsFilter):
-        return _matches_url_contains(record, clause.value)
-    if isinstance(clause, UrlNotContainsFilter):
-        return _matches_url_not_contains(record, clause.value)
-    if isinstance(clause, DateRangeFilter):
-        return _matches_date_range(record.added_at, date_bounds[clause])
-    if isinstance(clause, WidthCompareFilter):
-        return _matches_dimension_compare(record.width, clause)
-    if isinstance(clause, HeightCompareFilter):
-        return _matches_dimension_compare(record.height, clause)
-    if isinstance(clause, MetricFilter):
-        value = _finite_number((record.metrics or {}).get(clause.key))
-        return clause.matches(value)
-    if isinstance(clause, CategoricalInFilter):
-        raw = (record.categoricals or {}).get(clause.key)
-        if not raw:
-            return False
-        return raw in clause.values
-    return True
-
-
-def _matches_notes_contains(record: BrowseQueryRecord[object], needle: str) -> bool:
-    notes = record.notes or ""
-    if not notes:
-        return False
-    return needle.lower() in notes.lower()
-
-
-def _matches_notes_not_contains(record: BrowseQueryRecord[object], needle: str) -> bool:
-    notes = record.notes or ""
-    if not notes:
-        return False
-    return needle.lower() not in notes.lower()
-
-
-def _matches_url_contains(record: BrowseQueryRecord[object], needle: str) -> bool:
-    url = record.source if record.source is not None else record.url
-    if not url:
-        return False
-    return needle.lower() in url.lower()
-
-
-def _matches_url_not_contains(record: BrowseQueryRecord[object], needle: str) -> bool:
-    url = record.source if record.source is not None else record.url
-    if not url:
-        return False
-    return needle.lower() not in url.lower()
-
-
-def _matches_text_query(record: BrowseQueryRecord[object], text_query: str | None) -> bool:
-    if text_query is None:
-        return True
-    return text_query.lower() in record.search_text.lower()
-
-
-def _matches_text_value(value: str | None, needle: str) -> bool:
-    return needle.lower() in (value or "").lower()
-
-
-def _prepare_date_bounds(
-    filters: BrowseFilterAst,
-) -> dict[DateRangeFilter, tuple[float | None, float | None] | None]:
-    bounds: dict[DateRangeFilter, tuple[float | None, float | None] | None] = {}
-    for clause in filters.and_clauses:
-        if not isinstance(clause, DateRangeFilter) or clause in bounds:
-            continue
-        try:
-            bounds[clause] = (
-                parse_query_date_bound(clause.from_value, as_end=False),
-                parse_query_date_bound(clause.to_value, as_end=True),
-            )
-        except (TypeError, ValueError):
-            bounds[clause] = None
-    return bounds
-
-
-def _matches_date_range(
-    value: str | None,
-    bounds: tuple[float | None, float | None] | None,
-) -> bool:
-    if bounds is None:
-        return False
-    from_ms, to_ms = bounds
-    if from_ms is None and to_ms is None:
-        return True
-    if not value:
-        return False
+def _record_date(value: str | None) -> float | None:
     try:
-        item_ms = parse_query_date_bound(value, as_end=False)
+        return parse_query_date_bound(value, as_end=False) if value else None
     except (TypeError, ValueError):
-        return False
-    if item_ms is None:
-        return False
-    if from_ms is not None and item_ms < from_ms:
-        return False
-    if to_ms is not None and item_ms > to_ms:
-        return False
-    return True
+        return None
+
+
+class _DateBoundParser(Protocol):
+    def __call__(self, value: str | None, *, as_end: bool) -> float | None: ...
+
+
+def compile_filters(
+    filters: BrowseFilterAst, *,
+    star: Callable[[T], int],
+    path: Callable[[T], str],
+    notes: Callable[[T], str | None],
+    url: Callable[[T], str | None],
+    added_ms: Callable[[T], float | None],
+    width: Callable[[T], float | None],
+    height: Callable[[T], float | None],
+    metric: Callable[[T, str], float | None],
+    category: Callable[[T, str], str | None],
+    parse_bound: _DateBoundParser,
+) -> Callable[[T], bool]:
+    """Bind normalized scalar clauses once, for either records or table slots."""
+    dates: dict[DateRangeFilter, Callable[[T], bool]] = {}
+
+    def predicate(clause: BrowseFilterClause) -> Callable[[T], bool]:
+        if isinstance(clause, StarsInFilter):
+            return lambda row: star(row) in clause.values
+        if isinstance(clause, StarsNotInFilter):
+            return lambda row: star(row) not in clause.values
+        if isinstance(clause, NameContainsFilter):
+            return lambda row: filename_contains(path(row), clause.value)
+        if isinstance(clause, NameNotContainsFilter):
+            return lambda row: not filename_contains(path(row), clause.value)
+        if isinstance(clause, (NotesContainsFilter, NotesNotContainsFilter, UrlContainsFilter, UrlNotContainsFilter)):
+            read = notes if isinstance(clause, (NotesContainsFilter, NotesNotContainsFilter)) else url
+            contains = isinstance(clause, (NotesContainsFilter, UrlContainsFilter))
+            needle = clause.value.lower()
+            # An absent field satisfies neither a positive nor a negative clause.
+            def text_matches(row: T) -> bool:
+                value = read(row)
+                if not value:
+                    return False
+                return (needle in value.lower()) == contains
+
+            return text_matches
+        if isinstance(clause, DateRangeFilter):
+            if clause in dates:
+                return dates[clause]
+            try:
+                lower = parse_bound(clause.from_value, as_end=False)
+                upper = parse_bound(clause.to_value, as_end=True)
+                dates[clause] = lambda row: _matches_date(added_ms(row), lower, upper)
+            except (TypeError, ValueError):
+                dates[clause] = lambda row: False
+            return dates[clause]
+        if isinstance(clause, DimensionFilter):
+            dimension = width if isinstance(clause, WidthCompareFilter) else height
+            return lambda row: _matches_dimension_compare(dimension(row), clause)
+        if isinstance(clause, MetricFilter):
+            return lambda row: clause.matches(metric(row, clause.key))
+        if isinstance(clause, CategoricalInFilter):
+            return lambda row: category(row, clause.key) in clause.values
+        return lambda row: True
+
+    tests = tuple(predicate(clause) for clause in filters.and_clauses)
+    if len(tests) == 1:
+        return tests[0]
+
+    def matches(row: T) -> bool:
+        for test in tests:
+            if not test(row):
+                return False
+        return True
+
+    return matches
+
+
+def _matches_date(value: float | None, lower: float | None, upper: float | None) -> bool:
+    return value is not None and (lower is None or lower <= value) and (upper is None or value <= upper)
 
 
 def _matches_dimension_compare(
-    value: int | float | None, clause: WidthCompareFilter | HeightCompareFilter
+    number: float | None, clause: DimensionFilter,
 ) -> bool:
-    number = _finite_number(value)
     if number is None or number <= 0:
         return False
     if clause.op == "<":
@@ -1288,7 +1164,7 @@ def _matches_dimension_compare(
 
 
 def _added_sort_key(record: BrowseQueryRecord[object]) -> tuple[float, str, str]:
-    added_ms = _added_ms(record.added_at)
+    added_ms = _record_date(record.added_at) or 0.0
     return (added_ms, record.name, record.stable_identity)
 
 
@@ -1296,7 +1172,7 @@ def _descending_added_sort_key(
     record: BrowseQueryRecord[object],
 ) -> tuple[float, DescendingTextSortKey, DescendingTextSortKey]:
     return (
-        -_added_ms(record.added_at),
+        -(_record_date(record.added_at) or 0.0),
         DescendingTextSortKey(record.name),
         DescendingTextSortKey(record.stable_identity),
     )
@@ -1305,25 +1181,19 @@ def _descending_added_sort_key(
 def _metric_sort_key(
     record: BrowseQueryRecord[object], sort: MetricSortSpec
 ) -> tuple[float, str, str]:
-    value = _finite_number((record.metrics or {}).get(sort.key))
+    value = _record_metric(record, sort.key)
     return numeric_order_key(value, sort.direction), record.name, record.stable_identity
 
 
-def _random_key(seed: str, stable_identity: str) -> int:
+def random_order_key(random_seed: str | None, stable_identity: str) -> tuple[int, str]:
+    seed = "" if random_seed is None else str(random_seed)
     digest = hashlib.sha256(f"{seed}\0{stable_identity}".encode("utf-8")).digest()
-    return int.from_bytes(digest[:8], "big", signed=False)
-
-
-def _added_ms(value: str | None) -> float:
-    if not value:
-        return 0.0
-    try:
-        return parse_query_date_bound(value, as_end=False) or 0.0
-    except (TypeError, ValueError):
-        return 0.0
+    return int.from_bytes(digest[:8], "big", signed=False), stable_identity
 
 
 def _finite_number(value: object) -> float | None:
+    if type(value) is float:
+        return value if math.isfinite(value) else None
     if value is None or isinstance(value, bool):
         return None
     try:
@@ -1333,7 +1203,7 @@ def _finite_number(value: object) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _normalize_text(value: str | None) -> str | None:
+def normalize_query_text(value: str | None) -> str | None:
     if not isinstance(value, str):
         return None
     text = value.strip()
@@ -1341,51 +1211,22 @@ def _normalize_text(value: str | None) -> str | None:
 
 
 def _normalize_star_values(values: tuple[int, ...]) -> tuple[int, ...]:
-    out: list[int] = []
-    seen: set[int] = set()
-    for raw in values:
-        value = normalize_rating(raw)
-        if value is not None and value not in seen:
-            seen.add(value)
-            out.append(value)
-    return tuple(out)
+    return tuple(dict.fromkeys(value for raw in values if (value := normalize_rating(raw)) is not None))
 
 
 def _normalize_categorical_values(values: tuple[str, ...]) -> tuple[str, ...]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in values:
-        value = raw.strip()
-        if not value or value in seen:
-            continue
-        seen.add(value)
-        out.append(value)
-    return tuple(out)
+    return tuple(dict.fromkeys(value for raw in values if (value := raw.strip())))
 
 
 def _clause_token(clause: BrowseFilterClause) -> dict[str, object]:
-    if isinstance(clause, StarsInFilter):
-        return {"starsIn": {"values": list(clause.values)}}
-    if isinstance(clause, StarsNotInFilter):
-        return {"starsNotIn": {"values": list(clause.values)}}
-    if isinstance(clause, NameContainsFilter):
-        return {"nameContains": {"value": clause.value}}
-    if isinstance(clause, NameNotContainsFilter):
-        return {"nameNotContains": {"value": clause.value}}
-    if isinstance(clause, NotesContainsFilter):
-        return {"notesContains": {"value": clause.value}}
-    if isinstance(clause, NotesNotContainsFilter):
-        return {"notesNotContains": {"value": clause.value}}
-    if isinstance(clause, UrlContainsFilter):
-        return {"urlContains": {"value": clause.value}}
-    if isinstance(clause, UrlNotContainsFilter):
-        return {"urlNotContains": {"value": clause.value}}
+    if isinstance(clause, StarsFilter):
+        return {clause.token: {"values": list(clause.values)}}
+    if isinstance(clause, TextFilter):
+        return {clause.token: {"value": clause.value}}
     if isinstance(clause, DateRangeFilter):
-        return {"dateRange": {"from": clause.from_value, "to": clause.to_value}}
-    if isinstance(clause, WidthCompareFilter):
-        return {"widthCompare": {"op": clause.op, "value": clause.value}}
-    if isinstance(clause, HeightCompareFilter):
-        return {"heightCompare": {"op": clause.op, "value": clause.value}}
+        return {clause.token: {"from": clause.from_value, "to": clause.to_value}}
+    if isinstance(clause, DimensionFilter):
+        return {clause.token: {"op": clause.op, "value": clause.value}}
     if isinstance(clause, MetricMissingFilter):
         return {"metricMissing": {"key": clause.key}}
     if isinstance(clause, MetricRangeFilter):

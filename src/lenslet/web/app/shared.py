@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pyarrow.lib import ArrowException
 
 from ...degraded import report_degraded_feature
@@ -15,6 +15,7 @@ from ...embeddings.cache import EmbeddingCache
 from ...embeddings.config import EmbeddingConfig
 from ...embeddings.detect import EmbeddingDetection, detect_embeddings
 from ...embeddings.index import EmbeddingManager
+from ...indexing_status import IndexingLifecycle
 from ...storage.base import BrowseAppStorage, SidecarState
 from ...storage.table import TableStorage, load_parquet_schema
 from ...workspace import Workspace
@@ -22,26 +23,22 @@ from ..auth import (
     MutationPolicy,
     PUBLIC_WRITE_MUTATION_POLICY,
     READ_ONLY_MUTATION_POLICY,
+    set_mutation_policy,
     trusted_local_mutation_policy,
 )
 from ..cache.thumbs import ThumbCache
-from ..context import get_app_context
-from ..hotpath import build_hotpath_metrics
+from ..context import AppContext, get_app_context
 from ..lifecycle import register_lifecycle_handlers
 from ..media import thumb_worker_count
 from ..models import RefreshResponse
 from ..record_update import RecordUpdateFn, RecordUpdateResult
-from ..runtime import (
-    AppRuntime,
-    AppRuntimeAssembly,
-    AppRuntimeHooks,
-    AppRuntimeSettings,
-    build_app_runtime,
-)
+from ..runtime import AppRuntime, build_app_runtime
 from ..sidecars import sidecar_payload
 from ..sync.events import IdempotencyCache, SyncEventName
 from ..sync.labels import LabelPersistenceError
 from ..sync.persistence import LabelWriteBuffer
+from .base import browse_workspace_id, create_api_app
+from .options import BrowseAppOptions, EmbeddingAppOptions
 
 _BYTES_PER_MIB = 1024 * 1024
 
@@ -86,15 +83,17 @@ def resolve_embedding_detection(
 
 
 def build_embedding_manager(
-    parquet_path: str,
-    storage: TableStorage,
-    detection: EmbeddingDetection,
-    cache: EmbeddingCache | None = None,
-    preload: bool = False,
-    prefer_faiss: bool = True,
+    parquet_path: str | None,
+    storage: BrowseAppStorage,
+    workspace: Workspace,
+    options: EmbeddingAppOptions,
+    detection: EmbeddingDetection | None = None,
 ) -> EmbeddingManager | None:
-    if not parquet_path:
+    if not parquet_path or not isinstance(storage, TableStorage):
         return None
+    if detection is None:
+        detection = resolve_embedding_detection(parquet_path, options.config)
+    cache = embedding_cache_from_workspace(workspace, options.cache, options.cache_dir)
     try:
         manager = EmbeddingManager(
             parquet_path=parquet_path,
@@ -103,10 +102,9 @@ def build_embedding_manager(
             row_to_path=storage.row_index_map(),
             source_generation=storage.source_generation,
             cache=cache,
-            prefer_faiss=prefer_faiss,
             source_guard=storage.ensure_source_current,
         )
-        if preload:
+        if options.preload:
             manager.preload()
         return manager
     except _EMBEDDING_MANAGER_ERRORS as exc:
@@ -128,29 +126,29 @@ def build_record_update(
         changed_fields: tuple[str, ...] = (),
         mutation_sidecar_payload: dict | None = None,
     ) -> RecordUpdateResult:
-        context = get_app_context(app)
-        runtime = context.runtime
+        runtime = get_app_context(app).runtime
         payload = sidecar_payload(path, sidecar_state)
         if mutation_id is not None:
             payload["mutation_id"] = mutation_id
         payload["changed_fields"] = list(changed_fields)
         event_id = runtime.broker.reserve()
         accepted_event = runtime.label_writer.accepted_identity(event_id)
-        persistence = runtime.label_writer.status()
+        watermark = runtime.label_writer.status()["durable_watermark"]
+
+        def receipt() -> dict[str, object]:
+            # The replay buffer and the mutation result have independent lifetimes.
+            return {
+                "accepted_event": dict(accepted_event),
+                "persistence": "pending",
+                "durable_watermark": dict(watermark),
+            }
+
         mutation_payload = {
             "sidecar": dict(mutation_sidecar_payload or {}),
             "mutation_id": mutation_id or f"event:{event_id}",
-            "accepted_event": dict(accepted_event),
-            "persistence": "pending",
-            "durable_watermark": dict(persistence["durable_watermark"]),
+            **receipt(),
         }
-        payload.update(
-            {
-                "accepted_event": dict(accepted_event),
-                "persistence": "pending",
-                "durable_watermark": dict(persistence["durable_watermark"]),
-            }
-        )
+        payload.update(receipt())
         entry = {
             "id": event_id,
             "type": event_type,
@@ -218,34 +216,51 @@ def runtime_for_workspace(
         raise
 
 
-def initialize_runtime(
-    app: FastAPI,
-    *,
+def create_browse_app(
     storage: BrowseAppStorage,
     workspace: Workspace,
-    thumb_cache_mib: int,
-    presence_view_ttl: float,
-    presence_edit_ttl: float,
-    presence_prune_interval: float,
-) -> AppRuntime:
-    return build_app_runtime(
+    options: BrowseAppOptions,
+    *,
+    description: str,
+    mutation_policy: MutationPolicy,
+    root_path: str | None = None,
+) -> tuple[FastAPI, AppRuntime]:
+    source = root_path if root_path is not None else storage
+    app = create_api_app(description=description, workspace_id=browse_workspace_id(source, workspace))
+    set_mutation_policy(app, mutation_policy)
+    # Validate thumbnail settings before taking a writer lock. A failed
+    # factory call never enters the lifespan that would release it.
+    runtime = build_app_runtime(
         app,
-        AppRuntimeAssembly(
-            storage=storage,
-            workspace=workspace,
-            settings=AppRuntimeSettings(
-                presence_view_ttl=presence_view_ttl,
-                presence_edit_ttl=presence_edit_ttl,
-                presence_prune_interval=presence_prune_interval,
-                thumb_cache_mib=thumb_cache_mib,
-                thumb_worker_count=thumb_worker_count(),
-            ),
-            hooks=AppRuntimeHooks(
-                build_thumb_cache=thumb_cache_from_workspace,
-                build_hotpath_metrics=build_hotpath_metrics,
-            ),
-        ),
+        storage,
+        workspace,
+        options,
+        thumb_workers=thumb_worker_count(),
+        thumb_cache=thumb_cache_from_workspace(workspace, options.thumb_cache_mib),
     )
+    return app, runtime
+
+
+def ready_indexing(options: BrowseAppOptions) -> IndexingLifecycle:
+    indexing = IndexingLifecycle.ready(scope="/")
+    if options.indexing_listener is not None:
+        indexing.subscribe(options.indexing_listener, emit_current=True)
+    return indexing
+
+
+def refresh_subtree(context: AppContext, path: str) -> RefreshResponse:
+    refresh = getattr(context.storage, "refresh_subtree", None)
+    if not callable(refresh):
+        raise HTTPException(500, "storage does not support subtree refresh")
+    try:
+        refresh(path, preserve_sidecars=True)
+    except ValueError as exc:
+        raise HTTPException(400, "invalid path") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "folder not found") from exc
+    if context.recursive_browse_cache is not None:
+        context.recursive_browse_cache.invalidate_path(path)
+    return RefreshResponse(ok=True)
 
 
 def register_static_refresh_route(app: FastAPI, note: str) -> None:

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { makeItem } from '../../../lib/__tests__/fixtures'
 import {
   GRID_PRESENTATION_GRACE_MS,
   galleryWindowChange,
@@ -7,25 +8,6 @@ import {
   type BrowseSnapshotTarget,
   type CommittedBrowseSnapshot,
 } from '../useGridPresentation'
-import type { BrowseItemPayload } from '../../../lib/types'
-
-function item(
-  path: string,
-  overrides: Partial<BrowseItemPayload> = {},
-): BrowseItemPayload {
-  return {
-    path,
-    name: path,
-    mime: 'image/jpeg',
-    width: 8,
-    height: 6,
-    size: 1,
-    has_thumbnail: true,
-    has_metadata: false,
-    star: null,
-    ...overrides,
-  }
-}
 
 function target(
   targetKey: string,
@@ -51,26 +33,28 @@ function target(
   }
 }
 
-function commit(
-  nextTarget: BrowseSnapshotTarget,
+function present(
+  target: BrowseSnapshotTarget,
   previous: CommittedBrowseSnapshot | null = null,
-): CommittedBrowseSnapshot {
-  const resolved = resolvePresentedBrowseSnapshot({
-    target: nextTarget,
-    previous,
-    expiredTargetKey: null,
-  })
+  expiredTargetKey: string | null = null,
+) {
+  return resolvePresentedBrowseSnapshot({ target, previous, expiredTargetKey })
+}
+
+function commit(next: BrowseSnapshotTarget, previous: CommittedBrowseSnapshot | null = null) {
   const {
     requestedTargetKey: _requestedTargetKey,
     phase: _phase,
     retained: _retained,
     ...snapshot
-  } = resolved
+  } = present(next, previous)
   return snapshot
 }
 
 describe('presented browse snapshot continuity', () => {
   const settledA = commit(target('a'))
+  const loading = { settled: false, statusKind: 'loading' } as const
+  const noMatches = { membershipPaths: [], ratingPaths: [], filteredCount: 0 }
 
   it('reuses an unchanged window but prepares even one new neighbor before a page extension', () => {
     const before = { windowOffset: 1000, membershipPaths: ['a', 'b', 'c'] }
@@ -84,71 +68,31 @@ describe('presented browse snapshot continuity', () => {
 
   it('keeps a distant image range with its rows until the start of the gallery settles', () => {
     const linked = commit(target('link', { filteredCount: 40000, scopeTotal: 40000, windowOffset: 28500 }))
-    const pending = resolvePresentedBrowseSnapshot({
-      target: target('start', { settled: false, statusKind: 'loading' }),
-      previous: linked,
-      expiredTargetKey: null,
-    })
+    const pending = present(target('start', loading), linked)
     expect(pending).toMatchObject({ windowOffset: 28500, membershipPaths: ['/link.jpg'], retained: true })
     expect(commit(target('start'), linked)).toMatchObject({ windowOffset: 0, membershipPaths: ['/start.jpg'] })
   })
 
   it('keeps the folder total when a search matches more than the loaded page', () => {
-    const folder = commit(target('folder', {
-      filteredCount: 1701,
-      scopeTotal: 1701,
-      metricsPopulationItemsComplete: false,
-      metricsFilteredItemsComplete: false,
-    }))
-    const search = commit(target('search', {
-      filteredCount: 1100,
-      scopeTotal: 1701,
-      metricsPopulationItemsComplete: false,
-      metricsFilteredItemsComplete: false,
-    }), folder)
-
+    const partial = { scopeTotal: 1701, metricsPopulationItemsComplete: false, metricsFilteredItemsComplete: false }
+    const folder = commit(target('folder', { ...partial, filteredCount: 1701 }))
+    const search = commit(target('search', { ...partial, filteredCount: 1100 }), folder)
     expect(folder).toMatchObject({ filteredCount: 1701, scopeTotal: 1701 })
     expect(search).toMatchObject({ filteredCount: 1100, scopeTotal: 1701 })
   })
 
-  it('retains one atomic prior snapshot inside the grace window', () => {
-    const result = resolvePresentedBrowseSnapshot({
-      target: target('b', {
-        membershipPaths: [],
-        ratingPaths: [],
-        filteredCount: 0,
-        scopeTotal: 0,
-        metricsFilteredItemsComplete: false,
-        metricRailState: 'pending',
-        settled: false,
-        statusKind: 'loading',
-      }),
-      previous: settledA,
-      expiredTargetKey: null,
-    })
-
-    expect(result).toMatchObject({
-      targetKey: 'a',
-      requestedTargetKey: 'b',
-      membershipPaths: ['/a.jpg'],
-      filteredCount: 1,
-      scopeTotal: 10,
-      metricsPopulationItemsComplete: true,
-      metricsFilteredItemsComplete: true,
-      metricRailState: 'ready',
+  it.each([
+    {
       phase: 'grace',
-      retained: true,
-    })
+      expired: null,
+      next: target('b', {
+        ...loading, ...noMatches, scopeTotal: 0, metricsFilteredItemsComplete: false, metricRailState: 'pending',
+      }),
+    },
+    { phase: 'loading', expired: 'b', next: target('b', loading) },
+  ])('retains the complete prior snapshot during $phase', ({ phase, expired, next }) => {
     expect(GRID_PRESENTATION_GRACE_MS).toBe(800)
-  })
-
-  it('retains the complete prior bundle after grace while exposing delayed status phase', () => {
-    const result = resolvePresentedBrowseSnapshot({
-      target: target('b', { settled: false, statusKind: 'loading' }),
-      previous: settledA,
-      expiredTargetKey: 'b',
-    })
-
+    const result = present(next, settledA, expired)
     expect(result).toMatchObject({
       targetKey: 'a',
       requestedTargetKey: 'b',
@@ -160,22 +104,18 @@ describe('presented browse snapshot continuity', () => {
       metricsFilteredItemsComplete: true,
       metricRailState: 'ready',
       metricRailHistogram: { bins: [1, 2], min: 0, max: 1, count: 3 },
-      phase: 'loading',
+      phase,
       retained: true,
     })
   })
 
   it('keeps browse membership pending until the independent metric rail is ready', () => {
-    const pendingRail = resolvePresentedBrowseSnapshot({
-      target: target('b', {
-        settled: false,
-        statusKind: 'ready',
-        metricRailState: 'pending',
-        metricRailHistogram: null,
-      }),
-      previous: settledA,
-      expiredTargetKey: null,
-    })
+    const pendingRail = present(target('b', {
+      settled: false,
+      statusKind: 'ready',
+      metricRailState: 'pending',
+      metricRailHistogram: null,
+    }), settledA)
     const readyRail = commit(target('b', {
       metricRailState: 'ready',
       metricRailHistogram: { bins: [3, 1], min: 10, max: 20, count: 4 },
@@ -206,17 +146,13 @@ describe('presented browse snapshot continuity', () => {
 
   it('commits terminal empty and error targets atomically', () => {
     const empty = commit(target('empty', {
-      membershipPaths: [],
-      ratingPaths: [],
-      filteredCount: 0,
+      ...noMatches,
       scopeTotal: 10,
       metricRailState: 'empty',
       statusKind: 'empty',
     }), settledA)
     const failed = commit(target('failed', {
-      membershipPaths: [],
-      ratingPaths: [],
-      filteredCount: 0,
+      ...noMatches,
       scopeTotal: 0,
       metricsFilteredItemsComplete: false,
       metricsPopulationItemsComplete: false,
@@ -244,16 +180,7 @@ describe('presented browse snapshot continuity', () => {
   })
 
   it.each([null, 'b'])('invalidates retention immediately and delays cold loading copy (%s)', expiredTargetKey => {
-    const result = resolvePresentedBrowseSnapshot({
-      target: target('b', {
-        resetKey: 'workspace-b:source',
-        settled: false,
-        statusKind: 'loading',
-      }),
-      previous: settledA,
-      expiredTargetKey,
-    })
-
+    const result = present(target('b', { ...loading, resetKey: 'workspace-b:source' }), settledA, expiredTargetKey)
     expect(result).toMatchObject({
       targetKey: null,
       membershipPaths: [],
@@ -266,31 +193,23 @@ describe('presented browse snapshot continuity', () => {
     'retains a settled %s result through grace and slow recovery',
     statusKind => {
       const previous = commit(target('a', {
-        membershipPaths: [], ratingPaths: [], filteredCount: 0,
-        settled: statusKind === 'empty', statusKind,
+        ...noMatches, settled: statusKind === 'empty', statusKind,
       }))
-      const next = target('b', { settled: false, statusKind: 'loading' })
+      const next = target('b', loading)
       for (const expiredTargetKey of [null, 'b']) {
-        expect(resolvePresentedBrowseSnapshot({ target: next, previous, expiredTargetKey })).toMatchObject({
+        expect(present(next, previous, expiredTargetKey)).toMatchObject({
           ...previous, requestedTargetKey: 'b', phase: expiredTargetKey ? 'loading' : 'grace', retained: true,
         })
       }
-      expect(resolvePresentedBrowseSnapshot({
-        target: { ...next, resetKey: 'other' }, previous, expiredTargetKey: null,
-      })).toMatchObject({ targetKey: null, filteredCount: null, retained: false })
+      expect(present({ ...next, resetKey: 'other' }, previous))
+        .toMatchObject({ targetKey: null, filteredCount: null, retained: false })
     },
   )
 
   it('treats unresolved updating data as pending instead of committing cached reset data', () => {
-    const result = resolvePresentedBrowseSnapshot({
-      target: target('a', {
-        resetKey: 'workspace-a:source-alt',
-        settled: false,
-        statusKind: 'updating',
-      }),
-      previous: settledA,
-      expiredTargetKey: null,
-    })
+    const result = present(target('a', {
+      resetKey: 'workspace-a:source-alt', settled: false, statusKind: 'updating',
+    }), settledA)
 
     expect(result).toMatchObject({
       targetKey: null,
@@ -302,16 +221,8 @@ describe('presented browse snapshot continuity', () => {
   })
 
   it('keeps A through A-to-B-to-C and ignores B expiry for the latest C target', () => {
-    const pendingB = resolvePresentedBrowseSnapshot({
-      target: target('b', { settled: false, statusKind: 'loading' }),
-      previous: settledA,
-      expiredTargetKey: null,
-    })
-    const pendingC = resolvePresentedBrowseSnapshot({
-      target: target('c', { settled: false, statusKind: 'loading' }),
-      previous: settledA,
-      expiredTargetKey: 'b',
-    })
+    const pendingB = present(target('b', loading), settledA)
+    const pendingC = present(target('c', loading), settledA, 'b')
     const settledC = commit(target('c'), settledA)
 
     expect(pendingB).toMatchObject({ targetKey: 'a', requestedTargetKey: 'b', phase: 'grace' })
@@ -320,18 +231,21 @@ describe('presented browse snapshot continuity', () => {
   })
 
   it('keeps committed similarity payloads while overlaying live annotations', () => {
-    const committed = item('/similar.jpg', {
-      star: 1,
+    const base = makeItem('/similar.jpg', { name: '/similar.jpg', width: 8, height: 6, has_metadata: false })
+    const committed = {
+      ...base,
+      star: 1 as const,
       metrics: { derived_score: 0.8, reviewer_score: 1 },
       mutable_metric_keys: ['reviewer_score'],
-    })
-    const live = item('/similar.jpg', {
+    }
+    const live = {
+      ...base,
       name: 'target-b-name',
-      star: 5,
+      star: 5 as const,
       notes: 'updated during grace',
       metrics: { target_b_score: 99, reviewer_score: 4 },
       mutable_metric_keys: ['reviewer_score'],
-    })
+    }
 
     expect(overlayLiveBrowseEntity(committed, undefined)).toBe(committed)
     expect(overlayLiveBrowseEntity(committed, live)).toMatchObject({

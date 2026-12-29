@@ -23,7 +23,7 @@ import { resumeFolderPosition } from '../model/folderPositions'
 import { BACKEND_BROWSE_PAGE_SIZE } from '../../lib/constants'
 import { metricSortKeys, sortsByRating } from '../../lib/sort'
 import { INVALID_SORT_ORDER } from '../routing/viewStateUrl'
-import { FetchError, isImageColumnError } from '../../lib/fetcher'
+import { isImageColumnError } from '../../lib/fetcher'
 import type { SimilarityState } from './useSimilarityState'
 import {
   evaluateSimilarityView,
@@ -37,7 +37,6 @@ import {
   evaluateBackendDerivedMetric,
   evaluateDerivedMetric,
   normalizeDerivedMetricSpec,
-  type DerivedMetricEvaluation,
 } from '../../features/metrics/model/derivedMetric'
 import { usePanelFields, EMPTY_PANEL_FIELDS, panelRowFields, type PanelRequest } from './usePanelFields'
 import type { FacetSchemaRequest } from '../../features/metrics/model/facetPresentation'
@@ -48,8 +47,6 @@ import {
 import type {
   BrowseQueryPage,
   BrowseFieldCapabilitiesPayload,
-  EmbeddingRejected,
-  EmbeddingSpec,
   BrowseFolderPayload,
   BrowseItemPayload,
   ViewState,
@@ -175,65 +172,7 @@ function useRatingDestination(key: string | null, selection: string[] | null, or
 }
 
 export type PageFailure = { direction: -1 | 1; at: number; retry: () => void }
-
-type UseAppDataScopeResult = {
-  panelFields: ReturnType<typeof usePanelFields>
-  data: BrowseFolderPayload | undefined
-  browseQueryOptions: BrowseQueryOptions
-  isLoading: boolean
-  isFetching: boolean
-  isError: boolean
-  selectionFailed: boolean
-  selectionPending: boolean
-  viewerProjection?: { status: 'pending' | 'excluded' } | { status: 'error'; retry: () => void }
-  offPageItems: BrowseItemPayload[]
-  offPagePositions: ReadonlyMap<string, number>
-  searching: boolean
-  normalizedQ: string
-  similarityActive: boolean
-  embeddings: EmbeddingSpec[]
-  embeddingsRejected: EmbeddingRejected[]
-  embeddingsAvailable: boolean
-  embeddingsLoading: boolean
-  embeddingsError: string | null
-  poolItems: BrowseItemPayload[]
-  similarityItems: BrowseItemPayload[]
-  metricKeys: string[]
-  categoricalKeys: string[]
-  browseCapabilityKeysReady: boolean
-  metricsSchema?: FacetSchemaRequest
-  metricDisplayNames: DerivedMetricEvaluation['metricDisplayNames']
-  derivedMetric: DerivedMetricEvaluation
-  items: BrowseItemPayload[]
-  filteredCount: number
-  scopeTotal: number
-  anchored: string | number | null
-  galleryJump: GalleryJump
-  windowRevision: number
-  orderToken?: string | null
-  resumePosition: GridScrollAnchor | null
-  ratingRestoreToken: number
-  startAtTop: boolean
-  windowOffset: number
-  earlierPage: {
-    pending: boolean
-    loadingPrevious: boolean
-    failed: boolean
-    loadPrevious: () => void
-    goToStart: () => void
-  }
-  hasMoreFolderItems: boolean
-  pageFailure: PageFailure | null
-  isLoadingMoreFolderItems: boolean
-  loadMoreFolderItems?: () => void
-  retryBrowse: () => void
-  browseQueryUnavailableReason: string | null
-  orderError: string | null
-  analysisUnsupportedMetricIntent: string | null
-  browseTargetIdentity: string
-  browseTargetSettled: boolean
-  commitBrowseVisit: () => void
-}
+type ViewerProjection = { status: 'pending' | 'excluded' } | { status: 'error'; retry: () => void }
 
 export type BrowseCapabilityKeys = {
   path: string
@@ -251,7 +190,6 @@ type BrowseCapabilityFieldSource = Pick<
 
 function getEmbeddingsError(isError: boolean, error: unknown): string | null {
   if (!isError) return null
-  if (error instanceof FetchError) return error.message
   if (error instanceof Error) return error.message
   return 'Failed to load embeddings.'
 }
@@ -293,8 +231,8 @@ export function resolveBrowseCapabilityKeys(
   if (fields?.path === scopePath) {
     return {
       path: scopePath,
-      metricKeys: fieldCapabilityMetricKeys(fields),
-      categoricalKeys: fieldCapabilityCategoricalKeys(fields),
+      metricKeys: [...(fields.field_capabilities?.display_metrics ?? fields.metric_keys)],
+      categoricalKeys: [...(fields.field_capabilities?.categorical_inputs ?? fields.categorical_keys)],
       ready: true,
     }
   }
@@ -312,22 +250,6 @@ function sameBrowseCapabilityKeys(a: BrowseCapabilityKeys, b: BrowseCapabilityKe
 function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false
   return a.every((value, index) => value === b[index])
-}
-
-function fieldCapabilityMetricKeys(
-  page: Pick<BrowseCapabilityFieldSource, 'metric_keys' | 'field_capabilities'>,
-): string[] {
-  const capabilities = page.field_capabilities
-  if (capabilities) return [...capabilities.display_metrics]
-  return [...page.metric_keys]
-}
-
-function fieldCapabilityCategoricalKeys(
-  page: Pick<BrowseCapabilityFieldSource, 'categorical_keys' | 'field_capabilities'>,
-): string[] {
-  const capabilities = page.field_capabilities
-  if (capabilities) return [...capabilities.categorical_inputs]
-  return [...page.categorical_keys]
 }
 
 function folderQueryKeyPath(queryKey: readonly unknown[]): string {
@@ -405,7 +327,7 @@ export function useAppDataScope({
   randomSeed,
   urlUnsupportedMetricIntent = null,
   sessionResetToken = 0,
-}: UseAppDataScopeParams): UseAppDataScopeResult {
+}: UseAppDataScopeParams) {
   const queryClient = useQueryClient()
   const loadTokenRef = useRef(0)
   const currentScopePath = useMemo(() => normalizeSearchScopePath(current), [current])
@@ -658,17 +580,12 @@ export function useAppDataScope({
   if (columns.identity !== identity || numeric !== previous.metric_keys || categorical !== previous.categorical_keys) {
     setColumns({ identity, fields: { metric_keys: numeric, categorical_keys: categorical } })
   }
-  const poolItems = similarityActive ? rawPoolItems : derivedMetric.items
-  const similarityItems = similarityActive ? population.items : rawSimilarityItems
-  const metricKeys = panelFields.metricKeys
-  const categoricalKeys = derivedMetric.categoricalKeys
-
   const items = similarity?.items ?? population.items
 
   // Only the query knows the complete population across pages. A similarity
   // result is already complete and applies its filters locally.
   const filteredCount = similarityActive ? items.length : (firstBrowsePage?.filtered_total ?? 0)
-  const scopeTotal = similarityActive ? similarityItems.length : (firstBrowsePage?.scope_total ?? 0)
+  const scopeTotal = similarityActive ? population.items.length : (firstBrowsePage?.scope_total ?? 0)
   const commitBrowseVisit = useCallback(() => {
     presented.current = { anchor: origin, key: browseTargetIdentity, path: current, scopeTotal }
   }, [origin, browseTargetIdentity, current, scopeTotal])
@@ -779,6 +696,14 @@ export function useAppDataScope({
     ? fetchMore
     : undefined
 
+  const pageFailure: PageFailure | null = similarityActive || rejected ? null
+    : browseQuery.isFetchNextPageError ? { direction: 1, at: browseQuery.errorUpdatedAt, retry: fetchMore }
+    : browseQuery.isFetchPreviousPageError ? { direction: -1, at: browseQuery.errorUpdatedAt, retry: loadPrevious }
+    : null
+  const viewerProjection: ViewerProjection | undefined = !inspect || loaded || selectedWindow.positions.has(inspect)
+    ? undefined : selectedWindow.pending ? { status: 'pending' }
+    : selectedWindow.failed ? { status: 'error', retry: selectedWindow.retry } : { status: 'excluded' }
+
   return {
     panelFields,
     browseQueryOptions,
@@ -788,9 +713,7 @@ export function useAppDataScope({
     isError: similarityState ? similarityState.status === 'failed' : browseFailed && !jump,
     selectionFailed: !inspect && selectedWindow.failed,
     selectionPending: !inspect && selectedWindow.pending,
-    viewerProjection: !inspect || loaded || selectedWindow.positions.has(inspect) ? undefined
-      : selectedWindow.pending ? { status: 'pending' }
-      : selectedWindow.failed ? { status: 'error', retry: selectedWindow.retry } : { status: 'excluded' },
+    viewerProjection,
     offPageItems,
     offPagePositions: selectedWindow.positions,
     searching,
@@ -801,10 +724,7 @@ export function useAppDataScope({
     embeddingsAvailable,
     embeddingsLoading: embeddingsQuery.isLoading,
     embeddingsError,
-    poolItems,
-    similarityItems,
-    metricKeys,
-    categoricalKeys,
+    ratingItems: population.items,
     browseCapabilityKeysReady: effectiveBrowseCapabilityKeys.ready,
     metricsSchema,
     metricDisplayNames,
@@ -816,7 +736,7 @@ export function useAppDataScope({
     galleryJump: {
       kind: jump?.destination.kind, start: startJump, finish: finishJump,
       pending: !!jump, path: jumpPath, error: jumpError, orderChanged,
-    },
+    } satisfies GalleryJump,
     windowRevision: anchor.revision,
     // A projected removal still carries the order token from before the edit.
     orderToken: similarityActive ? undefined : excluded ? null : firstBrowsePage?.order_token,
@@ -832,10 +752,7 @@ export function useAppDataScope({
       goToStart,
     },
     hasMoreFolderItems,
-    pageFailure: similarityActive || rejected ? null
-      : browseQuery.isFetchNextPageError ? { direction: 1, at: browseQuery.errorUpdatedAt, retry: fetchMore }
-      : browseQuery.isFetchPreviousPageError ? { direction: -1, at: browseQuery.errorUpdatedAt, retry: loadPrevious }
-      : null,
+    pageFailure,
     isLoadingMoreFolderItems: !similarityActive && browseQuery.isFetchingNextPage,
     loadMoreFolderItems,
     retryBrowse: !inspect && selectedWindow.failed ? selectedWindow.retry : browseQuery.isFetchNextPageError ? fetchMore : refetch,
@@ -848,5 +765,5 @@ export function useAppDataScope({
       firstBrowsePage !== undefined && browseQuery.isFetched && !refreshing && !rejected && (!!inspect || !selectedWindow.pending)
       && !restoringPosition && (!jump || (!!jumpPath && !jumpError))
     ),
-  }
+  } as const
 }

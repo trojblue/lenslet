@@ -31,32 +31,16 @@ def _coerce_optional_text(value: Any) -> str | None:
     return text or None
 
 
-def _normalize_metrics(raw: Any) -> dict[str, float] | None:
-    return normalize_metric_mapping(raw)
-
-
-def _normalize_metric_labels(raw: Any) -> dict[str, str] | None:
+def _normalize_text_map(raw: Any) -> dict[str, str] | None:
     if not isinstance(raw, dict):
         return None
-    labels: dict[str, str] = {}
+    result: dict[str, str] = {}
     for key, value in raw.items():
         key_text = str(key).strip()
         value_text = str(value).strip()
         if key_text and value_text:
-            labels[key_text] = value_text
-    return labels or None
-
-
-def _normalize_categoricals(raw: Any) -> dict[str, str] | None:
-    if not isinstance(raw, dict):
-        return None
-    categoricals: dict[str, str] = {}
-    for key, value in raw.items():
-        key_text = str(key).strip()
-        value_text = str(value).strip()
-        if key_text and value_text:
-            categoricals[key_text] = value_text
-    return categoricals or None
+            result[key_text] = value_text
+    return result or None
 
 
 class _RecursiveCachedItemSnapshotPayloadRequired(TypedDict):
@@ -77,7 +61,7 @@ class RecursiveCachedItemSnapshotPayload(_RecursiveCachedItemSnapshotPayloadRequ
     categoricals: dict[str, str]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RecursiveCachedItemSnapshot:
     path: str
     name: str
@@ -94,38 +78,40 @@ class RecursiveCachedItemSnapshot:
 
     @classmethod
     def from_cached_item(cls, cached: Any) -> "RecursiveCachedItemSnapshot":
+        name = str(getattr(cached, "name", ""))
         return cls(
             path=canonical_item_path(str(getattr(cached, "path", ""))),
-            name=str(getattr(cached, "name", "")),
-            mime=normalize_image_mime(getattr(cached, "mime", None), str(getattr(cached, "name", ""))),
+            name=name,
+            mime=normalize_image_mime(getattr(cached, "mime", None), name),
             width=_coerce_int(getattr(cached, "width", 0)),
             height=_coerce_int(getattr(cached, "height", 0)),
             size=_coerce_int(getattr(cached, "size", 0)),
             mtime=_coerce_float(getattr(cached, "mtime", 0)),
             url=_coerce_optional_text(getattr(cached, "url", None)),
             source=_coerce_optional_text(getattr(cached, "source", None)),
-            metrics=_normalize_metrics(getattr(cached, "metrics", None)),
-            metric_labels=_normalize_metric_labels(getattr(cached, "metric_labels", None)),
-            categoricals=_normalize_categoricals(getattr(cached, "categoricals", None)),
+            metrics=normalize_metric_mapping(getattr(cached, "metrics", None)),
+            metric_labels=_normalize_text_map(getattr(cached, "metric_labels", None)),
+            categoricals=_normalize_text_map(getattr(cached, "categoricals", None)),
         )
 
     @classmethod
     def from_payload(cls, payload: Any) -> "RecursiveCachedItemSnapshot":
         if not isinstance(payload, dict):
             raise ValueError("invalid cached item payload")
+        name = str(payload.get("name", ""))
         return cls(
             path=canonical_item_path(str(payload.get("path", ""))),
-            name=str(payload.get("name", "")),
-            mime=normalize_image_mime(payload.get("mime"), str(payload.get("name", ""))),
+            name=name,
+            mime=normalize_image_mime(payload.get("mime"), name),
             width=_coerce_int(payload.get("width", 0)),
             height=_coerce_int(payload.get("height", 0)),
             size=_coerce_int(payload.get("size", 0)),
             mtime=_coerce_float(payload.get("mtime", 0)),
             url=_coerce_optional_text(payload.get("url")),
             source=_coerce_optional_text(payload.get("source")),
-            metrics=_normalize_metrics(payload.get("metrics")),
-            metric_labels=_normalize_metric_labels(payload.get("metric_labels")),
-            categoricals=_normalize_categoricals(payload.get("categoricals")),
+            metrics=normalize_metric_mapping(payload.get("metrics")),
+            metric_labels=_normalize_text_map(payload.get("metric_labels")),
+            categoricals=_normalize_text_map(payload.get("categoricals")),
         )
 
     def to_payload(self) -> RecursiveCachedItemSnapshotPayload:
@@ -142,7 +128,7 @@ class RecursiveCachedItemSnapshot:
             payload["url"] = self.url
         if self.source:
             payload["source"] = self.source
-        metrics = _normalize_metrics(self.metrics)
+        metrics = normalize_metric_mapping(self.metrics)
         if metrics is not None:
             payload["metrics"] = metrics
         if self.metric_labels is not None:
@@ -152,7 +138,7 @@ class RecursiveCachedItemSnapshot:
         return payload
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RecursiveSnapshotWindow:
     scope_path: str
     sort_mode: str

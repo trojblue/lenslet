@@ -15,27 +15,30 @@ TRACKED_REQUEST_PATHS = {"/item", "/item/detail", "/metadata"}
 RequestIdentity = tuple[str, str, str]
 
 
+def request_identity(request: Any) -> RequestIdentity:
+    parsed = urlsplit(request.url)
+    path = parse_qs(parsed.query).get("path", [""])[0]
+    return request.method.upper(), parsed.path, path
+
+
 class RequestEvidence:
     def __init__(self, page: Any, page_id: str) -> None:
         self.page_id = page_id
+        self.page = page
         self.phase = "setup"
         self.records: list[dict[str, str]] = []
         page.on("request", self._record)
 
     def _record(self, request: Any) -> None:
-        parsed = urlsplit(request.url)
-        if parsed.path not in TRACKED_REQUEST_PATHS:
-            return
-        request_path = parse_qs(parsed.query).get("path", [""])[0]
-        self.records.append(
-            {
+        method, endpoint, path = request_identity(request)
+        if endpoint in TRACKED_REQUEST_PATHS:
+            self.records.append({
                 "page_id": self.page_id,
                 "phase": self.phase,
-                "method": request.method.upper(),
-                "pathname": parsed.path,
-                "path": request_path,
-            }
-        )
+                "method": method,
+                "pathname": endpoint,
+                "path": path,
+            })
 
     def set_phase(self, phase: str) -> None:
         self.phase = phase
@@ -46,32 +49,23 @@ class RequestEvidence:
     def count(self, phase: str, *, method: str, pathname: str, path: str | None = None) -> int:
         return sum(
             1
-            for record in self.phase_records(phase)
-            if record["method"] == method
+            for record in self.records
+            if record["phase"] == phase
+            and record["method"] == method
             and record["pathname"] == pathname
             and (path is None or record["path"] == path)
         )
 
-
-def wait_for_request_count(
-    page: Any,
-    evidence: RequestEvidence,
-    phase: str,
-    *,
-    method: str,
-    pathname: str,
-    expected: int,
-    browser_timeout_ms: float,
-) -> None:
-    deadline = time.monotonic() + (browser_timeout_ms / MILLISECONDS_PER_SECOND)
-    while time.monotonic() < deadline:
-        if evidence.count(phase, method=method, pathname=pathname) >= expected:
-            return
-        page.wait_for_timeout(20)
-    raise SmokeFailure(
-        f"Timed out waiting for {expected} {method} {pathname} requests in {phase}; "
-        f"observed {evidence.count(phase, method=method, pathname=pathname)}."
-    )
+    def wait_for(self, method: str, pathname: str, timeout_ms: float, *, expected: int = 1) -> None:
+        deadline = time.monotonic() + timeout_ms / MILLISECONDS_PER_SECOND
+        while time.monotonic() < deadline:
+            if self.count(self.phase, method=method, pathname=pathname) >= expected:
+                return
+            self.page.wait_for_timeout(20)
+        raise SmokeFailure(
+            f"Timed out waiting for {expected} {method} {pathname} requests in {self.phase}; "
+            f"observed {self.count(self.phase, method=method, pathname=pathname)}."
+        )
 
 
 def summarize_requests(evidence: RequestEvidence, phase: str) -> dict[str, Any]:
@@ -134,6 +128,17 @@ def request_attribution_violations(
                 f"request identity {identity!r} occurred {actual} times; maximum is {maximum}"
             )
     return violations
+
+
+def owner_write_violations(
+    records: list[dict[str, str]], *, phase: str, path: str, writes: int,
+) -> list[str]:
+    read = ("GET", "/item", path)
+    write = ("PATCH", "/item", path)
+    return request_attribution_violations(
+        records, page_id="owner", phase=phase, allowed={read, write},
+        exact_counts={write: writes}, max_counts={read: writes},
+    )
 
 
 def _rate_before_peer_events(page: Any, notes: str, tags: str) -> int:
@@ -232,15 +237,7 @@ def exercise_remote_inspector_cache_sync(
     owner.locator('input[aria-label="Tags"]').fill(live_tags)
     owner.locator('textarea[aria-label="Notes"]').fill(live_notes)
     owner.locator('textarea[aria-label="Notes"]').blur()
-    wait_for_request_count(
-        owner,
-        owner_requests,
-        "remote_cache_sync",
-        method="PATCH",
-        pathname="/item",
-        expected=2,
-        browser_timeout_ms=browser_timeout_ms,
-    )
+    owner_requests.wait_for("PATCH", "/item", browser_timeout_ms, expected=2)
     remote.wait_for_function(
         """({ notes, tags }) => {
           const panel = document.querySelector('[data-inspector-panel]');
@@ -255,13 +252,8 @@ def exercise_remote_inspector_cache_sync(
     )
     owner_summary = summarize_requests(owner_requests, "remote_cache_sync")
     remote_summary = summarize_requests(remote_requests, "remote_cache_sync")
-    violations = request_attribution_violations(
-        owner_summary["records"],
-        page_id="owner",
-        phase="remote_cache_sync",
-        allowed={("GET", "/item", path), ("PATCH", "/item", path)},
-        exact_counts={("PATCH", "/item", path): 2},
-        max_counts={("GET", "/item", path): 2},
+    violations = owner_write_violations(
+        owner_summary["records"], phase="remote_cache_sync", path=path, writes=2,
     )
     violations.extend(request_attribution_violations(
         remote_summary["records"],
@@ -482,6 +474,104 @@ def _exercise_bulk_draft_escape(page: Any) -> None:
     page.set_viewport_size(viewport)
 
 
+def _conflict_geometry(page: Any) -> dict[str, Any]:
+    return page.evaluate("""() => {
+      const sections = Array.from(document.querySelectorAll('[data-inspector-section-id]'), section => {
+        const top = section.offsetTop;
+        const height = section.offsetHeight;
+        return [section.dataset.inspectorSectionId, {top, bottom: top + height, height}];
+      });
+      const slots = Array.from(document.querySelectorAll('[data-inspector-conflict-slot]'), slot => {
+        const {top, bottom, height} = slot.getBoundingClientRect();
+        const controlsBounded = Array.from(slot.querySelectorAll('button')).every(button => {
+          const control = button.getBoundingClientRect();
+          return control.top >= top - 1 && control.bottom <= bottom + 1;
+        });
+        return [slot.dataset.inspectorConflictSlot, {
+          top, bottom, height, controlsBounded, contentBounded: slot.scrollHeight <= slot.clientHeight + 1,
+        }];
+      });
+      return {sections: Object.fromEntries(sections), slots: Object.fromEntries(slots)};
+    }""")
+
+
+def _exercise_multi_sidecar(
+    page: Any, path: str, multi_paths: tuple[str, str], browser_timeout_ms: float, violations: list[str],
+) -> dict[str, Any]:
+    sidecar_failures: list[str] = []
+    bulk_requests: list[tuple[str, str]] = []
+
+    def reject_multi_sidecar(route: Any) -> None:
+        method, endpoint, request_path = request_identity(route.request)
+        bulk_requests.append((method, request_path))
+        if method == "PATCH":
+            route.fulfill(status=403, json={"detail": "forced note failure"})
+        elif method == "GET" and endpoint == "/item" and request_path == multi_paths[0]:
+            sidecar_failures.append(request_path)
+            route.fulfill(status=500, json={"detail": "forced multi sidecar failure"})
+        else:
+            route.continue_()
+
+    page.route("**/item?*", reject_multi_sidecar)
+    page.set_viewport_size({"width": 1280, "height": 900})
+    first = page.locator(f'[id="cell-{quote(multi_paths[0], safe="")}"]')
+    first.click()
+    deadline = time.monotonic() + (browser_timeout_ms / MILLISECONDS_PER_SECOND)
+    while not sidecar_failures and time.monotonic() < deadline:
+        page.wait_for_timeout(20)
+    page.locator(f'[id="cell-{quote(multi_paths[1], safe="")}"]').click(
+        modifiers=["Control"]
+    )
+    multi_notes = page.locator('textarea[aria-label="Notes for selected items"]')
+    multi_notes.wait_for()
+    page.wait_for_function(
+        """() => {
+          const panel = document.querySelector('[data-inspector-panel]');
+          const input = document.querySelector('textarea[aria-label="Notes for selected items"]');
+          return panel?.getAttribute('data-inspector-sidecar-state') === 'ready'
+            && input instanceof HTMLTextAreaElement && !input.disabled;
+        }""",
+        timeout=browser_timeout_ms,
+    )
+    if not sidecar_failures:
+        violations.append("multi-select did not exercise a failing first-item sidecar request")
+    multi_notes_enabled = multi_notes.is_enabled()
+    # The gallery already supplied both revisions, even though the
+    # single-image Inspector could not load the first sidecar.
+    bulk_requests.clear()
+    _exercise_bulk_draft_escape(page)
+    # Cross the first 1s retry of the failed single-image read. A fast
+    # Escape/Undo sequence alone can finish before an orphaned retry.
+    page.wait_for_timeout(1_100)
+    if bulk_requests:
+        raise SmokeFailure(f"Unexpected annotation requests before saving the group: {bulk_requests!r}")
+    multi_notes.fill("Shared note")
+    multi_notes.press("Control+s")
+    review = page.get_by_role("region", name="Changes to review")
+    review.get_by_text("2 images").wait_for()
+    if not page.get_by_role("button", name="Review edits to rate", exact=True).is_visible():
+        violations.append("rating remained available while the selection had blocked edits")
+    if sorted(bulk_requests) != sorted(("PATCH", target) for target in multi_paths):
+        violations.append(f"Expected one conditional note save per image, got {bulk_requests!r}")
+    # Leave one failed image in a group. Its short path must expose the
+    # distinguishing sequence number without needing a disclosure.
+    extra = page.locator(f'[id="cell-{quote(path, safe="")}"]')
+    extra.click(modifiers=["Control"])
+    first.click(modifiers=["Control"])
+    owner = review.locator("[data-clamp]")
+    owner.wait_for()
+    if owner.text_content() != multi_paths[1] or owner.evaluate(
+        """el => [el, ...el.querySelectorAll('span')].some(s => s.scrollWidth > s.clientWidth)"""
+    ):
+        violations.append("a short review path lost its image number")
+    first.click(modifiers=["Control"])
+    extra.click(modifiers=["Control"])
+    review.get_by_text("2 images").wait_for()
+    page.get_by_role("button", name="Discard 2 edits", exact=True).press("Enter")
+    page.unroute("**/item?*", reject_multi_sidecar)
+    return {"failed_paths": sidecar_failures, "notes_enabled": multi_notes_enabled}
+
+
 def exercise_inspector_conflict_regions(
     browser: Any,
     base_url: str,
@@ -510,78 +600,15 @@ def exercise_inspector_conflict_regions(
     note_attempts: list[tuple[int, str]] = []
 
     def reject_patch(route: Any) -> None:
-        parsed = urlsplit(route.request.url)
-        request_path = parse_qs(parsed.query).get("path", [""])[0]
-        if route.request.method.upper() == "PATCH" and parsed.path == "/item" and request_path == path:
-            patch = route.request.post_data_json
-            if "set_star" in patch:
-                rating_attempts.append(patch["set_star"])
-            if "set_notes" in patch:
-                note_attempts.append((patch["base_version"], patch["set_notes"]))
-            route.fulfill(
-                status=409,
-                content_type="application/json",
-                body=json.dumps({"error": "version_conflict", "current": current}),
-            )
+        if request_identity(route.request) != ("PATCH", "/item", path):
+            route.continue_()
             return
-        route.continue_()
-
-    sidecar_failures: list[str] = []
-    bulk_requests: list[tuple[str, str]] = []
-
-    def reject_multi_sidecar(route: Any) -> None:
-        parsed = urlsplit(route.request.url)
-        request_path = parse_qs(parsed.query).get("path", [""])[0]
-        bulk_requests.append((route.request.method, request_path))
-        if route.request.method == "PATCH":
-            route.fulfill(status=403, json={"detail": "forced note failure"})
-            return
-        if (
-            route.request.method.upper() == "GET"
-            and parsed.path == "/item"
-            and request_path == multi_paths[0]
-        ):
-            sidecar_failures.append(request_path)
-            route.fulfill(
-                status=500,
-                content_type="application/json",
-                body=json.dumps({"detail": "forced multi sidecar failure"}),
-            )
-            return
-        route.continue_()
-
-    def geometry() -> dict[str, Any]:
-        return page.evaluate(
-            """() => {
-              const viewportRect = (element) => {
-                const value = element.getBoundingClientRect();
-                return { top: value.top, bottom: value.bottom, height: value.height };
-              };
-              const layoutRect = (element) => ({
-                top: element.offsetTop,
-                bottom: element.offsetTop + element.offsetHeight,
-                height: element.offsetHeight,
-              });
-              const sections = Object.fromEntries(Array.from(
-                document.querySelectorAll('[data-inspector-section-id]')
-              ).map((section) => [section.getAttribute('data-inspector-section-id'), layoutRect(section)]));
-              const slots = Object.fromEntries(Array.from(
-                document.querySelectorAll('[data-inspector-conflict-slot]')
-              ).map((slot) => {
-                const bounds = slot.getBoundingClientRect();
-                const controlsBounded = Array.from(slot.querySelectorAll('button')).every((button) => {
-                  const control = button.getBoundingClientRect();
-                  return control.top >= bounds.top - 1 && control.bottom <= bounds.bottom + 1;
-                });
-                return [slot.getAttribute('data-inspector-conflict-slot'), {
-                  ...viewportRect(slot),
-                  controlsBounded,
-                  contentBounded: slot.scrollHeight <= slot.clientHeight + 1,
-                }];
-              }));
-              return { sections, slots };
-            }"""
-        )
+        patch = route.request.post_data_json
+        if "set_star" in patch:
+            rating_attempts.append(patch["set_star"])
+        if "set_notes" in patch:
+            note_attempts.append((patch["base_version"], patch["set_notes"]))
+        route.fulfill(status=409, json={"error": "version_conflict", "current": current})
 
     try:
         prepare_page(page, base_url, browser_timeout_ms)
@@ -600,7 +627,7 @@ def exercise_inspector_conflict_regions(
         panel = page.locator('[data-layout-mode="tablet"] [data-inspector-panel]')
         panel.wait_for(state="visible")
         panel_width = panel.bounding_box()["width"]
-        baseline = geometry()
+        baseline = _conflict_geometry(page)
         # Earlier peer tests can leave five stars on this photo. Choose a
         # different rating so this is a conflict, never a legitimate rebase.
         five_stars = page.get_by_role("button", name="5 stars", exact=True)
@@ -609,7 +636,7 @@ def exercise_inspector_conflict_regions(
         page.route("**/item?*", reject_patch)
         page.get_by_role("button", name="1 star", exact=True).click()
         page.get_by_text("Rating conflict.", exact=True).wait_for()
-        rating_conflict = geometry()
+        rating_conflict = _conflict_geometry(page)
         page.get_by_role("button", name="Keep mine 1 star", exact=True).wait_for()
         # The second click can land on a newly mounted star.
         page.get_by_role("button", name=f"Keep theirs {peer_rating} stars", exact=True).dblclick(delay=80)
@@ -620,7 +647,7 @@ def exercise_inspector_conflict_regions(
         page.locator('textarea[aria-label="Notes"]').blur()
         review = page.get_by_role("region", name="Changes to review")
         review.get_by_text("Conflicting edits", exact=True).wait_for()
-        notes_conflict = geometry()
+        notes_conflict = _conflict_geometry(page)
         violations: list[str] = []
         if note_attempts != [(999, local_notes)]:
             violations.append("the note did not use the revision accepted by the rating decision")
@@ -671,7 +698,7 @@ def exercise_inspector_conflict_regions(
         current.update(star=None, version=1001)
         page.locator('button[aria-controls="sidebar-right"]').click()
         panel.wait_for(state="hidden")
-        page.locator(f'[id="cell-{quote(path, safe="")}"]').press("4")
+        cell.press("4")
         page.get_by_role("button", name="Review", exact=True).press("Enter")
         keep_mine = page.get_by_role("button", name="Keep mine 4 stars", exact=True)
         keep_mine.wait_for()
@@ -694,62 +721,7 @@ def exercise_inspector_conflict_regions(
         if first_star.get_attribute("aria-pressed") != "false" or rating_attempts != [1, 4]:
             violations.append(f"repeating the conflict decision changed the rating or requests: {rating_attempts}")
         page.unroute("**/item?*", reject_patch)
-        page.route("**/item?*", reject_multi_sidecar)
-        page.set_viewport_size({"width": 1280, "height": 900})
-        page.locator(f'[id="cell-{quote(multi_paths[0], safe="")}"]').click()
-        deadline = time.monotonic() + (browser_timeout_ms / MILLISECONDS_PER_SECOND)
-        while not sidecar_failures and time.monotonic() < deadline:
-            page.wait_for_timeout(20)
-        page.locator(f'[id="cell-{quote(multi_paths[1], safe="")}"]').click(
-            modifiers=["Control"]
-        )
-        multi_notes = page.locator('textarea[aria-label="Notes for selected items"]')
-        multi_notes.wait_for()
-        page.wait_for_function(
-            """() => {
-              const panel = document.querySelector('[data-inspector-panel]');
-              const input = document.querySelector('textarea[aria-label="Notes for selected items"]');
-              return panel?.getAttribute('data-inspector-sidecar-state') === 'ready'
-                && input instanceof HTMLTextAreaElement && !input.disabled;
-            }""",
-            timeout=browser_timeout_ms,
-        )
-        if not sidecar_failures:
-            violations.append("multi-select did not exercise a failing first-item sidecar request")
-        multi_notes_enabled = multi_notes.is_enabled()
-        # The gallery already supplied both revisions, even though the
-        # single-image Inspector could not load the first sidecar.
-        bulk_requests.clear()
-        _exercise_bulk_draft_escape(page)
-        # Cross the first 1s retry of the failed single-image read. A fast
-        # Escape/Undo sequence alone can finish before an orphaned retry.
-        page.wait_for_timeout(1_100)
-        if bulk_requests:
-            raise SmokeFailure(f"Unexpected annotation requests before saving the group: {bulk_requests!r}")
-        multi_notes.fill("Shared note")
-        multi_notes.press("Control+s")
-        page.get_by_role("region", name="Changes to review").get_by_text("2 images").wait_for()
-        if not review_edits.is_visible():
-            violations.append("rating remained available while the selection had blocked edits")
-        if sorted(bulk_requests) != sorted(("PATCH", target) for target in multi_paths):
-            violations.append(f"Expected one conditional note save per image, got {bulk_requests!r}")
-        # Leave one failed image in a group. Its short path must expose the
-        # distinguishing sequence number without needing a disclosure.
-        extra = page.locator(f'[id="cell-{quote(path, safe="")}"]')
-        first = page.locator(f'[id="cell-{quote(multi_paths[0], safe="")}"]')
-        extra.click(modifiers=["Control"])
-        first.click(modifiers=["Control"])
-        owner = review.locator("[data-clamp]")
-        owner.wait_for()
-        if owner.text_content() != multi_paths[1] or owner.evaluate(
-            """el => [el, ...el.querySelectorAll('span')].some(s => s.scrollWidth > s.clientWidth)"""
-        ):
-            violations.append("a short review path lost its image number")
-        first.click(modifiers=["Control"])
-        extra.click(modifiers=["Control"])
-        review.get_by_text("2 images").wait_for()
-        page.get_by_role("button", name="Discard 2 edits", exact=True).press("Enter")
-        page.unroute("**/item?*", reject_multi_sidecar)
+        multi_sidecar = _exercise_multi_sidecar(page, path, multi_paths, browser_timeout_ms, violations)
         _exercise_late_save_failure(page, path, multi_paths[1])
         _exercise_delayed_review(page, base_url, browser_timeout_ms)
         return {
@@ -757,10 +729,7 @@ def exercise_inspector_conflict_regions(
             "baseline": baseline,
             "rating": rating_conflict,
             "notes": notes_conflict,
-            "multi_sidecar": {
-                "failed_paths": sidecar_failures,
-                "notes_enabled": multi_notes_enabled,
-            },
+            "multi_sidecar": multi_sidecar,
             "violations": violations,
         }
     finally:

@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import json
-import time
+from collections import Counter
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import quote, urlsplit
+
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
 from scripts.browser.gui_jitter.fixtures import inspector_storage_payload, register_embedding_fixture
 from scripts.browser.gui_jitter.inspector_annotations import exercise_annotation_actions
 from scripts.browser.gui_jitter.painted_frames import (
     arm_painted_frame_click_action,
+    index_painted_frames,
     mark_painted_frame_action,
     start_painted_frame_trace,
     stop_painted_frame_trace,
@@ -38,9 +43,10 @@ from scripts.browser.gui_jitter.inspector_requests import (
     exercise_focused_note_navigation,
     exercise_inspector_conflict_regions,
     exercise_remote_inspector_cache_sync,
+    owner_write_violations,
     request_attribution_violations,
+    request_identity,
     summarize_requests,
-    wait_for_request_count,
 )
 from scripts.browser.gui_jitter.shared import (
     ProbeResult,
@@ -117,17 +123,20 @@ def open_inspector_gallery(page: Any, base_url: str) -> None:
     page.goto(f"{base_url}?sort=builtin:name:asc", wait_until="domcontentloaded")
 
 
-def prepare_inspector_page(page: Any, base_url: str, browser_timeout_ms: float) -> None:
-    register_embedding_fixture(page)
-    payload = json.dumps(inspector_storage_payload())
+def _init_inspector_storage(page: Any, payload: dict[str, str | None]) -> None:
     page.add_init_script(
         script=f"""(() => {{
-          for (const [key, value] of Object.entries({payload})) {{
+          for (const [key, value] of Object.entries({json.dumps(payload)})) {{
             if (value === null) localStorage.removeItem(key);
             else localStorage.setItem(key, value);
           }}
         }})()"""
     )
+
+
+def prepare_inspector_page(page: Any, base_url: str, browser_timeout_ms: float) -> None:
+    register_embedding_fixture(page)
+    _init_inspector_storage(page, inspector_storage_payload())
     open_inspector_gallery(page, base_url)
     wait_for_grid(page, browser_timeout_ms)
     page.reload(wait_until="domcontentloaded")
@@ -164,6 +173,24 @@ def summarize_inspector_trace(
     return summary
 
 
+def _progress_geometry(progress: dict[str, Any], surfaces: dict[str, Any]) -> tuple[bool, bool]:
+    """A collapsed or scrolled section cannot own panel progress."""
+    box = progress["rect"]
+    panel = surfaces["panel"]["rect"]
+    preview = surfaces["preview_shell"]
+    axes = (("top", "height"), ("left", "width"))
+    misplaced = not progress["visible"] or progress["attrs"]["role"] != "status" or any(
+        box[start] < panel[start] or box[start] + box[size] > panel[start] + panel[size]
+        for start, size in axes
+    )
+    obscured = bool(preview and preview["visible"] and all(
+        box[start] < preview["rect"][start] + preview["rect"][size]
+        and preview["rect"][start] < box[start] + box[size]
+        for start, size in axes
+    ))
+    return misplaced, obscured
+
+
 def summarize_metadata_loading_timing(
     trace: dict[str, Any],
     *,
@@ -172,66 +199,48 @@ def summarize_metadata_loading_timing(
     expect_delayed_copy: bool,
     settled_text: str | None = None,
     include_text_samples: bool = False,
+    by_action: dict[str, list[int]] | None = None,
 ) -> dict[str, Any]:
     frames = trace.get("frames")
     markers = trace.get("markers")
     if not isinstance(frames, list) or not isinstance(markers, list):
         return {"violations": ["metadata timing trace is malformed"]}
-    marker = next(
-        (
-            candidate
-            for candidate in markers
-            if isinstance(candidate, dict) and candidate.get("actionId") == action_id
-        ),
-        None,
-    )
-    if not isinstance(marker, dict):
+    marker = next((
+        m for m in markers if isinstance(m, dict) and m.get("actionId") == action_id
+    ), None)
+    if marker is None:
         return {"violations": [f"metadata timing marker {action_id!r} is absent"]}
+    if by_action is None:
+        by_action = index_painted_frames(frames)
+    indices = by_action.get(action_id, [])
     started_at = float(marker.get("startedAt") or 0)
-    loading_offsets: list[float] = []
-    misplaced = 0
-    obscured = 0
-    forbidden_frames = 0
-    matching_frames = 0
-    settled: bool | None = None if settled_text is None else False
+    loading_offsets = []
+    misplaced = obscured = forbidden_frames = 0
+    settled = None if settled_text is None else False
     text_samples: list[dict[str, Any]] = []
-    for frame in frames:
-        if not isinstance(frame, dict) or not isinstance(frame.get("marker"), dict):
-            continue
-        if frame["marker"].get("actionId") != action_id:
-            continue
-        matching_frames += 1
+    for index in indices:
+        frame = frames[index]
         surfaces = frame.get("surfaces")
         metadata = surfaces.get("metadata") if isinstance(surfaces, dict) else None
         progress = surfaces.get("progress") if isinstance(surfaces, dict) else None
         text = str(metadata.get("text") or "") if isinstance(metadata, dict) else ""
         offset_ms = float(frame.get("timestamp") or 0) - started_at
-        if not text_samples or text_samples[-1]["text"] != text:
+        if include_text_samples and (not text_samples or text_samples[-1]["text"] != text):
             text_samples.append({"offset_ms": offset_ms, "text": text})
         if "Metadata not loaded yet." in text or "Load metadata" in text:
             forbidden_frames += 1
         if progress and progress["text"]:
-            # A collapsed or scrolled section cannot own panel progress.
-            box = progress["rect"]
-            panel = surfaces["panel"]["rect"]
-            if not progress["visible"] or progress["attrs"]["role"] != "status" or any(
-                box[start] < panel[start] or box[start] + box[size] > panel[start] + panel[size]
-                for start, size in (("top", "height"), ("left", "width"))
-            ):
-                misplaced += 1
-            preview = surfaces["preview_shell"]
-            if preview and preview["visible"] and all(
-                box[start] < preview["rect"][start] + preview["rect"][size]
-                and preview["rect"][start] < box[start] + box[size]
-                for start, size in (("top", "height"), ("left", "width"))
-            ):
-                obscured += 1
-        if progress and progress["text"] or "Loading metadata" in text or "Loading…" in text:
+            escaped, covered = _progress_geometry(progress, surfaces)
+            misplaced += escaped
+            obscured += covered
+            loading_offsets.append(offset_ms)
+        elif "Loading metadata" in text or "Loading…" in text:
             loading_offsets.append(offset_ms)
         if settled_text is not None and settled_text in text and "Copy all" in text:
             settled = True
+    first_loading = min(loading_offsets, default=None)
     violations: list[str] = []
-    if not matching_frames:
+    if not indices:
         violations.append(f"metadata timing action {action_id!r} has no painted frames")
     if misplaced:
         violations.append(f"Inspector progress escaped its panel or lost status semantics in {misplaced} frames")
@@ -241,14 +250,14 @@ def summarize_metadata_loading_timing(
         violations.append(
             f"autoload-on metadata painted idle fallback in {forbidden_frames} frames"
         )
-    if expect_delayed_copy and not loading_offsets:
+    if expect_delayed_copy and first_loading is None:
         violations.append("slow metadata transition never painted delayed neutral loading copy")
-    elif loading_offsets and min(loading_offsets) < minimum_delay_ms:
+    elif first_loading is not None and first_loading < minimum_delay_ms:
         violations.append(
-            f"metadata loading copy painted at {min(loading_offsets):.3f}ms before "
+            f"metadata loading copy painted at {first_loading:.3f}ms before "
             f"the {minimum_delay_ms:.0f}ms delay"
         )
-    elif not expect_delayed_copy and loading_offsets:
+    elif not expect_delayed_copy and first_loading is not None:
         violations.append("fast or superseded metadata transition painted loading copy")
     if settled is False:
         violations.append("slow metadata transition never painted settled target content")
@@ -256,11 +265,11 @@ def summarize_metadata_loading_timing(
         "action_id": action_id,
         "expect_delayed_copy": expect_delayed_copy,
         "minimum_delay_ms": minimum_delay_ms,
-        "first_loading_copy_ms": min(loading_offsets) if loading_offsets else None,
+        "first_loading_copy_ms": first_loading,
         "forbidden_idle_frames": forbidden_frames,
         "settled_target_painted": settled,
-        "frame_count": matching_frames,
-        "text_samples": text_samples if include_text_samples else [],
+        "frame_count": len(indices),
+        "text_samples": text_samples,
         "violations": violations,
     }
 
@@ -299,10 +308,12 @@ FETCH_DELAY_INIT_SCRIPT = """(() => {
 })()"""
 
 
-def wait_for_prompt(page: Any, prompt_text: str, browser_timeout_ms: float, error_message: str) -> None:
+def wait_for_prompt(
+    page: Any, prompt_text: str, browser_timeout_ms: float, error_message: str, *, stale: str | None = None,
+) -> None:
     try:
         page.wait_for_function(
-            """(expectedPrompt) => {
+            """([expectedPrompt, stale]) => {
               const section = document.querySelector('[data-inspector-section-id="quickView"]');
               if (!(section instanceof HTMLElement)) return false;
               if ((section.textContent || '').includes('Loading metadata…')) return false;
@@ -313,38 +324,21 @@ def wait_for_prompt(page: Any, prompt_text: str, browser_timeout_ms: float, erro
               if (!(promptRow instanceof HTMLElement)) return false;
               const value = promptRow.querySelector('.ui-kv-value');
               const prompt = value instanceof HTMLElement ? (value.textContent || '').trim() : '';
-              return prompt.includes(expectedPrompt);
+              return prompt.includes(expectedPrompt) && (!stale || !prompt.includes(stale));
             }""",
-            arg=prompt_text,
+            arg=[prompt_text, stale],
             timeout=browser_timeout_ms,
         )
-    except TimeoutError as exc:
+    except PlaywrightTimeoutError as exc:
         raise SmokeFailure(error_message) from exc
 
 
-def wait_for_latest_prompt(page: Any, browser_timeout_ms: float) -> None:
-    try:
-        page.wait_for_function(
-            """() => {
-              const section = document.querySelector('[data-inspector-section-id="quickView"]');
-              if (!(section instanceof HTMLElement)) return false;
-              const promptRow = Array.from(section.querySelectorAll('.ui-kv-row')).find((row) => {
-                const label = row.querySelector('.ui-kv-label');
-                return label instanceof HTMLElement && (label.textContent || '').trim() === 'Prompt';
-              });
-              if (!(promptRow instanceof HTMLElement)) return false;
-              const value = promptRow.querySelector('.ui-kv-value');
-              const promptText = value instanceof HTMLElement ? (value.textContent || '').trim() : '';
-              return promptText.includes('beta prompt')
-                && !promptText.includes('alpha prompt')
-                && !(section.textContent || '').includes('Loading metadata…');
-            }""",
-            timeout=browser_timeout_ms,
-        )
-    except TimeoutError as exc:
-        raise SmokeFailure(
-            "Timed out waiting for quick-view to settle on latest selection without stale hydration."
-        ) from exc
+def _wait_for_requested_path(page: Any, path: str, timeout_ms: float) -> None:
+    page.wait_for_function(
+        """path => document.querySelector('[data-inspector-panel]')?.dataset.inspectorRequestedPath === path""",
+        arg=path,
+        timeout=timeout_ms,
+    )
 
 
 def wait_for_quick_view_absent(page: Any, browser_timeout_ms: float) -> None:
@@ -353,7 +347,7 @@ def wait_for_quick_view_absent(page: Any, browser_timeout_ms: float) -> None:
             """() => !document.querySelector('[data-inspector-section-id="quickView"]')""",
             timeout=browser_timeout_ms,
         )
-    except TimeoutError as exc:
+    except PlaywrightTimeoutError as exc:
         raise SmokeFailure("Timed out waiting for Quick View reservation to clear for plain metadata.") from exc
 
 
@@ -394,7 +388,7 @@ def mark_and_click(
     *,
     action_id: str,
     expected_path: str,
-    selector: str,
+    selector: str | None = None,
     expected_star: int | None = None,
     enforce_star_invariant: bool = False,
     required_texts: tuple[str, ...] = (),
@@ -402,8 +396,10 @@ def mark_and_click(
     dispatch_on_target: bool = False,
     copied_feedback_owner_path: str | None = None,
 ) -> None:
+    if selector is None:
+        selector = f'[id="cell-{quote(expected_path, safe="")}"]'
     page.evaluate(
-        """({ actionId, expectedPath, expectedStar, enforceStarInvariant, requiredTexts, requireExpectedPaint, copiedFeedbackOwnerPath, selector }) => {
+        """({selector, ...action}) => {
           const state = window.__lensletPaintedFrameTrace;
           if (!state || !state.running) throw new Error('painted-frame trace is not running');
           const target = document.querySelector(selector);
@@ -411,13 +407,7 @@ def mark_and_click(
           target.addEventListener('click', () => {
             const panel = document.querySelector('[data-inspector-panel]');
             const marker = {
-              actionId,
-              expectedPath,
-              expectedStar,
-              enforceStarInvariant,
-              requiredTexts,
-              requireExpectedPaint,
-              copiedFeedbackOwnerPath,
+              ...action,
               previousPresentedPath: panel?.getAttribute('data-inspector-presented-path') || '',
               startedAt: performance.now(),
             };
@@ -508,15 +498,7 @@ def exercise_rating_continuity(
                 arg=star_label,
                 timeout=browser_timeout_ms,
             )
-            wait_for_request_count(
-                owner,
-                owner_requests,
-                "local_rating",
-                method="PATCH",
-                pathname="/item",
-                expected=index + 1,
-                browser_timeout_ms=browser_timeout_ms,
-            )
+            owner_requests.wait_for("PATCH", "/item", browser_timeout_ms, expected=index + 1)
             owner.wait_for_timeout(20)
         owner.wait_for_timeout(40)
         local_trace = stop_painted_frame_trace(owner)
@@ -533,16 +515,8 @@ def exercise_rating_continuity(
             }
         )
         local_summary["violations"].extend(
-            request_attribution_violations(
-                local_requests["records"],
-                page_id="owner",
-                phase="local_rating",
-                allowed={
-                    ("GET", "/item", QUICK_ONE_PATH),
-                    ("PATCH", "/item", QUICK_ONE_PATH),
-                },
-                exact_counts={("PATCH", "/item", QUICK_ONE_PATH): 20},
-                max_counts={("GET", "/item", QUICK_ONE_PATH): 20},
+            owner_write_violations(
+                local_requests["records"], phase="local_rating", path=QUICK_ONE_PATH, writes=20,
             )
         )
         if local_summary["patch_item_requests"] != 20:
@@ -583,15 +557,7 @@ def exercise_rating_continuity(
             ),
         )
         owner.get_by_role("button", name="3 stars").click()
-        wait_for_request_count(
-            owner,
-            owner_requests,
-            "remote_echo",
-            method="PATCH",
-            pathname="/item",
-            expected=1,
-            browser_timeout_ms=browser_timeout_ms,
-        )
+        owner_requests.wait_for("PATCH", "/item", browser_timeout_ms)
         remote.wait_for_function(
             """() => document.querySelector('button[aria-label="3 stars"]')?.getAttribute('aria-pressed') === 'true'""",
             timeout=browser_timeout_ms,
@@ -618,16 +584,8 @@ def exercise_rating_continuity(
             )
         )
         remote_summary["violations"].extend(
-            request_attribution_violations(
-                owner_page_requests["records"],
-                page_id="owner",
-                phase="remote_echo",
-                allowed={
-                    ("GET", "/item", QUICK_ONE_PATH),
-                    ("PATCH", "/item", QUICK_ONE_PATH),
-                },
-                exact_counts={("PATCH", "/item", QUICK_ONE_PATH): 1},
-                max_counts={("GET", "/item", QUICK_ONE_PATH): 1},
+            owner_write_violations(
+                owner_page_requests["records"], phase="remote_echo", path=QUICK_ONE_PATH, writes=1,
             )
         )
         if not remote_summary["dirty_drafts_preserved"]:
@@ -695,29 +653,15 @@ def exercise_selection_continuity(
             page,
             action_id="selection-superseded-slow",
             expected_path=QUICK_THREE_PATH,
-            selector=f'[id="cell-{quote(QUICK_THREE_PATH, safe="")}"]',
             require_expected_paint=False,
         )
-        page.wait_for_function(
-            """() => document.querySelector('[data-inspector-panel]')
-              ?.getAttribute('data-inspector-requested-path') === '/quick_03_meta.png'""",
-            timeout=browser_timeout_ms,
-        )
-        wait_for_request_count(
-            page,
-            requests,
-            "selection",
-            method="GET",
-            pathname="/metadata",
-            expected=1,
-            browser_timeout_ms=browser_timeout_ms,
-        )
+        _wait_for_requested_path(page, QUICK_THREE_PATH, browser_timeout_ms)
+        requests.wait_for("GET", "/metadata", browser_timeout_ms)
         page.wait_for_timeout(200)
         mark_and_click(
             page,
             action_id="selection-superseding-fast",
             expected_path=QUICK_ONE_PATH,
-            selector=f'[id="cell-{quote(QUICK_ONE_PATH, safe="")}"]',
         )
         wait_for_inspector_hydrated(page, QUICK_ONE_PATH, browser_timeout_ms)
         page.wait_for_timeout(1_150)
@@ -759,14 +703,9 @@ def exercise_selection_continuity(
             page,
             action_id="selection-copy-feedback",
             expected_path=QUICK_ZERO_PATH,
-            selector=f'[id="cell-{quote(QUICK_ZERO_PATH, safe="")}"]',
             copied_feedback_owner_path=QUICK_ONE_PATH,
         )
-        page.wait_for_function(
-            """() => document.querySelector('[data-inspector-panel]')
-              ?.getAttribute('data-inspector-requested-path') === '/quick_00_meta.png'""",
-            timeout=browser_timeout_ms,
-        )
+        _wait_for_requested_path(page, QUICK_ZERO_PATH, browser_timeout_ms)
         page.evaluate(
             """() => {
               window.__lensletResolveClipboardWrite?.();
@@ -783,13 +722,11 @@ def exercise_selection_continuity(
             for index in range(19)
         ]
         for index, path in enumerate(paths):
-            selector = f'[id="cell-{quote(path, safe="")}"]'
-            before_record_count = len(requests.phase_records("selection"))
+            before_record_count = len(requests.records)
             mark_and_click(
                 page,
                 action_id=f"selection-{index + 1}",
                 expected_path=path,
-                selector=selector,
             )
             try:
                 page.wait_for_function(
@@ -809,82 +746,44 @@ def exercise_selection_continuity(
                 ) from exc
             wait_for_inspector_hydrated(page, path, browser_timeout_ms)
             page.wait_for_timeout(34)
-            window_records = requests.phase_records("selection")[before_record_count:]
-            allowed = {
-                ("GET", endpoint, path)
-                for endpoint in ("/item", "/item/detail", "/metadata")
-            }
-            request_windows.append(
-                {
-                    "action_id": f"selection-{index + 1}",
-                    "path": path,
-                    "counts": {
-                        endpoint: sum(
-                            1
-                            for record in window_records
-                            if (record["method"], record["pathname"], record["path"])
-                            == ("GET", endpoint, path)
-                        )
-                        for endpoint in ("/item", "/item/detail", "/metadata")
-                    },
-                    "attribution_violations": request_attribution_violations(
-                        window_records,
-                        page_id="selection",
-                        phase="selection",
-                        allowed=allowed,
-                        max_counts={identity: 1 for identity in allowed},
-                    ),
-                }
-            )
+            # Include every tracked request in the window so wrong-phase reads also fail.
+            window_records = requests.records[before_record_count:]
+            counts = Counter((r["method"], r["pathname"], r["path"]) for r in window_records)
+            reads = [("GET", endpoint, path) for endpoint in ("/item", "/item/detail", "/metadata")]
+            request_windows.append({
+                "action_id": f"selection-{index + 1}",
+                "path": path,
+                "counts": {read[1]: counts[read] for read in reads},
+                "attribution_violations": request_attribution_violations(
+                    window_records, page_id="selection", phase="selection",
+                    allowed=set(reads), max_counts=dict.fromkeys(reads, 1),
+                ),
+            })
         trace = stop_painted_frame_trace(page)
         summary = summarize_inspector_trace(
             trace,
             max_delta_px,
             require_expected_content=True,
         )
-        metadata_loading_timings = [
-            summarize_metadata_loading_timing(
+        by_action = index_painted_frames(trace["frames"])
+        timings = []
+        for action_id in (
+            "selection-superseded-slow", "selection-superseding-fast", "selection-copy-feedback",
+            *(f"selection-{index}" for index in range(1, 21)),
+        ):
+            slow = action_id == "selection-1"
+            timing = summarize_metadata_loading_timing(
                 trace,
-                action_id="selection-superseded-slow",
+                action_id=action_id,
                 minimum_delay_ms=1_000.0,
-                expect_delayed_copy=False,
-            ),
-            summarize_metadata_loading_timing(
-                trace,
-                action_id="selection-superseding-fast",
-                minimum_delay_ms=1_000.0,
-                expect_delayed_copy=False,
-            ),
-            summarize_metadata_loading_timing(
-                trace,
-                action_id="selection-copy-feedback",
-                minimum_delay_ms=1_000.0,
-                expect_delayed_copy=False,
-            ),
-            summarize_metadata_loading_timing(
-                trace,
-                action_id="selection-1",
-                minimum_delay_ms=1_000.0,
-                expect_delayed_copy=True,
-                settled_text="gamma-model",
-                include_text_samples=True,
-            ),
-            *(
-                summarize_metadata_loading_timing(
-                    trace,
-                    action_id=f"selection-{index}",
-                    minimum_delay_ms=1_000.0,
-                    expect_delayed_copy=False,
-                )
-                for index in range(2, 21)
-            ),
-        ]
-        summary["metadata_loading_timings"] = metadata_loading_timings
-        for timing in metadata_loading_timings:
-            summary["violations"].extend(
-                f"{timing['action_id']}: {violation}"
-                for violation in timing["violations"]
+                expect_delayed_copy=slow,
+                settled_text="gamma-model" if slow else None,
+                include_text_samples=slow,
+                by_action=by_action,
             )
+            timings.append(timing)
+            summary["violations"].extend(f"{action_id}: {issue}" for issue in timing["violations"])
+        summary["metadata_loading_timings"] = timings
         request_summary = summarize_requests(requests, "selection")
         summary["requests"] = request_summary
         summary["request_windows"] = request_windows
@@ -926,42 +825,24 @@ def exercise_delayed_response_switch(
             """() => (document.querySelector('.inspector-preview-title [title]')?.textContent || '').includes('quick_00_meta.png')""",
             timeout=browser_timeout_ms,
         )
-        wait_for_request_count(
-            page,
-            requests,
-            "delayed_rating_switch",
-            method="GET",
-            pathname="/metadata",
-            expected=1,
-            browser_timeout_ms=browser_timeout_ms,
-        )
+        requests.wait_for("GET", "/metadata", browser_timeout_ms)
         mark_and_click(
             page,
             action_id="delayed-detail-switch",
             expected_path=QUICK_ONE_PATH,
-            selector=f'[id="cell-{quote(QUICK_ONE_PATH, safe="")}"]',
         )
         wait_for_inspector_hydrated(page, QUICK_ONE_PATH, browser_timeout_ms)
         page.wait_for_timeout(400)
 
         page.evaluate("window.__lensletDelayNextPatch = true")
         page.get_by_role("button", name="5 stars").click()
-        wait_for_request_count(
-            page,
-            requests,
-            "delayed_rating_switch",
-            method="PATCH",
-            pathname="/item",
-            expected=1,
-            browser_timeout_ms=browser_timeout_ms,
-        )
+        requests.wait_for("PATCH", "/item", browser_timeout_ms)
         mark_and_click(
             page,
             action_id="delayed-rating-switch",
             expected_path=QUICK_ZERO_PATH,
             expected_star=0,
             enforce_star_invariant=True,
-            selector=f'[id="cell-{quote(QUICK_ZERO_PATH, safe="")}"]',
         )
         wait_for_inspector_hydrated(page, QUICK_ZERO_PATH, browser_timeout_ms)
         page.wait_for_timeout(400)
@@ -973,27 +854,20 @@ def exercise_delayed_response_switch(
         )
         request_summary = summarize_requests(requests, "delayed_rating_switch")
         summary["requests"] = request_summary
-        allowed = {
-            ("GET", endpoint, path)
+        delayed_max_counts = {
+            ("GET", endpoint, path): 1
             for endpoint in ("/item", "/item/detail", "/metadata")
             for path in (QUICK_ZERO_PATH, QUICK_ONE_PATH)
         }
-        allowed.add(("PATCH", "/item", QUICK_ONE_PATH))
-        delayed_max_counts = {
-            ("GET", "/item", QUICK_ZERO_PATH): 1,
-            ("GET", "/item", QUICK_ONE_PATH): 1,
-            ("GET", "/item/detail", QUICK_ZERO_PATH): 1,
-            ("GET", "/item/detail", QUICK_ONE_PATH): 1,
-            ("GET", "/metadata", QUICK_ZERO_PATH): 2,
-            ("GET", "/metadata", QUICK_ONE_PATH): 1,
-        }
+        delayed_max_counts["GET", "/metadata", QUICK_ZERO_PATH] = 2
+        edit = ("PATCH", "/item", QUICK_ONE_PATH)
         summary["violations"].extend(
             request_attribution_violations(
                 request_summary["records"],
                 page_id="delayed",
                 phase="delayed_rating_switch",
-                allowed=allowed,
-                exact_counts={("PATCH", "/item", QUICK_ONE_PATH): 1},
+                allowed=set(delayed_max_counts) | {edit},
+                exact_counts={edit: 1},
                 max_counts=delayed_max_counts,
             )
         )
@@ -1016,9 +890,8 @@ def exercise_inspector_lifecycle(
         page.set_default_timeout(browser_timeout_ms)
         expected_order = ["notes", "quickView", "metadata", "basics", "overview", "compareMetadata"]
         expected_paths = ["persisted.first.frame"]
-        payload = inspector_storage_payload()
-        payload["lenslet.inspector.sections"] = json.dumps(
-            {
+        expected_persisted = {
+            "lenslet.inspector.sections": {
                 "quickView": True,
                 "overview": True,
                 "compare": True,
@@ -1026,19 +899,15 @@ def exercise_inspector_lifecycle(
                 "basics": False,
                 "notes": True,
             },
-            separators=(",", ":"),
-        )
-        payload["lenslet.inspector.sectionOrder.v2"] = json.dumps(
-            expected_order,
-            separators=(",", ":"),
-        )
-        payload["lenslet.inspector.quickView.paths.v1"] = json.dumps(
-            expected_paths,
-            separators=(",", ":"),
-        )
-        payload["lenslet.inspector.metricsExpanded"] = "1"
-        payload["lenslet.inspector.export.reverseOrder"] = "1"
-        payload["lenslet.inspector.export.highQualityGif"] = "1"
+            "lenslet.inspector.sectionOrder.v2": expected_order,
+            "lenslet.inspector.quickView.paths.v1": expected_paths,
+            "lenslet.inspector.metricsExpanded": "1",
+            "lenslet.inspector.export.reverseOrder": "1",
+            "lenslet.inspector.export.highQualityGif": "1",
+        }
+        payload = inspector_storage_payload()
+        for key, value in expected_persisted.items():
+            payload[key] = value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
         open_inspector_gallery(page, base_url)
         wait_for_grid(page, browser_timeout_ms)
         set_local_storage(page, payload)
@@ -1057,7 +926,6 @@ def exercise_inspector_lifecycle(
             page,
             action_id="lifecycle-cold-select",
             expected_path=QUICK_ONE_PATH,
-            selector=initial_selector,
         )
         wait_for_inspector_hydrated(page, QUICK_ONE_PATH, browser_timeout_ms)
         page.wait_for_timeout(34)
@@ -1080,7 +948,7 @@ def exercise_inspector_lifecycle(
         notes.focus()
         stage = "visibility cycles"
         toggle = page.locator('button[aria-controls="sidebar-right"]').first
-        reopen_frames: list[dict[str, Any]] = []
+        reopen_count = 0
         panel = page.locator("[data-inspector-panel]")
         scroll_top = panel.evaluate(
             """node => {
@@ -1091,16 +959,21 @@ def exercise_inspector_lifecycle(
         if not scroll_top:
             violations.append("Inspector fixture did not scroll before visibility cycles")
 
-        for cycle in range(20):
-            toggle.click()
+        def wait_for_panel(*, hidden: bool) -> None:
             page.wait_for_function(
-                """() => {
+                """hidden => {
                   const panel = document.querySelector('[data-inspector-panel]');
-                  return panel instanceof HTMLElement && panel.hidden && panel.hasAttribute('inert');
+                  return panel instanceof HTMLElement && panel.hidden === hidden
+                    && (!hidden || panel.hasAttribute('inert'));
                 }""",
+                arg=hidden,
                 timeout=browser_timeout_ms,
             )
-            if page.evaluate("() => document.querySelector('[data-inspector-panel]')?.contains(document.activeElement)"):
+
+        for cycle in range(20):
+            toggle.click()
+            wait_for_panel(hidden=True)
+            if panel.evaluate("node => node.contains(document.activeElement)"):
                 violations.append(f"cycle {cycle + 1} retained focus inside hidden Inspector")
             start_painted_frame_trace(
                 page,
@@ -1114,10 +987,7 @@ def exercise_inspector_lifecycle(
                 expected_path=QUICK_ONE_PATH,
                 selector='button[aria-controls="sidebar-right"]',
             )
-            page.wait_for_function(
-                """() => !document.querySelector('[data-inspector-panel]')?.hasAttribute('hidden')""",
-                timeout=browser_timeout_ms,
-            )
+            wait_for_panel(hidden=False)
             page.wait_for_timeout(34)
             reopen = summarize_first_visible_inspector_frame(
                 stop_painted_frame_trace(page),
@@ -1130,7 +1000,7 @@ def exercise_inspector_lifecycle(
                 expected_token=str(root_token),
                 expected_scroll_top=scroll_top,
             )
-            reopen_frames.append(reopen)
+            reopen_count += 1
             violations.extend(
                 f"cycle {cycle + 1}: {value}" for value in reopen["violations"]
             )
@@ -1147,10 +1017,7 @@ def exercise_inspector_lifecycle(
             expected_path=QUICK_ONE_PATH,
         )
         page.set_viewport_size({"width": 901, "height": 900})
-        page.wait_for_function(
-            """() => !document.querySelector('[data-inspector-panel]')?.hasAttribute('hidden')""",
-            timeout=browser_timeout_ms,
-        )
+        wait_for_panel(hidden=False)
         page.wait_for_timeout(34)
         narrow_frame = summarize_first_visible_inspector_frame(
             stop_painted_frame_trace(page),
@@ -1166,18 +1033,9 @@ def exercise_inspector_lifecycle(
         if not isinstance(narrow_geometry, dict) or not narrow_geometry.get("boundedStatuses"):
             violations.append("narrow Inspector status regions escaped the panel")
         page.set_viewport_size({"width": 480, "height": 900})
-        page.wait_for_function(
-            """() => {
-              const panel = document.querySelector('[data-inspector-panel]');
-              return panel instanceof HTMLElement && panel.hidden && panel.hasAttribute('inert');
-            }""",
-            timeout=browser_timeout_ms,
-        )
+        wait_for_panel(hidden=True)
         page.set_viewport_size({"width": 1280, "height": 900})
-        page.wait_for_function(
-            """() => !document.querySelector('[data-inspector-panel]')?.hasAttribute('hidden')""",
-            timeout=browser_timeout_ms,
-        )
+        wait_for_panel(hidden=False)
         state = page.evaluate(
             """() => {
               const panel = document.querySelector('[data-inspector-panel]');
@@ -1204,28 +1062,12 @@ def exercise_inspector_lifecycle(
         if state.get("path") != QUICK_ONE_PATH:
             violations.append("Inspector presentation identity changed across visibility cycles")
         persisted = page.evaluate(
-            """(keys) => Object.fromEntries(keys.map((key) => [key, localStorage.getItem(key)]))""",
-            [
-                "lenslet.inspector.sections",
-                "lenslet.inspector.sectionOrder.v2",
-                "lenslet.inspector.quickView.paths.v1",
-                "lenslet.inspector.metricsExpanded",
-                "lenslet.inspector.export.reverseOrder",
-                "lenslet.inspector.export.highQualityGif",
-            ],
+            "keys => Object.fromEntries(keys.map(key => [key, localStorage.getItem(key)]))",
+            list(expected_persisted),
         )
-        json_storage_keys = {
-            "lenslet.inspector.sections",
-            "lenslet.inspector.sectionOrder.v2",
-            "lenslet.inspector.quickView.paths.v1",
-        }
         persisted_normalized = {
-            key: json.loads(value) if key in json_storage_keys and value is not None else value
+            key: value if value is None or isinstance(expected_persisted[key], str) else json.loads(value)
             for key, value in persisted.items()
-        }
-        expected_persisted = {
-            key: json.loads(payload[key]) if key in json_storage_keys else payload[key]
-            for key in persisted
         }
         if persisted_normalized != expected_persisted:
             violations.append(
@@ -1259,7 +1101,7 @@ def exercise_inspector_lifecycle(
         return {
             "cycles": 20,
             "cold_frame": cold_frame,
-            "reopen_frame_count": len(reopen_frames),
+            "reopen_frame_count": reopen_count,
             "narrow_frame": narrow_frame,
             "narrow_geometry": narrow_geometry,
             "persisted": persisted,
@@ -1414,15 +1256,7 @@ def exercise_dirty_selection_routing(
             else:
                 wait_for_inspector_hydrated(page, target_path, browser_timeout_ms)
                 labels = ("Notes", "Tags")
-            wait_for_request_count(
-                page,
-                requests,
-                mode,
-                method="PATCH",
-                pathname="/item",
-                expected=1,
-                browser_timeout_ms=browser_timeout_ms,
-            )
+            requests.wait_for("PATCH", "/item", browser_timeout_ms)
             page.wait_for_timeout(200)
             request_summary = summarize_requests(requests, mode)
             patch_paths = [
@@ -1469,17 +1303,7 @@ def exercise_inspector_autoload_off(
         payload = inspector_storage_payload()
         payload["autoloadImageMetadata"] = "0"
         page = context.new_page()
-        page.add_init_script(
-            script=f"""
-            (() => {{
-              const payload = {json.dumps(payload)};
-              for (const [key, value] of Object.entries(payload)) {{
-                if (value === null) localStorage.removeItem(key);
-                else localStorage.setItem(key, value);
-              }}
-            }})();
-            """
-        )
+        _init_inspector_storage(page, payload)
         page.set_default_timeout(browser_timeout_ms)
         metadata_requests: list[str] = []
         page.on(
@@ -1554,6 +1378,13 @@ def exercise_empty_metadata_load(page: Any) -> dict[str, Any]:
     )
 
 
+def _fail_dependency(name: str, endpoint: str, route: Any) -> None:
+    if request_identity(route.request) == ("GET", endpoint, QUICK_ZERO_PATH):
+        route.fulfill(status=500, json={"detail": f"forced {name} failure"})
+    else:
+        route.continue_()
+
+
 def exercise_inspector_dependency_failures(
     browser: Any,
     base_url: str,
@@ -1566,39 +1397,22 @@ def exercise_inspector_dependency_failures(
         "metadata": "/metadata",
         "preview": "/thumb",
     }
+    timeout_ms = max(browser_timeout_ms, 12_000)
     for name, endpoint in endpoint_by_name.items():
         context = browser.new_context(viewport={"width": 1280, "height": 900})
-
-        failed_endpoint = endpoint
-        failure_label = name
-
-        def fail_target(route: Any) -> None:
-            parsed = urlsplit(route.request.url)
-            request_path = parse_qs(parsed.query).get("path", [""])[0]
-            if (
-                route.request.method.upper() == "GET"
-                and parsed.path == failed_endpoint
-                and request_path == QUICK_ZERO_PATH
-            ):
-                route.fulfill(
-                    status=500,
-                    content_type="application/json",
-                    body=json.dumps({"detail": f"forced {failure_label} failure"}),
-                )
-                return
-            route.continue_()
-
+        pattern = f"**{endpoint}?*"
+        fail_target = partial(_fail_dependency, name, endpoint)
         stage = "prepare"
         try:
             page = context.new_page()
-            page.set_default_timeout(max(browser_timeout_ms, 12_000))
+            page.set_default_timeout(timeout_ms)
             if name == "preview":
-                page.route(f"**{failed_endpoint}?*", fail_target)
-            prepare_inspector_page(page, base_url, max(browser_timeout_ms, 12_000))
-            select_grid_path(page, QUICK_ONE_PATH, max(browser_timeout_ms, 12_000))
-            wait_for_inspector_hydrated(page, QUICK_ONE_PATH, max(browser_timeout_ms, 12_000))
+                page.route(pattern, fail_target)
+            prepare_inspector_page(page, base_url, timeout_ms)
+            select_grid_path(page, QUICK_ONE_PATH, timeout_ms)
+            wait_for_inspector_hydrated(page, QUICK_ONE_PATH, timeout_ms)
             if name != "preview":
-                page.route(f"**{failed_endpoint}?*", fail_target)
+                page.route(pattern, fail_target)
             stage = "target failure"
             start_painted_frame_trace(
                 page,
@@ -1610,14 +1424,13 @@ def exercise_inspector_dependency_failures(
                 page,
                 action_id=f"failure-{name}",
                 expected_path=QUICK_ZERO_PATH,
-                selector=f'[id="cell-{quote(QUICK_ZERO_PATH, safe="")}"]',
                 dispatch_on_target=name == "preview",
             )
             page.set_viewport_size({"width": 901, "height": 900})
             page.wait_for_function(
                 """() => document.querySelector('[data-inspector-panel]')
                   ?.getAttribute('data-inspector-presented-path') === '/quick_00_meta.png'""",
-                timeout=max(browser_timeout_ms, 12_000),
+                timeout=timeout_ms,
             )
             page.wait_for_timeout(80)
             trace = stop_painted_frame_trace(page)
@@ -1634,7 +1447,7 @@ def exercise_inspector_dependency_failures(
                 slot = page.locator('[data-inspector-conflict-slot="notes"]')
                 if not slot.get_by_role("alert").is_visible() or "forced sidecar failure" in panel_text:
                     violations.append("sidecar failure did not show a user-facing alert in Notes & Tags")
-                page.unroute(f"**{failed_endpoint}?*", fail_target)
+                page.unroute(pattern, fail_target)
                 slot.get_by_role("button", name="Retry loading", exact=True).click()
                 wait_for_inspector_hydrated(page, QUICK_ZERO_PATH, browser_timeout_ms)
                 for label, expected in INSPECTOR_EXPECTED_CONTENT[QUICK_ZERO_PATH]["inputs"].items():
@@ -1684,92 +1497,44 @@ def exercise_inspector_continuity(
     max_delta_px: float,
     browser_timeout_ms: float,
 ) -> dict[str, Any]:
+    stage = "rating/remote-echo continuity"
     try:
-        local_rating, remote_echo = exercise_rating_continuity(
-            browser,
-            base_url,
-            max_delta_px,
-            browser_timeout_ms,
-        )
-    except Exception as exc:
-        raise SmokeFailure(f"Inspector rating/remote-echo continuity phase failed: {exc}") from exc
-    try:
-        selection = exercise_selection_continuity(
-            browser,
-            base_url,
-            max_delta_px,
-            browser_timeout_ms,
-        )
-    except Exception as exc:
-        raise SmokeFailure(f"Inspector selection continuity phase failed: {exc}") from exc
-    try:
-        delayed = exercise_delayed_response_switch(
-            browser,
-            base_url,
-            max_delta_px,
-            browser_timeout_ms,
-        )
-    except Exception as exc:
-        raise SmokeFailure(f"Inspector delayed-response continuity phase failed: {exc}") from exc
-    try:
+        local, remote = exercise_rating_continuity(browser, base_url, max_delta_px, browser_timeout_ms)
+        stage = "selection continuity"
+        selection = exercise_selection_continuity(browser, base_url, max_delta_px, browser_timeout_ms)
+        stage = "delayed-response continuity"
+        delayed = exercise_delayed_response_switch(browser, base_url, max_delta_px, browser_timeout_ms)
+        stage = "autoload-off"
         autoload_off = exercise_inspector_autoload_off(browser, base_url, browser_timeout_ms)
-    except Exception as exc:
-        raise SmokeFailure(f"Inspector autoload-off phase failed: {exc}") from exc
-    try:
-        dependency_failures = exercise_inspector_dependency_failures(
-            browser,
-            base_url,
-            browser_timeout_ms,
-        )
-    except Exception as exc:
-        raise SmokeFailure(f"Inspector dependency-failure phase failed: {exc}") from exc
-    try:
+        stage = "dependency-failure"
+        failures = exercise_inspector_dependency_failures(browser, base_url, browser_timeout_ms)
+        stage = "lifecycle continuity"
         lifecycle = exercise_inspector_lifecycle(browser, base_url, browser_timeout_ms)
-    except Exception as exc:
-        raise SmokeFailure(f"Inspector lifecycle continuity phase failed: {exc}") from exc
-    try:
+        stage = "hidden-compare"
         hidden_compare = exercise_hidden_inspector_compare(browser, base_url, browser_timeout_ms)
+        stage = "dirty selection-routing"
+        dirty_selection = exercise_dirty_selection_routing(browser, base_url, browser_timeout_ms)
     except Exception as exc:
-        raise SmokeFailure(f"Inspector hidden-compare phase failed: {exc}") from exc
-    try:
-        dirty_selection_routing = exercise_dirty_selection_routing(
-            browser,
-            base_url,
-            browser_timeout_ms,
-        )
-    except Exception as exc:
-        raise SmokeFailure(f"Inspector dirty selection-routing phase failed: {exc}") from exc
-    sparse_sort = exercise_sparse_sort(browser, base_url, max_delta_px, browser_timeout_ms)
-    violations = [
-        f"{phase}: {violation}"
-        for phase, summary in (
-            ("local_rating", local_rating),
-            ("remote_echo", remote_echo),
-            ("selection", selection),
-            ("delayed_rating_switch", delayed),
-            ("lifecycle", lifecycle),
-            ("autoload_off", autoload_off),
-            ("dependency_failures", dependency_failures),
-            ("hidden_compare", hidden_compare),
-            ("dirty_selection_routing", dirty_selection_routing),
-            ("sparse_sort", sparse_sort),
-        )
-        for violation in trace_violations(summary)
-    ]
-    return {
-        "local_rating": local_rating,
-        "remote_echo": remote_echo,
+        raise SmokeFailure(f"Inspector {stage} phase failed: {exc}") from exc
+
+    checks = {
+        "local_rating": local,
+        "remote_echo": remote,
         "selection": selection,
         "delayed_rating_switch": delayed,
         "lifecycle": lifecycle,
         "autoload_off": autoload_off,
-        "dependency_failures": dependency_failures,
+        "dependency_failures": failures,
         "hidden_compare": hidden_compare,
-        "dirty_selection_routing": dirty_selection_routing,
-        "sparse_sort": sparse_sort,
-        "workaround_used": False,
-        "violations": violations,
+        "dirty_selection_routing": dirty_selection,
+        "sparse_sort": exercise_sparse_sort(browser, base_url, max_delta_px, browser_timeout_ms),
     }
+    violations = [
+        f"{phase}: {violation}"
+        for phase, summary in checks.items()
+        for violation in trace_violations(summary)
+    ]
+    return {**checks, "workaround_used": False, "violations": violations}
 
 
 def exercise_inspector_probe(page: Any, browser_timeout_ms: float) -> InspectorSnapshots:
@@ -1782,17 +1547,16 @@ def exercise_inspector_probe(page: Any, browser_timeout_ms: float) -> InspectorS
     select_grid_path(page, QUICK_ZERO_PATH, browser_timeout_ms)
     page.wait_for_timeout(20)
     select_grid_path(page, QUICK_ONE_PATH, browser_timeout_ms)
-    wait_for_latest_prompt(page, browser_timeout_ms)
+    wait_for_prompt(
+        page, "beta prompt", browser_timeout_ms,
+        "Timed out waiting for quick-view to settle on latest selection without stale hydration.",
+        stale="alpha prompt",
+    )
     quick_one_loaded = snapshot_quick_view_section(page)
     page.wait_for_timeout(120)
 
     page.locator(f'[id="cell-{quote(QUICK_THREE_PATH, safe="")}"]').click()
-    page.wait_for_function(
-        """(path) => document.querySelector('[data-inspector-panel]')
-          ?.getAttribute('data-inspector-requested-path') === path""",
-        arg=QUICK_THREE_PATH,
-        timeout=browser_timeout_ms,
-    )
+    _wait_for_requested_path(page, QUICK_THREE_PATH, browser_timeout_ms)
     pending_quick = snapshot_quick_view_section(page)
     wait_for_prompt(
         page,
@@ -1804,12 +1568,7 @@ def exercise_inspector_probe(page: Any, browser_timeout_ms: float) -> InspectorS
     page.wait_for_timeout(120)
 
     page.locator(f'[id="cell-{quote(PLAIN_PATH, safe="")}"]').click()
-    page.wait_for_function(
-        """(path) => document.querySelector('[data-inspector-panel]')
-          ?.getAttribute('data-inspector-requested-path') === path""",
-        arg=PLAIN_PATH,
-        timeout=browser_timeout_ms,
-    )
+    _wait_for_requested_path(page, PLAIN_PATH, browser_timeout_ms)
     pending_plain = snapshot_quick_view_section(page)
     wait_for_quick_view_absent(page, browser_timeout_ms)
     plain_resolved = snapshot_quick_view_section(page)

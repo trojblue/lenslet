@@ -12,6 +12,10 @@ import {
 const metricKeys = Array.from({ length: 30 }, (_, index) => `metric_${index}`)
 const categoricalKeys = Array.from({ length: 30 }, (_, index) => `category_${index}`)
 
+function startDemand(action: Parameters<typeof updateMetricsFacetDemandOwner>[1]) {
+  return updateMetricsFacetDemandOwner(INITIAL_METRICS_FACET_DEMAND_OWNER, action, 'reset-a')
+}
+
 describe('metrics facet demand ownership', () => {
   it('opens the first active filter of each kind available in this schema', () => {
     const filters = { and: [
@@ -59,14 +63,14 @@ describe('metrics facet demand ownership', () => {
   })
 
   it('suppresses Show all only while the field group has fewer than two choices', () => {
-    const owner = updateMetricsFacetDemandOwner(
-      INITIAL_METRICS_FACET_DEMAND_OWNER,
-      {
-        type: 'set-show-all', kind: 'categorical', showAll: true, schemaRevision: 0,
-        fields: categoricalKeys, selected: categoricalKeys[0],
-      },
-      'reset-a',
-    )
+    const owner = startDemand({
+      type: 'set-show-all',
+      kind: 'categorical',
+      showAll: true,
+      schemaRevision: 0,
+      fields: categoricalKeys,
+      selected: categoricalKeys[0],
+    })
     expect(resolveMetricsFacetDemand(owner, 'reset-b', [], ['group']).categorical.showAll).toBe(false)
     expect(resolveMetricsFacetDemand(owner, 'reset-a', [], categoricalKeys).categorical.showAll).toBe(true)
   })
@@ -98,6 +102,22 @@ describe('metrics facet demand ownership', () => {
     expect(resolveMetricsFacetDemand(reused, 'b', keys, keys)[kind].startIndex).toBe(0)
   })
 
+  const showAllMetrics = {
+    type: 'set-show-all',
+    kind: 'metric',
+    showAll: true,
+    schemaRevision: 0,
+    fields: metricKeys,
+    selected: metricKeys[0],
+  } as const
+  const scrollToLastBatch = {
+    type: 'set-visible-keys',
+    kind: 'metric',
+    schemaKey: facetSchemaKey(metricKeys),
+    schemaRevision: 0,
+    keys: metricKeys.slice(24),
+  } as const
+
   it('derives selected field requirements without child registration', () => {
     const demand = resolveMetricsFacetDemand(
       INITIAL_METRICS_FACET_DEMAND_OWNER,
@@ -105,51 +125,18 @@ describe('metrics facet demand ownership', () => {
       metricKeys,
       categoricalKeys,
     )
-
-    expect(resolveMetricsFacetFields(
-      demand,
-      'metric_5',
-      metricKeys,
-      categoricalKeys,
-    )).toEqual({
+    expect(resolveMetricsFacetFields(demand, 'metric_5', metricKeys, categoricalKeys)).toEqual({
       metric_keys: ['metric_5'],
       categorical_keys: ['category_0'],
     })
   })
 
   it('owns Show-all and scroll batches in the same action update', () => {
-    const shown = updateMetricsFacetDemandOwner(
-      INITIAL_METRICS_FACET_DEMAND_OWNER,
-      {
-        type: 'set-show-all', kind: 'metric', showAll: true, schemaRevision: 0,
-        fields: metricKeys, selected: metricKeys[0],
-      },
-      'reset-a',
-    )
-    const scrolled = updateMetricsFacetDemandOwner(
-      shown,
-      {
-        type: 'set-visible-keys',
-        kind: 'metric',
-        schemaKey: facetSchemaKey(metricKeys),
-        schemaRevision: 0,
-        keys: metricKeys.slice(24),
-      },
-      'reset-a',
-    )
-    const demand = resolveMetricsFacetDemand(
-      scrolled,
-      'reset-a',
-      metricKeys,
-      categoricalKeys,
-    )
-
-    expect(resolveMetricsFacetFields(
-      demand,
-      'metric_0',
-      metricKeys,
-      categoricalKeys,
-    ).metric_keys).toEqual(metricKeys.slice(24))
+    const shown = startDemand(showAllMetrics)
+    const scrolled = updateMetricsFacetDemandOwner(shown, scrollToLastBatch, 'reset-a')
+    const demand = resolveMetricsFacetDemand(scrolled, 'reset-a', metricKeys, categoricalKeys)
+    const fields = resolveMetricsFacetFields(demand, 'metric_0', metricKeys, categoricalKeys)
+    expect(fields.metric_keys).toEqual(metricKeys.slice(24))
   })
 
   it('preserves Show-all but re-seeds its batch at a hard reset', () => {
@@ -167,10 +154,7 @@ describe('metrics facet demand ownership', () => {
           },
         },
       },
-      {
-        type: 'set-show-all', kind: 'metric', showAll: true, schemaRevision: 0,
-        fields: metricKeys, selected: metricKeys[0],
-      },
+      showAllMetrics,
       'reset-a',
     )
 
@@ -193,46 +177,16 @@ describe('metrics facet demand ownership', () => {
   })
 
   it('re-seeds a visible batch when the field schema changes in place', () => {
-    const owner = updateMetricsFacetDemandOwner(
-      INITIAL_METRICS_FACET_DEMAND_OWNER,
-      {
-        type: 'set-visible-keys',
-        kind: 'metric',
-        schemaKey: facetSchemaKey(metricKeys),
-        schemaRevision: 0,
-        keys: metricKeys.slice(24),
-      },
-      'reset-a',
-    )
+    const owner = startDemand(scrollToLastBatch)
     const reordered = [metricKeys[29], ...metricKeys.slice(0, 29)]
-
-    expect(resolveMetricsFacetDemand(
-      owner,
-      'reset-a',
-      reordered,
-      categoricalKeys,
-    ).metric.visibleKeys).toEqual(reordered.slice(0, 24))
+    const demand = resolveMetricsFacetDemand(owner, 'reset-a', reordered, categoricalKeys)
+    expect(demand.metric.visibleKeys).toEqual(reordered.slice(0, 24))
   })
 
   it('does not resurrect a batch when a prior schema identity returns', () => {
-    const owner = updateMetricsFacetDemandOwner(
-      INITIAL_METRICS_FACET_DEMAND_OWNER,
-      {
-        type: 'set-visible-keys',
-        kind: 'metric',
-        schemaKey: facetSchemaKey(metricKeys),
-        schemaRevision: 0,
-        keys: metricKeys.slice(24),
-      },
-      'reset-a',
-    )
-
-    expect(resolveMetricsFacetDemand(
-      owner,
-      'reset-a',
-      metricKeys,
-      categoricalKeys,
-      { metric: 2, categorical: 0 },
-    ).metric.visibleKeys).toEqual(metricKeys.slice(0, 24))
+    const owner = startDemand(scrollToLastBatch)
+    const revisions = { metric: 2, categorical: 0 }
+    const demand = resolveMetricsFacetDemand(owner, 'reset-a', metricKeys, categoricalKeys, revisions)
+    expect(demand.metric.visibleKeys).toEqual(metricKeys.slice(0, 24))
   })
 })

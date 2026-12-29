@@ -1,5 +1,6 @@
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { deferred } from '../../../lib/__tests__/fixtures'
 import { api, subscribeHealthRefresh } from '../../../api/client'
 import { fileCache, previewCache, thumbCache } from '../../../lib/blobCache'
 import { FetchError } from '../../../lib/fetcher'
@@ -23,32 +24,28 @@ function options(current: string): TableSourceColumnsPayload {
   }
 }
 
-function deferredColumns() {
-  let resolve!: (value: TableSourceColumnsPayload) => void
-  const promise = new Promise<TableSourceColumnsPayload>((done) => { resolve = done })
-  return { promise, resolve }
-}
-
+let client: QueryClient
+beforeEach(() => { client = new QueryClient() })
 afterEach(() => vi.restoreAllMocks())
+
+function observeColumns(queryFn: () => Promise<TableSourceColumnsPayload>, staleTime = 0) {
+  const observer = new QueryObserver(client, { queryKey: tableSourceColumnsKey, queryFn, staleTime })
+  onTestFinished(observer.subscribe(() => {}))
+  return observer
+}
 
 describe('table image column ownership', () => {
   it('uses a fresh health report after restart when the picker has never loaded', () => {
-    const client = new QueryClient()
-    const unbind = bindWorkspace('gallery', 'http://gallery.test', vi.fn(), () => 'stable', 'first')
-    try {
-      reconcileTableSourceColumn(client, 'original', 'original', 'stable', 'first')
-      expect(client.getQueryData(tableSourceColumnsKey)).toBeUndefined()
-      reconcileTableSourceColumn(client, 'original', 'original', 'stable', 'next')
-      expect(client.getQueryData(tableSourceColumnsKey)).toMatchObject({
-        current: 'original', source_column_id: 'stable', source_publication: 'next', columns: [],
-      })
-    } finally {
-      unbind()
-    }
+    onTestFinished(bindWorkspace('gallery', 'http://gallery.test', vi.fn(), () => 'stable', 'first'))
+    reconcileTableSourceColumn(client, 'original', 'original', 'stable', 'first')
+    expect(client.getQueryData(tableSourceColumnsKey)).toBeUndefined()
+    reconcileTableSourceColumn(client, 'original', 'original', 'stable', 'next')
+    expect(client.getQueryData(tableSourceColumnsKey)).toMatchObject({
+      current: 'original', source_column_id: 'stable', source_publication: 'next', columns: [],
+    })
   })
 
   it('updates the publication on restart without changing the selected column or its options', () => {
-    const client = new QueryClient()
     const previous = { ...options('original'), source_column_id: 'stable', source_publication: 'first' }
     client.setQueryData(tableSourceColumnsKey, previous)
     reconcileTableSourceColumn(client, 'original', 'original', 'stable', 'next')
@@ -56,12 +53,10 @@ describe('table image column ownership', () => {
   })
 
   it.each([true, false])('keeps the new source while options arrive (source event=%s)', async (event) => {
-    const client = new QueryClient()
-    const first = deferredColumns()
-    const fresh = deferredColumns()
+    const first = deferred<TableSourceColumnsPayload>()
+    const fresh = deferred<TableSourceColumnsPayload>()
     const read = vi.fn().mockReturnValueOnce(first.promise).mockReturnValue(fresh.promise)
-    const observer = new QueryObserver(client, { queryKey: tableSourceColumnsKey, queryFn: read })
-    const unsubscribe = observer.subscribe(() => {})
+    observeColumns(read)
     const refresh = event ? refreshTableSourceColumns(client) : undefined
     if (event) await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2))
 
@@ -74,27 +69,22 @@ describe('table image column ownership', () => {
     first.resolve(options('original'))
     await vi.waitFor(() => expect(client.getQueryData(tableSourceColumnsKey)).toEqual(options('edited')))
     expect(read).toHaveBeenCalledTimes(2)
-    unsubscribe()
   })
 
   it('ignores a late first load after another tab switches the image column', async () => {
-    const client = new QueryClient()
-    const first = deferredColumns()
+    const first = deferred<TableSourceColumnsPayload>()
     const queryFn = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue(options('edited'))
-    const observer = new QueryObserver(client, { queryKey: tableSourceColumnsKey, queryFn })
-    const unsubscribe = observer.subscribe(() => {})
+    observeColumns(queryFn)
     await refreshTableSourceColumns(client)
     first.resolve(options('original'))
     await first.promise
     expect(queryFn).toHaveBeenCalledTimes(2)
     expect(client.getQueryData(tableSourceColumnsKey)).toEqual(options('edited'))
-    unsubscribe()
   })
 
   it('keeps a newer peer choice when a local switch responds out of order', async () => {
-    const client = new QueryClient()
     client.setQueryData(tableSourceColumnsKey, options('original'))
-    const response = deferredColumns()
+    const response = deferred<TableSourceColumnsPayload>()
     vi.spyOn(api, 'switchTableSourceColumn').mockReturnValue(response.promise)
     const pending = switchTableSourceColumn(client, 'preview')
     reconcileTableSourceColumn(client, 'edited', 'original')
@@ -104,14 +94,12 @@ describe('table image column ownership', () => {
   })
 
   it('keeps the switch pending until the source event refresh has settled', async () => {
-    const client = new QueryClient()
     client.setQueryData(tableSourceColumnsKey, options('original'))
-    const write = deferredColumns()
-    const read = deferredColumns()
+    const write = deferred<TableSourceColumnsPayload>()
+    const read = deferred<TableSourceColumnsPayload>()
     vi.spyOn(api, 'switchTableSourceColumn').mockReturnValue(write.promise)
     const queryFn = vi.fn(() => read.promise)
-    const observer = new QueryObserver(client, { queryKey: tableSourceColumnsKey, queryFn, staleTime: Infinity })
-    const unsubscribe = observer.subscribe(() => {})
+    const observer = observeColumns(queryFn, Infinity)
 
     const settled = switchTableSourceColumn(client, 'preview').then(() =>
       client.getQueryData<TableSourceColumnsPayload>(tableSourceColumnsKey)?.current)
@@ -123,25 +111,20 @@ describe('table image column ownership', () => {
 
     expect(await settled).toBe('edited')
     expect(queryFn).toHaveBeenCalledTimes(1)
-    unsubscribe()
   })
 
   it('retires a picker refresh started before the local switch', async () => {
-    const client = new QueryClient()
     client.setQueryData(tableSourceColumnsKey, options('original'))
-    const pending = deferredColumns()
-    const observer = new QueryObserver(client, { queryKey: tableSourceColumnsKey, queryFn: () => pending.promise })
-    const unsubscribe = observer.subscribe(() => {})
+    const pending = deferred<TableSourceColumnsPayload>()
+    observeColumns(() => pending.promise)
     vi.spyOn(api, 'switchTableSourceColumn').mockResolvedValue(options('edited'))
     await switchTableSourceColumn(client, 'edited')
     pending.resolve(options('original'))
     await pending.promise
     expect(client.getQueryData(tableSourceColumnsKey)).toEqual(options('edited'))
-    unsubscribe()
   })
 
   it('accepts a return to the boot column when the intervening health request was superseded', () => {
-    const client = new QueryClient()
     reconcileTableSourceColumn(client, 'original', 'original')
     expect(client.getQueryState(tableSourceColumnsKey)).toBeUndefined()
     client.setQueryData(tableSourceColumnsKey, options('edited'))
@@ -152,38 +135,29 @@ describe('table image column ownership', () => {
   })
 
   it('rechecks access after a denial without retrying or discarding the active column', async () => {
-    const client = new QueryClient()
     client.setQueryData(tableSourceColumnsKey, options('original'))
     const denied = new FetchError(403, 'Access denied', '/table/source-column')
     const write = vi.spyOn(api, 'switchTableSourceColumn').mockRejectedValue(denied)
     const refresh = vi.fn()
-    const unsubscribe = subscribeHealthRefresh(refresh)
-    try {
-      await expect(switchTableSourceColumn(client, 'edited')).rejects.toBe(denied)
-      expect(write).toHaveBeenCalledTimes(1)
-      expect(refresh).toHaveBeenCalledTimes(1)
-      expect(client.getQueryData(tableSourceColumnsKey)).toEqual(options('original'))
-    } finally {
-      unsubscribe()
-    }
+    onTestFinished(subscribeHealthRefresh(refresh))
+    await expect(switchTableSourceColumn(client, 'edited')).rejects.toBe(denied)
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(client.getQueryData(tableSourceColumnsKey)).toEqual(options('original'))
   })
 
   it('checks the committed selection once when a switch reply is lost', async () => {
-    const client = new QueryClient()
     client.setQueryData(tableSourceColumnsKey, options('original'))
     const read = vi.fn().mockResolvedValue(options('edited'))
     const write = vi.spyOn(api, 'switchTableSourceColumn').mockRejectedValue(new TypeError('Offline'))
-    const observer = new QueryObserver(client, { queryKey: tableSourceColumnsKey, queryFn: read, staleTime: Infinity })
-    const unsubscribe = observer.subscribe(() => {})
+    observeColumns(read, Infinity)
     await switchTableSourceColumn(client, 'edited')
     expect(read).toHaveBeenCalledTimes(1)
     expect(write).toHaveBeenCalledTimes(1)
     expect(client.getQueryData(tableSourceColumnsKey)).toEqual(options('edited'))
-    unsubscribe()
   })
 
   it('retires the old images and queries while retaining settings and saved views', () => {
-    const client = new QueryClient()
     const columns = options('edited')
     client.setQueryData(tableSourceColumnsKey, columns)
     client.setQueryData(['smart-folders'], ['keepers'])

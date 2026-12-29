@@ -1,22 +1,17 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
+from lenslet.workspace import Workspace
 from scripts.browser.annotation_latency.acceptance import build_summary
 from scripts.browser.annotation_latency.probe import (
     BrowserRequestEvidence,
     filtered_gallery_url,
 )
 from scripts.perf.table_query_fixture import build_synthetic_table_fixture
-from lenslet.workspace import Workspace
 
 
 def test_filtered_gallery_url_carries_required_four_filter_scenario() -> None:
@@ -33,22 +28,23 @@ def test_filtered_gallery_url_carries_required_four_filter_scenario() -> None:
     ]
 
 
+def _start_request(evidence: BrowserRequestEvidence, endpoint: str) -> SimpleNamespace:
+    request = SimpleNamespace(url=f"http://test/folders/{endpoint}", method="POST")
+    evidence.on_request(request)
+    return request
+
+
+def _response(request: SimpleNamespace, headers: dict[str, str]) -> SimpleNamespace:
+    return SimpleNamespace(url=request.url, request=request, status=200, headers=headers)
+
+
 def test_request_evidence_separates_mutation_window_counts_and_bytes() -> None:
     evidence = BrowserRequestEvidence(phase="mutation")
-    query = SimpleNamespace(url="http://test/folders/query", method="POST")
-    second_query = SimpleNamespace(url="http://test/folders/query", method="POST")
-    facets = SimpleNamespace(url="http://test/folders/facets", method="POST")
-    evidence.on_request(query)
-    evidence.on_request(second_query)
-    evidence.on_request(facets)
-    evidence.on_response(
-        SimpleNamespace(
-            url=query.url,
-            request=query,
-            status=200,
-            headers={"content-length": "123", "server-timing": "analysis;dur=4.5"},
-        )
-    )
+    query = _start_request(evidence, "query")
+    second_query = _start_request(evidence, "query")
+    facets = _start_request(evidence, "facets")
+    headers = {"content-length": "123", "server-timing": "analysis;dur=4.5"}
+    evidence.on_response(_response(query, headers))
     facets.failure = "net::ERR_ABORTED"
     evidence.on_request_failed(facets)
     evidence.on_request_finished(query)
@@ -66,18 +62,9 @@ def test_request_evidence_separates_mutation_window_counts_and_bytes() -> None:
 
 def test_request_evidence_keeps_start_phase_when_response_arrives_later() -> None:
     evidence = BrowserRequestEvidence(phase="initial")
-    request = SimpleNamespace(url="http://test/folders/query", method="POST")
-    evidence.on_request(request)
-
+    request = _start_request(evidence, "query")
     evidence.phase = "mutation"
-    evidence.on_response(
-        SimpleNamespace(
-            url=request.url,
-            request=request,
-            status=200,
-            headers={"content-length": "42"},
-        )
-    )
+    evidence.on_response(_response(request, {"content-length": "42"}))
     evidence.on_request_finished(request)
 
     assert evidence.phase_summary("initial")["query_response_bytes"] == 42

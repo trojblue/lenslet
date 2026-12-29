@@ -11,6 +11,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type SetStateAction,
 } from 'react'
 import Toolbar from '../shared/ui/Toolbar'
 import type { ChangeSort } from '../shared/ui/toolbar/SortControls'
@@ -19,6 +20,9 @@ import { IMAGE_COLUMN_SWITCHING, type GallerySettings } from '../shared/ui/Theme
 import VirtualGrid from '../features/browse/components/VirtualGrid'
 import PositionDialog from '../features/browse/components/PositionDialog'
 import SimilarityModal from '../features/embeddings/SimilarityModal'
+import FolderTree from '../features/folders/FolderTree'
+import DerivedScorePanel from '../features/metrics/DerivedScorePanel'
+import MetricsPanel from '../features/metrics/MetricsPanel'
 import Viewer, { type ViewerStatus } from '../features/viewer/Viewer'
 import { inspectorIdentity } from '../features/inspector/model/inspectorPresentation'
 import type { InspectorViewerStatus } from '../features/inspector/hooks/useInspectorPresentation'
@@ -27,7 +31,6 @@ import { allowsPrefetch, useOverlayPrefetch } from './hooks/useOverlayPrefetch'
 import { useFolderFacets } from '../api/folders'
 import {
   switchSidecarColumn,
-  updateItemDetailQueryDataForPath,
   useLongRunningSidecarSave,
   useSyncStatus,
 } from '../api/items'
@@ -47,21 +50,10 @@ import { isImageColumnError } from '../lib/fetcher'
 import { setImagePublication } from '../lib/workspace'
 import {
   countActiveFilters,
-  setCategoricalInFilter,
   getStarsInFilter,
-  toggleRating,
-  setNotesContainsFilter,
-  setNotesNotContainsFilter,
-  setDateRangeFilter,
-  setHeightCompareFilter,
+  setCategoricalInFilter,
   setMetricRangeFilter,
-  setNameContainsFilter,
-  setNameNotContainsFilter,
-  setStarsInFilter,
-  setStarsNotInFilter,
-  setUrlContainsFilter,
-  setUrlNotContainsFilter,
-  setWidthCompareFilter,
+  toggleRating,
 } from '../features/browse/model/filters'
 import { useSidebars } from './layout/useSidebars'
 import {
@@ -75,7 +67,7 @@ import {
 } from './layout/responsiveLayoutPolicy'
 import { useQueryClient } from '@tanstack/react-query'
 import type {
-  CompareOrderMode,
+  GalleryPreferences,
   FilterAST,
   MetricFilter,
   HealthResponse,
@@ -88,10 +80,11 @@ import { cssVars } from '../lib/cssVars'
 import { SidebarPane } from './components/SidebarPane'
 import { usePanelVisibility } from './layout/usePanelVisibility'
 import LeftSidebar from './components/LeftSidebar'
+import SmartFolders from './components/SmartFolders'
 import GridTopStack from './components/GridTopStack'
 import { ActionNotice } from './components/StatusBar'
 import { deriveIndicatorState } from './presenceUi'
-import { canPrefetchViewerFile, getCompareFilePrefetchPaths } from '../features/browse/model/prefetchPolicy'
+import { canPrefetchViewerFile } from '../features/browse/model/prefetchPolicy'
 import { hasVisibleGridSelection } from '../features/browse/model/gridFocus'
 import {
   computeMetricRailHistogram,
@@ -106,7 +99,6 @@ import {
 } from '../features/metrics/model/metricValues'
 import { LAYOUT_BREAKPOINTS } from '../lib/breakpoints'
 import AppContextMenuItems from './menu/AppContextMenuItems'
-import { useLatestRef } from '../shared/hooks/useLatestRef'
 import {
   applyDerivedMetricToViewState,
   buildDerivedMetricWarning,
@@ -150,17 +142,9 @@ import {
 import { useSimilaritySearchWorkflow } from './hooks/useSimilaritySearchWorkflow'
 import { similarityFailure, useSimilarityState } from './hooks/useSimilarityState'
 import { useSmartFolders } from './hooks/useSmartFolders'
-import { buildFilterChips } from './model/filterChips'
+import { buildFilterChips, createFilterChipActions } from './model/filterChips'
 import { buildActionErrorMessage, retryFeedback, type ActionFeedback } from './model/actionFeedback'
 import { resolveLensletDocumentTitle } from './model/launchSessionTitle'
-import {
-  ItemQueryPathIndex,
-  patchIndexedItemQueries,
-  type ItemCacheUpdatePayload,
-  type ItemCacheUpdateOptions,
-  type ViewerQuality,
-} from './model/appShellStateSync'
-import { browseEntityStore, patchBrowseEntity } from './model/browseEntityStore'
 import { applyThemePreset, type ThemePresetId } from '../theme/runtime'
 import { writeStoredThemePreset } from '../theme/storage'
 import { useDelayedVisibility } from '../shared/hooks/useDelayedVisibility'
@@ -173,6 +157,7 @@ import {
 } from './components/ReviewTools'
 
 const NO_SELECTION: string[] = []
+const ROOTS = [{ label: 'All images', path: '/' }]
 
 type AppShellProps = {
   initialTheme: ThemePresetId
@@ -192,8 +177,8 @@ export default function AppShell({
 }: AppShellProps) {
   const themeHealthMode = initialHealth.mode ?? null
   const { current, setCurrent, generation: scopeSessionResetToken, viewerEntryToken, resetScope } = useBrowseScope()
-  const [initialSharedViewState] = useState(() => readSharedViewStateFromCurrentUrl())
-  const [initialPersistedSettings] = useState(() => readInitialPersistedAppShellSettings())
+  const [initialSharedViewState] = useState(readSharedViewStateFromCurrentUrl)
+  const [initialPersistedSettings] = useState(readInitialPersistedAppShellSettings)
   const { query, setQuery, requestedQuery, restoreQuery } = useSearchTerm(initialSharedViewState.query)
   const [leftTool, setLeftTool] = useState<LeftTool>(() => readSharedTool(window.location.search))
   const [similarityDialog, setSimilarityDialog] = useState<{ path: string | null } | 'adjust' | null>(null)
@@ -215,14 +200,10 @@ export default function AppShell({
     dismissBrowserZoomWarning,
   } = useBrowserZoomWarning()
   
-  const [viewState, setViewState] = useState<ViewState>(() => initialSharedViewState.viewState)
+  const [viewState, setViewState] = useState<ViewState>(initialSharedViewState.viewState)
   const [randomSeed, setRandomSeed] = useState<number>(() => initialSharedViewState.randomSeed ?? Date.now())
-  const [viewMode, setViewMode] = useState<ViewMode>(
-    () => initialPersistedSettings.viewMode ?? 'adaptive',
-  )
-  const [gridItemSize, setGridItemSize] = useState<number>(
-    () => initialPersistedSettings.gridItemSize ?? GRID_ITEM_SIZE_CONTRACT.default,
-  )
+  const [viewMode, setViewMode] = useState<ViewMode>(initialPersistedSettings.viewMode ?? 'adaptive')
+  const [gridItemSize, setGridItemSize] = useState(initialPersistedSettings.gridItemSize ?? GRID_ITEM_SIZE_CONTRACT.default)
   const [multiSelectMode, setMultiSelectMode] = useState(false)
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false)
   const dismissalGuard = useDismissalGuard()
@@ -238,22 +219,20 @@ export default function AppShell({
   // Widening a split window must leave Done available until the user exits Select.
   const showSelect = multiSelectMode || hasTouch || viewportWidth <= LAYOUT_BREAKPOINTS.narrowMax
   const [mobileSearchOpen, setMobileSearchOpen] = useState(() => viewportWidth <= LAYOUT_BREAKPOINTS.phoneMax && !!query)
-  const [compactCaptions, setCompactCaptions] = useState(() => initialPersistedSettings.compactCaptions ?? false)
-  const [showMagnifier, setShowMagnifier] = useState(() => initialPersistedSettings.showMagnifier ?? true)
-  // Only a choice made in this tab belongs in its settings writes.
-  const [viewerQuality, setViewerQuality] = useState<ViewerQuality>()
-  const compressedPreviews = (viewerQuality ?? initialPersistedSettings.viewerQuality) !== 'original'
-  const [preloadThumbnails, setPreloadThumbnails] = useState(() => initialPersistedSettings.preloadThumbnails ?? false)
   const [themePreset, setThemePreset] = useState(initialTheme)
-  const [autoloadImageMetadata, setAutoloadImageMetadata] = useState(
-    () => initialPersistedSettings.autoloadImageMetadata ?? true,
-  )
-  const [proxyHttpOriginals, setProxyHttpOriginals] = useState(
-    () => initialPersistedSettings.proxyHttpOriginals ?? false,
-  )
-  const [compareOrderMode, setCompareOrderMode] = useState<CompareOrderMode>(
-    () => initialPersistedSettings.compareOrderMode ?? 'selection',
-  )
+  const [preferences, setPreferences] = useState<Required<GalleryPreferences>>(() => ({
+    compactCaptions: initialPersistedSettings.compactCaptions ?? false,
+    showMagnifier: initialPersistedSettings.showMagnifier ?? true,
+    preloadThumbnails: initialPersistedSettings.preloadThumbnails ?? false,
+    viewerQuality: initialPersistedSettings.viewerQuality ?? 'preview',
+    autoloadImageMetadata: initialPersistedSettings.autoloadImageMetadata ?? true,
+    proxyHttpOriginals: initialPersistedSettings.proxyHttpOriginals ?? false,
+    compareOrderMode: initialPersistedSettings.compareOrderMode ?? 'selection',
+  }))
+  const {
+    compactCaptions, showMagnifier, preloadThumbnails, autoloadImageMetadata, proxyHttpOriginals, compareOrderMode,
+  } = preferences
+  const compressedPreviews = preferences.viewerQuality === 'preview'
   const [tableSourceColumns, setTableSourceColumns] = useState<TableSourceColumnsPayload | null>(null)
   // Directory indexes use the same media guards as tables. Their generated
   // path and source fields both refer to the file the user opened.
@@ -261,9 +240,7 @@ export default function AppShell({
   const bootColumn = initialHealth.table_launch_status?.source_column ?? null
   const activeColumn = tableSourceColumns?.current ?? bootColumn
   const localColumnRequest = useRef<string | null>(null)
-  const [urlUnsupportedMetricIntent, setUrlUnsupportedMetricIntent] = useState(
-    () => initialSharedViewState.unsupportedMetricIntent,
-  )
+  const [urlUnsupportedMetricIntent, setUrlUnsupportedMetricIntent] = useState(initialSharedViewState.unsupportedMetricIntent)
   const [dismissedTableSourceWarning, setDismissedTableSourceWarning] = useState<string | null>(null)
   const [feedback, setActionFeedback] = useState<GalleryFeedback | null>(() => hasColumnMismatch() ? COLUMN_MISMATCH : null)
   useLayoutEffect(() => {
@@ -280,19 +257,15 @@ export default function AppShell({
   const toolbarRef = useRef<HTMLDivElement>(null)
   const [viewerNameSlot, setViewerNameSlot] = useState<HTMLDivElement | null>(null)
   const focusSearchRef = useRef<() => void>(null)
-  const [itemQueryIndex] = useState(() => new ItemQueryPathIndex())
   const previousScopeRef = useRef(current)
-  const initialUrlAnalysisRef = useRef({
-    query: initialSharedViewState.query,
-    randomSeed: initialSharedViewState.randomSeed,
-    viewState: initialSharedViewState.viewState,
-  })
+  const initialUrlAnalysisRef = useRef(initialSharedViewState)
 
-  const { leftW, rightW, leftResize, rightResize } = useSidebars({
+  const dock = {
     viewportWidth,
     userLeftOpen: !compact && leftOpen,
     userRightOpen: !compact && rightOpen,
-  })
+  }
+  const { leftW, rightW, leftResize, rightResize } = useSidebars(dock)
   const {
     savePosition, syncScroll, flushPosition, requestGridRestore, restoreGridAnchor, restoreToken, invalidateFolderSessionSubtree,
     restoreVisit, captureGalleryReturn, searchChanged, searchOrigin, positionToken, resetPositions,
@@ -303,13 +276,7 @@ export default function AppShell({
     gridItemSize,
     leftOpen: leftPreference,
     rightOpen: rightPreference,
-    compactCaptions,
-    showMagnifier,
-    viewerQuality,
-    preloadThumbnails,
-    autoloadImageMetadata,
-    compareOrderMode,
-    proxyHttpOriginals,
+    ...preferences,
   })
 
   const queryClient = useQueryClient()
@@ -354,8 +321,6 @@ export default function AppShell({
     })
   }, [])
 
-  useEffect(() => itemQueryIndex.subscribe(queryClient), [itemQueryIndex, queryClient])
-
   const currentGalleryId = useMemo(() => sanitizePath(current || '/'), [current])
   // A new folder resets its tools when the gallery is ready. A different
   // workspace or image column must retire the entire presentation at once.
@@ -366,61 +331,7 @@ export default function AppShell({
   const derivedDraftResetKey = themeWorkspaceId ?? ''
   const sourceKey = JSON.stringify([themeWorkspaceId, activeColumn])
   const selection = useSelectionState()
-  const {
-    data,
-    browseQueryOptions,
-    selectionFailed,
-    selectionPending,
-    viewerProjection,
-    offPageItems,
-    offPagePositions,
-    isLoading,
-    isFetching,
-    isError,
-    searching,
-    normalizedQ,
-    similarityActive,
-    embeddings,
-    embeddingsRejected,
-    embeddingsAvailable,
-    embeddingsLoading,
-    embeddingsError,
-    poolItems,
-    similarityItems,
-    metricKeys,
-    categoricalKeys,
-    browseCapabilityKeysReady,
-    metricsSchema,
-    panelFields: {
-      selectedMetric, metricsFacetDemand, panelFacetFields,
-      handleDerivedFacetFieldsChange, handleMetricsFacetDemandAction,
-    },
-    metricDisplayNames,
-    derivedMetric,
-    items,
-    filteredCount,
-    scopeTotal,
-    anchored,
-    galleryJump,
-    windowRevision,
-    orderToken,
-    resumePosition,
-    ratingRestoreToken,
-    startAtTop,
-    windowOffset,
-    earlierPage,
-    hasMoreFolderItems: hasNextPage,
-    pageFailure,
-    isLoadingMoreFolderItems: fetchingNextPage,
-    loadMoreFolderItems: fetchNextPage,
-    retryBrowse,
-    browseQueryUnavailableReason,
-    orderError,
-    analysisUnsupportedMetricIntent,
-    browseTargetIdentity,
-    browseTargetSettled,
-    commitBrowseVisit,
-  } = useAppDataScope({
+  const browse = useAppDataScope({
     gallerySelection: selection.viewer ? null : selection.selectedPaths,
     initialViewerPath: window.history.state?.updates ? null : selection.viewer,
     viewerEntryToken,
@@ -435,6 +346,34 @@ export default function AppShell({
     urlUnsupportedMetricIntent,
     sessionResetToken: scopeSessionResetToken,
   })
+  const {
+    browseQueryOptions,
+    browseTargetIdentity,
+    browseTargetSettled,
+    browseQueryUnavailableReason,
+    commitBrowseVisit,
+    normalizedQ,
+    searching,
+    similarityActive,
+    analysisUnsupportedMetricIntent,
+    orderError,
+    isError,
+    retryBrowse,
+    selectionFailed,
+    viewerProjection,
+    earlierPage,
+    galleryJump,
+    pageFailure,
+    items,
+    ratingItems,
+    filteredCount,
+    scopeTotal,
+    windowOffset,
+    derivedMetric,
+    metricDisplayNames,
+  } = browse
+  const { panelFacetFields } = browse.panelFields
+
   useEffect(() => {
     if (!urlUnsupportedMetricIntent) return
     const initial = initialUrlAnalysisRef.current
@@ -483,7 +422,6 @@ export default function AppShell({
     },
   })
   const starsInFilter = useMemo(() => getStarsInFilter(viewState.filters), [viewState.filters])
-  const targetSelectionPool = similarityState ? similarityItems : poolItems
   const activeFilterCount = useMemo(() => countActiveFilters(viewState.filters), [viewState.filters])
   const metricSortKey = similarityState ? null : (viewState.sort.kind === 'metric' ? viewState.sort.key : null)
   const targetMetricsFilteredItemsComplete = browseTargetSettled && (
@@ -501,10 +439,8 @@ export default function AppShell({
   )
   const overlayMode: OverlayMode = selection.compareIndex !== null ? 'compare' : selection.viewer ? 'viewer' : 'none'
   const layoutInput = {
-    viewportWidth,
+    ...dock,
     viewportHeight,
-    userLeftOpen: !compact && leftOpen,
-    userRightOpen: !compact && rightOpen,
     leftPreferredWidth: leftW,
     rightPreferredWidth: rightW,
     overlay: overlayMode,
@@ -516,12 +452,11 @@ export default function AppShell({
   const showRail = compact ? showLeft : layoutModel.leftRailVisible
   const showRight = compact ? panel === 'right' : layoutModel.effectiveRightOpen
 
+  const activeTool = showRail && showLeft ? leftTool : null
   const metricsPopulationFacetObserverEnabled = (
-    showRail
-    && showLeft
-    && (leftTool === 'metrics' || leftTool === 'derived')
+    (activeTool === 'metrics' || activeTool === 'derived')
     && hasPanelFacetFields
-    && browseCapabilityKeysReady
+    && browse.browseCapabilityKeysReady
     && !similarityState
     && !orderError
   )
@@ -555,7 +490,7 @@ export default function AppShell({
       && !orderError
     ),
   })
-  const metricRailFacets = metricRailFacetsQuery.data?.path === (data?.path ?? current)
+  const metricRailFacets = metricRailFacetsQuery.data?.path === (browse.data?.path ?? current)
     ? metricRailFacetsQuery.data
     : null
   const facetMetricRailHistogram = metricSortKey
@@ -578,8 +513,8 @@ export default function AppShell({
   })
   const orderSeed = viewState.sort.kind === 'builtin' && viewState.sort.key === 'random' ? randomSeed : null
   const gridOrderKey = JSON.stringify([
-    anchored,
-    typeof anchored === 'number' ? windowRevision : null,
+    browse.anchored,
+    typeof browse.anchored === 'number' ? browse.windowRevision : null,
     normalizedQ,
     viewState.sort,
     orderSeed,
@@ -593,8 +528,8 @@ export default function AppShell({
     searching,
     itemCount: items.length,
     filtersActive: !emptySimilarity && activeFilterCount > 0,
-    isLoading: isLoading || !browseTargetSettled,
-    isFetching,
+    isLoading: browse.isLoading || !browseTargetSettled,
+    isFetching: browse.isFetching,
     isError: !rejectedColumn && isError,
     unavailableReason: browseQueryUnavailableReason,
     filteredCount,
@@ -602,18 +537,18 @@ export default function AppShell({
   const gridPresentation = useGridPresentation({
     targetKey: browseTargetIdentity,
     resetKey: sourceKey,
-    targetItems: items,
-    targetRatingItems: targetSelectionPool,
-    targetFilteredCount: filteredCount,
-    targetScopeTotal: scopeTotal,
-    targetWindowOffset: windowOffset,
-    targetMetricsPopulationItemsComplete,
-    targetMetricsFilteredItemsComplete,
-    targetMetricRailState: targetMetricRail.state,
-    targetMetricRailHistogram: targetMetricRail.histogram,
-    targetMetricRailKey: metricSortKey,
-    targetMetricRailSortDir: viewState.sort.dir,
-    targetSettled: browseTargetSettled && targetMetricRail.state !== 'pending',
+    items,
+    ratingItems,
+    filteredCount,
+    scopeTotal,
+    windowOffset,
+    metricsPopulationItemsComplete: targetMetricsPopulationItemsComplete,
+    metricsFilteredItemsComplete: targetMetricsFilteredItemsComplete,
+    metricRailState: targetMetricRail.state,
+    metricRailHistogram: targetMetricRail.histogram,
+    metricRailKey: metricSortKey,
+    metricRailSortDir: viewState.sort.dir,
+    settled: browseTargetSettled && targetMetricRail.state !== 'pending',
     // Counts and a refreshed selection must agree with the first visible rows.
     // Only wait for an inspected photo still present in the new result.
     waitForDetails: metricsQueries.waitForCounts || (
@@ -624,7 +559,7 @@ export default function AppShell({
     prepareOnEntry: !!restoreGridAnchor || similarityActive,
     jumping: galleryJump.path ? selection.viewer ? 'viewer' : 'grid' : null,
     searchPending: query !== requestedQuery,
-    targetStatus: targetGridStatus,
+    statusKind: targetGridStatus.kind,
   })
 
   useLayoutEffect(() => {
@@ -636,7 +571,7 @@ export default function AppShell({
   const filterKey = JSON.stringify([normalizedQ, viewState.filters, viewState.derivedMetric])
   const sortKey = JSON.stringify([viewState.sort, orderSeed])
   const folder = usePresentedValue({
-    path: current, data, generation: scopeSessionResetToken, key: browsePresentationResetKey,
+    path: current, data: browse.data, generation: scopeSessionResetToken, key: browsePresentationResetKey,
     inspectorKey: inspectorPresentationResetKey, filterKey, sortKey, sort: viewState.sort, orderSeed, metricDisplayNames,
     facets: metricsResultKey(inspectorPresentationResetKey, browseQueryOptions, similarityState?.createdAt),
     railFacets: unfilteredFolder ? metricRailFacets : null,
@@ -663,9 +598,9 @@ export default function AppShell({
   )
   const gridBlocked = gridPresentation.retained || !!rejectedColumn
   const { preparingPage } = gridPresentation
-  const hasMoreFolderItems = hasNextPage || preparingPage === 'after'
-  const isLoadingMoreFolderItems = fetchingNextPage || preparingPage === 'after'
-  const loadMoreFolderItems = preparingPage ? undefined : fetchNextPage
+  const hasMoreFolderItems = browse.hasMoreFolderItems || preparingPage === 'after'
+  const isLoadingMoreFolderItems = browse.isLoadingMoreFolderItems || preparingPage === 'after'
+  const loadMoreFolderItems = preparingPage ? undefined : browse.loadMoreFolderItems
   // A jump supplies an explicit keyboard destination as its page settles.
   // Keep automatic tab-stop restoration parked until that decision is made.
   const { focusGridTabStop, focusGridCell } = useGalleryFocus(gridScrollRef, gridBlocked || galleryJump.pending)
@@ -675,53 +610,13 @@ export default function AppShell({
     query !== requestedQuery || gridPresentation.phase !== 'steady',
     membershipSettled && itemPaths.length ? focusGridTabStop : undefined,
   )
-  const {
-    selectedPaths,
-    range,
-    setSelectedPaths,
-    viewer,
-    viewerPosition,
-    viewerJump,
-    viewerOrderFrozen,
-    requestViewerOrder,
-    overlayItems,
-    viewerNeighbors,
-    nextViewerPath,
-    compareOpen,
-    restoreGridToSelectionToken,
-    bumpRestoreGridToSelectionToken,
-    selectedItems,
-    compareItems,
-    comparePaths,
-    compareIndexClamped,
-    compareA,
-    compareB,
-    canComparePrev,
-    canCompareNext,
-    compareEnabled,
-    viewerPaging,
-    canPrevImage: hasPreviousImage,
-    canNextImage: hasNextImage,
-    overlayActive,
-    rememberFocusedPath,
-    openViewer,
-    closeViewer,
-    openCompare,
-    closeCompare,
-    handleCompareNavigate,
-    handleNavigate,
-    returnFromViewer,
-    resetViewerState,
-    resetForScopeBoundary,
-    syncHistorySelection,
-  } = useAppSelectionViewerCompare({
+  const review = useAppSelectionViewerCompare({
     selection: waitingForResults ? { ...selection, selectedPaths: NO_SELECTION, range: undefined } : selection,
     retainGallery: retainGallery || (!!selection.viewer && galleryJump.pending),
     multiSelectMode,
-    offPageItems,
-    offPagePositions,
-    windowOffset: gridPresentation.windowOffset,
-    filteredCount: gridPresentation.filteredCount,
+    offPageItems: browse.offPageItems,
+    offPagePositions: browse.offPagePositions,
+    presentation: gridPresentation,
     loadMore: loadMoreFolderItems,
     hasMore: hasMoreFolderItems,
     pageFailure,
@@ -730,26 +625,44 @@ export default function AppShell({
     loadPrevious: windowOffset > 0 && !preparingPage && !earlierPage.pending && !earlierPage.failed
       ? earlierPage.loadPrevious : undefined,
     current,
-    order: gridPresentation.order,
-    windowRevision,
-    orderToken,
+    windowRevision: browse.windowRevision,
+    orderToken: browse.orderToken,
     browseQueryOptions,
     viewState,
-    items: gridPresentation.items,
-    selectionPool: gridPresentation.ratingItems,
     compareOrderMode,
     membershipSettled,
     focusGridCell,
     captureGalleryReturn,
   })
+  const {
+    selectedPaths,
+    setSelectedPaths,
+    selectedItems,
+    bumpRestoreGridToSelectionToken,
+    viewer,
+    viewerOrderFrozen,
+    viewerPaging,
+    overlayItems,
+    overlayActive,
+    nextViewerPath,
+    requestViewerOrder,
+    openViewer,
+    closeViewer,
+    returnFromViewer,
+    resetViewerState,
+    resetForScopeBoundary,
+    compareOpen,
+    compareEnabled,
+    comparePaths,
+  } = review
   const unavailable = targetGridStatus.kind === 'unsupported'
   const membershipError = unavailable || targetGridStatus.kind === 'failed'
     ? targetGridStatus.title
     : selectionFailed ? 'Couldn’t check the selection' : null
-  const membershipBlocked = retainGallery || selectionPending || membershipError !== null
+  const membershipBlocked = retainGallery || browse.selectionPending || membershipError !== null
   const selectionBlocked = imageColumnBlocked || (!viewer && membershipBlocked)
   const compareSelection = compareEnabled && !selectionBlocked && !gridBlocked && query === requestedQuery
-    ? openCompare : undefined
+    ? review.openCompare : undefined
   // A peer rating may reorder an unfiltered gallery without changing who
   // belongs to it. Keep an editor live unless a new scope or a missing
   // selection actually needs a membership check.
@@ -759,8 +672,8 @@ export default function AppShell({
     )
   )
   const editsBlocked = selectionBlocked || (!viewer && gridPresentation.retained && !sameMembership)
-  const canPrevImage = hasPreviousImage && !rejectedColumn
-  const canNextImage = hasNextImage && !rejectedColumn
+  const canPrevImage = review.canPrevImage && !rejectedColumn
+  const canNextImage = review.canNextImage && !rejectedColumn
   const viewerSelection = useMemo(() => viewer ? [viewer] : null, [viewer])
   const viewerIdentity = viewer && viewerSelection
     ? inspectorIdentity(inspectorPresentationResetKey, viewer, viewerSelection, viewerSelection)
@@ -769,7 +682,7 @@ export default function AppShell({
   const viewerCurrent = viewerIdentity === presentedIdentity
   const viewerRepeatFrom = viewerCurrent ? undefined : selection.viewerRepeatFrom
   const shownPosition = usePresentedValue({
-    scope: inspectorPresentationResetKey, position: viewerPosition,
+    scope: inspectorPresentationResetKey, position: review.viewerPosition,
   }, !!viewer && !viewerCurrent)
   const viewerItem = viewer ? overlayItems?.get(viewer) : undefined
   // A sort can replace the viewer's off-page score lookup. That score is
@@ -805,9 +718,6 @@ export default function AppShell({
     }
   }, [compareOpen])
 
-  const leftOpenRef = useLatestRef(leftOpen)
-  const leftToolRef = useLatestRef(leftTool)
-
   useAppHashRouting({
     current,
     loaded: membershipSettled ? gridPresentation.order.pathToIndex : null,
@@ -817,52 +727,25 @@ export default function AppShell({
       // A single photo has its own destination. Picks can span pages, so
       // a group returns to the saved row of the destination gallery.
       restoreVisit(changedSearch || selection.viewer || selection.selectedPaths.length === 1 ? null : snapshot)
-      syncHistorySelection(target, changedSearch)
+      review.syncHistorySelection(target, changedSearch)
     },
     bumpRestoreGridToSelectionToken,
   })
-  const metricsFilteredItemsComplete = gridPresentation.metricsFilteredItemsComplete
-  const updateItemCaches = useCallback((
-    payload: ItemCacheUpdatePayload,
-    options?: ItemCacheUpdateOptions,
-  ) => {
-    browseEntityStore.patch(payload, {
-      replaceMutableMetrics: options?.replaceMutableMetrics,
-    })
-    updateItemDetailQueryDataForPath(queryClient, payload.path, (current) => (
-      current
-        ? patchBrowseEntity(current, payload, {
-          replaceMutableMetrics: options?.replaceMutableMetrics,
-        })
-        : current
-    ))
-    patchIndexedItemQueries(queryClient, itemQueryIndex, payload, options)
-  }, [itemQueryIndex, queryClient])
 
-  const {
-    connectionStatus,
-    connectionLabel,
-    viewerCount,
-    recentEditActive,
-    hasEdits,
-    lastEditedLabel,
-    persistenceEnabled,
-    refreshEnabled,
-    indexing,
-    tableLaunchStatus: reportedTableStatus,
-    launchSession,
-    highlightedPaths,
-    onVisiblePathsChange: handleVisiblePathsChange,
-    offViewPaths,
-    recentTouchesDisplay,
-    clearOffViewActivity,
-  } = useAppPresenceSync({
+  const presence = useAppPresenceSync({
     initialHealth,
     presentedGalleryId: sanitizePath(visibleFolder),
-    itemPaths: gridPresentation.membershipPaths,
-    queryClient,
-    updateItemCaches,
+    itemPaths,
   })
+  const {
+    connectionStatus,
+    persistenceEnabled,
+    refreshEnabled,
+    tableLaunchStatus: reportedTableStatus,
+    launchSession,
+    offViewPaths,
+    clearOffViewActivity,
+  } = presence
   const canSwitchSource = reportedTableStatus?.can_switch_source === true
   const columnWarning = hasImageColumns ? tableSourceColumns?.warning : null
   const tableSourceWarningKey = columnWarning ? `${activeColumn ?? ''}:${columnWarning}` : null
@@ -927,52 +810,54 @@ export default function AppShell({
   const indicatorState = connecting && !isUnstable ? 'connecting' : deriveIndicatorState({
     isOffline: connectionStatus === 'offline',
     isUnstable,
-    recentEditActive,
+    recentEditActive: presence.recentEditActive,
   })
   const handleSearchChange = (nextQuery: string) => {
     searchChanged(nextQuery, selectedPaths.length > 0)
     if (nextQuery) setQuery(nextQuery)
     else restoreQuery('')
   }
-  const updateFilters = useCallback((updater: (filters: FilterAST) => FilterAST) => {
+  const updateFilters = useCallback((next: SetStateAction<FilterAST>) => {
     requestGridContextRestore('filter')
-    setViewState((prev) => ({
+    setViewState(prev => ({
       ...prev,
-      filters: updater(prev.filters),
+      filters: typeof next === 'function' ? next(prev.filters) : next,
     }))
   }, [requestGridContextRestore])
-
-  const handleFiltersChange = useCallback((filters: FilterAST) => {
-    requestGridContextRestore('filter')
-    setViewState((prev) => ({
-      ...prev,
-      filters,
-    }))
-  }, [requestGridContextRestore])
-
-  const handleClearStarsIn = useCallback(() => {
-    updateFilters((filters) => setStarsInFilter(filters, []))
+  const handleClearFilters = useCallback(() => updateFilters({ and: [] }), [updateFilters])
+  const handleToggleStarsIn = useCallback((value: number) => {
+    updateFilters(filters => toggleRating(filters, 'include', value))
+  }, [updateFilters])
+  const handleMetricRange = useCallback((key: string, range: MetricFilter) => {
+    updateFilters(filters => setMetricRangeFilter(filters, key, range))
+  }, [updateFilters])
+  const handleCategoricalValues = useCallback((key: string, values: string[] | null) => {
+    updateFilters(filters => setCategoricalInFilter(filters, key, values))
   }, [updateFilters])
 
-  const handleClearFilters = useCallback(() => {
-    requestGridContextRestore('filter')
-    setViewState((prev) => ({
-      ...prev,
-      filters: { and: [] },
-    }))
-  }, [requestGridContextRestore])
+  const fieldsReady = similarityState ? similarityState.status === 'ready' : browse.browseCapabilityKeysReady
+  const filterChips = useMemo(() => buildFilterChips(viewState.filters, createFilterChipActions(updateFilters), {
+    unavailableMetricKeys: getUnavailableMetricFilterKeys(
+      viewState.filters, derivedMetric, fieldsReady ? derivedMetric.metricKeys : undefined,
+    ),
+    metricDisplayNames,
+  }), [derivedMetric, fieldsReady, metricDisplayNames, updateFilters, viewState.filters])
+  const derivedMetricWarning = useMemo(
+    () => browseQueryUnavailableReason ?? buildDerivedMetricWarning(viewState.sort, viewState.filters, derivedMetric),
+    [browseQueryUnavailableReason, derivedMetric, viewState.filters, viewState.sort],
+  )
 
   const { position, openPosition, onJumpToMetricValue } = useGalleryJump({
     gridRef: gridScrollRef,
     positionBlocked: gridBlocked || !!panel || (!!viewer && !viewerCurrent),
-    viewer: viewerJump,
+    viewer: review.viewerJump,
     gallery: gridPresentation,
     jump: galleryJump,
     keepSelection: multiSelectMode || selectedPaths.length > 1,
     overlayActive,
     membershipSettled,
     setSelectedPaths,
-    rememberFocusedPath,
+    rememberFocusedPath: review.rememberFocusedPath,
     focusGridCell,
     clearActionFeedback,
     reportActionError,
@@ -1000,58 +885,6 @@ export default function AppShell({
     setSimilarityDialog(null)
   }, [cancelPendingSimilaritySearch])
 
-  const handleMetricRange = useCallback((key: string, range: MetricFilter) => {
-    updateFilters((filters) => setMetricRangeFilter(filters, key, range))
-  }, [updateFilters])
-
-  const handleCategoricalValues = useCallback((key: string, values: string[] | null) => {
-    updateFilters((filters) => setCategoricalInFilter(filters, key, values))
-  }, [updateFilters])
-
-  const fieldsReady = similarityState ? similarityState.status === 'ready' : browseCapabilityKeysReady
-  const unavailableMetricFilterKeys = useMemo(() => getUnavailableMetricFilterKeys(
-    viewState.filters, derivedMetric, fieldsReady ? derivedMetric.metricKeys : undefined,
-  ), [derivedMetric, fieldsReady, viewState.filters])
-  const derivedMetricWarning = useMemo(
-    () => browseQueryUnavailableReason ?? buildDerivedMetricWarning(viewState.sort, viewState.filters, derivedMetric),
-    [browseQueryUnavailableReason, derivedMetric, viewState.filters, viewState.sort],
-  )
-
-  const filterChips = useMemo(() => buildFilterChips(
-    viewState.filters,
-    {
-      clearStarsIn: handleClearStarsIn,
-      clearStarsNotIn: () => updateFilters((filters) => setStarsNotInFilter(filters, [])),
-      clearNameContains: () => updateFilters((filters) => setNameContainsFilter(filters, '')),
-      clearNameNotContains: () => updateFilters((filters) => setNameNotContainsFilter(filters, '')),
-      clearNotesContains: () => updateFilters((filters) => setNotesContainsFilter(filters, '')),
-      clearNotesNotContains: () => updateFilters((filters) => setNotesNotContainsFilter(filters, '')),
-      clearUrlContains: () => updateFilters((filters) => setUrlContainsFilter(filters, '')),
-      clearUrlNotContains: () => updateFilters((filters) => setUrlNotContainsFilter(filters, '')),
-      clearDateRange: () => updateFilters((filters) => setDateRangeFilter(filters, null)),
-      clearWidthCompare: () => updateFilters((filters) => setWidthCompareFilter(filters, null)),
-      clearHeightCompare: () => updateFilters((filters) => setHeightCompareFilter(filters, null)),
-      clearMetricRange: (key: string) => handleMetricRange(key, null),
-      clearCategoricalIn: (key: string) => handleCategoricalValues(key, null),
-    },
-    {
-      unavailableMetricKeys: unavailableMetricFilterKeys,
-      metricDisplayNames,
-    },
-  ), [
-    viewState.filters,
-    handleClearStarsIn,
-    handleMetricRange,
-    handleCategoricalValues,
-    updateFilters,
-    unavailableMetricFilterKeys,
-    metricDisplayNames,
-  ])
-
-  const handleToggleStarsIn = useCallback((value: number) => {
-    updateFilters((filters) => toggleRating(filters, 'include', value))
-  }, [updateFilters])
-
   const openMetricsPanel = useCallback(() => {
     setLeftOpen(true)
     setLeftTool('metrics')
@@ -1060,15 +893,11 @@ export default function AppShell({
     setRightOpen(false)
   }, [setRightOpen])
 
-  const handleLeftToolChange = useCallback((nextTool: LeftTool) => {
-    const nextState = resolveLeftToolToggle({
-      activeTool: leftToolRef.current,
-      contentOpen: leftOpenRef.current,
-      clickedTool: nextTool,
-    })
-    setLeftTool(nextState.nextTool)
-    setLeftOpen(nextState.contentOpen)
-  }, [leftOpenRef, leftToolRef, setLeftOpen])
+  function handleLeftToolChange(clickedTool: LeftTool) {
+    const next = resolveLeftToolToggle({ activeTool: leftTool, contentOpen: leftOpen, clickedTool })
+    setLeftTool(next.nextTool)
+    setLeftOpen(next.contentOpen)
+  }
   const handleSortChange = useCallback<ChangeSort>((next, intent) => {
     setUrlUnsupportedMetricIntent(null)
     setViewState((prev) => ({ ...prev, sort: next }))
@@ -1124,15 +953,11 @@ export default function AppShell({
   const nextDetails = nextItem?.original_media?.source_kind === 'local'
     && canPrefetchViewerFile('viewer', nextItem.size) && allowsPrefetch(nextItem.path, compressedPreviews)
     ? nextItem : undefined
-  const compareNeighbors = useMemo(
-    () => compareOpen ? getCompareFilePrefetchPaths(comparePaths, compareIndexClamped) : [],
-    [compareIndexClamped, compareOpen, comparePaths],
-  )
   useOverlayPrefetch({
     scope: inspectorPresentationResetKey,
     context: compressedPreviews ? 'preview' : 'viewer',
     previewFrame,
-    neighbors: viewerNeighbors,
+    neighbors: review.viewerNeighbors,
     next: nextViewerPath,
     pending: viewerReady ? null : viewer,
     items: warmViewer ? overlayItems : null,
@@ -1141,7 +966,7 @@ export default function AppShell({
   useOverlayPrefetch({
     scope: inspectorPresentationResetKey,
     context: 'compare',
-    neighbors: compareNeighbors,
+    neighbors: review.compareNeighbors,
     items: overlayItems,
     proxyHttpOriginals,
   })
@@ -1173,7 +998,7 @@ export default function AppShell({
   // A frozen viewer visit can still include a photo that its new rating
   // removed from the results. Only offer a link to an order it belongs to.
   const shareImage = imagePath && (ctx?.kind !== 'viewer' || (
-    imagePath === viewer && (gridPresentation.order.pathToIndex.has(imagePath) || offPagePositions.has(imagePath))
+    imagePath === viewer && (gridPresentation.order.pathToIndex.has(imagePath) || browse.offPagePositions.has(imagePath))
   ))
   const shareView = (shareImage || (ctx?.kind === 'tree' && ctx.payload.path === visibleFolder))
     && membershipSettled && !changingSimilarity && query === requestedQuery && !analysisUnsupportedMetricIntent
@@ -1326,7 +1151,7 @@ export default function AppShell({
   const preparingResults = similarityState?.status === 'ready' && gridPresentation.phase === 'loading'
   const presentedInspectorKey = viewer || !changingFolder ? inspectorPresentationResetKey : folder.inspectorKey
   const { selection: metricsSelection, retainFields, waitForSelection } = useMetricsSelection({
-    active: showRail && showLeft && leftTool === 'metrics' && hasPanelFacetFields,
+    active: activeTool === 'metrics' && hasPanelFacetFields,
     viewer, viewerCurrent, scope: presentedInspectorKey, item: viewerItem,
     projected: metricsQueries.projected,
     projectionFailed: !!metricsPopulation.fieldStates?.projectionFailed,
@@ -1336,27 +1161,36 @@ export default function AppShell({
   })
   const analysis = usePresentedValue({
     metricsSelection,
-    metricKeys, categoricalKeys, metricDisplayNames, selectedMetric, metricsFacetDemand, derivedMetric,
-    similarityPopulation: similarityActive ? similarityItems : null,
+    fields: {
+      metricKeys: browse.panelFields.metricKeys,
+      categoricalKeys: derivedMetric.categoricalKeys,
+      metricDisplayNames,
+      facets: metricsPopulation.facets,
+      facetsState: metricsPopulation.state,
+      facetFieldStates: metricsPopulation.fieldStates,
+      populationItemsComplete: metricsPopulation.populationComplete,
+    },
+    selectedMetric: browse.panelFields.selectedMetric,
+    metricsFacetDemand: browse.panelFields.metricsFacetDemand,
+    derivedMetric,
+    similarityPopulation: similarityActive ? ratingItems : null,
     // An edited definition keeps the same key. Its distribution belongs to
     // the new query only after the gallery has promoted that query's rows.
     appliedScoreHistogram: browseTargetSettled && !gridPresentation.retained
       && gridPresentation.metricRailState === 'ready' && gridPresentation.metricRailKey === derivedMetric.key
       ? gridPresentation.metricRailHistogram : metricsPopulation.scoreHistogram,
-    metricsSchema,
-    metricsFacets: metricsPopulation.facets,
-    metricsFilteredFacets: metricsPopulation.filteredFacets,
+    metricsSchema: browse.metricsSchema,
+    filteredFacets: metricsPopulation.filteredFacets,
     filteredItems: metricsPopulation.filteredItems,
-    metricsFacetsState: metricsPopulation.state,
-    metricsFacetFieldStates: metricsPopulation.fieldStates,
-    metricsPopulationItemsComplete: metricsPopulation.populationComplete,
-    metricsFilteredItemsComplete: metricsPopulation.filteredComplete,
+    filteredItemsComplete: metricsPopulation.filteredComplete,
   }, changingFolder || changingSimilarity || preparingResults || retainFields)
+  const analysisItems = analysis.similarityPopulation ?? gridPresentation.ratingItems
+  const retryMetrics = changingSimilarity ? undefined : metricsPopulation.retry
 
   const showCaptionField = viewportWidth <= LAYOUT_BREAKPOINTS.compactSortMax && gridPresentation.metricRailKey !== null
   const captionFields = useMemo(() => showCaptionField
-    ? analysis.metricKeys.map(key => ({ label: getMetricDisplayName(key, folder.metricDisplayNames) }))
-    : undefined, [showCaptionField, analysis.metricKeys, folder.metricDisplayNames])
+    ? analysis.fields.metricKeys.map(key => ({ label: getMetricDisplayName(key, folder.metricDisplayNames) }))
+    : undefined, [showCaptionField, analysis.fields.metricKeys, folder.metricDisplayNames])
 
   const leftCol = `${layoutModel.gridInsets.left}px`
   const rightCol = `${layoutModel.gridInsets.right}px`
@@ -1367,21 +1201,11 @@ export default function AppShell({
     canWrite: persistenceEnabled,
     value: themePreset,
     onChange: handleThemePresetChange,
-    compactCaptions,
-    onCompactCaptionsChange: setCompactCaptions,
-    showMagnifier,
-    onShowMagnifierChange: setShowMagnifier,
-    compressedPreviews,
-    onCompressedPreviewsChange: (enabled) => setViewerQuality(enabled ? 'preview' : 'original'),
-    preloadThumbnails,
-    onPreloadThumbnailsChange: ['http', 's3'].includes(reportedTableStatus?.media_source_kind ?? '')
-      ? undefined : setPreloadThumbnails,
-    autoloadImageMetadata,
-    onAutoloadImageMetadataChange: setAutoloadImageMetadata,
-    proxyHttpOriginals,
-    onProxyHttpOriginalsChange: setProxyHttpOriginals,
-    compareOrderMode,
-    onCompareOrderModeChange: setCompareOrderMode,
+    preferences: {
+      ...preferences,
+      canPreload: !['http', 's3'].includes(reportedTableStatus?.media_source_kind ?? ''),
+      update: patch => setPreferences(current => ({ ...current, ...patch })),
+    },
     sourceColumns: hasImageColumns ? tableSourceColumns : null,
     sourceColumnLoad: hasImageColumns && activeColumn && !tableSourceColumns?.columns.length && (
       loadingColumns || columnsFailed || requestedColumns !== tableSourceColumns
@@ -1524,7 +1348,7 @@ export default function AppShell({
         sortSpec={folder.sort}
         pendingSort={folder.sortKey !== sortKey ? viewState.sort : undefined}
         tableOrder={hasImageColumns}
-        metricKeys={analysis.metricKeys}
+        metricKeys={analysis.fields.metricKeys}
         metricDisplayNames={folder.metricDisplayNames}
         onSortChange={handleSortChange}
         similarityActive={!!presentedSimilarity}
@@ -1548,8 +1372,8 @@ export default function AppShell({
         onToggleRight={() => setRightOpen(!rightOpen)}
         onRefreshRoot={refreshEnabled || headerRefreshBusy ? handleHeaderRefresh : undefined}
         refreshBusy={headerRefreshBusy}
-        onPrevImage={() => handleNavigate(-1)}
-        onNextImage={() => handleNavigate(1)}
+        onPrevImage={() => review.handleNavigate(-1)}
+        onNextImage={() => review.handleNavigate(1)}
         canPrevImage={canPrevImage}
         canNextImage={canNextImage}
         mobileSearchOpen={mobileSearchOpen}
@@ -1581,15 +1405,15 @@ export default function AppShell({
         onToggleMultiSelectMode={showSelect ? (() => setMultiSelectMode((prev) => !prev)) : undefined}
         syncIndicator={{
           state: indicatorState,
-          viewerCount,
+          viewerCount: presence.viewerCount,
           syncStatus,
           readOnly: !persistenceEnabled,
           review: annotations.review,
-          connectionLabel,
-          lastEditedLabel,
-          hasEdits,
+          connectionLabel: presence.connectionLabel,
+          lastEditedLabel: presence.lastEditedLabel,
+          hasEdits: presence.hasEdits,
           hasDraft,
-          recentTouches: recentTouchesDisplay,
+          recentTouches: presence.recentTouchesDisplay,
         }}
       />
       <div
@@ -1603,46 +1427,80 @@ export default function AppShell({
             leftTool={leftTool}
             contentOpen={showLeft}
             onToolChange={handleLeftToolChange}
-            smartFolders={smartFolders}
-            canSaveView={!similarityActive}
-            hasSelection={selectedPaths.length > 0}
-            resultCount={gridPresentation.filteredCount}
-            current={visibleFolder}
-            data={folder.data}
-            initialRootCount={initialHealth.indexing?.scope === '/' && initialHealth.indexing.state === 'ready'
-              ? initialHealth.indexing.total : undefined}
-            onOpenFolder={(p) => { closePanel(); smartFolders.clearActiveView(); openFolder(p) }}
-            onOpenFolderActions={openFolderActions}
-            folderMenuPath={ctx?.kind === 'tree' ? ctx.payload.path : undefined}
-            onPullRefreshFolders={refreshEnabled ? handlePullRefreshFolders : undefined}
-            items={analysis.similarityPopulation ?? gridPresentation.ratingItems}
-            {...analysis}
-            onRetryMetrics={changingSimilarity ? undefined : metricsPopulation.retry}
-            metricsPresentationResetKey={folder.key}
-            metricsResultKey={folder.facets}
-            derivedPresentationResetKey={sourceKey}
-            derivedDraftResetKey={derivedDraftResetKey}
-            derivedMetricBackendAuthoritative={!presentedSimilarity}
-            derivedRankDisabledReason={derivedRankDisabledReason}
-            sortedByScore={!viewerOrderFrozen && folder.sort.kind === 'metric' && folder.sort.dir === 'desc'
-              && folder.sort.key === analysis.derivedMetric.key && folder.filterKey === filterKey}
-            metricsSelection={analysis.metricsSelection}
-            onSelectMetric={(key) => setViewState((prev) => ({ ...prev, selectedMetric: key }))}
-            onApplyDerivedMetric={handleApplyDerivedMetric}
-            onRankByDerivedMetric={handleRankByDerivedMetric}
-            filters={viewState.filters}
-            onChangeRange={handleMetricRange}
-            onChangeCategoricalValues={handleCategoricalValues}
-            onChangeFilters={handleFiltersChange}
-            onMetricsFacetDemandAction={(action) => {
-              if (action.type === 'select-categorical') {
-                setViewState((previous) => ({ ...previous, selectedCategorical: action.key }))
-              } else {
-                handleMetricsFacetDemandAction(action)
-              }
-            }}
-            onDerivedFacetFieldsChange={handleDerivedFacetFieldsChange}
             settings={gallerySettings}
+            folders={<>
+              <SmartFolders
+                controls={smartFolders}
+                canCreate={!similarityActive}
+                hasSelection={selectedPaths.length > 0}
+                resultCount={gridPresentation.filteredCount}
+              />
+              <FolderTree
+                active={activeTool === 'folders'}
+                current={visibleFolder}
+                roots={ROOTS}
+                data={folder.data}
+                initialRootCount={initialHealth.indexing?.scope === '/' && initialHealth.indexing.state === 'ready'
+                  ? initialHealth.indexing.total : undefined}
+                onOpen={(p) => { closePanel(); smartFolders.clearActiveView(); openFolder(p) }}
+                onOpenActions={openFolderActions}
+                menuPath={ctx?.kind === 'tree' ? ctx.payload.path : undefined}
+                onPullRefresh={refreshEnabled ? handlePullRefreshFolders : undefined}
+                className="flex-1 min-h-0 overflow-auto scrollbar-thin"
+              />
+            </>}
+            metrics={
+              <MetricsPanel
+                {...analysis.fields}
+                active={activeTool === 'metrics'}
+                validScoreKey={analysis.derivedMetric.status === 'valid' ? analysis.derivedMetric.key : null}
+                resultCount={gridPresentation.filteredCount}
+                folder={visibleFolder}
+                schemaRequest={analysis.metricsSchema}
+                items={analysisItems}
+                filteredItems={analysis.filteredItems}
+                filteredItemsComplete={analysis.filteredItemsComplete}
+                filteredFacets={analysis.filteredFacets}
+                selection={analysis.metricsSelection}
+                selectedMetric={analysis.selectedMetric}
+                facetDemand={analysis.metricsFacetDemand}
+                presentationResetKey={folder.key}
+                resultKey={folder.facets}
+                onRetry={retryMetrics}
+                onSelectMetric={(key) => setViewState((prev) => ({ ...prev, selectedMetric: key }))}
+                filters={viewState.filters}
+                onChangeRange={handleMetricRange}
+                onChangeCategoricalValues={handleCategoricalValues}
+                onChangeFilters={updateFilters}
+                onFacetDemandAction={(action) => {
+                  if (action.type === 'select-categorical') {
+                    setViewState((previous) => ({ ...previous, selectedCategorical: action.key }))
+                  } else {
+                    browse.panelFields.handleMetricsFacetDemandAction(action)
+                  }
+                }}
+              />
+            }
+            derived={
+              <DerivedScorePanel
+                {...analysis.fields}
+                active={activeTool === 'derived'}
+                items={presentedSimilarity ? analysis.derivedMetric.items : analysisItems}
+                presentationResetKey={sourceKey}
+                resultKey={folder.facets.score}
+                draftResetKey={derivedDraftResetKey}
+                derivedMetric={analysis.derivedMetric}
+                appliedScoreHistogram={analysis.appliedScoreHistogram}
+                backendAuthoritative={!presentedSimilarity}
+                rankDisabledReason={derivedRankDisabledReason}
+                sortedByScore={!viewerOrderFrozen && folder.sort.kind === 'metric' && folder.sort.dir === 'desc'
+                  && folder.sort.key === analysis.derivedMetric.key && folder.filterKey === filterKey}
+                onRetry={retryMetrics}
+                onApplyDerivedMetric={handleApplyDerivedMetric}
+                onRankByDerivedMetric={handleRankByDerivedMetric}
+                onFacetFieldsChange={browse.panelFields.handleDerivedFacetFieldsChange}
+              />
+            }
           />
           {panel === 'left' && actionNotice}
         </SidebarPane>
@@ -1674,7 +1532,7 @@ export default function AppShell({
             statusBarProps={{
               onRetrySelection: selectionFailed ? retryBrowse : undefined,
               resultsFailure: retryInView ? {
-                retrying: gridPresentation.retained || isFetching || isLoadingMoreFolderItems,
+                retrying: gridPresentation.retained || browse.isFetching || isLoadingMoreFolderItems,
                 onRetry: () => { focusGridTabStop(); retryResults() },
               } : undefined,
               partialSelection: selectionNotice && {
@@ -1684,7 +1542,7 @@ export default function AppShell({
                   focusGridTabStop()
                 },
               },
-              indexing,
+              indexing: presence.indexing,
               updateCount: offViewPaths.length,
               onRevealOffView: () => {
                 if (!offViewPaths.length) return
@@ -1725,14 +1583,14 @@ export default function AppShell({
               sortDir: gridPresentation.metricRailSortDir,
               state: gridPresentation.metricRailState,
               histogram: gridPresentation.metricRailHistogram,
-              populationComplete: metricsFilteredItemsComplete,
+              populationComplete: gridPresentation.metricsFilteredItemsComplete,
               onJumpToMetricValue,
               onRetry: () => { void metricRailFacetsQuery.refetch() },
             } : undefined}
             orderKey={gridOrderKey}
             jumpTarget={galleryJump.path}
             viewerPath={viewerRepeatFrom ? null : viewer}
-            startAtTop={startAtTop}
+            startAtTop={browse.startAtTop}
             onGoToStart={earlierImages && !earlierImages.pending ? earlierImages.goToStart : undefined}
             previewResetToken={scopeSessionResetToken}
             interactionDisabled={gridBlocked}
@@ -1741,20 +1599,20 @@ export default function AppShell({
             proxyHttpOriginals={proxyHttpOriginals}
             previewFrame={previewFrame}
             selected={selectedPaths}
-            range={range}
+            range={review.range}
             comparisonOrder={comparePaths}
-            restoreToSelectionToken={restoreGridToSelectionToken + ratingRestoreToken}
+            restoreToSelectionToken={review.restoreGridToSelectionToken + browse.ratingRestoreToken}
             targetSelection={selection.selectedPaths}
             restoreToTopAnchorToken={restoreToken}
-            restoreToTopAnchor={resumePosition}
+            restoreToTopAnchor={browse.resumePosition}
             multiSelectMode={multiSelectMode}
             onSelectionChange={selection.setSelectedPaths}
             onOpenViewer={openViewer}
             onCompare={compareSelection}
             onGoToPosition={openPosition}
             highlight={searching ? normalizedQ : ''}
-            recentlyUpdated={highlightedPaths}
-            onVisiblePathsChange={handleVisiblePathsChange}
+            recentlyUpdated={presence.highlightedPaths}
+            onVisiblePathsChange={presence.onVisiblePathsChange}
             onPositionChange={query === requestedQuery ? handleGridPositionChange : undefined}
             syncScroll={syncScroll}
             suppressSelectionHighlight={overlayActive}
@@ -1812,7 +1670,7 @@ export default function AppShell({
               metricDisplayNames={folder.metricDisplayNames}
               {...annotations.inspector}
               onFindSimilar={() => setSimilarityDialog({ path: viewer ?? selectedPaths[0] ?? null })}
-              embeddingsAvailable={embeddingsAvailable}
+              embeddingsAvailable={browse.embeddingsAvailable}
               autoloadImageMetadata={autoloadImageMetadata}
               onDraftChange={setHasDraft}
               onActionStart={clearActionFeedback}
@@ -1826,12 +1684,12 @@ export default function AppShell({
       <div role="status" className="rating-confirmation">{ratingNotice}</div>
       {similarityDialog && (
         <SimilarityModal
-          embeddings={embeddings}
-          rejected={embeddingsRejected}
+          embeddings={browse.embeddings}
+          rejected={browse.embeddingsRejected}
           selectedPath={similarityDialog === 'adjust' ? selectedPaths[0] ?? null : similarityDialog.path}
           initialSearch={similarityDialog === 'adjust' ? adjustableSearch ?? undefined : undefined}
-          embeddingsLoading={embeddingsLoading}
-          embeddingsError={embeddingsError}
+          embeddingsLoading={browse.embeddingsLoading}
+          embeddingsError={browse.embeddingsError}
           onClose={closeSimilarityDialog}
           onSearch={async (request) => {
             const applied = await handleSimilaritySearch(request)
@@ -1858,7 +1716,7 @@ export default function AppShell({
             item={viewerItem ?? null}
             proxyHttpOriginals={proxyHttpOriginals}
             preview={previewFrame && previewSizeFor(viewerItem, previewFrame)}
-            heldTarget={viewerRepeatFrom ? viewerPosition : undefined}
+            heldTarget={viewerRepeatFrom ? review.viewerPosition : undefined}
             onClose={closeViewer}
             onPresented={setPresentedViewer}
             columnRejected={!!columnIssue}
@@ -1879,7 +1737,7 @@ export default function AppShell({
             paging={viewerPaging}
             canPrev={canPrevImage}
             canNext={canNextImage}
-            onNavigate={handleNavigate}
+            onNavigate={review.handleNavigate}
           />
         </LazySurfaceBoundary>
       )}
@@ -1887,23 +1745,23 @@ export default function AppShell({
         <OverlayFallback
           label="Compare images"
           message={membershipError ?? 'Loading images…'}
-          onClose={closeCompare}
+          onClose={review.closeCompare}
           onRetry={membershipError && !unavailable ? retryResults : undefined}
           busy={membershipError === null}
         />
       )}
       {compareOpen && compareEnabled && (
         <CompareTool
-          aItem={compareA}
-          bItem={compareB}
+          aItem={review.compareA}
+          bItem={review.compareB}
           proxyHttpOriginals={proxyHttpOriginals}
-          index={compareIndexClamped}
-          total={compareItems.length}
+          index={review.compareIndexClamped}
+          total={comparePaths.length}
           columnNotice={dialogNotice}
-          canPrev={canComparePrev && !rejectedColumn}
-          canNext={canCompareNext && !rejectedColumn}
-          onNavigate={handleCompareNavigate}
-          onClose={closeCompare}
+          canPrev={review.canComparePrev && !rejectedColumn}
+          canNext={review.canCompareNext && !rejectedColumn}
+          onNavigate={review.handleCompareNavigate}
+          onClose={review.closeCompare}
         />
       )}
       {ctx && (
@@ -1924,7 +1782,7 @@ export default function AppShell({
           onRefreshFolder={refreshFolderPath}
           onOpenViewer={hasTouch || !showMagnifier ? openViewer : undefined}
           onGoToPosition={selectedPaths.length && gridPresentation.filteredCount !== 1 ? openPosition : undefined}
-          onFindSimilar={embeddingsAvailable ? (path) => setSimilarityDialog({ path }) : undefined}
+          onFindSimilar={browse.embeddingsAvailable ? (path) => setSimilarityDialog({ path }) : undefined}
           onActionStart={clearActionFeedback}
           onActionError={reportActionError}
         />

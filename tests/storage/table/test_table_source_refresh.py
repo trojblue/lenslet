@@ -1,25 +1,22 @@
 from __future__ import annotations
 
-import asyncio
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 import lenslet.storage.table.launch as table_launch_module
 from lenslet.storage.source.media import MediaReadService
-from lenslet.storage.table.launch import (
-    ParquetRowFieldProvider,
-    TableLaunchRequest,
-    prepare_table_launch,
-)
+from lenslet.storage.table.launch import ParquetRowFieldProvider, prepare_table_launch
 from lenslet.storage.table.source_refresh import (
     TableSourceChangedError,
     TableSourceRefreshTracker,
 )
-from lenslet.storage.table.storage import TableStorage, TableStorageOptions
+from lenslet.storage.table.storage import TableStorage
 from lenslet.web.source_monitor import TableSourceMonitor
 from lenslet.web.sync.events import EventBroker
+from tests.storage.table.fixtures import gallery_request, table_storage
 
 pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
@@ -117,50 +114,29 @@ def test_uncached_row_group_rejects_changed_source_generation(tmp_path: Path) ->
     assert transitioned is True
 
 
-def test_monitor_does_not_start_for_untracked_or_permanent_source() -> None:
-    async def exercise() -> None:
-        untracked = TableStorage(
-            [{"source": "https://example.test/a.jpg", "path": "a.jpg"}],
-            options=TableStorageOptions(skip_dimension_probe=True),
-        )
-        untracked_monitor = TableSourceMonitor(untracked, EventBroker())
-        untracked_monitor.start()
-        assert untracked_monitor._task is None
+@pytest.mark.anyio
+@pytest.mark.parametrize("permanent", [False, True], ids=["untracked", "permanent"])
+async def test_monitor_does_not_start_for_untracked_or_permanent_source(permanent: bool) -> None:
+    tracker = TableSourceRefreshTracker.restart_required("restart") if permanent else None
+    rows = [{"source": "https://example.test/a.jpg", "path": "a.jpg"}]
+    storage = table_storage(rows, source_refresh_tracker=tracker)
+    monitor = TableSourceMonitor(storage, EventBroker())
+    monitor.start()
+    assert monitor._task is None
 
-        permanent = TableStorage(
-            [{"source": "https://example.test/a.jpg", "path": "a.jpg"}],
-            options=TableStorageOptions(
-                skip_dimension_probe=True,
-                source_refresh_tracker=TableSourceRefreshTracker.restart_required("restart"),
-            ),
-        )
-        permanent_monitor = TableSourceMonitor(permanent, EventBroker())
-        permanent_monitor.start()
-        assert permanent_monitor._task is None
 
-    asyncio.run(exercise())
+def _write_images(path: Path, names: list[str]) -> None:
+    table = pa.table({"source": [f"https://example.test/{name}" for name in names], "path": names})
+    pq.write_table(table, path)
 
 
 def test_table_launch_rejects_source_replacement_during_build(
-    tmp_path: Path,
-    monkeypatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source = tmp_path / "items.parquet"
     replacement = tmp_path / "replacement.parquet"
-    pq.write_table(
-        pa.table({
-            "source": ["https://example.test/old.jpg"],
-            "path": ["old.jpg"],
-        }),
-        source,
-    )
-    pq.write_table(
-        pa.table({
-            "source": ["https://example.test/new.jpg"],
-            "path": ["new.jpg"],
-        }),
-        replacement,
-    )
+    _write_images(source, ["old.jpg"])
+    _write_images(replacement, ["new.jpg"])
     real_load = table_launch_module.load_parquet_table
     replaced = False
 
@@ -175,41 +151,16 @@ def test_table_launch_rejects_source_replacement_during_build(
     monkeypatch.setattr(table_launch_module, "load_parquet_table", load_then_replace)
 
     with pytest.raises(TableSourceChangedError, match="restart Lenslet"):
-        prepare_table_launch(
-            TableLaunchRequest(
-                parquet_path=source,
-                base_dir=None,
-                source_column="source",
-                path_column="path",
-                cache_dimensions=False,
-                skip_dimension_probe=True,
-            )
-        )
+        prepare_table_launch(gallery_request(source))
 
 
 def test_dimension_rewrite_rejects_replacement_before_recapture(
-    tmp_path: Path,
-    monkeypatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source = tmp_path / "items.parquet"
     replacement = tmp_path / "replacement.parquet"
-    pq.write_table(
-        pa.table({
-            "source": ["https://example.test/old.jpg"],
-            "path": ["old.jpg"],
-        }),
-        source,
-    )
-    pq.write_table(
-        pa.table({
-            "source": [
-                "https://example.test/new-a.jpg",
-                "https://example.test/new-b.jpg",
-            ],
-            "path": ["new-a.jpg", "new-b.jpg"],
-        }),
-        replacement,
-    )
+    _write_images(source, ["old.jpg"])
+    _write_images(replacement, ["new-a.jpg", "new-b.jpg"])
     monkeypatch.setattr(TableStorage, "_source_header_is_image", lambda self, value: True)
     monkeypatch.setattr(
         MediaReadService,
@@ -227,13 +178,4 @@ def test_dimension_rewrite_rejects_replacement_before_recapture(
     monkeypatch.setattr(table_launch_module, "cache_missing_dimensions", cache_then_replace)
 
     with pytest.raises(TableSourceChangedError, match="restart Lenslet"):
-        prepare_table_launch(
-            TableLaunchRequest(
-                parquet_path=source,
-                base_dir=None,
-                source_column="source",
-                path_column="path",
-                cache_dimensions=True,
-                skip_dimension_probe=True,
-            )
-        )
+        prepare_table_launch(replace(gallery_request(source), cache_dimensions=True))

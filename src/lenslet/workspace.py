@@ -52,6 +52,51 @@ class WorkspaceReadResult(Generic[T]):
         return self.status in {"invalid", "error", "partial", "recoverable_tail"}
 
 
+def _read_workspace_json(
+    path: Path | None, default: T, validate: Callable[[Any], T],
+) -> WorkspaceReadResult[T]:
+    if path is None:
+        return WorkspaceReadResult(status="missing", value=default)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return WorkspaceReadResult(status="ok", value=validate(data))
+    except FileNotFoundError:
+        return WorkspaceReadResult(status="missing", value=default)
+    except ValueError as exc:  # Invalid UTF-8, JSON or workspace data.
+        return WorkspaceReadResult(status="invalid", value=default, detail=str(exc))
+    except OSError as exc:
+        return WorkspaceReadResult(status="error", value=default, detail=str(exc))
+
+
+def _validate_views(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ValueError("views payload must be a JSON object")
+    if not isinstance(data.get("views"), list):
+        raise ValueError("views payload must contain a list under 'views'")
+    if not isinstance(data.get("version", 1), int):
+        raise ValueError("views payload must contain an integer 'version'")
+    # Preserve unknown keys for validation before an append can overwrite them.
+    return {"version": 1, **data}
+
+
+def _validate_snapshot(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ValueError("labels snapshot must be a JSON object")
+    items = data.get("items", {})
+    last_event_id = data.get("last_event_id", 0)
+    mutations = data.get("mutations", {})
+    version = data.get("version", 1)
+    if not isinstance(items, dict):
+        raise ValueError("labels snapshot 'items' must be a JSON object")
+    if not isinstance(last_event_id, int):
+        raise ValueError("labels snapshot 'last_event_id' must be an integer")
+    if not isinstance(mutations, dict):
+        raise ValueError("labels snapshot 'mutations' must be a JSON object")
+    if not isinstance(version, int):
+        raise ValueError("labels snapshot 'version' must be an integer")
+    return {"version": version, "last_event_id": last_event_id, "items": items, "mutations": mutations}
+
+
 @dataclass
 class Workspace:
     root: Path | None
@@ -67,8 +112,7 @@ class Workspace:
     @staticmethod
     def dataset_cache_key(dataset_root: str | Path) -> str:
         root = Path(dataset_root).resolve()
-        digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()
-        return digest
+        return hashlib.sha256(str(root).encode()).hexdigest()
 
     @classmethod
     def for_temp_dataset(cls, dataset_root: str | Path) -> "Workspace":
@@ -105,19 +149,13 @@ class Workspace:
             return None
         return self.root / "preindex"
 
-    def _views_override_cache_base(self) -> Path | None:
-        if self.views_override is None:
+    def _cache_path(self, name: str) -> Path | None:
+        if not self.can_write:
             return None
-        name = self.views_override.name
-        if name.endswith(".lenslet.json"):
-            name = name[: -len(".lenslet.json")]
-        return self.views_override.with_name(name)
-
-    def _views_override_cache_dir(self, suffix: str) -> Path | None:
-        base = self._views_override_cache_base()
-        if base is None:
-            return None
-        return Path(f"{base}.cache") / suffix
+        if self.views_override is not None:
+            table = self.views_override.name.removesuffix(".lenslet.json")
+            return self.views_override.with_name(f"{table}.cache") / name
+        return self.root / name if self.root else None
 
     @property
     def views_path(self) -> Path | None:
@@ -126,59 +164,17 @@ class Workspace:
         return self.root / "views.json" if self.root else None
 
     def load_views(self) -> dict[str, Any]:
-        if not self.can_write and self.memory_views is not None:
-            return self.memory_views
-
-        def _remember(payload: dict[str, Any]) -> dict[str, Any]:
-            if not self.can_write:
-                self.memory_views = payload
-            return payload
-
         result = self.load_views_result()
         if result.has_issue:
             self._warn_read_issue("views", self.views_path, result)
-        return _remember(result.value)
+        if not self.can_write:
+            self.memory_views = result.value
+        return result.value
 
     def load_views_result(self) -> WorkspaceReadResult[dict[str, Any]]:
         if not self.can_write and self.memory_views is not None:
             return WorkspaceReadResult(status="ok", value=self.memory_views)
-
-        default = {"version": 1, "views": []}
-        path = self.views_path
-        if path is None or not path.exists():
-            return WorkspaceReadResult(status="missing", value=default)
-        try:
-            raw = path.read_text(encoding="utf-8")
-            data = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            return WorkspaceReadResult(status="invalid", value=default, detail=str(exc))
-        except OSError as exc:
-            return WorkspaceReadResult(status="error", value=default, detail=str(exc))
-        if not isinstance(data, dict):
-            return WorkspaceReadResult(
-                status="invalid",
-                value=default,
-                detail="views payload must be a JSON object",
-            )
-        views = data.get("views")
-        if not isinstance(views, list):
-            return WorkspaceReadResult(
-                status="invalid",
-                value=default,
-                detail="views payload must contain a list under 'views'",
-            )
-        version = data.get("version", 1)
-        if not isinstance(version, int):
-            return WorkspaceReadResult(
-                status="invalid",
-                value=default,
-                detail="views payload must contain an integer 'version'",
-            )
-        return WorkspaceReadResult(
-            status="ok",
-            # Preserve unknown keys for validation before an append can overwrite them.
-            value={"version": version, **data},
-        )
+        return _read_workspace_json(self.views_path, {"version": 1, "views": []}, _validate_views)
 
     def ensure_writable(self) -> None:
         if not self.can_write:
@@ -197,11 +193,9 @@ class Workspace:
 
         # Atomic replacement changes the views file's inode. Lock a stable file
         # in the workspace (or the table cache) for the whole transaction.
-        lock = self._views_override_cache_dir("views.lock")
+        lock = self._cache_path("views.lock")
         if lock is None:
-            if self.root is None:
-                raise PermissionError("workspace is read-only")
-            lock = self.root / "views.lock"
+            raise PermissionError("workspace is read-only")
         lock.parent.mkdir(parents=True, exist_ok=True)
         with lock.open("ab") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
@@ -216,54 +210,19 @@ class Workspace:
         atomic_write_json(path, payload, indent=2, sort_keys=True)
 
     def thumb_cache_dir(self) -> Path | None:
-        if not self.can_write:
-            return None
-        override_dir = self._views_override_cache_dir("thumbs")
-        if override_dir is not None:
-            return override_dir
-        if self.root is None:
-            return None
-        return self.root / "thumbs"
+        return self._cache_path("thumbs")
 
     def browse_cache_dir(self) -> Path | None:
-        if not self.can_write:
-            return None
-        override_dir = self._views_override_cache_dir("browse-cache")
-        if override_dir is not None:
-            return override_dir
-        if self.root is None:
-            return None
-        return self.root / "browse-cache"
+        return self._cache_path("browse-cache")
 
     def embedding_cache_dir(self) -> Path | None:
-        if not self.can_write:
-            return None
-        override_dir = self._views_override_cache_dir("embeddings_cache")
-        if override_dir is not None:
-            return override_dir
-        if self.root is None:
-            return None
-        return self.root / "embeddings_cache"
+        return self._cache_path("embeddings_cache")
 
     def dimension_cache_dir(self) -> Path | None:
-        if not self.can_write:
-            return None
-        override_dir = self._views_override_cache_dir("dimensions")
-        if override_dir is not None:
-            return override_dir
-        if self.root is None:
-            return None
-        return self.root / "dimensions"
+        return self._cache_path("dimensions")
 
     def og_cache_dir(self) -> Path | None:
-        if not self.can_write:
-            return None
-        override_dir = self._views_override_cache_dir("og-cache")
-        if override_dir is not None:
-            return override_dir
-        if self.root is None:
-            return None
-        return self.root / "og-cache"
+        return self._cache_path("og-cache")
 
     def _labels_path(self, suffix: str) -> Path | None:
         if self.views_override is not None:
@@ -301,59 +260,7 @@ class Workspace:
         return result.value
 
     def read_labels_snapshot_result(self) -> WorkspaceReadResult[dict[str, Any] | None]:
-        path = self.labels_snapshot_path()
-        if path is None or not path.exists():
-            return WorkspaceReadResult(status="missing", value=None)
-        try:
-            raw = path.read_text(encoding="utf-8")
-            data = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            return WorkspaceReadResult(status="invalid", value=None, detail=str(exc))
-        except OSError as exc:
-            return WorkspaceReadResult(status="error", value=None, detail=str(exc))
-        if not isinstance(data, dict):
-            return WorkspaceReadResult(
-                status="invalid",
-                value=None,
-                detail="labels snapshot must be a JSON object",
-            )
-        items = data.get("items", {})
-        mutations = data.get("mutations", {})
-        last_event_id = data.get("last_event_id", 0)
-        version = data.get("version", 1)
-        if not isinstance(items, dict):
-            return WorkspaceReadResult(
-                status="invalid",
-                value=None,
-                detail="labels snapshot 'items' must be a JSON object",
-            )
-        if not isinstance(last_event_id, int):
-            return WorkspaceReadResult(
-                status="invalid",
-                value=None,
-                detail="labels snapshot 'last_event_id' must be an integer",
-            )
-        if not isinstance(mutations, dict):
-            return WorkspaceReadResult(
-                status="invalid",
-                value=None,
-                detail="labels snapshot 'mutations' must be a JSON object",
-            )
-        if not isinstance(version, int):
-            return WorkspaceReadResult(
-                status="invalid",
-                value=None,
-                detail="labels snapshot 'version' must be an integer",
-            )
-        return WorkspaceReadResult(
-            status="ok",
-            value={
-                "version": version,
-                "last_event_id": last_event_id,
-                "items": items,
-                "mutations": mutations,
-            },
-        )
+        return _read_workspace_json(self.labels_snapshot_path(), None, _validate_snapshot)
 
     def write_labels_snapshot(self, payload: dict[str, Any]) -> None:
         path = self.labels_snapshot_path()

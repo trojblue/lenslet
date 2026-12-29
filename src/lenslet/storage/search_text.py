@@ -27,18 +27,11 @@ def build_search_haystack(
     include_source_fields: bool,
 ) -> str:
     """Build one canonical lowercase search haystack."""
-    parts: list[str] = [
-        name or "",
-        normalize_search_path(logical_path),
-        " ".join(str(tag) for tag in tags if tag is not None),
-        notes or "",
-    ]
+    tag_text = " ".join(str(tag) for tag in tags if tag is not None) if tags else ""
+    parts = [name, normalize_search_path(logical_path), tag_text, notes]
     if include_source_fields:
-        parts.extend([
-            source or "",
-            url or "",
-        ])
-    return " ".join(part for part in parts if part).lower()
+        parts.extend((source or "", url or ""))
+    return " ".join(filter(None, parts)).lower()
 
 
 def sidecar_source_fields(sidecar: dict[str, object]) -> tuple[str | None, str | None]:

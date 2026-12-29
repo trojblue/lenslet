@@ -1,77 +1,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
-
-from PIL import Image
 
 from lenslet.storage.image_media import read_dimensions_from_bytes
-from lenslet.storage.source.backed import SourceBackedConfig, SourceBackedServices
+from lenslet.storage.source.backed import SourceBackedServices
 from lenslet.storage.source.paths import is_http_url, is_s3_uri
-from lenslet.storage.table.index import (
-    TableIndexData,
-    TableIndexInput,
-    TableIndexPolicy,
-    TableSourceResolver,
-    build_index_columns,
-)
+from lenslet.storage.table.index import build_index_columns
 from lenslet.storage.table.row_store import TableRowSourceAdapter, build_table_row_store
-
-
-def _make_image(path: Path, size: tuple[int, int] = (13, 7)) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", size, color=(70, 90, 120)).save(path, format="JPEG")
-
-
-def _context(
-    values: dict[str, list[Any]],
-    *,
-    source_column: str = "source",
-    path_column: str | None = "path",
-    root: str | None = None,
-    allow_local: bool = True,
-    skip_dimension_probe: bool = True,
-    extensionless_sources_are_images: bool = False,
-) -> TableIndexInput:
-    row_count = len(values[source_column])
-    columns = list(values)
-    return TableIndexInput(
-        table=TableIndexData(
-            root=root,
-            row_count=row_count,
-            column_values=values,
-            columns=columns,
-            source_column=source_column,
-            path_column=path_column,
-            name_column="name" if "name" in values else None,
-            mime_column="mime" if "mime" in values else None,
-            width_column="width" if "width" in values else None,
-            height_column="height" if "height" in values else None,
-            size_column="size" if "size" in values else None,
-            mtime_column="mtime" if "mtime" in values else None,
-            metrics_column=None,
-            categorical_columns=(),
-            local_prefix=None,
-            s3_prefixes={},
-            s3_use_bucket=False,
-            image_exts=(".jpg", ".jpeg", ".png", ".webp"),
-            source_kind=None,
-            extensionless_source_all_trusted=extensionless_sources_are_images,
-        ),
-        policy=TableIndexPolicy(
-            allow_local=allow_local,
-            probe_local_dimensions=not skip_dimension_probe,
-            probe_remote_dimensions=not skip_dimension_probe,
-            skip_local_realpath_validation=True,
-        ),
-        source_resolver=TableSourceResolver(
-            guess_mime=lambda _name: "image/jpeg",
-            allows_extensionless_source_image=lambda _source: extensionless_sources_are_images,
-            resolve_local_source=lambda source: str(Path(root or "") / source) if root else source,
-            resolve_local_source_lexical=lambda source: str(Path(root or "") / source) if root else source,
-        ),
-        progress=lambda _done, _total, _label: None,
-    )
+from tests.helpers import make_image
+from tests.storage.table.fixtures import SOURCE_CONFIG, index_input
 
 
 def test_row_store_preserves_http_aliases_duplicates_scope_and_original_rows() -> None:
@@ -92,11 +29,11 @@ def test_row_store_preserves_http_aliases_duplicates_scope_and_original_rows() -
         "size": [120, 100, 110],
         "mtime": [1.0, 2.0, 3.0],
     }
-    context = _context(
+    context = index_input(
         values,
         source_column="s3key",
         allow_local=False,
-        extensionless_sources_are_images=True,
+        trust_extensionless=True,
     )
 
     result = build_table_row_store(context, build_index_columns(context))
@@ -139,7 +76,7 @@ def test_scope_includes_supplementary_characters_and_excludes_adjacent_folders()
         "album0/neighbor.jpg",
         "album-extra/neighbor.jpg",
     ]
-    context = _context({"source": paths, "path": paths})
+    context = index_input({"source": paths, "path": paths})
     store = build_table_row_store(context, build_index_columns(context)).store
 
     assert store.count_in_scope("/album") == 3
@@ -150,7 +87,7 @@ def test_scope_includes_supplementary_characters_and_excludes_adjacent_folders()
 
 def test_row_source_adapter_reads_media_and_uses_overlays_without_item_map(tmp_path: Path) -> None:
     image_path = tmp_path / "images" / "cat.jpg"
-    _make_image(image_path)
+    make_image(image_path, (13, 7), (70, 90, 120))
     source = "images/cat.jpg"
     values = {
         "source": [source],
@@ -160,20 +97,13 @@ def test_row_source_adapter_reads_media_and_uses_overlays_without_item_map(tmp_p
         "size": [None],
         "mtime": [7.0],
     }
-    context = _context(values, root=str(tmp_path))
+    context = index_input(values, root=tmp_path)
 
     result = build_table_row_store(context, build_index_columns(context))
     store = result.store
     adapter = TableRowSourceAdapter.from_services(
         store,
-        config=SourceBackedConfig(
-            thumb_size=64,
-            thumb_quality=70,
-            include_source_in_search=True,
-            remote_header_bytes=128,
-            remote_dim_workers=1,
-            remote_dim_workers_max=1,
-        ),
+        config=SOURCE_CONFIG,
         services=SourceBackedServices(
             normalize_item_path=lambda path: path.strip("/"),
             canonical_sidecar_key=lambda path: "/" + path.strip("/"),
@@ -212,7 +142,7 @@ def test_row_store_allocates_slot_map_only_when_rows_are_skipped() -> None:
         "width": [0, 12],
         "height": [0, 9],
     }
-    context = _context(values, skip_dimension_probe=True)
+    context = index_input(values)
 
     result = build_table_row_store(context, build_index_columns(context))
     store = result.store

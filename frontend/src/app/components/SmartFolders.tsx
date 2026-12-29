@@ -5,7 +5,7 @@ import type { useSmartFolders } from '../hooks/useSmartFolders'
 import type { SavedView } from '../../lib/types'
 import { containsCredentials } from '../routing/private'
 
-export type SmartFolderControls = ReturnType<typeof useSmartFolders>
+type SmartFolderControls = ReturnType<typeof useSmartFolders>
 type Props = {
   controls: SmartFolderControls
   canCreate: boolean

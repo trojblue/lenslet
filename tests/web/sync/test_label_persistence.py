@@ -3,14 +3,15 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 import pytest
-import lenslet.workspace as workspace_module
 
+import lenslet.workspace as workspace_module
 from lenslet.web.sync.events import EventBroker, IdempotencyCache
 from lenslet.web.sync.labels import LabelPersistenceError, LoadedLabelState, load_label_state
 from lenslet.web.sync.persistence import MAX_RESTORED_EPOCHS, LabelWriteBuffer
@@ -28,8 +29,12 @@ class _Storage:
         self.sidecars[path] = dict(sidecar)
 
 
-def test_load_ratings_recovers_invalid_values_without_rewriting_labels(tmp_path: Path) -> None:
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
+@pytest.fixture
+def workspace(tmp_path: Path) -> Workspace:
+    return Workspace(root=tmp_path / ".lenslet", can_write=True)
+
+
+def test_load_ratings_recovers_invalid_values_without_rewriting_labels(workspace: Workspace) -> None:
     invalid = [True, False, 6, -1, 2.5, "4"]
     values = [*invalid, None, 0, 5]
     items = {
@@ -53,21 +58,21 @@ def test_load_ratings_recovers_invalid_values_without_rewriting_labels(tmp_path:
 
 
 def _writer(
-    workspace: Workspace,
-    now: list[float],
-    **kwargs,
-) -> tuple[LabelWriteBuffer, EventBroker]:
-    broker = EventBroker()
-    writer = LabelWriteBuffer(
+    workspace: Workspace, *,
+    clock: Callable[[], float] = lambda: 0.0,
+    state: LoadedLabelState | None = None,
+    broker: EventBroker | None = None,
+    **options: Any,
+) -> LabelWriteBuffer:
+    return LabelWriteBuffer(
         workspace,
-        LoadedLabelState(0, {}, {}),
-        broker=broker,
+        state if state is not None else LoadedLabelState(0, {}, {}),
+        broker=broker if broker is not None else EventBroker(),
         idempotency_cache=IdempotencyCache(),
-        clock=lambda: now[0],
+        clock=clock,
         background=False,
-        **kwargs,
+        **options,
     )
-    return writer, broker
 
 
 def _event(writer: LabelWriteBuffer, event_id: int, *, note: str = "saved") -> dict[str, object]:
@@ -99,60 +104,45 @@ def _event(writer: LabelWriteBuffer, event_id: int, *, note: str = "saved") -> d
     }
 
 
-def _accept_ready(writer: LabelWriteBuffer, event_id: int, *, note: str = "saved") -> dict[str, object]:
-    event = _event(writer, event_id, note=note)
-    writer.accept(event)
+def _accept_ready(writer: LabelWriteBuffer, event_id: int, *, note: str = "saved") -> None:
+    writer.accept(_event(writer, event_id, note=note))
     writer.mark_ready(event_id)
-    return event
 
 
-def test_idle_and_continuous_flush_use_monotonic_deadlines(tmp_path: Path) -> None:
-    now = [0.0]
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
-    writer, _broker = _writer(workspace, now)
+def test_idle_and_continuous_flush_use_monotonic_deadlines(workspace: Workspace) -> None:
+    now = 0.0
+    writer = _writer(workspace, clock=lambda: now)
     _accept_ready(writer, 1)
 
-    now[0] = 0.999
+    now = 0.999
     assert writer.flush_due() is False
-    now[0] = 1.0
+    now = 1.0
     assert writer.flush_due() is True
     assert writer.status()["durable_watermark"]["event_id"] == 1
 
     for event_id in range(2, 17):
-        now[0] = 1.0 + (event_id - 2) * 0.9
+        now = 1.0 + (event_id - 2) * 0.9
         _accept_ready(writer, event_id, note=f"continuous-{event_id}")
-    now[0] = 13.999
+    now = 13.999
     assert writer.flush_due() is False
-    now[0] = 14.0
+    now = 14.0
     assert writer.flush_due() is True
     assert writer.status()["durable_watermark"]["event_id"] == 16
 
 
-def test_admission_enforces_exact_count_and_byte_caps(tmp_path: Path) -> None:
-    now = [0.0]
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
-    probe, _broker = _writer(workspace, now)
+def test_admission_enforces_exact_count_and_byte_caps(workspace: Workspace) -> None:
+    probe = _writer(workspace)
     encoded_size = len(
         (json.dumps(_event(probe, 1), separators=(",", ":")) + "\n").encode("utf-8")
     )
 
-    count_writer, _ = _writer(
-        workspace,
-        now,
-        max_pending_events=2,
-        max_pending_bytes=encoded_size * 10,
-    )
+    count_writer = _writer(workspace, max_pending_events=2, max_pending_bytes=encoded_size * 10)
     count_writer.accept(_event(count_writer, 1))
     count_writer.accept(_event(count_writer, 2))
     with pytest.raises(LabelPersistenceError, match="queue is full"):
         count_writer.accept(_event(count_writer, 3))
 
-    byte_writer, _ = _writer(
-        workspace,
-        now,
-        max_pending_events=2,
-        max_pending_bytes=encoded_size,
-    )
+    byte_writer = _writer(workspace, max_pending_events=2, max_pending_bytes=encoded_size)
     byte_writer.accept(_event(byte_writer, 1))
     with pytest.raises(LabelPersistenceError, match="byte capacity"):
         byte_writer.accept(_event(byte_writer, 2))
@@ -160,11 +150,10 @@ def test_admission_enforces_exact_count_and_byte_caps(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("torn_tail", [False, True], ids=["complete", "interrupted-writeback"])
 def test_failure_retains_pending_state_and_retry_recovers(
-    tmp_path: Path, monkeypatch, torn_tail: bool,
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch, torn_tail: bool,
 ) -> None:
-    now = [0.0]
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
-    writer, _broker = _writer(workspace, now)
+    now = 0.0
+    writer = _writer(workspace, clock=lambda: now)
     _accept_ready(writer, 1)
     _accept_ready(writer, 2)
     writer.append_pending()
@@ -186,7 +175,7 @@ def test_failure_retains_pending_state_and_retry_recovers(
     with pytest.raises(LabelPersistenceError, match="unavailable"):
         writer.accept(_event(writer, 3))
 
-    now[0] = 1.0
+    now = 1.0
     assert writer.flush_due(force=True) is True
     assert handle is not None and handle.closed
     status = writer.status()
@@ -201,7 +190,7 @@ def test_earlier_sync_cannot_clear_or_compact_a_later_append_failure(
     tmp_path: Path, monkeypatch, partial: bool,
 ) -> None:
     workspace = Workspace(root=tmp_path, can_write=True)
-    writer, _ = _writer(workspace, [0.0])
+    writer = _writer(workspace)
     _accept_ready(writer, 1)
     writer.append_pending()
     sync = writer._log.sync
@@ -236,21 +225,22 @@ def test_earlier_sync_cannot_clear_or_compact_a_later_append_failure(
 
 
 def test_slow_success_latches_deadline_breach_until_distinct_retry(
-    tmp_path: Path,
-    monkeypatch,
+    workspace: Workspace,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    now = [0.0]
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
-    writer, broker = _writer(workspace, now)
+    now = 0.0
+    broker = EventBroker()
+    writer = _writer(workspace, broker=broker, clock=lambda: now)
     _accept_ready(writer, 1)
     original_sync = writer._log.sync
 
     def slow_sync() -> None:
+        nonlocal now
         original_sync()
-        now[0] += 2.1
+        now += 2.1
 
     monkeypatch.setattr(writer._log, "sync", slow_sync)
-    now[0] = 13.0
+    now = 13.0
     assert writer.flush_due() is False
     status = writer.status()
     assert status["state"] == "failed"
@@ -265,41 +255,40 @@ def test_slow_success_latches_deadline_breach_until_distinct_retry(
     assert [entry["id"] for entry in workspace.read_labels_log()] == [1]
 
 
-def test_deadline_flush_completes_within_reserved_io_margin(tmp_path: Path, monkeypatch) -> None:
-    now = [0.0]
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
-    writer, _broker = _writer(workspace, now)
+def test_deadline_flush_completes_within_reserved_io_margin(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    writer = _writer(workspace, clock=lambda: now)
     _accept_ready(writer, 1)
     original_sync = writer._log.sync
 
     def bounded_sync() -> None:
+        nonlocal now
         original_sync()
-        now[0] += 1.9
+        now += 1.9
 
     monkeypatch.setattr(writer._log, "sync", bounded_sync)
-    now[0] = 13.0
+    now = 13.0
 
     assert writer.flush_due() is True
     status = writer.status()
     assert status["durable_watermark"]["event_id"] == 1
     assert status["deadline_breach_total"] == 0
-    assert now[0] == pytest.approx(14.9)
+    assert now == pytest.approx(14.9)
 
 
-def test_blocked_io_watchdog_rejects_admission_at_deadline(tmp_path: Path, monkeypatch) -> None:
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
-    broker = EventBroker()
-    writer = LabelWriteBuffer(
+def test_blocked_io_watchdog_rejects_admission_at_deadline(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writer = _writer(
         workspace,
-        LoadedLabelState(0, {}, {}),
-        broker=broker,
-        idempotency_cache=IdempotencyCache(),
+        clock=time.monotonic,
         idle_flush_seconds=0.01,
         deadline_start_seconds=0.02,
         hard_deadline_seconds=0.1,
         io_margin_seconds=0.1,
         retry_seconds=0.01,
-        background=False,
     )
     _accept_ready(writer, 1)
     original_sync = writer._log.sync
@@ -332,62 +321,38 @@ def test_blocked_io_watchdog_rejects_admission_at_deadline(tmp_path: Path, monke
     assert [entry["id"] for entry in workspace.read_labels_log()] == [1]
 
 
-def test_partial_batch_retry_truncates_tail_and_does_not_duplicate(
-    tmp_path: Path,
-    monkeypatch,
+@pytest.mark.parametrize(("partial", "ids"), [
+    pytest.param(True, [1, 2], id="partial"),
+    pytest.param(False, [1], id="complete"),
+])
+def test_retry_after_append_failure_recovers_each_event_once(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch, partial: bool, ids: list[int],
 ) -> None:
-    now = [0.0]
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
-    writer, _broker = _writer(workspace, now)
-    _accept_ready(writer, 1)
-    _accept_ready(writer, 2)
-    original_append = workspace_module._append_label_bytes
+    writer = _writer(workspace)
+    for event_id in ids:
+        _accept_ready(writer, event_id)
 
-    def partial_append(handle, payload: bytes) -> None:
-        first_line_end = payload.index(b"\n") + 1
-        handle.write(payload[: first_line_end + 20])
-        handle.flush()
-        raise OSError("partial write")
-
-    monkeypatch.setattr(workspace_module, "_append_label_bytes", partial_append)
-    assert writer.flush_due(force=True) is False
-    monkeypatch.setattr(workspace_module, "_append_label_bytes", original_append)
-    assert writer.flush_due(force=True) is True
-
-    result = workspace.read_labels_log_result()
-    assert result.status == "ok"
-    assert [entry["id"] for entry in result.value] == [1, 2]
-
-
-def test_retry_after_error_at_end_of_append_reuses_complete_batch(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    now = [0.0]
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
-    writer, _broker = _writer(workspace, now)
-    _accept_ready(writer, 1)
-    original_append = workspace_module._append_label_bytes
-
-    def fail_after_write(handle, payload: bytes) -> None:
+    def fail_append(handle: BinaryIO, payload: bytes) -> None:
+        if partial:
+            # Leave one valid entry and an incomplete second line.
+            first_line_end = payload.index(b"\n") + 1
+            payload = payload[:first_line_end + 20]
         handle.write(payload)
         handle.flush()
-        raise OSError("error after last line")
+        raise OSError("partial write" if partial else "error after last line")
 
-    monkeypatch.setattr(workspace_module, "_append_label_bytes", fail_after_write)
-    assert writer.flush_due(force=True) is False
-    monkeypatch.setattr(workspace_module, "_append_label_bytes", original_append)
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace_module, "_append_label_bytes", fail_append)
+        assert writer.flush_due(force=True) is False
     assert writer.flush_due(force=True) is True
 
     result = workspace.read_labels_log_result()
     assert result.status == "ok"
-    assert [entry["id"] for entry in result.value] == [1]
+    assert [entry["id"] for entry in result.value] == ids
 
 
-def test_restart_recovers_durable_prefix_and_repairs_crash_partial_tail(tmp_path: Path) -> None:
-    now = [0.0]
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
-    writer, _broker = _writer(workspace, now)
+def test_restart_recovers_durable_prefix_and_repairs_crash_partial_tail(workspace: Workspace) -> None:
+    writer = _writer(workspace)
     _accept_ready(writer, 1)
     writer.flush_all()
     log_path = workspace.labels_log_path()
@@ -400,14 +365,7 @@ def test_restart_recovers_durable_prefix_and_repairs_crash_partial_tail(tmp_path
     assert loaded.last_event_id == 1
     assert storage.sidecars["/sample.jpg"]["notes"] == "saved"
 
-    restarted = LabelWriteBuffer(
-        workspace,
-        loaded,
-        broker=EventBroker(),
-        idempotency_cache=IdempotencyCache(),
-        clock=lambda: now[0],
-        background=False,
-    )
+    restarted = _writer(workspace, state=loaded)
     _accept_ready(restarted, 2, note="after-restart")
     restarted.flush_all()
     result = workspace.read_labels_log_result()
@@ -415,10 +373,8 @@ def test_restart_recovers_durable_prefix_and_repairs_crash_partial_tail(tmp_path
     assert [entry["id"] for entry in result.value] == [1, 2]
 
 
-def test_restart_loads_only_durable_events_and_idempotency(tmp_path: Path) -> None:
-    now = [0.0]
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
-    writer, _broker = _writer(workspace, now)
+def test_restart_loads_only_durable_events_and_idempotency(workspace: Workspace) -> None:
+    writer = _writer(workspace)
     _accept_ready(writer, 1, note="pending")
 
     before = load_label_state(_Storage(), workspace)
@@ -438,7 +394,7 @@ def test_restart_loads_only_durable_events_and_idempotency(tmp_path: Path) -> No
 
 def test_restored_watermarks_cover_compacted_edits_and_complete_log_lines(tmp_path: Path) -> None:
     workspace = Workspace(root=tmp_path, can_write=True)
-    first, _ = _writer(workspace, [0.0])
+    first = _writer(workspace)
     first._snapshotter._compact_threshold = 1
     _accept_ready(first, 1)
     _accept_ready(first, 3)
@@ -447,7 +403,7 @@ def test_restored_watermarks_cover_compacted_edits_and_complete_log_lines(tmp_pa
 
     # Simulate another boot that exited during its final append. Other
     # broker traffic can legitimately leave holes between label event IDs.
-    second, _ = _writer(workspace, [0.0])
+    second = _writer(workspace)
     workspace.append_labels_log(_event(second, 5))
     workspace.append_labels_log(_event(second, 7))
     path = workspace.labels_log_path()
@@ -486,10 +442,8 @@ def test_restored_watermarks_exclude_unknown_or_failed_acceptances(tmp_path: Pat
         assert list(reopened.restored_watermarks) == list(reversed(accepted[-MAX_RESTORED_EPOCHS:]))
 
 
-def test_close_forces_a_final_flush(tmp_path: Path) -> None:
-    now = [0.0]
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
-    writer, _broker = _writer(workspace, now)
+def test_close_forces_a_final_flush(workspace: Workspace) -> None:
+    writer = _writer(workspace)
     _accept_ready(writer, 1)
 
     writer.close()
@@ -499,10 +453,10 @@ def test_close_forces_a_final_flush(tmp_path: Path) -> None:
 
 
 def test_save_is_announced_before_snapshot_and_restart_preserves_retry_order(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
-    writer, broker = _writer(workspace, [0.0])
+    broker = EventBroker()
+    writer = _writer(workspace, broker=broker)
     original = workspace.write_labels_snapshot
     notices: list[list[str]] = []
 
@@ -544,7 +498,7 @@ def test_compaction_keeps_pending_edits_and_rotates_the_append_handle(
     tmp_path: Path, monkeypatch, interrupt: str | None,
 ) -> None:
     workspace = Workspace(root=tmp_path, can_write=True)
-    writer, _ = _writer(workspace, [0.0])
+    writer = _writer(workspace)
     writer._snapshotter._compact_threshold = 1
     _accept_ready(writer, 1)
     writer.append_pending()
@@ -606,8 +560,9 @@ def test_large_snapshot_keeps_order_and_escaped_fields_across_batches(tmp_path: 
     assert list(restored["mutations"]) == list(mutations)
 
 
-def test_failed_replay_releases_writer_lock_and_shutdown_retires_writer(tmp_path: Path, monkeypatch) -> None:
-    workspace = Workspace(root=tmp_path / ".lenslet", can_write=True)
+def test_failed_replay_releases_writer_lock_and_shutdown_retires_writer(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
 
     def open_writer() -> LabelWriteBuffer:
         return LabelWriteBuffer.open(

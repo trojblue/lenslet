@@ -8,6 +8,37 @@ from typing import Any
 from scripts.smoke_harness import SmokeFailure
 
 COUNT_LABEL_RE = re.compile(r"^\s*(\d[\d,]*)\s*(?:/\s*(\d[\d,]*)\s*)?items\s*$")
+NON_METRIC_SORT_OPTIONS = {
+    "Date added", "Filename", "Table order", "Star rating", "Random", "Multiple fields…",
+}
+
+
+def _open_sort_panel(page: Any) -> tuple[Any, Any]:
+    trigger = page.locator('button[aria-label^="Sort by "]').first
+    if not trigger.count():
+        raise SmokeFailure("Sort dropdown trigger is missing.")
+    if trigger.is_disabled():
+        raise SmokeFailure("Sort dropdown trigger is disabled.")
+    trigger.click()
+    panel = page.locator('.dropdown-panel[aria-label="Sort by"]').first
+    panel.wait_for()
+    return trigger, panel.locator("button.dropdown-item")
+
+
+def list_metric_sort_labels(page: Any) -> list[str]:
+    trigger, options = _open_sort_panel(page)
+    labels = [label.strip() for label in options.all_inner_texts()]
+    trigger.click()
+    return [label for label in labels if label and label not in NON_METRIC_SORT_OPTIONS]
+
+
+def select_sort_option(page: Any, label: str) -> None:
+    _, options = _open_sort_panel(page)
+    option = options.filter(has_text=label).first
+    if not option.count():
+        available = options.all_inner_texts()
+        raise SmokeFailure(f"Sort option '{label}' not found. Available options: {available}")
+    option.click()
 
 
 def read_toolbar_counts(page: Any) -> dict[str, Any]:

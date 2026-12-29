@@ -5,6 +5,10 @@ import os
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
+_S3_PREFIX = "s3://"
+_HTTP_PREFIXES = ("http://", "https://")
+_REMOTE_PREFIXES = (_S3_PREFIX, *_HTTP_PREFIXES)
+
 
 class LocalSourcePathError(ValueError):
     def __init__(self, message: str, *, reason: str) -> None:
@@ -13,23 +17,27 @@ class LocalSourcePathError(ValueError):
 
 
 def is_s3_uri(path: str) -> bool:
-    return path.startswith("s3://")
+    return path.startswith(_S3_PREFIX)
 
 
 def is_http_url(path: str) -> bool:
-    return path.startswith(("http://", "https://"))
+    return path.startswith(_HTTP_PREFIXES)
 
 
 def is_supported_image(name: str, image_exts: tuple[str, ...]) -> bool:
     return name.lower().endswith(image_exts)
 
 
+def extract_remote_name(value: str) -> str:
+    cleaned = value.partition("?")[0].partition("#")[0].rstrip("/")
+    # An authority without a path has no image filename.
+    path = cleaned.partition("://")[2].partition("/")[2]
+    return path.rpartition("/")[2]
+
+
 def extract_name(value: str) -> str:
-    if is_s3_uri(value) or is_http_url(value):
-        cleaned = value.partition("?")[0].partition("#")[0].rstrip("/")
-        # An authority without a path has no image filename.
-        path = cleaned.partition("://")[2].partition("/")[2]
-        return path.rpartition("/")[2]
+    if value.startswith(_REMOTE_PREFIXES):
+        return extract_remote_name(value)
     return os.path.basename(str(value).rstrip("/\\"))
 
 
@@ -69,7 +77,7 @@ def _prefix_path_text(raw: object) -> str:
 
 def _s3_key_parts(raw: object) -> tuple[str, list[str]] | None:
     uri = _prefix_path_text(raw)
-    if not uri.startswith("s3://"):
+    if not uri.startswith(_S3_PREFIX):
         return None
     parsed = urlsplit(uri)
     bucket = parsed.netloc
@@ -79,7 +87,7 @@ def _s3_key_parts(raw: object) -> tuple[str, list[str]] | None:
     return bucket, parts
 
 
-def _common_parts(left: list[str], right: list[str]) -> list[str]:
+def common_prefix_parts(left: list[str], right: list[str]) -> list[str]:
     for index, (a, b) in enumerate(zip(left, right)):
         if a != b:
             return left[:index]
@@ -94,7 +102,7 @@ def compute_s3_prefixes(values: Iterable[object]) -> tuple[dict[str, str], bool]
         if parsed is not None:
             bucket, parts = parsed
             common = buckets.get(bucket)
-            buckets[bucket] = parts if common is None else _common_parts(common, parts)
+            buckets[bucket] = parts if common is None else common_prefix_parts(common, parts)
     prefixes = {bucket: "/".join(parts) + "/" if parts else "" for bucket, parts in buckets.items()}
     return prefixes, len(prefixes) > 1
 
@@ -114,7 +122,7 @@ def compute_local_prefix(values: Iterable[object]) -> str | None:
     parts = (list(Path(parent).parts) for parent in parents)
     common = next(parts)
     for path in parts:
-        common = _common_parts(common, path)
+        common = common_prefix_parts(common, path)
         if not common:
             return None
     prefix = Path(*common)
@@ -142,34 +150,17 @@ def http_host_label(authority: str) -> str:
 
 
 def derive_http_logical_path(source: str) -> str:
-    end = len(source)
-    query_start = source.find("?")
-    if query_start >= 0:
-        end = query_start
-    fragment_start = source.find("#")
-    if 0 <= fragment_start < end:
-        end = fragment_start
-
-    scheme_sep = source.find("://", 0, end)
-    if scheme_sep >= 0:
-        start = scheme_sep + 3
-    else:
-        start = 0
-    path_start = source.find("/", start, end)
-    if path_start < 0:
-        host = source[start:end]
-        path = ""
-    else:
-        host = source[start:path_start]
-        path = source[path_start + 1:end].strip("/")
-    host = http_host_label(host)
-    if host and path:
-        return f"{host}/{path}"
-    return host or path
-
-
-def _derive_http_logical_path(source: str) -> str:
-    return derive_http_logical_path(source)
+    # Avoid copying potentially large signatures or query strings.
+    end = source.find("?")
+    if end < 0:
+        end = len(source)
+    fragment = source.find("#", 0, end)
+    clean = source[:fragment if fragment >= 0 else end]
+    _, scheme, rest = clean.partition("://")
+    authority, _, path = (rest if scheme else clean).partition("/")
+    host = http_host_label(authority)
+    path = path.strip("/")
+    return f"{host}/{path}" if host and path else host or path
 
 
 def _relpath_within_prefix(source: str, local_prefix: str | None) -> str | None:
@@ -205,7 +196,7 @@ def derive_logical_path(
     if is_s3_uri(source):
         return _derive_s3_logical_path(source, s3_prefixes=s3_prefixes, s3_use_bucket=s3_use_bucket)
     if is_http_url(source):
-        return _derive_http_logical_path(source)
+        return derive_http_logical_path(source)
 
     if Path(source).is_absolute():
         return _derive_absolute_local_logical_path(source, root=root, local_prefix=local_prefix)

@@ -4,25 +4,25 @@ import logging
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from fastapi import FastAPI
 
-import lenslet.web.browse as browse
-from lenslet.web.cache import signals
 import lenslet.web.app.health as factory_health
-import lenslet.web.og.data as og_data
-import lenslet.web.og.rendering as og_rendering
+import lenslet.web.browse as browse
+import lenslet.web.og as og
 import lenslet.web.paths as web_paths
 import lenslet.web.request_headers as request_headers
 import lenslet.web.routes.embeddings as embeddings
 import lenslet.web.routes.folders as folder_routes
 import lenslet.web.routes.items as item_routes
-import lenslet.web.routes.og as og
+import lenslet.web.routes.og as og_routes
 import lenslet.web.routes.views as views
-import lenslet.web.sync.labels as label_sync
-from lenslet.web.models import BrowseItemPayload, SidecarPatch
 import lenslet.web.sidecars as sidecars
+import lenslet.web.sync.labels as label_sync
 from lenslet.storage.sidecar_state import copy_sidecar_state
+from lenslet.web.cache import signals
+from lenslet.web.models import BrowseItemPayload, SidecarPatch
 
 
 def test_common_route_helpers_copy_and_update_sidecar_state() -> None:
@@ -266,155 +266,68 @@ def test_common_route_helpers_collect_folder_paths() -> None:
     assert folder_routes._collect_folder_paths(_Storage()) == ["/", "/animals", "/animals/cats"]
 
 
-def test_build_folder_index_recursive_without_cache_uses_canonical_scope() -> None:
-    class _Storage:
-        def __init__(self) -> None:
-            self.items_scope = None
+def _animal_index(path: str) -> SimpleNamespace:
+    assert path == "/animals"
+    return SimpleNamespace(items=[], dirs=[], generated_at="2026-05-30T00:00:00+00:00")
 
-        def load_recursive_index(self, path: str):
-            assert path == "/animals"
-            return SimpleNamespace(items=[], dirs=[], generated_at="2026-05-30T00:00:00+00:00")
 
-        def items_in_scope(self, path: str):
-            self.items_scope = path
-            return [
-                SimpleNamespace(
-                    path="/animals/cat.jpg",
-                    name="cat.jpg",
-                    mime="image/jpeg",
-                    width=8,
-                    height=6,
-                    size=123,
-                    mtime=1.0,
-                    metrics={"score": 0.5},
-                ),
-                SimpleNamespace(
-                    path="/animals/dog.jpg",
-                    name="dog.jpg",
-                    mime="image/jpeg",
-                    width=8,
-                    height=6,
-                    size=123,
-                    mtime=1.0,
-                    metrics={"bad_score": math.inf},
-                )
-            ]
-
-    storage = _Storage()
-
-    payload = browse.build_folder_index(
-        storage,
-        " animals/ ",
-        lambda _storage, item: BrowseItemPayload(
-            path=item.path,
-            name=item.name,
-            mime=item.mime,
-            width=item.width,
-            height=item.height,
-            size=item.size,
-            metrics=item.metrics,
-        ),
-        recursive=True,
-        count_only=False,
-        browse_cache=None,
+def _photo(name: str, metrics: dict[str, float]) -> SimpleNamespace:
+    return SimpleNamespace(
+        path=f"/animals/{name}", name=name, mime="image/jpeg",
+        width=8, height=6, size=123, mtime=1.0, metrics=metrics,
     )
 
-    assert storage.items_scope == "/animals"
+
+def _photo_payload(_storage: object, item: SimpleNamespace) -> BrowseItemPayload:
+    return BrowseItemPayload(
+        path=item.path, name=item.name, mime=item.mime,
+        width=item.width, height=item.height, size=item.size, metrics=item.metrics,
+    )
+
+
+def test_build_folder_index_recursive_without_cache_uses_canonical_scope() -> None:
+    items = [_photo("cat.jpg", {"score": 0.5}), _photo("dog.jpg", {"bad_score": math.inf})]
+    storage = SimpleNamespace(
+        load_recursive_index=_animal_index,
+        items_in_scope=Mock(return_value=items),
+    )
+    payload = browse.build_folder_index(
+        storage, " animals/ ", _photo_payload, recursive=True, count_only=False, browse_cache=None,
+    )
+    storage.items_in_scope.assert_called_once_with("/animals")
     assert [item.path for item in payload.items] == ["/animals/cat.jpg", "/animals/dog.jpg"]
     assert payload.metric_keys == ["score"]
 
 
 def test_build_folder_index_recursive_count_only_uses_canonical_scope_without_items() -> None:
-    class _Storage:
-        def __init__(self) -> None:
-            self.count_scope = None
-
-        def load_recursive_index(self, path: str):
-            assert path == "/animals"
-            return SimpleNamespace(items=[], dirs=[], generated_at="2026-05-30T00:00:00+00:00")
-
-        def count_in_scope(self, path: str) -> int:
-            self.count_scope = path
-            return 12
-
-        def items_in_scope(self, path: str):
-            raise AssertionError(f"count_only should not materialize scoped items for {path}")
-
-    storage = _Storage()
-
-    def fail_item(_storage, _item):
-        raise AssertionError("count_only should not build items")
-
-    payload = browse.build_folder_index(
-        storage,
-        " animals/ ",
-        fail_item,
-        recursive=True,
-        count_only=True,
-        browse_cache=None,
+    storage = SimpleNamespace(
+        load_recursive_index=_animal_index,
+        count_in_scope=Mock(return_value=12),
+        items_in_scope=Mock(side_effect=AssertionError("count_only should not materialize items")),
     )
-
-    assert storage.count_scope == "/animals"
+    payload = browse.build_folder_index(
+        storage, " animals/ ", Mock(side_effect=AssertionError("count_only should not build items")),
+        recursive=True, count_only=True, browse_cache=None,
+    )
+    storage.count_in_scope.assert_called_once_with("/animals")
     assert payload.items == []
     assert payload.total_items == 12
     assert payload.metric_keys == []
 
 
 def test_build_folder_index_recursive_window_uses_window_loader() -> None:
-    class _Storage:
-        def __init__(self) -> None:
-            self.window_args = None
-            self.count_scope = None
-
-        def load_recursive_index(self, path: str):
-            assert path == "/animals"
-            return SimpleNamespace(items=[], dirs=[], generated_at="2026-05-30T00:00:00+00:00")
-
-        def count_in_scope(self, path: str) -> int:
-            self.count_scope = path
-            return 20
-
-        def items_in_scope(self, path: str):
-            raise AssertionError(f"windowed requests should not materialize scoped items for {path}")
-
-        def items_in_scope_window(self, path: str, offset: int, limit: int):
-            self.window_args = (path, offset, limit)
-            return [
-                SimpleNamespace(
-                    path="/animals/cat.jpg",
-                    name="cat.jpg",
-                    mime="image/jpeg",
-                    width=8,
-                    height=6,
-                    size=123,
-                    mtime=1.0,
-                    metrics={"score": 0.5},
-                )
-            ]
-
-    storage = _Storage()
-
-    payload = browse.build_folder_index(
-        storage,
-        " animals/ ",
-        lambda _storage, item: BrowseItemPayload(
-            path=item.path,
-            name=item.name,
-            mime=item.mime,
-            width=item.width,
-            height=item.height,
-            size=item.size,
-            metrics=item.metrics,
-        ),
-        recursive=True,
-        count_only=False,
-        offset=5,
-        limit=1,
-        browse_cache=None,
+    storage = SimpleNamespace(
+        load_recursive_index=_animal_index,
+        count_in_scope=Mock(return_value=20),
+        items_in_scope=Mock(side_effect=AssertionError("window should not materialize all items")),
+        items_in_scope_window=Mock(return_value=[_photo("cat.jpg", {"score": 0.5})]),
     )
-
-    assert storage.count_scope == "/animals"
-    assert storage.window_args == ("/animals", 5, 1)
+    payload = browse.build_folder_index(
+        storage, " animals/ ", _photo_payload, recursive=True, count_only=False,
+        offset=5, limit=1, browse_cache=None,
+    )
+    storage.count_in_scope.assert_called_once_with("/animals")
+    storage.items_in_scope_window.assert_called_once_with("/animals", 5, 1)
     assert payload.total_items == 20
     assert payload.offset == 5
     assert payload.limit == 1
@@ -439,12 +352,12 @@ def test_embedding_payload_preserves_available_and_rejected_specs() -> None:
 
 
 def test_og_route_helpers_build_stable_cache_keys_and_fallback_paths(tmp_path: Path) -> None:
-    key = og._og_cache_key("summary", "signature", "/animals/cat.jpg")
+    key = og_routes._og_cache_key("summary", "signature", "/animals/cat.jpg")
 
     assert key == "og:summary:signature:/animals/cat.jpg"
-    assert og._og_path_from_request(None, None) == "/"
-    assert og.dataset_count(SimpleNamespace(total_items=lambda: 12)) == 12
-    assert og.dataset_label(SimpleNamespace(root=tmp_path / "dataset" / ".lenslet", views_override=None)) == "dataset"
+    assert og_routes._og_path_from_request(None, None) == "/"
+    assert og_routes.dataset_count(SimpleNamespace(total_items=lambda: 12)) == 12
+    assert og_routes.dataset_label(SimpleNamespace(root=tmp_path / "dataset" / ".lenslet", views_override=None)) == "dataset"
 
 
 def test_og_data_helpers_select_samples_and_count_subtrees() -> None:
@@ -472,18 +385,18 @@ def test_og_data_helpers_select_samples_and_count_subtrees() -> None:
 
     storage = _Storage()
 
-    assert og_data.normalize_path("animals/") == "/animals"
-    assert og_data.sample_paths(storage, "/missing", 2) == ["/animals/new.jpg", "/animals/old.jpg"]
-    assert og_data.subtree_image_count(storage, "/") == 2
+    assert og.normalize_path("animals/") == "/animals"
+    assert og.sample_paths(storage, "/missing", 2) == ["/animals/new.jpg", "/animals/old.jpg"]
+    assert og.subtree_image_count(storage, "/") == 2
 
 
 def test_og_rendering_helpers_build_fallback_png_and_reject_unknown_style() -> None:
-    data = og_rendering.fallback_og_image("demo", width=120, height=64)
+    data = og.fallback_og_image("demo", width=120, height=64)
 
     assert data.startswith(b"\x89PNG")
-    assert og_rendering.resolve_style(None) == og_rendering.OG_STYLE
+    assert og.resolve_style(None) == og.OG_STYLE
     try:
-        og_rendering.resolve_style("unknown")
+        og.resolve_style("unknown")
     except ValueError as exc:
         assert "unsupported style" in str(exc)
     else:

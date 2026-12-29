@@ -9,6 +9,7 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
+from ..auth import request_actor_id
 from ..browse import (
     ToItemFn,
     build_image_metadata,
@@ -20,7 +21,6 @@ from ..browse import (
 )
 from ..context import get_app_context, get_request_context
 from ..models import (
-    ErrorResponse,
     ImageMetadataResponse,
     Sidecar,
     SidecarConflictResponse,
@@ -31,10 +31,8 @@ from ..models import (
 from ..permissions import deny_if_mutation_forbidden
 from ..record_update import RecordUpdateFn, RecordUpdateResult
 from ..request_headers import parse_if_match
-from ..sidecars import (
-    apply_patch_to_sidecar,
-    updated_by_from_request,
-)
+from ..responses import error_response, error_response_models
+from ..sidecars import apply_patch_to_sidecar
 from ..sync.events import IdempotencyKeyConflict, IdempotencyPayload
 from ..sync.persistence import LabelWriteBuffer
 from ..time import now_iso
@@ -65,12 +63,8 @@ def _changed_sidecar_fields(before: SidecarState, after: SidecarState) -> tuple[
     )
 
 
-def _error_response(status: int, error: str, message: str) -> JSONResponse:
-    return JSONResponse(status_code=status, content={"error": error, "message": message})
-
-
 def _label_persistence_error_response() -> JSONResponse:
-    return _error_response(
+    return error_response(
         503,
         "label_persistence_unavailable",
         "label persistence is unavailable; retry after storage recovers",
@@ -78,7 +72,7 @@ def _label_persistence_error_response() -> JSONResponse:
 
 
 def _stale_context_response() -> JSONResponse:
-    return _error_response(
+    return error_response(
         503,
         "application_context_changed",
         "the dataset refreshed while the mutation was waiting; retry",
@@ -237,11 +231,8 @@ def register_item_routes(
     to_item: ToItemFn,
 ) -> None:
     mutation_error_responses = {
-        400: {"model": ErrorResponse},
-        403: {"model": ErrorResponse},
+        **error_response_models(400, 403, 500, 503),
         409: {"model": SidecarConflictResponse},
-        500: {"model": ErrorResponse},
-        503: {"model": ErrorResponse},
     }
 
     @app.get("/item")
@@ -276,7 +267,7 @@ def register_item_routes(
         if error is not None:
             status, payload = error
             return JSONResponse(status_code=status, content=payload)
-        updated_by = updated_by_from_request(request)
+        updated_by = request_actor_id(request)
         with request_phase("mutation"):
             try:
                 with runtime.sidecar_lock, resolve_image_edit(path, request) as (storage, path, _):
@@ -322,13 +313,13 @@ def register_item_routes(
         idempotency_cache = runtime.idempotency_cache
         idem_key = request.headers.get("Idempotency-Key")
         if not idem_key:
-            return _error_response(400, "missing_idempotency_key", "Idempotency-Key header required")
+            return error_response(400, "missing_idempotency_key", "Idempotency-Key header required")
         expected, error = _resolve_item_version(body, request.headers.get("If-Match"))
         if error is not None:
             status, payload = error
             return JSONResponse(status_code=status, content=payload)
         if expected is None:
-            return _error_response(400, "missing_base_version", "base_version or If-Match is required")
+            return error_response(400, "missing_base_version", "base_version or If-Match is required")
 
         with request_phase("mutation"):
             try:
@@ -350,7 +341,7 @@ def register_item_routes(
                             path,
                             body,
                             expected,
-                            updated_by_from_request(request),
+                            request_actor_id(request),
                             record_update,
                             mutation_id=idem_key,
                             mutation_fingerprint=fingerprint,
@@ -365,7 +356,7 @@ def register_item_routes(
                 if payload.get("persistence") == "pending":
                     runtime.label_writer.append_pending()
             except IdempotencyKeyConflict:
-                return _error_response(
+                return error_response(
                     400, "idempotency_key_reused", "Use a new Idempotency-Key for a different edit.",
                 )
             except LabelPersistenceError:

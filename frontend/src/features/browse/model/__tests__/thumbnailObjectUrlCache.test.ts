@@ -1,7 +1,9 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BlobLRUCache } from '../../../../lib/blobCache'
 import { fetchBlob } from '../../../../lib/fetcher'
 import { ThumbnailObjectUrlCache } from '../thumbnailObjectUrlCache'
+
+afterEach(() => vi.unstubAllGlobals())
 
 function createCache(maxEntries = 2, maxBytes = 10) {
   let sequence = 0
@@ -65,19 +67,15 @@ describe('ThumbnailObjectUrlCache', () => {
     vi.stubGlobal('Image', class {
       async decode() { throw new Error('Incomplete image') }
     })
-    try {
-      const row = cache.acquire(key, await fetchBlob('/thumb').promise)
-      const damaged = new Blob(['bad'])
-      blobs.set(key, damaged)
-      await cache.enlarge(key, row.url, damaged, new AbortController().signal)
-      expect(blobs.has(key)).toBe(false)
-      expect(cache.peekUrl(key)).toBe(row.url)
-      expect(cache.canEnlarge(key, row.url)).toBe(true)
-      expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:test-2')
-      row.release()
-    } finally {
-      vi.unstubAllGlobals()
-    }
+    const row = cache.acquire(key, await fetchBlob('/thumb').promise)
+    const damaged = new Blob(['bad'])
+    blobs.set(key, damaged)
+    await cache.enlarge(key, row.url, damaged, new AbortController().signal)
+    expect(blobs.has(key)).toBe(false)
+    expect(cache.peekUrl(key)).toBe(row.url)
+    expect(cache.canEnlarge(key, row.url)).toBe(true)
+    expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:test-2')
+    row.release()
   })
 
   it('keeps display dimensions with the exact blob through refresh, reuse and replacement', async () => {
@@ -85,28 +83,24 @@ describe('ThumbnailObjectUrlCache', () => {
     let dimensions = '1000x820'
     const fetch = vi.fn(async () => new Response('jpg', { headers: { 'X-Lenslet-Image-Dimensions': dimensions } }))
     vi.stubGlobal('fetch', fetch)
-    try {
-      const path = '/folder/frame.jpg'
-      const old = cache.acquire(path, await fetchBlob('/thumb').promise)
-      expect(cache.peekDimensions(path, old.url)).toEqual({ width: 1000, height: 820 })
-      cache.evictPrefix('/folder')
-      expect(cache.peekDimensions(path)).toBeUndefined()
-      dimensions = '630x912'
-      const next = cache.acquire(path, await fetchBlob('/thumb').promise)
-      expect(cache.peekDimensions(path, old.url)).toBeUndefined()
-      old.release()
-      next.release()
-      expect(cache.peekDimensions(path)).toEqual({ width: 630, height: 912 })
-      expect(fetch).toHaveBeenCalledTimes(2)
-      cache.clear()
-      expect(cache.peekDimensions(path)).toBeUndefined()
+    const path = '/folder/frame.jpg'
+    const old = cache.acquire(path, await fetchBlob('/thumb').promise)
+    expect(cache.peekDimensions(path, old.url)).toEqual({ width: 1000, height: 820 })
+    cache.evictPrefix('/folder')
+    expect(cache.peekDimensions(path)).toBeUndefined()
+    dimensions = '630x912'
+    const next = cache.acquire(path, await fetchBlob('/thumb').promise)
+    expect(cache.peekDimensions(path, old.url)).toBeUndefined()
+    old.release()
+    next.release()
+    expect(cache.peekDimensions(path)).toEqual({ width: 630, height: 912 })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    cache.clear()
+    expect(cache.peekDimensions(path)).toBeUndefined()
 
-      for (dimensions of ['0x100', '2x', '-1x2', '2.5x3', '30x20px']) {
-        cache.acquire(path, await fetchBlob('/thumb').promise).release()
-        expect(cache.peekDimensions(path)).toBeUndefined()
-      }
-    } finally {
-      vi.unstubAllGlobals()
+    for (dimensions of ['0x100', '2x', '-1x2', '2.5x3', '30x20px']) {
+      cache.acquire(path, await fetchBlob('/thumb').promise).release()
+      expect(cache.peekDimensions(path)).toBeUndefined()
     }
   })
 
@@ -114,21 +108,17 @@ describe('ThumbnailObjectUrlCache', () => {
     const { cache, revokeObjectURL } = createCache()
     const path = '/restricted.jpg'
     vi.stubGlobal('fetch', async () => new Response('jpg', { headers: { 'Cache-Control': 'no-store' } }))
-    try {
-      const row = cache.acquire(path, await fetchBlob('/thumb').promise)
-      expect(cache.isNoStore(path)).toBe(true)
-      row.release()
-      const inspector = cache.acquireExisting(path)
-      await Promise.resolve()
-      expect(inspector?.url).toBe(row.url)
-      expect(revokeObjectURL).not.toHaveBeenCalled()
-      inspector?.release()
-      await Promise.resolve()
-      expect(cache.peekUrl(path)).toBeNull()
-      expect(revokeObjectURL).toHaveBeenCalledWith(row.url)
-    } finally {
-      vi.unstubAllGlobals()
-    }
+    const row = cache.acquire(path, await fetchBlob('/thumb').promise)
+    expect(cache.isNoStore(path)).toBe(true)
+    row.release()
+    const inspector = cache.acquireExisting(path)
+    await Promise.resolve()
+    expect(inspector?.url).toBe(row.url)
+    expect(revokeObjectURL).not.toHaveBeenCalled()
+    inspector?.release()
+    await Promise.resolve()
+    expect(cache.peekUrl(path)).toBeNull()
+    expect(revokeObjectURL).toHaveBeenCalledWith(row.url)
   })
 
   it('retains terminal failures within the same bound without blocking a retryable request', () => {

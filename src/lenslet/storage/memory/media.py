@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Callable
 from io import BytesIO
 
 from PIL import Image
@@ -22,17 +21,9 @@ from ..thumbnail_cache import (
 
 
 class MemoryMediaMixin(ConfiguredThumbnails):
-    _abs_path: Callable[[str], str]
     _browse_generation: int = 0
-    _cache_item_key: Callable[[str], str]
     _dimensions: dict[str, tuple[int, int]]
-    _load_dimensions_fast: Callable[[str], tuple[int, int] | None]
-    _read_dimensions_fast: Callable[[str], tuple[int, int] | None]
     _thumbnails: ThumbnailMemoryCache
-    get_cached_thumbnail: Callable[[str], bytes | None]
-    get_source_path: Callable[[str], str]
-    read_bytes: Callable[[str], bytes]
-    resolve_local_file_path: Callable[[str], str | None]
 
     def _abs_path(self, path: str) -> str:
         raise NotImplementedError

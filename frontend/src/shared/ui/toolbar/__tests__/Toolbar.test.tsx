@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import Toolbar from '../../Toolbar'
+import Toolbar, { type ToolbarProps } from '../../Toolbar'
 import GalleryScope from '../GalleryScope'
 
 const mediaQueryMock = vi.fn<(query: string) => boolean>(() => false)
@@ -39,6 +39,21 @@ vi.mock('../../../hooks/useMediaQuery', () => ({
   useMediaQuery: (query: string) => mediaQueryMock(query),
 }))
 
+const noop = () => {}
+
+function renderToolbar(overrides: Partial<ToolbarProps> = {}) {
+  return renderToStaticMarkup(
+    <Toolbar
+      filtersOpen={false}
+      setFiltersOpen={noop}
+      onSearch={noop}
+      onSubmitSearch={noop}
+      settings={{ value: 'teal', onChange: noop }}
+      {...overrides}
+    />,
+  )
+}
+
 describe('Toolbar refresh trigger', () => {
   beforeEach(() => {
     mediaQueryMock.mockReset()
@@ -46,16 +61,7 @@ describe('Toolbar refresh trigger', () => {
   })
 
   it('renders the root refresh icon button when refresh action is provided', () => {
-    const html = renderToStaticMarkup(
-      <Toolbar
-        filtersOpen={false}
-        setFiltersOpen={() => {}}
-        onSearch={() => {}}
-        onSubmitSearch={() => {}}
-        onRefreshRoot={() => {}}
-        settings={{ value: 'teal', onChange: () => {} }}
-      />,
-    )
+    const html = renderToolbar({ onRefreshRoot: noop })
 
     expect(html).toContain('aria-label="Refresh root folder"')
     expect(html).toContain('title="Refresh root folder"')
@@ -63,15 +69,8 @@ describe('Toolbar refresh trigger', () => {
 
   it.each([false, true])('omits Refresh for static datasets on phone=%s', (phone) => {
     mediaQueryMock.mockImplementation(() => phone)
-    const html = renderToStaticMarkup(
-      <Toolbar
-        filtersOpen={false}
-        setFiltersOpen={() => {}}
-        onSearch={() => {}}
-        onSubmitSearch={() => {}}
-        settings={{ value: 'teal', onChange: () => {} }}
-      />,
-    )
+    const html = renderToolbar()
+
     expect(html).not.toContain('aria-label="Refresh root folder"')
   })
 
@@ -81,40 +80,27 @@ describe('Toolbar refresh trigger', () => {
     { phone: true, viewer: true, tool: 'derived', label: 'Derived Score' },
   ] as const)('names both panel actions with $tool selected', ({ phone, viewer, tool, label }) => {
     mediaQueryMock.mockImplementation(() => phone)
-    const html = renderToStaticMarkup(
-      <Toolbar
-        viewerActive={viewer}
-        leftTool={tool}
-        onToggleLeft={() => {}}
-        rightOpen
-        filtersOpen={false}
-        setFiltersOpen={() => {}}
-        onSearch={() => {}}
-        onSubmitSearch={() => {}}
-        settings={{ value: 'teal', onChange: () => {} }}
-      />,
-    )
+    const html = renderToolbar({
+      viewerActive: viewer,
+      leftTool: tool,
+      onToggleLeft: noop,
+      rightOpen: true,
+    })
+
     expect(html).toContain(`aria-controls="sidebar-left" aria-expanded="false" aria-label="Open ${label}"`)
     expect(html).toContain('aria-controls="sidebar-right" aria-expanded="true" aria-label="Hide inspector"')
   })
 
   it.each([false, true])('shows one viewer position and keeps only visible controls in the tab order on phone=%s', (phone) => {
     mediaQueryMock.mockImplementation(() => phone)
-    const html = renderToStaticMarkup(
-      <Toolbar
-        filtersOpen={false}
-        setFiltersOpen={() => {}}
-        onSearch={() => {}}
-        onSubmitSearch={() => {}}
-        viewerActive
-        viewerPosition={{ current: 12, total: 250000 }}
-        onBack={() => {}}
-        canNextImage
-        onNextImage={() => {}}
-        onRefreshRoot={() => {}}
-        settings={{ value: 'teal', onChange: () => {} }}
-      />,
-    )
+    const html = renderToolbar({
+      viewerActive: true,
+      viewerPosition: { current: 12, total: 250000 },
+      onBack: noop,
+      canNextImage: true,
+      onNextImage: noop,
+      onRefreshRoot: noop,
+    })
 
     expect(html).toContain('data-toolbar-slot="back"')
     expect(html.match(/class="viewer-progress"/g)).toHaveLength(1)
@@ -135,16 +121,7 @@ describe('Toolbar refresh trigger', () => {
   it.each([false, true])('keeps only one search field with phone=%s', (phone) => {
     mediaQueryMock.mockImplementation((query: string) => phone || query.includes('900px'))
 
-    const html = renderToStaticMarkup(
-      <Toolbar
-        filtersOpen={false}
-        setFiltersOpen={() => {}}
-        onSearch={() => {}}
-        onSubmitSearch={() => {}}
-        onRefreshRoot={() => {}}
-        settings={{ value: 'teal', onChange: () => {} }}
-      />,
-    )
+    const html = renderToolbar({ onRefreshRoot: noop })
 
     expect(html.match(/aria-label="Search filename, tags, notes"/g)).toHaveLength(1)
     if (!phone) {
@@ -159,65 +136,31 @@ describe('Toolbar refresh trigger', () => {
   })
 
   it('renders metric sort options from folder payload metric keys', () => {
-    const html = renderToStaticMarkup(
-      <Toolbar
-        filtersOpen={false}
-        setFiltersOpen={() => {}}
-        onSearch={() => {}}
-        onSubmitSearch={() => {}}
-        metricKeys={['quality_score']}
-        settings={{ value: 'teal', onChange: () => {} }}
-      />,
-    )
+    const html = renderToolbar({ metricKeys: ['quality_score'] })
 
     expect(html).toContain('quality_score')
     expect(html).not.toContain('__index_level_0__')
   })
 
   it('keeps the item-count slot mounted while totals are pending', () => {
-    const html = renderToStaticMarkup(
-      <Toolbar
-        filtersOpen={false}
-        setFiltersOpen={() => {}}
-        onSearch={() => {}}
-        onSubmitSearch={() => {}}
-        settings={{ value: 'teal', onChange: () => {} }}
-      />,
-    )
+    const html = renderToolbar()
 
     expect(html).toContain('class="toolbar-count')
     expect(html).toContain('aria-hidden="true"')
   })
 
   it('uses metric display names for derived sort options', () => {
-    const html = renderToStaticMarkup(
-      <Toolbar
-        filtersOpen={false}
-        setFiltersOpen={() => {}}
-        onSearch={() => {}}
-        onSubmitSearch={() => {}}
-        metricKeys={['@derived/rubric_1']}
-        metricDisplayNames={{ '@derived/rubric_1': 'Rubric score' }}
-        settings={{ value: 'teal', onChange: () => {} }}
-      />,
-    )
+    const html = renderToolbar({
+      metricKeys: ['@derived/rubric_1'],
+      metricDisplayNames: { '@derived/rubric_1': 'Rubric score' },
+    })
 
     expect(html).toContain('>Rubric score</span>')
     expect(html).not.toContain('>@derived/rubric_1</span>')
   })
 
   it('keeps layout controls separate from the sort menu', () => {
-    const html = renderToStaticMarkup(
-      <Toolbar
-        filtersOpen={false}
-        setFiltersOpen={() => {}}
-        onSearch={() => {}}
-        onSubmitSearch={() => {}}
-        viewMode="adaptive"
-        onGridItemSize={() => {}}
-        settings={{ value: 'teal', onChange: () => {} }}
-      />,
-    )
+    const html = renderToolbar({ viewMode: 'adaptive', onGridItemSize: noop })
 
     expect(html).not.toContain('data-dropdown-option="layout:')
     expect(html).toContain('aria-pressed="true" aria-label="Justified rows"')

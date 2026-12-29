@@ -1,16 +1,6 @@
-import type { PendingSidecarEdit } from './items'
+import { tagsEqual } from '../lib/tags'
+import type { PendingSidecarEdit, TagChanges, UpdateFields } from './sidecarEdits'
 import type { Sidecar } from '../lib/types'
-
-type UpdateFields = PendingSidecarEdit['fields']
-type TagChanges = Exclude<UpdateFields['tags'], string[] | undefined>
-
-export function tagsEqual(a: string[], b: string[]): boolean {
-  if (a.length !== b.length) return false
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false
-  }
-  return true
-}
 
 // A group tag edit can touch many photos with different private tags. A
 // peer removing a tag on one photo only contests adding that particular tag.

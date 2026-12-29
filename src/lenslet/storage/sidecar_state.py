@@ -35,15 +35,15 @@ def sidecar_version(sidecar: SidecarState) -> int:
 
 
 def ensure_sidecar_fields(sidecar: SidecarState) -> SidecarState:
-    if "tags" not in sidecar or not isinstance(sidecar.get("tags"), list):
+    if not isinstance(sidecar.get("tags"), list):
         sidecar["tags"] = []
-    if "notes" not in sidecar or not isinstance(sidecar.get("notes"), str):
+    if not isinstance(sidecar.get("notes"), str):
         sidecar["notes"] = ""
     sidecar["star"] = normalize_rating(sidecar.get("star"))
     sidecar["version"] = sidecar_version(sidecar)
-    if "updated_at" not in sidecar or not isinstance(sidecar.get("updated_at"), str):
+    if not isinstance(sidecar.get("updated_at"), str):
         sidecar["updated_at"] = ""
-    if "updated_by" not in sidecar or not isinstance(sidecar.get("updated_by"), str):
+    if not isinstance(sidecar.get("updated_by"), str):
         sidecar["updated_by"] = "server"
     return sidecar
 
@@ -56,6 +56,22 @@ class SidecarStateMixin:
 
     def _sidecar_replace_key(self, path: str) -> str:
         raise NotImplementedError
+
+    def get_sidecar_readonly(self, path: str) -> SidecarState:
+        raise NotImplementedError
+
+    def ensure_sidecar(self, path: str) -> SidecarState:
+        """Get or create the writable in-memory state for one image."""
+        key = self._sidecar_snapshot_key(path)
+        sidecar = self._sidecars.get(key)
+        if sidecar is None:
+            sidecar = self.get_sidecar_readonly(path)
+            self._sidecars[key] = sidecar
+        return sidecar
+
+    def set_sidecar(self, path: str, sidecar: SidecarState) -> None:
+        key = self._sidecar_snapshot_key(path)
+        self._sidecars[key] = copy_sidecar_state(sidecar)
 
     def sidecar_items(self) -> list[tuple[str, SidecarState]]:
         return [(path, copy_sidecar_state(sidecar)) for path, sidecar in self._sidecars.items()]

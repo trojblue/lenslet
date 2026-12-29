@@ -6,6 +6,7 @@ import {
   subscribeVisibleViewportChanges,
   toViewportBounds,
 } from '../menuPosition'
+import { makeViewport } from './fixtures'
 
 const viewport = { width: 390, height: 844 }
 
@@ -27,40 +28,24 @@ describe('menu positioning', () => {
     expect(pos.y).toBe(596)
   })
 
-  it('clamps against visual viewport offsets', () => {
-    const pos = clampMenuPosition({
-      x: 0,
-      y: 10,
-      menuWidth: 120,
-      menuHeight: 80,
-      viewport: { left: 40, top: 120, width: 300, height: 240, right: 340, bottom: 360 },
-    })
-
-    expect(pos).toEqual({ x: 48, y: 128 })
-  })
-
-  it('pins oversized surfaces to the visible margin', () => {
-    const pos = clampMenuPosition({
-      x: 200,
-      y: 200,
-      menuWidth: 500,
-      menuHeight: 900,
-      viewport,
-    })
-
-    expect(pos).toEqual({ x: 8, y: 8 })
-  })
-
-  it('keeps an already valid position unchanged', () => {
-    const pos = clampMenuPosition({
-      x: 24,
-      y: 36,
-      menuWidth: 160,
-      menuHeight: 120,
-      viewport,
-    })
-
-    expect(pos).toEqual({ x: 24, y: 36 })
+  it.each([
+    [
+      'clamps against visual viewport offsets',
+      { x: 0, y: 10, menuWidth: 120, menuHeight: 80, viewport: makeViewport(300, 240, { left: 40, top: 120 }) },
+      { x: 48, y: 128 },
+    ],
+    [
+      'pins oversized surfaces to the visible margin',
+      { x: 200, y: 200, menuWidth: 500, menuHeight: 900, viewport },
+      { x: 8, y: 8 },
+    ],
+    [
+      'keeps an already valid position unchanged',
+      { x: 24, y: 36, menuWidth: 160, menuHeight: 120, viewport },
+      { x: 24, y: 36 },
+    ],
+  ] as const)('%s', (_, input, expected) => {
+    expect(clampMenuPosition(input)).toEqual(expected)
   })
 
   it('places dropdown above trigger when below would overflow', () => {
@@ -76,13 +61,10 @@ describe('menu positioning', () => {
   })
 
   it('keeps an open dropdown on its preferred side as content size changes', () => {
-    const first = getDropdownPanelPosition({
-      anchorRect: { left: 40, right: 120, top: 620, bottom: 650 },
-      menuSize: { width: 180, height: 120 },
-      viewport,
-    })
+    const anchorRect = { left: 40, right: 120, top: 620, bottom: 650 }
+    const first = getDropdownPanelPosition({ anchorRect, menuSize: { width: 180, height: 120 }, viewport })
     const grown = getDropdownPanelPosition({
-      anchorRect: { left: 40, right: 120, top: 620, bottom: 650 },
+      anchorRect,
       menuSize: { width: 180, height: 300 },
       viewport,
       preferredSide: first.side,
@@ -109,7 +91,7 @@ describe('menu positioning', () => {
     const pos = getDropdownPanelPosition({
       anchorRect: { left: 20, right: 240, top, bottom: top + 44 },
       menuSize: { width: 140, height: 420 },
-      viewport: { left: 60, top: 120, width: 156, height: 338, right: 216, bottom: 458 },
+      viewport: makeViewport(156, 338, { left: 60, top: 120 }),
     })
 
     expect(pos).toMatchObject({ x: 68, y: 128, availableHeight: 322 })

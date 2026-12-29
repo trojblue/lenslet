@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { BrowseItemPayload } from '../../../../lib/types'
+import { makeItem } from '../../../../lib/__tests__/fixtures'
 import {
   collectVisiblePaths,
   getAnchorScrollTop,
@@ -14,26 +15,18 @@ import {
   type VirtualGridLayoutLike,
 } from '../virtualGridSession'
 
-function makeItem(path: string): BrowseItemPayload {
-  const name = path.split('/').pop() ?? path
-  return {
-    path,
-    name,
-    mime: 'image/jpeg',
-    width: 1,
-    height: 1,
-    size: 1,
-    has_thumbnail: true,
-    has_metadata: true,
-  }
+function indexPaths(items: BrowseItemPayload[]) {
+  return new Map(items.map(({ path }, index) => [path, index]))
 }
 
-function makePathToIndex(items: BrowseItemPayload[]): Map<string, number> {
-  const map = new Map<string, number>()
-  items.forEach((item, index) => {
-    map.set(item.path, index)
-  })
-  return map
+const gridItems = ['a', 'b', 'c', 'd', 'e', 'f'].map(path => makeItem(path))
+const adaptiveItems = ['a', 'b', 'c'].map(name => makeItem('/adaptive/' + name + '.jpg'))
+const adaptiveLayout: VirtualGridLayoutLike = {
+  mode: 'adaptive',
+  rows: [
+    { items: [{ originalIndex: 0 }, { originalIndex: 1 }] },
+    { items: [{ originalIndex: 2 }] },
+  ],
 }
 
 describe('virtual grid session contracts', () => {
@@ -51,7 +44,7 @@ describe('virtual grid session contracts', () => {
 
   it('keeps a reordered pair together or gives the active image priority in a short window', () => {
     const grid = {
-      pathToIndex: makePathToIndex(['a', 'b', 'c', 'd', 'e', 'f'].map(makeItem)),
+      pathToIndex: indexPaths(gridItems),
       layout: { mode: 'grid' as const, columns: 2, rowH: 100 },
       adaptiveRowMeta: null,
     }
@@ -71,7 +64,6 @@ describe('virtual grid session contracts', () => {
   })
 
   it.each(['grid', 'adaptive'] as const)('reports only visible photos for %s peer updates', (mode) => {
-    const items = ['a', 'b', 'c', 'd', 'e', 'f'].map(makeItem)
     const rows = [0, 1, 2].map(index => ({ index, start: index * 100, end: (index + 1) * 100 }))
     const layout: VirtualGridLayoutLike = mode === 'grid' ? { mode, columns: 2, rowH: 100 } : {
       mode,
@@ -80,7 +72,7 @@ describe('virtual grid session contracts', () => {
       })),
     }
     const changes: string[][] = []
-    const scroll = trackViewportPhotos(items, layout, rows, 30, paths => changes.push([...paths]))
+    const scroll = trackViewportPhotos(gridItems, layout, rows, 30, paths => changes.push([...paths]))
     scroll(-11, 111) // Top padding, first photo row and caption. Next row is mounted below the fold.
     scroll(-10, 111) // One pixel of the next photo row appears.
     scroll(42, 111) // Same photos, no new report.
@@ -90,19 +82,8 @@ describe('virtual grid session contracts', () => {
   })
 
   it('collects visible paths and top-anchor for grid layout rows', () => {
-    const items = [
-      makeItem('/set/0.jpg'),
-      makeItem('/set/1.jpg'),
-      makeItem('/set/2.jpg'),
-      makeItem('/set/3.jpg'),
-      makeItem('/set/4.jpg'),
-      makeItem('/set/5.jpg'),
-    ]
-    const layout: VirtualGridLayoutLike = {
-      mode: 'grid',
-      columns: 3,
-      rowH: 140,
-    }
+    const items = Array.from({ length: 6 }, (_, i) => makeItem('/set/' + i + '.jpg'))
+    const layout: VirtualGridLayoutLike = { mode: 'grid', columns: 3, rowH: 140 }
     const virtualRows = [{ index: 1 }, { index: 2 }]
 
     expect(Array.from(collectVisiblePaths(items, layout, virtualRows))).toEqual([
@@ -114,50 +95,15 @@ describe('virtual grid session contracts', () => {
   })
 
   it('collects visible paths and top-anchor for adaptive rows', () => {
-    const items = [
-      makeItem('/adaptive/a.jpg'),
-      makeItem('/adaptive/b.jpg'),
-      makeItem('/adaptive/c.jpg'),
-    ]
-    const layout: VirtualGridLayoutLike = {
-      mode: 'adaptive',
-      rows: [
-        {
-          items: [
-            { originalIndex: 0 },
-            { originalIndex: 1 },
-          ],
-        },
-        {
-          items: [
-            { originalIndex: 2 },
-          ],
-        },
-      ],
-    }
-    const virtualRows = [{ index: 1 }]
+    const rows = [{ index: 1 }]
 
-    expect(Array.from(collectVisiblePaths(items, layout, virtualRows))).toEqual(['/adaptive/c.jpg'])
-    expect(getTopAnchorPathForVisibleRows(items, layout, virtualRows, 0)).toBe('/adaptive/c.jpg')
+    expect(Array.from(collectVisiblePaths(adaptiveItems, adaptiveLayout, rows))).toEqual(['/adaptive/c.jpg'])
+    expect(getTopAnchorPathForVisibleRows(adaptiveItems, adaptiveLayout, rows, 0)).toBe('/adaptive/c.jpg')
   })
 
   it('derives top-anchor from the first truly visible row when virtual rows include overscan', () => {
-    const items = [
-      makeItem('/set/0.jpg'),
-      makeItem('/set/1.jpg'),
-      makeItem('/set/2.jpg'),
-      makeItem('/set/3.jpg'),
-      makeItem('/set/4.jpg'),
-      makeItem('/set/5.jpg'),
-      makeItem('/set/6.jpg'),
-      makeItem('/set/7.jpg'),
-      makeItem('/set/8.jpg'),
-    ]
-    const layout: VirtualGridLayoutLike = {
-      mode: 'grid',
-      columns: 3,
-      rowH: 120,
-    }
+    const items = Array.from({ length: 9 }, (_, i) => makeItem('/set/' + i + '.jpg'))
+    const layout: VirtualGridLayoutLike = { mode: 'grid', columns: 3, rowH: 120 }
     const virtualRows = [
       { index: 0, start: 0, end: 120, size: 120 },
       { index: 1, start: 120, end: 240, size: 120 },
@@ -195,56 +141,26 @@ describe('virtual grid session contracts', () => {
 
   it('prioritizes selection restore token but falls back to top-anchor token when selection path is unavailable', () => {
     const availablePaths = new Set(['/set/a.jpg', '/set/b.jpg'])
-    const hasPath = (path: string) => availablePaths.has(path)
-
-    const selectionDecision = resolveVirtualGridRestoreDecision({
+    const restore = (selectedPath: string) => resolveVirtualGridRestoreDecision({
       selectionToken: 4,
       appliedSelectionToken: 3,
-      selectedPath: '/set/a.jpg',
+      selectedPath,
       topAnchorToken: 9,
       appliedTopAnchorToken: 8,
       topAnchorPath: '/set/b.jpg',
-      hasPath,
-    })
-    expect(selectionDecision).toEqual({
-      source: 'selection',
-      path: '/set/a.jpg',
-      token: 4,
+      hasPath: path => availablePaths.has(path),
     })
 
-    const topAnchorFallback = resolveVirtualGridRestoreDecision({
-      selectionToken: 4,
-      appliedSelectionToken: 3,
-      selectedPath: '/set/missing.jpg',
-      topAnchorToken: 9,
-      appliedTopAnchorToken: 8,
-      topAnchorPath: '/set/b.jpg',
-      hasPath,
-    })
-    expect(topAnchorFallback).toEqual({
-      source: 'top-anchor',
-      path: '/set/b.jpg',
-      token: 9,
-    })
+    expect(restore('/set/a.jpg')).toEqual({ source: 'selection', path: '/set/a.jpg', token: 4 })
+    expect(restore('/set/missing.jpg')).toEqual({ source: 'top-anchor', path: '/set/b.jpg', token: 9 })
   })
 
   it('computes restore scroll offsets for grid and adaptive layouts', () => {
-    const gridItems = [
-      makeItem('/grid/a.jpg'),
-      makeItem('/grid/b.jpg'),
-      makeItem('/grid/c.jpg'),
-      makeItem('/grid/d.jpg'),
-    ]
-    const gridPathToIndex = makePathToIndex(gridItems)
-    const gridLayout: VirtualGridLayoutLike = {
-      mode: 'grid',
-      columns: 2,
-      rowH: 100,
-    }
+    const items = ['a', 'b', 'c', 'd'].map(name => makeItem('/grid/' + name + '.jpg'))
     const gridTarget = {
       path: '/grid/d.jpg',
-      pathToIndex: gridPathToIndex,
-      layout: gridLayout,
+      pathToIndex: indexPaths(items),
+      layout: { mode: 'grid' as const, columns: 2, rowH: 100 },
       adaptiveRowMeta: null,
     }
     expect(getRestoreScrollTopForPath(gridTarget)).toBe(100)
@@ -253,31 +169,9 @@ describe('virtual grid session contracts', () => {
       revealWithin: { scrollTop: 30, clientHeight: 175 },
     })).toBe(30)
 
-    const adaptiveItems = [
-      makeItem('/adaptive/a.jpg'),
-      makeItem('/adaptive/b.jpg'),
-      makeItem('/adaptive/c.jpg'),
-    ]
-    const adaptivePathToIndex = makePathToIndex(adaptiveItems)
-    const adaptiveLayout: VirtualGridLayoutLike = {
-      mode: 'adaptive',
-      rows: [
-        {
-          items: [
-            { originalIndex: 0 },
-            { originalIndex: 1 },
-          ],
-        },
-        {
-          items: [
-            { originalIndex: 2 },
-          ],
-        },
-      ],
-    }
     const adaptiveTarget = {
       path: '/adaptive/c.jpg',
-      pathToIndex: adaptivePathToIndex,
+      pathToIndex: indexPaths(adaptiveItems),
       layout: adaptiveLayout,
       adaptiveRowMeta: [
         { start: 0, height: 88 },

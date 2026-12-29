@@ -9,14 +9,6 @@ type UseAppActionsParams = {
   setSelectedPaths: Dispatch<SetStateAction<string[]>>
 }
 
-type UseAppActionsResult = {
-  ctx: ContextMenuState | null
-  setCtx: Dispatch<SetStateAction<ContextMenuState | null>>
-  openGridActions: (targetPath: string, anchor: ContextMenuAnchor) => void
-  openViewerActions?: (anchor: ContextMenuAnchor) => void
-  openFolderActions: OpenFolderActions
-}
-
 export function resolveGridActionPaths(selection: string[], targetPath: string): string[] {
   if (!selection.includes(targetPath)) return [targetPath]
   const unique = new Set(selection)
@@ -30,7 +22,7 @@ export function useAppActions({
   viewerPath,
   selectedPaths,
   setSelectedPaths,
-}: UseAppActionsParams): UseAppActionsResult {
+}: UseAppActionsParams) {
   const [ctx, setCtx] = useState<ContextMenuState | null>(null)
 
   // A repeated button press dismisses its own menu. Context clicks always

@@ -311,11 +311,17 @@ def assert_folder_focus_after_resize(page: Any, timeout_ms: float) -> None:
         raise ResponsiveGeometryFailure("Returning to the root folder did not restore keyboard focus to the gallery.")
 
 
-def run_scenario(page: Any, base_url: str, scenario: Scenario, timeout_ms: float) -> dict[str, Any]:
-    page.set_viewport_size({"width": scenario.width, "height": scenario.height})
-    page.add_init_script(seed_storage_script(scenario.storage))
+def _open_gallery(
+    page: Any, base_url: str, timeout_ms: float, storage: dict[str, str] | None = None,
+) -> None:
+    # Each scenario already owns its starting viewport in the browser context.
+    page.add_init_script(seed_storage_script(scenario_storage() if storage is None else storage))
     page.goto(base_url, wait_until="domcontentloaded")
     wait_for_shell(page, timeout_ms)
+
+
+def run_scenario(page: Any, base_url: str, scenario: Scenario, timeout_ms: float) -> dict[str, Any]:
+    _open_gallery(page, base_url, timeout_ms, scenario.storage)
     if scenario.open_mobile_search:
         if scenario.width <= 480:
             page.locator('[data-toolbar-control="search-toggle"]').click(timeout=timeout_ms)
@@ -339,10 +345,7 @@ def run_scenario(page: Any, base_url: str, scenario: Scenario, timeout_ms: float
 
 
 def run_resize_persistence_scenario(page: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
-    page.set_viewport_size({"width": 1440, "height": 900})
-    page.add_init_script(seed_storage_script(scenario_storage()))
-    page.goto(base_url, wait_until="domcontentloaded")
-    wait_for_shell(page, timeout_ms)
+    _open_gallery(page, base_url, timeout_ms)
     desktop_before = collect_snapshot(page, "resize-persistence-desktop-before")
 
     page.set_viewport_size({"width": 320, "height": 700})
@@ -386,138 +389,99 @@ def run_resize_persistence_scenario(page: Any, base_url: str, timeout_ms: float)
     }
 
 
-def run_viewer_overlay_scenario(page: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
-    page.set_viewport_size({"width": 390, "height": 520})
-    page.add_init_script(seed_storage_script(scenario_storage()))
-    page.goto(base_url, wait_until="domcontentloaded")
-    wait_for_shell(page, timeout_ms)
-    open_first_viewer(page, timeout_ms)
+def _mobile_overlay(page: Any, mode: str, timeout_ms: float) -> tuple[dict[str, Any], dict[str, Any]]:
     page.keyboard.press("Tab")
     wait_for_ui_settled(page, timeout_ms)
-    open_snapshot = collect_snapshot(page, "viewer-overlay-390x520")
-    assert_no_document_overflow(open_snapshot)
-    assert_hidden_toolbar_controls_not_interactable(open_snapshot)
-    assert_overlay_isolated(open_snapshot, "viewer")
+    opened = collect_snapshot(page, f"{mode}-overlay-390x520")
+    assert_no_document_overflow(opened)
+    assert_hidden_toolbar_controls_not_interactable(opened)
+    assert_overlay_isolated(opened, mode)
 
     page.keyboard.press("Escape")
-    page.locator('[role="dialog"][aria-label="Image viewer"]').wait_for(state="detached", timeout=timeout_ms)
+    title = "Image viewer" if mode == "viewer" else "Compare images"
+    page.locator(f'[role="dialog"][aria-label="{title}"]').wait_for(state="detached")
     wait_for_ui_settled(page, timeout_ms)
-    closed_snapshot = collect_snapshot(page, "viewer-overlay-closed")
-    assert_overlay_closed(closed_snapshot, "viewer-overlay-closed")
+    closed = collect_snapshot(page, f"{mode}-overlay-closed")
+    assert_overlay_closed(closed, f"{mode}-overlay-closed")
+    return opened, closed
+
+
+def _desktop_overlay(
+    page: Any, before: dict[str, Any], mode: str, name: str, paths: dict[str, str],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    samples = sample_overlay_images(page, f"{name}-samples")
+    snapshot = collect_snapshot(page, name)
+    assert_no_document_overflow(snapshot)
+    assert_hidden_toolbar_controls_not_interactable(snapshot)
+    assert_overlay_layout(before, snapshot, mode)
+    required = ("viewer",) if mode == "viewer" else ("compareA", "compareB")
+    assert_overlay_image_stable(samples, required, paths)
+    return snapshot, samples
+
+
+def run_viewer_overlay_scenario(page: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
+    _open_gallery(page, base_url, timeout_ms)
+    open_first_viewer(page, timeout_ms)
+    opened, closed = _mobile_overlay(page, "viewer", timeout_ms)
 
     page.set_viewport_size({"width": 1024, "height": 760})
     wait_for_ui_settled(page, timeout_ms)
-    desktop_before = collect_snapshot(page, "viewer-toolbar-before-1024x760")
-    assert_no_document_overflow(desktop_before)
-    assert_side_regions_visible(desktop_before)
-    expected_viewer_paths = [
+    before = collect_snapshot(page, "viewer-toolbar-before-1024x760")
+    assert_no_document_overflow(before)
+    assert_side_regions_visible(before)
+    first, second = [
         path_from_cell_id(cell_id)
         for cell_id in wait_for_visible_grid_cell_ids(page, 2, timeout_ms)[:2]
     ]
-    opened_path = open_first_viewer(page, timeout_ms)
-    if opened_path != expected_viewer_paths[0]:
-        raise ResponsiveGeometryFailure(
-            f"Viewer opened unexpected path: {opened_path!r}, expected {expected_viewer_paths[0]!r}."
-        )
-    wait_for_viewer_path(page, expected_viewer_paths[0], timeout_ms)
-    viewer_samples = sample_overlay_images(page, "viewer-toolbar-1024x760-samples")
-    desktop_snapshot = collect_snapshot(page, "viewer-toolbar-1024x760")
-    assert_no_document_overflow(desktop_snapshot)
-    assert_hidden_toolbar_controls_not_interactable(desktop_snapshot)
-    assert_overlay_layout(desktop_before, desktop_snapshot, "viewer")
-    assert_overlay_image_stable(
-        viewer_samples,
-        ("viewer",),
-        {"viewer": expected_viewer_paths[0]},
+    path = open_first_viewer(page, timeout_ms)
+    if path != first:
+        raise ResponsiveGeometryFailure(f"Viewer opened unexpected path: {path!r}, expected {first!r}.")
+    wait_for_viewer_path(page, first, timeout_ms)
+    desktop, samples = _desktop_overlay(
+        page, before, "viewer", "viewer-toolbar-1024x760", {"viewer": first},
     )
-    assert_viewer_toolbar_chrome(desktop_snapshot)
-
-    navigate_viewer_next(page, expected_viewer_paths[1], timeout_ms)
-    viewer_next_samples = sample_overlay_images(page, "viewer-toolbar-next-1024x760-samples")
-    desktop_next_snapshot = collect_snapshot(page, "viewer-toolbar-next-1024x760")
-    assert_no_document_overflow(desktop_next_snapshot)
-    assert_hidden_toolbar_controls_not_interactable(desktop_next_snapshot)
-    assert_overlay_layout(desktop_before, desktop_next_snapshot, "viewer")
-    assert_overlay_image_stable(
-        viewer_next_samples,
-        ("viewer",),
-        {"viewer": expected_viewer_paths[1]},
+    assert_viewer_toolbar_chrome(desktop)
+    navigate_viewer_next(page, second, timeout_ms)
+    following, next_samples = _desktop_overlay(
+        page, before, "viewer", "viewer-toolbar-next-1024x760", {"viewer": second},
     )
 
-    page.locator('[data-toolbar-control="back"]').click(timeout=timeout_ms)
-    page.locator('[role="dialog"][aria-label="Image viewer"]').wait_for(state="detached", timeout=timeout_ms)
+    page.locator('[data-toolbar-control="back"]').click()
+    page.locator('[role="dialog"][aria-label="Image viewer"]').wait_for(state="detached")
     wait_for_ui_settled(page, timeout_ms)
-    toolbar_closed_snapshot = collect_snapshot(page, "viewer-toolbar-closed")
-    assert_overlay_closed(toolbar_closed_snapshot, "viewer-toolbar-closed")
-
+    toolbar_closed = collect_snapshot(page, "viewer-toolbar-closed")
+    assert_overlay_closed(toolbar_closed, "viewer-toolbar-closed")
     return {
         "name": "viewer-overlay",
-        "steps": [
-            open_snapshot,
-            closed_snapshot,
-            desktop_before,
-            desktop_snapshot,
-            desktop_next_snapshot,
-            toolbar_closed_snapshot,
-        ],
-        "imageSamples": [viewer_samples, viewer_next_samples],
+        "steps": [opened, closed, before, desktop, following, toolbar_closed],
+        "imageSamples": [samples, next_samples],
     }
 
 
 def run_compare_overlay_scenario(page: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
-    page.set_viewport_size({"width": 1440, "height": 900})
-    page.add_init_script(seed_storage_script(scenario_storage()))
-    page.goto(base_url, wait_until="domcontentloaded")
-    wait_for_shell(page, timeout_ms)
-    compare_paths = select_first_items(page, 3, timeout_ms)
+    _open_gallery(page, base_url, timeout_ms)
+    first, second, third = select_first_items(page, 3, timeout_ms)
     wait_for_ui_settled(page, timeout_ms)
-    desktop_before = collect_snapshot(page, "compare-overlay-before-1440x900")
-    assert_no_document_overflow(desktop_before)
-    assert_side_regions_visible(desktop_before)
-    page.get_by_role("button", name="Compare selection", exact=True).click(timeout=timeout_ms)
-    page.locator('[role="dialog"][aria-label="Compare images"]').wait_for(state="visible", timeout=timeout_ms)
-    compare_samples = sample_overlay_images(page, "compare-overlay-1440x900-samples")
-    desktop_open = collect_snapshot(page, "compare-overlay-1440x900")
-    assert_no_document_overflow(desktop_open)
-    assert_hidden_toolbar_controls_not_interactable(desktop_open)
-    assert_overlay_layout(desktop_before, desktop_open, "compare")
-    assert_overlay_image_stable(
-        compare_samples,
-        ("compareA", "compareB"),
-        {"compareA": compare_paths[0], "compareB": compare_paths[1]},
+    before = collect_snapshot(page, "compare-overlay-before-1440x900")
+    assert_no_document_overflow(before)
+    assert_side_regions_visible(before)
+    page.get_by_role("button", name="Compare selection", exact=True).click()
+    page.locator('[role="dialog"][aria-label="Compare images"]').wait_for()
+    desktop, samples = _desktop_overlay(
+        page, before, "compare", "compare-overlay-1440x900", {"compareA": first, "compareB": second},
     )
-
-    navigate_compare_next(page, compare_paths[1], compare_paths[2], timeout_ms)
-    compare_next_samples = sample_overlay_images(page, "compare-overlay-next-1440x900-samples")
-    desktop_next_open = collect_snapshot(page, "compare-overlay-next-1440x900")
-    assert_no_document_overflow(desktop_next_open)
-    assert_hidden_toolbar_controls_not_interactable(desktop_next_open)
-    assert_overlay_layout(desktop_before, desktop_next_open, "compare")
-    assert_overlay_image_stable(
-        compare_next_samples,
-        ("compareA", "compareB"),
-        {"compareA": compare_paths[1], "compareB": compare_paths[2]},
+    navigate_compare_next(page, second, third, timeout_ms)
+    following, next_samples = _desktop_overlay(
+        page, before, "compare", "compare-overlay-next-1440x900", {"compareA": second, "compareB": third},
     )
 
     page.set_viewport_size({"width": 390, "height": 520})
     wait_for_ui_settled(page, timeout_ms)
-    page.keyboard.press("Tab")
-    wait_for_ui_settled(page, timeout_ms)
-    open_snapshot = collect_snapshot(page, "compare-overlay-390x520")
-    assert_no_document_overflow(open_snapshot)
-    assert_hidden_toolbar_controls_not_interactable(open_snapshot)
-    assert_overlay_isolated(open_snapshot, "compare")
-
-    page.keyboard.press("Escape")
-    page.locator('[role="dialog"][aria-label="Compare images"]').wait_for(state="detached", timeout=timeout_ms)
-    wait_for_ui_settled(page, timeout_ms)
-    closed_snapshot = collect_snapshot(page, "compare-overlay-closed")
-    assert_overlay_closed(closed_snapshot, "compare-overlay-closed")
-
+    opened, closed = _mobile_overlay(page, "compare", timeout_ms)
     return {
         "name": "compare-overlay",
-        "steps": [desktop_before, desktop_open, desktop_next_open, open_snapshot, closed_snapshot],
-        "imageSamples": [compare_samples, compare_next_samples],
+        "steps": [before, desktop, following, opened, closed],
+        "imageSamples": [samples, next_samples],
     }
 
 
@@ -572,16 +536,6 @@ def dispatch_grid_scroll(page: Any) -> None:
 def hover_preview_snapshot(page: Any, name: str, cell_id: str) -> dict[str, Any]:
     snapshot = page.evaluate(
         """({ name, cellId }) => {
-          const rectPayload = (rect) => ({
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            left: rect.left,
-            right: rect.right,
-            top: rect.top,
-            bottom: rect.bottom,
-          });
           const imagePayload = (el) => {
             if (!(el instanceof HTMLImageElement)) return null;
             const rect = el.getBoundingClientRect();
@@ -594,7 +548,7 @@ def hover_preview_snapshot(page: Any, name: str, cell_id: str) -> dict[str, Any]
               opacity: Number(style.opacity || "0"),
               display: style.display,
               visibility: style.visibility,
-              rect: rectPayload(rect),
+              rect: rect.toJSON(),
             };
           };
           const preview = document.querySelector('.grid-hover-preview');
@@ -614,11 +568,11 @@ def hover_preview_snapshot(page: Any, name: str, cell_id: str) -> dict[str, Any]
             viewport,
             preview: preview ? {
               path: preview.getAttribute('data-preview-path'),
-              rect: rectPayload(preview.getBoundingClientRect()),
+              rect: preview.getBoundingClientRect().toJSON(),
             } : null,
             image: imagePayload(previewImage),
             cell: cell ? {
-              rect: rectPayload(cell.getBoundingClientRect()),
+              rect: cell.getBoundingClientRect().toJSON(),
             } : null,
           };
         }""",
@@ -750,10 +704,7 @@ def _assert_hover_preview_media_requests(media_requests: list[str], expected_pat
 
 
 def run_hover_preview_scenario(page: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
-    page.set_viewport_size({"width": 1440, "height": 900})
-    page.add_init_script(seed_storage_script({**scenario_storage(), "viewerQuality": "original"}))
-    page.goto(base_url, wait_until="domcontentloaded")
-    wait_for_shell(page, timeout_ms)
+    _open_gallery(page, base_url, timeout_ms, {**scenario_storage(), "viewerQuality": "original"})
     cell_id = wait_for_visible_grid_cell_ids(page, 2, timeout_ms)[-1]
     expected_path = path_from_cell_id(cell_id)
     wait_for_cell_thumb_ready(page, cell_id, timeout_ms)
@@ -837,10 +788,7 @@ def remove_request_listener(page: Any, callback: Any) -> bool:
 
 
 def run_metrics_left_760_scenario(page: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
-    page.set_viewport_size({"width": 900, "height": 760})
-    page.add_init_script(seed_storage_script(scenario_storage()))
-    page.goto(base_url, wait_until="domcontentloaded")
-    wait_for_shell(page, timeout_ms)
+    _open_gallery(page, base_url, timeout_ms)
     select_first_items(page, 2, timeout_ms)
     page.get_by_role("button", name="Open folders", exact=True).click(timeout=timeout_ms)
     open_metrics_left_panel(page, timeout_ms)
@@ -880,10 +828,7 @@ def run_metrics_left_760_scenario(page: Any, base_url: str, timeout_ms: float) -
 
 
 def run_mobile_drawer_theme_scenario(page: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
-    page.set_viewport_size({"width": 320, "height": 700})
-    page.add_init_script(seed_storage_script(scenario_storage()))
-    page.goto(base_url, wait_until="domcontentloaded")
-    wait_for_shell(page, timeout_ms)
+    _open_gallery(page, base_url, timeout_ms)
     open_toolbar_drawer(page, timeout_ms)
     before = collect_snapshot(page, "mobile-drawer-before-settings")
     assert_mobile_drawer_reachable(before)
@@ -944,7 +889,7 @@ def browser_scenario_catalog() -> list[BrowserScenario]:
             run_mobile_drawer_theme_scenario,
             has_touch=True,
         ),
-        BrowserScenario("viewer-overlay", 1440, 900, run_viewer_overlay_scenario),
+        BrowserScenario("viewer-overlay", 390, 520, run_viewer_overlay_scenario),
         BrowserScenario("compare-overlay", 1440, 900, run_compare_overlay_scenario),
         BrowserScenario("hover-preview", 1440, 900, run_hover_preview_scenario),
     ]

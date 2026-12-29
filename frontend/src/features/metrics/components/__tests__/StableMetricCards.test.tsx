@@ -2,21 +2,30 @@ import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import CategoricalCard from '../CategoricalCard'
 import MetricCategoryCard from '../MetricCategoryCard'
-import MetricHistogramCard from '../MetricHistogramCard'
+import MetricHistogramCard, { type MetricHistogramCardProps } from '../MetricHistogramCard'
+
+function renderHistogram(props: Partial<MetricHistogramCardProps>) {
+  return renderToStaticMarkup(
+    <MetricHistogramCard
+      metricKey="quality"
+      populationValues={[0, 1]}
+      filteredValues={[0, 1]}
+      filters={{ and: [] }}
+      onChangeRange={() => {}}
+      {...props}
+    />,
+  )
+}
 
 describe('stable metric card regions', () => {
   it('aligns a constant server distribution, filtered bars and selected value at one point', () => {
-    const html = renderToStaticMarkup(
-      <MetricHistogramCard
-        metricKey="confidence"
-        populationValues={[]}
-        populationHistogram={{ min: 0, max: 0, count: 2, bins: [2, 0, 0, 0] }}
-        filteredValues={[0]}
-        selectedValues={[0]}
-        filters={{ and: [] }}
-        onChangeRange={() => {}}
-      />,
-    )
+    const html = renderHistogram({
+      metricKey: 'confidence',
+      populationValues: [],
+      populationHistogram: { min: 0, max: 0, count: 2, bins: [2, 0, 0, 0] },
+      filteredValues: [0],
+      selectedValues: [0],
+    })
 
     expect(html).toContain('confidence distribution at 0')
     expect(html.match(/placeholder="0"/g)).toHaveLength(2)
@@ -27,10 +36,7 @@ describe('stable metric card regions', () => {
 
   it('keeps empty hints compact on focus and exposes each precise endpoint', () => {
     const values = [1.215798747233876e-6, 0.999996562346]
-    const html = renderToStaticMarkup(
-      <MetricHistogramCard metricKey="quality" populationValues={values} filteredValues={values}
-        filters={{ and: [] }} onChangeRange={() => {}} />,
-    )
+    const html = renderHistogram({ populationValues: values, filteredValues: values })
     expect(html).toContain('placeholder="≈0.00000122"')
     expect(html).toContain('placeholder="≈0.99999656"')
     for (const value of ['1.215798747233876e-6', '0.999996562346']) {
@@ -41,15 +47,11 @@ describe('stable metric card regions', () => {
   })
 
   it('clips an open highlight to the plot without supplying its missing endpoint', () => {
-    const render = (max: number) => renderToStaticMarkup(
-      <MetricHistogramCard
-        metricKey="quality"
-        populationValues={[1, 5]}
-        filteredValues={[]}
-        filters={{ and: [{ metricRange: { key: 'quality', max } }] }}
-        onChangeRange={() => {}}
-      />,
-    )
+    const render = (max: number) => renderHistogram({
+      populationValues: [1, 5],
+      filteredValues: [],
+      filters: { and: [{ metricRange: { key: 'quality', max } }] },
+    })
     const partial = render(2)
     expect(partial).toContain('placeholder="No minimum"')
     expect(partial).not.toContain('value="1"')
@@ -59,15 +61,10 @@ describe('stable metric card regions', () => {
   })
 
   it('shows the exact committed bounds, including a full-domain or out-of-domain filter', () => {
-    const render = (min: number, max: number) => renderToStaticMarkup(
-      <MetricHistogramCard
-        metricKey="quality"
-        populationValues={[0, 1]}
-        filteredValues={[]}
-        filters={{ and: [{ metricRange: { key: 'quality', min, max } }] }}
-        onChangeRange={() => {}}
-      />,
-    )
+    const render = (min: number, max: number) => renderHistogram({
+      filteredValues: [],
+      filters: { and: [{ metricRange: { key: 'quality', min, max } }] },
+    })
     const full = render(0, 1)
     expect(full).toContain('value="0"')
     expect(full).toContain('value="1"')
@@ -79,28 +76,19 @@ describe('stable metric card regions', () => {
   })
 
   it('does not pin an out-of-domain viewer selection to the edge of a different distribution', () => {
-    const render = (values: number[]) => renderToStaticMarkup(
-      <MetricHistogramCard
-        metricKey="quality"
-        populationValues={[0, 1]}
-        filteredValues={[0, 1]}
-        selectedValues={values}
-        filters={{ and: [] }}
-        onChangeRange={() => {}}
-      />,
-    )
-    const single = render([42])
+    const single = renderHistogram({ selectedValues: [42] })
     expect(single).toContain('Selected value: 42')
     expect(single).not.toContain('<line')
-    expect(render([-1, 2])).not.toContain('data-histogram-series="selection"')
+    expect(renderHistogram({ selectedValues: [-1, 2] })).not.toContain('data-histogram-series="selection"')
   })
 
   it('marks sparse selected bins without scaling their heights up to the selection', () => {
     const values = [...Array(10000).fill(0), 1]
-    const render = (selectedValues: number[]) => renderToStaticMarkup(
-      <MetricHistogramCard metricKey="quality" populationValues={values} filteredValues={values}
-        selectedValues={selectedValues} filters={{ and: [] }} onChangeRange={() => {}} />,
-    )
+    const render = (selectedValues: number[]) => renderHistogram({
+      populationValues: values,
+      filteredValues: values,
+      selectedValues,
+    })
     const sparse = render([0, 1]).split('data-histogram-series="selection"')[1]
     expect(sparse).toContain('data-selection-ticks')
     expect(sparse).toContain('height="1.5"')
@@ -108,16 +96,8 @@ describe('stable metric card regions', () => {
   })
 
   it('distinguishes missing, zero, and partially populated selections in one summary', () => {
-    const render = (selectionSize: number, selectedValues: number[]) => renderToStaticMarkup(
-      <MetricHistogramCard
-        metricKey="quality"
-        populationValues={[0, 1]}
-        filteredValues={[0, 1]}
-        selectedValues={selectedValues}
-        selectionSize={selectionSize}
-        filters={{ and: [] }}
-        onChangeRange={() => {}}
-      />,
+    const render = (selectionSize: number, selectedValues: number[]) => (
+      renderHistogram({ selectionSize, selectedValues })
     )
     expect(render(0, [])).toContain('No selection')
     expect(render(1, [])).toContain('Value: Missing')
@@ -143,16 +123,11 @@ describe('stable metric card regions', () => {
       filterIdentity: JSON.stringify(['quality', 0.4, 0.8]),
       value: { max: { value: '0.1', badInput: false }, showError: true },
     }]])
-    const render = (min: number) => renderToStaticMarkup(
-      <MetricHistogramCard
-        metricKey="quality"
-        edits={edits}
-        populationValues={[0, 1]}
-        filteredValues={[]}
-        filters={{ and: [{ metricRange: { key: 'quality', min, max: 0.8 } }] }}
-        onChangeRange={() => {}}
-      />,
-    )
+    const render = (min: number) => renderHistogram({
+      edits,
+      filteredValues: [],
+      filters: { and: [{ metricRange: { key: 'quality', min, max: 0.8 } }] },
+    })
     expect(render(0.4)).toContain('Min exceeds Max.')
     expect(render(0.3)).not.toContain('aria-invalid')
   })
@@ -225,15 +200,12 @@ describe('stable metric card regions', () => {
   })
 
   it('uses one fixed no-wrap histogram information slot', () => {
-    const html = renderToStaticMarkup(
-      <MetricHistogramCard
-        metricKey="quality_score"
-        populationValues={[0, 0.5, 1]}
-        filteredValues={[0, 0.5, 1]}
-        filters={{ and: [{ metricRange: { key: 'quality_score', min: 0.25, max: 0.75 } }] }}
-        onChangeRange={() => {}}
-      />,
-    )
+    const html = renderHistogram({
+      metricKey: 'quality_score',
+      populationValues: [0, 0.5, 1],
+      filteredValues: [0, 0.5, 1],
+      filters: { and: [{ metricRange: { key: 'quality_score', min: 0.25, max: 0.75 } }] },
+    })
 
     expect(html).toContain('data-histogram-footer="true"')
     expect(html).toContain('whitespace-nowrap')
@@ -245,16 +217,13 @@ describe('stable metric card regions', () => {
 
   it('marks rounded ticks and readings while preserving the exact score and endpoints', () => {
     const max = 0.9999849576361131
-    const html = renderToStaticMarkup(
-      <MetricHistogramCard
-        metricKey="score"
-        populationValues={[0, max]}
-        filteredValues={[max]}
-        selectedValues={[max]}
-        filters={{ and: [{ metricRange: { key: 'score', min: 0.3 } }] }}
-        onChangeRange={() => {}}
-      />,
-    )
+    const html = renderHistogram({
+      metricKey: 'score',
+      populationValues: [0, max],
+      filteredValues: [max],
+      selectedValues: [max],
+      filters: { and: [{ metricRange: { key: 'score', min: 0.3 } }] },
+    })
     expect(html).toContain(`Selected value: ${max}`)
     expect(html).toContain(`score distribution from 0 to ${max}`)
     const footer = html.split('data-histogram-footer')[1]
@@ -264,13 +233,10 @@ describe('stable metric card regions', () => {
 
   it('rounds the resting display without changing either input or hiding narrow intervals', () => {
     const min = 0.123456789
-    const fields = (max: number) => renderToStaticMarkup(
-      <MetricHistogramCard
-        metricKey="score" populationValues={[0, 1]} filteredValues={[0, 1]}
-        filters={{ and: [{ metricRange: { key: 'score', min, max } }] }}
-        onChangeRange={() => {}}
-      />,
-    ).split('histogram-fields')[1]
+    const fields = (max: number) => renderHistogram({
+      metricKey: 'score',
+      filters: { and: [{ metricRange: { key: 'score', min, max } }] },
+    }).split('histogram-fields')[1]
     const ordinary = fields(0.9555555555555556)
     expect(ordinary).toContain('value="0.123456789"')
     expect(ordinary).toContain('value="0.9555555555555556"')
@@ -282,40 +248,34 @@ describe('stable metric card regions', () => {
   })
 
   it('uses the supplied bin count for the plot, overlays and selection marker', () => {
-    const html = renderToStaticMarkup(
-      <MetricHistogramCard
-        metricKey="quality_score"
-        populationValues={[]}
-        populationHistogram={{ min: 0, max: 1, count: 3, bins: [1, 0, 1, 1] }}
-        filteredValues={[0, 1]}
-        selectedValues={[1]}
-        filters={{ and: [] }}
-        onChangeRange={() => {}}
-      />,
-    )
+    const html = renderHistogram({
+      metricKey: 'quality_score',
+      populationValues: [],
+      populationHistogram: { min: 0, max: 1, count: 3, bins: [1, 0, 1, 1] },
+      selectedValues: [1],
+    })
 
     expect(html).toContain('viewBox="0 0 4 100"')
     expect(html.match(/<rect /g)).toHaveLength(8)
     expect(html).toContain('x1="3.5"')
   })
 
-  it('uses the same fixed card and body shells for pending, empty, and ready content', () => {
-    const render = (state: 'pending' | 'error' | 'ready', values: number[]) => renderToStaticMarkup(
-      <MetricHistogramCard
-        metricKey="quality_score"
-        populationValues={values}
-        filteredValues={values}
-        state={state}
-        filters={{ and: [] }}
-        onChangeRange={() => {}}
-      />,
-    )
-
-    for (const html of [render('pending', []), render('error', []), render('ready', []), render('ready', [1, 2])]) {
-      expect(html).toContain('ui-card flex h-96 flex-col')
-      expect(html).toContain('data-histogram-footer="true"')
-      expect(html).toContain('data-card-action="clear"')
-    }
+  it.each([
+    ['pending', []],
+    ['error', []],
+    ['ready', []],
+    ['ready', [1, 2]],
+  ] as const)('uses the same fixed card and body shells when %s with values %j', (state, values) => {
+    const population = [...values]
+    const html = renderHistogram({
+      metricKey: 'quality_score',
+      populationValues: population,
+      filteredValues: population,
+      state,
+    })
+    expect(html).toContain('ui-card flex h-96 flex-col')
+    expect(html).toContain('data-histogram-footer="true"')
+    expect(html).toContain('data-card-action="clear"')
   })
 
   it('keeps header and row count roles present when filtering and selection are inactive', () => {

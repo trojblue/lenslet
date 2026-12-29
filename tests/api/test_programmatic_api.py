@@ -3,11 +3,13 @@ from __future__ import annotations
 from collections.abc import Callable
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
-from typing import Any
+from unittest.mock import ANY, patch
 
 import lenslet.api as api
 import lenslet.server as server
 import pytest
+
+from tests.helpers import make_image
 
 
 @pytest.mark.parametrize("probe", [False, True])
@@ -15,15 +17,15 @@ def test_python_launchers_can_defer_remote_measurements_without_losing_local_siz
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: bool,
 ) -> None:
     from fastapi import FastAPI
-    from PIL import Image
 
     from lenslet.storage.source.media import MediaReadService
     from lenslet.web.context import get_app_context
 
     local = tmp_path / "local.jpg"
-    Image.new("RGB", (32, 20)).save(local)
+    make_image(local, (32, 20), "black")
     remote = "s3://images/remote.jpg"
     reads: list[str] = []
+    inspected: list[str] = []
 
     def measure(
         _self: MediaReadService, source: str, _name: str, *, path: str | None = None,
@@ -31,8 +33,9 @@ def test_python_launchers_can_defer_remote_measurements_without_losing_local_siz
         reads.append(source)
         return (24, 16), 123
 
-    def inspect_app(app: FastAPI, **_kwargs: Any) -> None:
+    def inspect_app(app: FastAPI, **_kwargs: object) -> None:
         context = get_app_context(app)
+        inspected.append(context.storage_mode)
         storage = context.storage
         assert reads == ([remote] if probe else [])
         if context.storage_mode == "table":
@@ -55,6 +58,7 @@ def test_python_launchers_can_defer_remote_measurements_without_losing_local_siz
             blocking=True, source_column="source", path_column="path", base_dir=str(tmp_path), **opts,
         ),
     )
+    assert inspected == ["dataset", "table"]
 
 
 def test_nonblocking_workers_can_start_without_fork(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -79,7 +83,9 @@ def test_nonblocking_workers_can_start_without_fork(monkeypatch: pytest.MonkeyPa
     assert all(callable(worker) for worker in started)
 
 
-def test_subprocess_banners_repeat_only_browser_ready_addresses(capsys: pytest.CaptureFixture[str]) -> None:
+def test_subprocess_banners_repeat_only_browser_ready_addresses(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     api._print_dataset_launch_banner(
         datasets={"demo": ["a.jpg"]}, host="0.0.0.0", port=7070, process_id=101,
     )
@@ -93,155 +99,65 @@ def test_subprocess_banners_repeat_only_browser_ready_addresses(capsys: pytest.C
     assert "http://::" not in output
 
 
-def test_launch_blocking_builds_dataset_app_and_runs_server(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_launch_blocking_builds_dataset_app_and_runs_server() -> None:
     datasets = {"demo": ["a.jpg"]}
-    sentinel_app = object()
-    created: dict[str, Any] = {}
-    banner_calls: list[dict[str, Any]] = []
-    server_calls: dict[str, Any] = {}
-
-    def _fake_create_app_from_datasets(
-        payload: dict[str, list[str]],
-        *,
-        options,
-    ) -> object:
-        created["datasets"] = payload
-        created["show_source"] = options.show_source
-        created["options"] = options
-        return sentinel_app
-
-    def _fake_banner(**kwargs: Any) -> None:
-        banner_calls.append(kwargs)
-
-    def _fake_run_browse_server(app: object, *, host: str, port: int, log_level: str) -> None:
-        server_calls["app"] = app
-        server_calls["host"] = host
-        server_calls["port"] = port
-        server_calls["log_level"] = log_level
-
-    monkeypatch.setattr(server, "create_app_from_datasets", _fake_create_app_from_datasets)
-    monkeypatch.setattr(api, "_print_dataset_launch_banner", _fake_banner)
-    monkeypatch.setattr("lenslet.web.serve.run_browse_server", _fake_run_browse_server)
-
-    process = api.launch(
-        datasets,
-        api.LaunchOptions(
-            blocking=True,
-            port=8080,
-            thumb_size=512,
-            thumb_quality=81,
-            show_source=False,
-            verbose=True,
-        ),
+    options = api.LaunchOptions(
+        blocking=True, port=8080, thumb_size=512, thumb_quality=81, show_source=False, verbose=True,
     )
+    with (
+        patch.object(server, "create_app_from_datasets", autospec=True) as create,
+        patch.object(api, "_print_dataset_launch_banner", autospec=True) as banner,
+        patch("lenslet.web.serve.run_browse_server", autospec=True) as run,
+    ):
+        process = api.launch(datasets, options)
 
     assert process is None
-    assert created["datasets"] == datasets
-    assert created["show_source"] is False
-    assert created["options"].browse.thumb_size == 512
-    assert created["options"].browse.thumb_quality == 81
-    assert server_calls == {
-        "app": sentinel_app,
-        "host": "127.0.0.1",
-        "port": 8080,
-        "log_level": "info",
-    }
-    assert banner_calls == [
-        {
-            "datasets": datasets,
-            "host": "127.0.0.1",
-            "port": 8080,
-            "process_id": None,
-        }
-    ]
+    create.assert_called_once_with(datasets, options=ANY)
+    app_options = create.call_args.kwargs["options"]
+    assert app_options.show_source is False
+    assert app_options.browse.thumb_size == 512
+    assert app_options.browse.thumb_quality == 81
+    run.assert_called_once_with(create.return_value, host="127.0.0.1", port=8080, log_level="info")
+    banner.assert_called_once_with(datasets=datasets, host="127.0.0.1", port=8080, process_id=None)
 
 
-def test_launch_table_nonblocking_spawns_process_and_runs_worker(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_launch_table_nonblocking_spawns_process_and_runs_worker() -> None:
     table = [{"path": "gallery/a.jpg", "source": "/tmp/a.jpg"}]
-    sentinel_app = object()
-    created: dict[str, Any] = {}
-    banner_calls: list[dict[str, Any]] = []
-    server_calls: dict[str, Any] = {}
-    process_state: dict[str, Any] = {}
-
-    def _fake_create_app_from_table(
-        *,
-        table: object,
-        options,
-    ) -> object:
-        created["table"] = table
-        created["base_dir"] = options.base_dir
-        created["source_column"] = options.source_column
-        created["path_column"] = options.path_column
-        created["show_source"] = options.show_source
-        created["options"] = options
-        return sentinel_app
-
-    def _fake_banner(**kwargs: Any) -> None:
-        banner_calls.append(kwargs)
-
-    def _fake_run_browse_server(app: object, *, host: str, port: int, log_level: str) -> None:
-        server_calls["app"] = app
-        server_calls["host"] = host
-        server_calls["port"] = port
-        server_calls["log_level"] = log_level
-
-    class _FakeProcess:
-        def __init__(self, *, target, daemon: bool):
-            process_state["daemon"] = daemon
-            self._target = target
-            self.pid = 4242
-
-        def start(self) -> None:
-            process_state["started"] = True
-            self._target()
-
-    monkeypatch.setattr(server, "create_app_from_table", _fake_create_app_from_table)
-    monkeypatch.setattr(api, "_print_table_launch_banner", _fake_banner)
-    monkeypatch.setattr(api.mp, "Process", _FakeProcess)
-    monkeypatch.setattr("lenslet.web.serve.run_browse_server", _fake_run_browse_server)
-
-    api.launch_table(
-        table,
-        api.TableLaunchOptions(
-            blocking=False,
-            host="0.0.0.0",
-            port=9090,
-            source_column="source",
-            path_column="display_path",
-            base_dir="/data",
-        ),
+    options = api.TableLaunchOptions(
+        blocking=False,
+        host="0.0.0.0",
+        port=9090,
+        source_column="source",
+        path_column="display_path",
+        base_dir="/data",
     )
+    with (
+        patch.object(server, "create_app_from_table", autospec=True) as create,
+        patch.object(api, "_print_table_launch_banner", autospec=True) as banner,
+        patch.object(api.mp, "Process", autospec=True) as process,
+        patch("lenslet.web.serve.run_browse_server", autospec=True) as run,
+    ):
+        process.return_value.pid = 4242
+        process.return_value.start.side_effect = lambda: process.call_args.kwargs["target"]()
+        worker = api.launch_table(table, options)
 
-    assert created["table"] == table
-    assert created["base_dir"] == "/data"
-    assert created["source_column"] == "source"
-    assert created["path_column"] == "display_path"
-    assert created["show_source"] is True
-    assert created["options"].browse.thumb_size == 384
-    assert created["options"].browse.thumb_quality == 70
-    assert created["options"].trusted_write_origins == (
+    process.assert_called_once_with(target=ANY, daemon=False)
+    assert worker is process.return_value
+    process.return_value.start.assert_called_once_with()
+    create.assert_called_once_with(table=table, options=ANY)
+    app_options = create.call_args.kwargs["options"]
+    assert app_options.base_dir == "/data"
+    assert app_options.source_column == "source"
+    assert app_options.path_column == "display_path"
+    assert app_options.show_source is True
+    assert app_options.browse.thumb_size == 384
+    assert app_options.browse.thumb_quality == 70
+    assert app_options.trusted_write_origins == (
         "http://127.0.0.1:9090",
         "http://localhost:9090",
         "http://[::1]:9090",
     )
-    assert process_state == {"daemon": False, "started": True}
-    assert server_calls == {
-        "app": sentinel_app,
-        "host": "0.0.0.0",
-        "port": 9090,
-        "log_level": "warning",
-    }
-    assert banner_calls == [
-        {
-            "table": table,
-            "host": "0.0.0.0",
-            "port": 9090,
-            "source_column": "source",
-            "process_id": 4242,
-        }
-    ]
+    run.assert_called_once_with(create.return_value, host="0.0.0.0", port=9090, log_level="warning")
+    banner.assert_called_once_with(
+        table=table, host="0.0.0.0", port=9090, source_column="source", process_id=4242,
+    )

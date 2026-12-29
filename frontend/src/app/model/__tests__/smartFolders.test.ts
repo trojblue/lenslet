@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { makeDerivedMetricSpec } from '../../../lib/__tests__/fixtures'
 import { FetchError } from '../../../lib/fetcher'
-import type { DerivedMetricSpec, SavedView, ViewState } from '../../../lib/types'
+import type { SavedView, ViewState } from '../../../lib/types'
 import {
   buildSmartFolderExport,
   createSavedViewDraft,
@@ -28,18 +29,6 @@ function makeSavedView(overrides: Partial<SavedView> = {}): SavedView {
   }
 }
 
-function makeDerivedSpec(overrides: Partial<DerivedMetricSpec> = {}): DerivedMetricSpec {
-  return {
-    version: 1,
-    id: 'rubric_1',
-    name: 'Rubric score',
-    intercept: 0,
-    numericTerms: [{ key: 'q1', weight: 1, missing: 'invalid', zNormalize: false }],
-    categoricalTerms: [],
-    ...overrides,
-  }
-}
-
 describe('smart folder persistence helpers', () => {
   it('saves and exports the full order and detects a change only to a tie-breaker', () => {
     const view = makeViewState({
@@ -48,7 +37,7 @@ describe('smart folder persistence helpers', () => {
         { kind: 'builtin', key: 'rating', dir: 'asc' },
         { kind: 'metric', key: '@derived/rubric_1', dir: 'desc' },
       ] },
-      derivedMetric: makeDerivedSpec(),
+      derivedMetric: makeDerivedMetricSpec(),
     })
     const draft = createSavedViewDraft('Keepers', [], '/cats', view, 'night')
     const exported = JSON.parse(buildSmartFolderExport(draft).json).views[0]
@@ -58,7 +47,7 @@ describe('smart folder persistence helpers', () => {
     view.sort.thenBy![1].dir = 'desc'
     expect(stale()).toBe(true)
     expect(draft.view.sort.thenBy![1].dir).toBe('asc')
-    view.derivedMetric = makeDerivedSpec({ name: '/private/name' })
+    view.derivedMetric = makeDerivedMetricSpec({ name: '/private/name' })
     expect(smartFolderSharing('/cats', view, '')).toEqual({
       blocked: false, message: 'Everyone with access can see your sort fields and score formula.',
     })
@@ -167,7 +156,7 @@ describe('smart folder persistence helpers', () => {
     const viewState = makeViewState({
       sort: { kind: 'metric', key: '@derived/rubric_1', dir: 'desc' },
       selectedMetric: '@derived/rubric_1',
-      derivedMetric: makeDerivedSpec(),
+      derivedMetric: makeDerivedMetricSpec(),
       filters: {
         and: [{ metricRange: { key: '@derived/rubric_1', min: 0, max: 10 } }],
       },
@@ -198,7 +187,7 @@ describe('smart folder persistence helpers', () => {
     const changedSpecView = makeViewState({
       sort: { kind: 'metric', key: '@derived/rubric_1', dir: 'desc' },
       selectedMetric: '@derived/rubric_1',
-      derivedMetric: makeDerivedSpec({ intercept: 1 }),
+      derivedMetric: makeDerivedMetricSpec({ intercept: 1 }),
     })
 
     expect(shouldClearActiveSavedView('recent-cats', [savedView], '/cats', savedView.view)).toBe(false)

@@ -1,11 +1,11 @@
-import type { PendingSidecarEdit } from './items'
+import { tagsEqual } from '../lib/tags'
+import { editedBaseline, type EditBaseline, type PendingSidecarEdit, type UpdateFields as Fields } from './sidecarEdits'
 import type { LabelPersistenceSnapshot } from './labelPersistence'
 import type { AcceptedEventIdentity, Sidecar, SidecarMutationResponse } from '../lib/types'
-import { editedBaseline } from './sidecarRecovery'
 
 export type AcceptedAnnotation = {
-  fields: PendingSidecarEdit['fields']
-  before: NonNullable<PendingSidecarEdit['baseline']>
+  fields: Fields
+  before: EditBaseline
   epoch: string
   eventId: number | null
   version: number
@@ -18,14 +18,12 @@ type LocalWrite = AcceptedAnnotation & {
   // If the user next replaces every tag, its original order matters.
   group?: { before: string[]; after: string[] }
 }
-type Fields = AcceptedAnnotation['fields']
 
 function inheritTagBaseline(old: LocalWrite, write: LocalWrite) {
   const before = write.group?.before ?? write.before.tags
   const after = old.group?.after ?? old.fields.tags
   const original = old.group?.before ?? old.before.tags
-  if (!before || !original || !Array.isArray(after) || after.length !== before.length
-    || !after.every((tag, index) => tag === before[index])) return
+  if (!before || !original || !Array.isArray(after) || !tagsEqual(after, before)) return
   if (write.group) write.group.before = original
   else if (Array.isArray(write.fields.tags)) write.before.tags = original
 }
@@ -66,9 +64,7 @@ function afterPeer(write: LocalWrite, current: Sidecar): Fields {
   const before = write.before.tags ?? []
   const shared = current.tags
   const after = Array.isArray(tags) ? tags : write.group?.after
-  if (after && after.length === shared.length && after.every((tag, i) => tag === shared[i])) {
-    return fields
-  }
+  if (after && tagsEqual(after, shared)) return fields
   // A later list can include another reviewer's independent tags. Retain
   // membership changes only, never restore the old list on top of theirs.
   const change = tagChanges(tags, before)

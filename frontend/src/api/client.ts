@@ -1,15 +1,8 @@
-import { fetchJSON, fetchBlob, isCompactThumbnail, isNoStoreBlob } from '../lib/fetcher'
+import { fetchJSON, fetchBlob } from '../lib/fetcher'
 import { isDerivedMetricKey } from '../lib/metrics'
 import { metricSortKeys } from '../lib/sort'
-import { fileCache, previewCache, thumbCache } from '../lib/blobCache'
-import type { BrowseEndpoint, RequestPriority } from '../lib/browseHotpath'
-import type { PreviewSize } from '../lib/previewSize'
-import {
-  cancelBrowseRequests as cancelBudgetedBrowseRequests,
-  getBrowseRequestBudgetSnapshot,
-  runWithRequestBudget,
-  resetBrowseRequestBudgetForTests,
-} from './requestBudget'
+import { mediaRequests } from './media'
+import { runWithRequestBudget, resetBrowseRequestBudgetForTests } from './requestBudget'
 import type {
   BrowseFolderPayload,
   BrowseQueryRequest,
@@ -41,34 +34,13 @@ import type {
 import { notifyWorkspaceChanged } from '../lib/workspace'
 import { apiUrl, workspaceResourceUrl } from './base'
 
-const MAX_PREFETCH_SIZE = 40 * 1024 * 1024
-const THUMB_PREFETCH_MAX_QUEUED = 256
-// Allow the remote source's 30s read timeout plus connection and decode time.
-const PREVIEW_TIMEOUT_MS = 40_000
-export type FullFilePrefetchContext = 'viewer' | 'compare'
-export type HoverPreviewRequest = {
-  promise: Promise<Blob>
-  abort?: () => void
-  claimForViewer?: () => void
-}
-
-function isFullFilePrefetchContext(value: unknown): value is FullFilePrefetchContext {
-  return value === 'viewer' || value === 'compare'
-}
-
-function thumbUrl(path: string, compact: boolean): string {
-  return apiUrl(`/thumb?path=${encodeURIComponent(path)}${compact ? '&compact=1' : ''}`)
-}
-
-function fileUrl(path: string): string {
-  return apiUrl(`/file?path=${encodeURIComponent(path)}`)
-}
+export { cancelBrowseRequests } from './requestBudget'
+export type { HoverPreviewRequest, FullFilePrefetchContext } from './media'
 
 const CLIENT_ID_SESSION_KEY = 'lenslet.client_id.session'
 const RECONNECT_BASE_MS = 1000
 const RECONNECT_MAX_MS = 30_000
 const RECONNECT_MAX_ATTEMPTS = 5
-const FALLBACK_POLLING_ENABLED = true
 
 let cachedClientId: string | null = null
 let eventCursor: { id: number; epoch?: string } | null = null
@@ -83,96 +55,31 @@ function canUseEventSource(): boolean {
   return typeof window !== 'undefined' && typeof EventSource !== 'undefined'
 }
 
-function safeStorageGet(storage: Storage | null, key: string): string | null {
-  if (!storage) return null
-  try {
-    return storage.getItem(key)
-  } catch {
-    return null
-  }
-}
-
-function safeStorageSet(storage: Storage | null, key: string, value: string): void {
-  if (!storage) return
-  try {
-    storage.setItem(key, value)
-  } catch {
-    // Ignore persistence errors
-  }
-}
-
-function buildFingerprintSeed(): string {
-  if (typeof navigator === 'undefined') return 'server'
-  const ua = navigator.userAgent || ''
-  const lang = navigator.language || ''
-  const platform = navigator.platform || ''
-  const tz = typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone || '' : ''
-  const screenInfo = typeof screen !== 'undefined'
-    ? `${screen.width}x${screen.height}x${screen.colorDepth}`
-    : ''
-  return [ua, lang, platform, tz, screenInfo].join('|')
-}
-
-function hashFingerprint(seed: string): string {
-  // Simple FNV-1a 32-bit hash for stable, non-crypto IDs.
-  let hash = 0x811c9dc5
-  for (let i = 0; i < seed.length; i += 1) {
-    hash ^= seed.charCodeAt(i)
-    hash = (hash * 0x01000193) >>> 0
-  }
-  return hash.toString(16).padStart(8, '0')
-}
-
-function generateClientId(): string {
-  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
-    return crypto.randomUUID()
-  }
-  return `client_${Math.random().toString(36).slice(2, 10)}_${Date.now()}`
-}
-
-function cacheClientId(clientId: string): string {
-  cachedClientId = clientId
-  return clientId
-}
-
-function getSessionStorage(): Storage | null {
-  if (typeof window === 'undefined') return null
-  try {
-    return window.sessionStorage
-  } catch {
-    return null
-  }
-}
-
+// Query ownership follows a tab. When session storage is unavailable,
+// keep the same random ID in memory for the lifetime of the page.
 export function ensureClientId(): string {
   if (cachedClientId) return cachedClientId
-  const session = getSessionStorage()
-
-  const sessionClientId = safeStorageGet(session, CLIENT_ID_SESSION_KEY)
-  if (sessionClientId) {
-    return cacheClientId(sessionClientId)
+  try {
+    cachedClientId = globalThis.window?.sessionStorage?.getItem(CLIENT_ID_SESSION_KEY) ?? null
+  } catch { /* storage can be disabled */ }
+  if (!cachedClientId) {
+    cachedClientId = globalThis.crypto?.randomUUID?.()
+      ?? `client_${Math.random().toString(36).slice(2, 10)}_${Date.now()}`
+    try {
+      globalThis.window?.sessionStorage?.setItem(CLIENT_ID_SESSION_KEY, cachedClientId)
+    } catch { /* the in-memory ID still owns this session */ }
   }
-
-  if (session) {
-    const nextSessionClientId = generateClientId()
-    safeStorageSet(session, CLIENT_ID_SESSION_KEY, nextSessionClientId)
-    return cacheClientId(nextSessionClientId)
-  }
-
-  const fallback = `fp_${hashFingerprint(buildFingerprintSeed())}_${Math.random().toString(36).slice(2, 8)}`
-  return cacheClientId(fallback)
+  return cachedClientId
 }
 
 export function makeIdempotencyKey(prefix = 'lenslet'): string {
   idempotencyCounter += 1
-  const nonce = typeof crypto !== 'undefined' && 'randomUUID' in crypto
-    ? crypto.randomUUID()
-    : `nonce_${Math.random().toString(36).slice(2, 10)}_${Date.now()}_${idempotencyCounter}`
+  const nonce = globalThis.crypto?.randomUUID?.()
+    ?? `nonce_${Math.random().toString(36).slice(2, 10)}_${Date.now()}_${idempotencyCounter}`
   return `${prefix}:${ensureClientId()}:${nonce}`
 }
 
 function buildEventsUrl(): string {
-  if (typeof window === 'undefined') return apiUrl('/events')
   const url = new URL(workspaceResourceUrl('/events'), window.location.origin)
   if (eventCursor !== null) {
     url.searchParams.set('last_event_id', String(eventCursor.id))
@@ -221,17 +128,13 @@ const healthRefreshListeners = new Set<() => void>()
 
 function notifyStatus(next: ConnectionStatus) {
   connectionStatus = next
-  for (const listener of statusListeners) {
-    listener(next)
-  }
+  for (const listener of statusListeners) listener(next)
 }
 
 function notifyPolling(next: boolean) {
   if (pollingEnabled === next) return
   pollingEnabled = next
-  for (const listener of pollingListeners) {
-    listener(next)
-  }
+  for (const listener of pollingListeners) listener(next)
 }
 
 function clearReconnectTimer() {
@@ -248,12 +151,10 @@ function resetReconnect() {
 function scheduleReconnect(): void {
   if (!reconnectEnabled || reconnectTimer != null) return
   reconnectAttempt += 1
-  const delay = Math.min(RECONNECT_BASE_MS * Math.pow(2, reconnectAttempt - 1), RECONNECT_MAX_MS)
+  const delay = Math.min(RECONNECT_BASE_MS * 2 ** (reconnectAttempt - 1), RECONNECT_MAX_MS)
   if (reconnectAttempt >= RECONNECT_MAX_ATTEMPTS) {
     notifyStatus('offline')
-    if (FALLBACK_POLLING_ENABLED) {
-      notifyPolling(true)
-    }
+    notifyPolling(true)
   } else {
     notifyStatus('reconnecting')
   }
@@ -270,11 +171,7 @@ function openEventSource(): void {
     eventSource = null
   }
   if (eventSource) return
-  if (reconnectAttempt > 0) {
-    notifyStatus('reconnecting')
-  } else {
-    notifyStatus('connecting')
-  }
+  notifyStatus(reconnectAttempt > 0 ? 'reconnecting' : 'connecting')
   const es = new EventSource(buildEventsUrl())
   eventSource = es
 
@@ -292,13 +189,10 @@ function openEventSource(): void {
     for (const listener of eventListeners) listener(event)
   }
 
-  es.addEventListener('sync-required', handle('sync-required'))
-  es.addEventListener('item-updated', handle('item-updated'))
-  es.addEventListener('metrics-updated', handle('metrics-updated'))
-  es.addEventListener('persistence', handle('persistence'))
-  es.addEventListener('presence', handle('presence'))
-  es.addEventListener('table-source', handle('table-source'))
-  es.addEventListener('views-updated', handle('views-updated'))
+  const types: SyncEvent['type'][] = [
+    'sync-required', 'item-updated', 'metrics-updated', 'persistence', 'presence', 'table-source', 'views-updated',
+  ]
+  for (const type of types) es.addEventListener(type, handle(type))
   es.addEventListener('workspace-changed', () => {
     if (eventSource === es) notifyWorkspaceChanged()
   })
@@ -328,37 +222,28 @@ export function connectEvents(initialEventId: number, epoch?: string): void {
 
 export function disconnectEvents(): void {
   reconnectEnabled = false
-  clearReconnectTimer()
-  reconnectAttempt = 0
-  if (eventSource) {
-    eventSource.close()
-    eventSource = null
-  }
+  resetReconnect()
+  eventSource?.close()
+  eventSource = null
   notifyPolling(false)
   notifyStatus('offline')
 }
 
 export function subscribeEvents(listener: (evt: SyncEvent) => void): () => void {
   eventListeners.add(listener)
-  return () => {
-    eventListeners.delete(listener)
-  }
+  return () => eventListeners.delete(listener)
 }
 
 export function subscribeEventStatus(listener: (status: ConnectionStatus) => void): () => void {
   statusListeners.add(listener)
   listener(connectionStatus)
-  return () => {
-    statusListeners.delete(listener)
-  }
+  return () => statusListeners.delete(listener)
 }
 
 export function subscribePollingStatus(listener: (enabled: boolean) => void): () => void {
   pollingListeners.add(listener)
   listener(pollingEnabled)
-  return () => {
-    pollingListeners.delete(listener)
-  }
+  return () => pollingListeners.delete(listener)
 }
 
 export function requestHealthRefresh(): void {
@@ -382,24 +267,17 @@ export function __resetClientStateForTests(): void {
   cachedClientId = null
   eventCursor = null
   idempotencyCounter = 0
-  clearReconnectTimer()
-  reconnectAttempt = 0
+  resetReconnect()
   reconnectEnabled = true
   notifyPolling(false)
   eventListeners.clear()
   statusListeners.clear()
   pollingListeners.clear()
   healthRefreshListeners.clear()
-  if (eventSource) {
-    eventSource.close()
-    eventSource = null
-  }
+  eventSource?.close()
+  eventSource = null
   connectionStatus = 'idle'
   resetBrowseRequestBudgetForTests()
-}
-
-export function cancelBrowseRequests(endpoints?: readonly BrowseEndpoint[]): void {
-  cancelBudgetedBrowseRequests(endpoints)
 }
 
 function postPresenceKeepalive(path: string, payload: unknown): boolean {
@@ -437,11 +315,17 @@ export function dispatchPresenceLeave(galleryId: string, leaseId: string, pendin
   })
 }
 
-function postPresenceJSON<TResponse>(path: string, payload: unknown): Promise<TResponse> {
-  return fetchJSON<TResponse>(apiUrl(path), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+function jsonPost(payload: unknown, signal?: AbortSignal) {
+  return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal }
+}
+
+function postJSON<T>(path: string, payload: unknown): Promise<T> {
+  return fetchJSON<T>(apiUrl(path), jsonPost(payload)).promise
+}
+
+function readItem<T>(endpoint: string, path: string, signal?: AbortSignal): Promise<T> {
+  return fetchJSON<T>(apiUrl(`${endpoint}?path=${encodeURIComponent(path)}`), {
+    signal, scope: 'image-column',
   }).promise
 }
 
@@ -486,10 +370,6 @@ export function buildFolderQuery(path: string, options?: GetFolderOptions): stri
   return params.toString()
 }
 
-function folderPayloadCount(folder: BrowseFolderPayload): number {
-  return folder.total_items ?? folder.items.length
-}
-
 // Abort queued pages as well as active fetches, releasing the shared folder budget.
 function folderRequest<T>(task: ReturnType<typeof runWithRequestBudget<T>>, signal?: AbortSignal): Promise<T> {
   if (!signal) return task.promise
@@ -502,70 +382,39 @@ function folderRequest<T>(task: ReturnType<typeof runWithRequestBudget<T>>, sign
   return task.promise.finally(() => signal.removeEventListener('abort', abortTask))
 }
 
-function fetchThumbnail(path: string, intent?: RequestPriority | 'idle', compact = false) {
-  return runWithRequestBudget('thumb', priority => {
-    const url = thumbUrl(path, compact)
-    // Only grid cells supply an explicit priority. A queued neighbor can
-    // become the keyboard destination before its transfer starts.
-    const focused = intent !== undefined && intent !== 'idle' && priority === 'demand'
-      && typeof window !== 'undefined' && new URL(url, window.location.origin).origin === window.location.origin
-    return fetchBlob(url, {
-      timeoutMs: PREVIEW_TIMEOUT_MS,
-      priority: intent === 'idle' ? 'low' : 'auto',
-      ...(focused && { mode: 'same-origin', headers: { 'x-lenslet-focus': '1' } }),
+function getFolder(path: string, options?: GetFolderOptions) {
+  const task = runWithRequestBudget('folders', () =>
+    fetchJSON<BrowseFolderPayload>(apiUrl(`/folders?${buildFolderQuery(path, options)}`), {
+      scope: 'image-column', signal: options?.signal,
+    }),
+    options?.priority,
+  )
+  return folderRequest(task, options?.signal)
+}
+
+type QueryOptions = ApiRequestOptions & { priority?: FolderPriority }
+
+function runAnalysis<T>(endpoint: 'folders' | 'facets', body: BrowseQueryRequest, options?: QueryOptions) {
+  const path = endpoint === 'folders' ? '/folders/query' : '/folders/facets'
+  const task = runWithRequestBudget(endpoint, () => {
+    const request = jsonPost(body, options?.signal)
+    const ownership = analysisOwnershipHeaders(options?.queryRevision, options?.analysisChannel)
+    return fetchJSON<T>(apiUrl(path), {
+      ...request, scope: 'image-column', headers: { ...request.headers, ...ownership },
     })
-  }, intent === 'idle' ? 'prefetch' : intent)
-}
-
-// Share the active transfer, even if a resize changes the fit. A later
-// large view can replace a compact copy, never the other way around.
-const compactPreviews = new WeakSet<Blob>()
-
-function fetchPreview(path: string, priority: RequestPriority, size: PreviewSize) {
-  const edge = size === 'compact' ? '&edge=1280' : ''
-  const url = apiUrl(`/preview?path=${encodeURIComponent(path)}${edge}`)
-  const read = runWithRequestBudget('file', () => fetchBlob(url, {
-    timeoutMs: PREVIEW_TIMEOUT_MS,
-    redirect: 'error',
-    headers: priority === 'prefetch' ? { 'x-lenslet-prefetch': 'viewer' } : undefined,
-  }), priority)
-  if (!edge) return read
-  return { ...read, promise: read.promise.then(blob => {
-    compactPreviews.add(blob)
-    return blob
-  }) }
-}
-
-function getPreview(path: string, signal?: AbortSignal, size: PreviewSize = 'standard'): Promise<Blob> {
-  if (!signal?.aborted) previewCache.prioritize(path)
-  return previewCache.getOrFetch(path, () => fetchPreview(path, 'demand', size), {
-    signal, acceptCached: size === 'standard' ? blob => !compactPreviews.has(blob) : undefined,
-  })
+  }, options?.priority)
+  return folderRequest(task, options?.signal)
 }
 
 export const api = {
-  getFolder: (path: string, options?: GetFolderOptions): Promise<BrowseFolderPayload> => {
-    const task = runWithRequestBudget('folders', () =>
-      fetchJSON<BrowseFolderPayload>(apiUrl(`/folders?${buildFolderQuery(path, options)}`), {
-        signal: options?.signal,
-        scope: 'image-column',
-      }),
-      options?.priority,
-    )
-    return folderRequest(task, options?.signal)
-  },
+  ...mediaRequests,
+  getFolder,
 
-  getFolderCount: (path: string): Promise<number> => {
-    return runWithRequestBudget('folders', () =>
-      fetchJSON<BrowseFolderPayload>(
-        apiUrl(`/folders?${buildFolderQuery(path, { recursive: true, countOnly: true })}`),
-        { scope: 'image-column' },
-      ),
-      'visible',
-    ).promise.then(folderPayloadCount)
-  },
+  getFolderCount: (path: string) =>
+    getFolder(path, { recursive: true, countOnly: true, priority: 'visible' })
+      .then(folder => folder.total_items ?? folder.items.length),
 
-  getFolderFields: (path: string): Promise<BrowseFieldCapabilitiesPayload> => {
+  getFolderFields: (path: string) => {
     const params = buildFolderQuery(path, { recursive: true })
     return runWithRequestBudget('folders', () =>
       fetchJSON<BrowseFieldCapabilitiesPayload>(apiUrl(`/folders/fields?${params}`), { scope: 'image-column' }),
@@ -582,40 +431,11 @@ export const api = {
     ).promise
   },
 
-  queryFolderFacets: (body: BrowseQueryRequest, options?: ApiRequestOptions): Promise<BrowseFacetsPayload> => {
-    const task = runWithRequestBudget('facets', () =>
-      fetchJSON<BrowseFacetsPayload>(apiUrl('/folders/facets'), {
-        scope: 'image-column',
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...analysisOwnershipHeaders(options?.queryRevision, options?.analysisChannel),
-        },
-        body: JSON.stringify(body),
-        signal: options?.signal,
-      }),
-    )
-    return folderRequest(task, options?.signal)
-  },
+  queryFolderFacets: (body: BrowseQueryRequest, options?: ApiRequestOptions) =>
+    runAnalysis<BrowseFacetsPayload>('facets', body, options),
 
-  queryFolder: (
-    body: BrowseQueryRequest,
-    options?: ApiRequestOptions & { priority?: FolderPriority },
-  ): Promise<BrowseQueryResponse> => {
-    const task = runWithRequestBudget('folders', () =>
-      fetchJSON<BrowseQueryResponse>(apiUrl('/folders/query'), {
-        scope: 'image-column',
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...analysisOwnershipHeaders(options?.queryRevision, options?.analysisChannel),
-        },
-        body: JSON.stringify(body),
-        signal: options?.signal,
-      }),
-      options?.priority,
-    )
-    return folderRequest(task, options?.signal).then(page => {
+  queryFolder: (body: BrowseQueryRequest, options?: QueryOptions) => {
+    return runAnalysis<BrowseQueryResponse>('folders', body, options).then(page => {
       // Scored pages are sparse. Only the server's confirmed projection
       // can distinguish an absent value from a field we haven't read.
       const score = page.derived_metric_status
@@ -633,9 +453,8 @@ export const api = {
     })
   },
 
-  getFolderPaths: (): Promise<BrowseFolderPathsPayload> => {
-    return fetchJSON<BrowseFolderPathsPayload>(apiUrl('/folders/paths'), { scope: 'image-column' }).promise
-  },
+  getFolderPaths: () =>
+    fetchJSON<BrowseFolderPathsPayload>(apiUrl('/folders/paths'), { scope: 'image-column' }).promise,
 
   search: (q: string, path: string): Promise<BrowseSearchResultsPayload> => {
     const params = new URLSearchParams()
@@ -644,19 +463,12 @@ export const api = {
     return fetchJSON<BrowseSearchResultsPayload>(apiUrl(`/search?${params}`), { scope: 'image-column' }).promise
   },
 
-  getEmbeddings: (): Promise<EmbeddingsResponse> => {
-    return fetchJSON<EmbeddingsResponse>(apiUrl('/embeddings')).promise
-  },
+  getEmbeddings: () => fetchJSON<EmbeddingsResponse>(apiUrl('/embeddings')).promise,
 
-  searchEmbeddings: (body: EmbeddingSearchRequest, signal?: AbortSignal): Promise<EmbeddingSearchResponse> => {
-    return fetchJSON<EmbeddingSearchResponse>(apiUrl('/embeddings/search'), {
-      scope: 'image-column',
-      method: 'POST',
-      signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    }).promise
-  },
+  searchEmbeddings: (body: EmbeddingSearchRequest, signal?: AbortSignal) =>
+    fetchJSON<EmbeddingSearchResponse>(apiUrl('/embeddings/search'), {
+      ...jsonPost(body, signal), scope: 'image-column',
+    }).promise,
 
   refreshFolder: (path: string): Promise<RefreshResponse> => {
     const params = new URLSearchParams({ path })
@@ -665,22 +477,9 @@ export const api = {
     }).promise
   },
 
-  getSidecar: (path: string, signal?: AbortSignal): Promise<Sidecar> => {
-    return fetchJSON<Sidecar>(apiUrl(`/item?path=${encodeURIComponent(path)}`), {
-      signal, scope: 'image-column',
-    }).promise
-  },
-
-  getSyncState: (): Promise<LabelPersistenceState> => {
-    return fetchJSON<LabelPersistenceState>(apiUrl('/sync/state')).promise
-  },
-
-  getItemDetail: (path: string, signal?: AbortSignal): Promise<BrowseItemPayload> => {
-    return fetchJSON<BrowseItemPayload>(
-      apiUrl(`/item/detail?path=${encodeURIComponent(path)}`),
-      { signal, scope: 'image-column' },
-    ).promise
-  },
+  getSidecar: (path: string, signal?: AbortSignal) => readItem<Sidecar>('/item', path, signal),
+  getItemDetail: (path: string, signal?: AbortSignal) => readItem<BrowseItemPayload>('/item/detail', path, signal),
+  getMetadata: (path: string, signal?: AbortSignal) => readItem<ImageMetadataResponse>('/metadata', path, signal),
 
   // Patch writes use If-Match plus idempotency keys so retries do not double-apply edits.
   patchSidecar: (
@@ -710,41 +509,17 @@ export const api = {
     }).promise
   },
 
-  getMetadata: (path: string, signal?: AbortSignal): Promise<ImageMetadataResponse> => {
-    return fetchJSON<ImageMetadataResponse>(apiUrl(`/metadata?path=${encodeURIComponent(path)}`), {
-      signal, scope: 'image-column',
-    }).promise
-  },
+  getSyncState: () => fetchJSON<LabelPersistenceState>(apiUrl('/sync/state')).promise,
+  getHealth: () => fetchJSON<HealthResponse>(apiUrl('/health')).promise,
 
-  putSidecar: (path: string, body: Sidecar): Promise<Sidecar> => {
-    return fetchJSON<Sidecar>(apiUrl(`/item?path=${encodeURIComponent(path)}`), {
-      method: 'PUT',
-      scope: 'image-column',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    }).promise
-  },
+  getTableSourceColumns: (signal?: AbortSignal) =>
+    fetchJSON<TableSourceColumnsPayload>(apiUrl('/table/source-columns'), { signal }).promise,
 
-  getHealth: (): Promise<HealthResponse> => {
-    return fetchJSON<HealthResponse>(apiUrl('/health')).promise
-  },
-
-  getTableSourceColumns: (signal?: AbortSignal): Promise<TableSourceColumnsPayload> => {
-    return fetchJSON<TableSourceColumnsPayload>(apiUrl('/table/source-columns'), { signal }).promise
-  },
-
-  switchTableSourceColumn: (sourceColumn: string): Promise<TableSourceColumnsPayload> => {
-    return fetchJSON<TableSourceColumnsPayload>(apiUrl('/table/source-column'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source_column: sourceColumn }),
-    }).promise
-  },
+  switchTableSourceColumn: (sourceColumn: string) =>
+    postJSON<TableSourceColumnsPayload>('/table/source-column', { source_column: sourceColumn }),
 
   joinPresence: (galleryId: string, leaseId?: string): Promise<PresenceSessionResponse> => {
-    return postPresenceJSON<PresenceSessionResponse>('/presence/join', {
+    return postJSON<PresenceSessionResponse>('/presence/join', {
       gallery_id: galleryId,
       lease_id: leaseId,
     })
@@ -755,120 +530,22 @@ export const api = {
     toGalleryId: string,
     leaseId: string,
   ): Promise<PresenceMoveResponse> => {
-    return postPresenceJSON<PresenceMoveResponse>('/presence/move', {
+    return postJSON<PresenceMoveResponse>('/presence/move', {
       from_gallery_id: fromGalleryId,
       to_gallery_id: toGalleryId,
       lease_id: leaseId,
     })
   },
 
-  getThumb: (
-    path: string, signal?: AbortSignal, gridPriority?: RequestPriority, size?: 'compact' | 'standard',
-  ): Promise<Blob> => {
-    if ((gridPriority ?? 'demand') === 'demand' && !signal?.aborted) thumbCache.prioritize(path)
-    return thumbCache.getOrFetch(path, () => fetchThumbnail(path, gridPriority, size === 'compact'), {
-      signal, acceptCached: size === 'standard' ? blob => !isCompactThumbnail(blob) : undefined,
-    })
-  },
-
-  getPreview,
-
-  prefetchPreview: (path: string, signal?: AbortSignal, size: PreviewSize = 'standard'): Promise<void> =>
-    previewCache.prefetch(path, () => fetchPreview(path, 'prefetch', size), { signal }),
-
-  // An unused hover must never displace a downloaded original.
-  getHoverPreview: (path: string, preview?: PreviewSize): HoverPreviewRequest => {
-    if (preview) {
-      const request = new AbortController()
-      return { promise: getPreview(path, request.signal, preview), abort: () => request.abort() }
-    }
-    const cached = fileCache.get(path)
-    if (cached) return { promise: Promise.resolve(cached) }
-    const transfer = runWithRequestBudget('file', () => fetchBlob(fileUrl(path)))
-    const hover = new AbortController()
-    let claimed = false
-    let reusable = true
-    return {
-      promise: transfer.promise.then(blob => {
-        // A restricted response can serve overlapping readers only.
-        reusable = !isNoStoreBlob(blob)
-        return blob
-      }),
-      claimForViewer() {
-        if (claimed || !reusable) return
-        // Only activation offers the live transfer to the viewer. The cache
-        // owns cancellation once it accepts, even as the hover disappears.
-        void fileCache.getOrFetch(path, () => {
-          claimed = true
-          return transfer
-        }, { signal: hover.signal, handoff: true }).catch(() => {})
-      },
-      abort() {
-        hover.abort()
-        if (!claimed) transfer.abort?.()
-      },
-    }
-  },
-
-  prefetchThumb: async (path: string, signal?: AbortSignal, compact = false): Promise<void> => {
-    const budget = getBrowseRequestBudgetSnapshot()
-    if (budget.queued.thumb >= THUMB_PREFETCH_MAX_QUEUED) return
-    await thumbCache.prefetch(path, () => fetchThumbnail(path, 'idle', compact), { signal })
-  },
-
-  getFile: (path: string, signal?: AbortSignal): Promise<Blob> => {
-    if (!signal?.aborted) fileCache.prioritize(path)
-    return fileCache.getOrFetch(
-      path,
-      () => runWithRequestBudget('file', () => fetchBlob(fileUrl(path))),
-      { signal },
-    )
-  },
-
   getOriginalsArchive: async (paths: string[], signal: AbortSignal): Promise<Blob> => {
-    const archive = await fetchBlob(apiUrl('/file/archive'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ paths }),
-      signal,
-    }).promise
+    const archive = await fetchBlob(apiUrl('/file/archive'), jsonPost({ paths }, signal)).promise
     if (!archive.size || archive.type !== 'application/zip') throw new Error('Invalid archive response')
     return archive
   },
 
-  exportComparison: (body: ExportComparisonRequest, options?: Pick<ApiRequestOptions, 'signal'>): Promise<Blob> => {
-    return fetchBlob(apiUrl('/export-comparison'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: options?.signal,
-    }).promise
-  },
+  exportComparison: (body: ExportComparisonRequest, options?: Pick<ApiRequestOptions, 'signal'>) =>
+    fetchBlob(apiUrl('/export-comparison'), jsonPost(body, options?.signal)).promise,
 
-  // Viewer checks reported bytes before scheduling neighbors. The cache
-  // limit below also checks the actual blob size after a transfer.
-  prefetchFile: async (path: string, context: FullFilePrefetchContext, signal?: AbortSignal): Promise<void> => {
-    if (!isFullFilePrefetchContext(context)) return
-    await fileCache.prefetch(
-      path,
-      () => runWithRequestBudget(
-        'file',
-        () => fetchBlob(fileUrl(path), { headers: { 'x-lenslet-prefetch': context } }),
-        context === 'viewer' ? 'prefetch' : 'demand',
-      ),
-      { cacheLimit: MAX_PREFETCH_SIZE, signal },
-    )
-  },
-
-  getViews: (signal?: AbortSignal): Promise<ViewsPayload> => {
-    return fetchJSON<ViewsPayload>(apiUrl('/views'), { signal }).promise
-  },
-
-  createView: (payload: SavedView): Promise<ViewsPayload> => {
-    return fetchJSON<ViewsPayload>(apiUrl('/views'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }).promise
-  },
+  getViews: (signal?: AbortSignal) => fetchJSON<ViewsPayload>(apiUrl('/views'), { signal }).promise,
+  createView: (payload: SavedView) => postJSON<ViewsPayload>('/views', payload),
 }

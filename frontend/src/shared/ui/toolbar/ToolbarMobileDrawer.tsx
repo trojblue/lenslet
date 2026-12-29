@@ -4,27 +4,19 @@ import LayoutButtons from './LayoutButtons'
 import SortControls, { type SortControlsProps } from './SortControls'
 import type { ViewMode } from '../../../lib/types'
 import ThemeSettingsMenu, { type GallerySettings } from '../ThemeSettingsMenu'
-import ToolbarFilterMenu from './ToolbarFilterMenu'
+import ToolbarFilterMenu, { type ToolbarFilterMenuProps } from './ToolbarFilterMenu'
 
-export interface ToolbarMobileDrawerProps {
+export interface ToolbarMobileDrawerProps extends Omit<
+  ToolbarFilterMenuProps, 'viewerActive' | 'suppressed' | 'variant' | 'dataToolbarControl'
+> {
   open: boolean
   viewMode?: ViewMode
   sizeControl?: React.ReactNode
   drawerSort?: boolean
   sortControls: SortControlsProps
   settings: GallerySettings
-  filtersOpen: boolean
-  filtersRef: React.RefObject<HTMLDivElement>
-  totalFilterCount: number
-  starsInFilterList: number[]
-  starCounts?: { [k: string]: number }
   refreshBusy: boolean
   onViewMode?: (value: ViewMode) => void
-  onToggleFilters: () => void
-  onOpenFilters?: () => void
-  onToggleStarsIn?: (value: number) => void
-  onClearFilters?: () => void
-  onClearSearch?: () => void
   onRefreshRoot?: () => void
 }
 
@@ -35,19 +27,10 @@ export default function ToolbarMobileDrawer({
   drawerSort = true,
   sortControls,
   settings,
-  filtersOpen,
-  filtersRef,
-  totalFilterCount,
-  starsInFilterList,
-  starCounts,
   refreshBusy,
   onViewMode,
-  onToggleFilters,
-  onOpenFilters,
-  onToggleStarsIn,
-  onClearFilters,
-  onClearSearch,
   onRefreshRoot,
+  ...filters
 }: ToolbarMobileDrawerProps): JSX.Element {
   return (
     <div id="mobile-toolbar-controls" className="mobile-drawer" hidden={!open}>
@@ -60,19 +43,10 @@ export default function ToolbarMobileDrawer({
           <>
             <SortControls {...sortControls} drawer />
             <ToolbarFilterMenu
+              {...filters}
               variant="drawer"
               dataToolbarControl="drawer-filters"
               viewerActive={false}
-              filtersOpen={filtersOpen}
-              filtersRef={filtersRef}
-              totalFilterCount={totalFilterCount}
-              starsInFilterList={starsInFilterList}
-              starCounts={starCounts}
-              onToggleFilters={onToggleFilters}
-              onOpenFilters={onOpenFilters}
-              onToggleStarsIn={onToggleStarsIn}
-              onClearFilters={onClearFilters}
-              onClearSearch={onClearSearch}
             />
           </>
         )}

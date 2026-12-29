@@ -79,11 +79,6 @@ class HotpathTelemetry:
         return HotpathHealthPayload(counters=counters, timers_ms=timers)
 
 
-def build_hotpath_metrics(app: FastAPI) -> HotpathTelemetry:
-    _ = app
-    return HotpathTelemetry()
-
-
 class HotpathTimingMiddleware:
     def __init__(self, app: ASGIApp, telemetry: HotpathTelemetry) -> None:
         self.app = app

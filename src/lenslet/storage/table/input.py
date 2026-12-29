@@ -90,6 +90,11 @@ def table_input_length(obj: TableInput) -> int:
     return 0
 
 
+def _row_columns(rows: TableRows) -> list[str]:
+    # A later row may introduce a new column. Preserve first appearance.
+    return list(dict.fromkeys(key for row in rows for key in row))
+
+
 def table_input_columns(table: TableInput) -> list[str]:
     if _is_pydict_table_input(table):
         schema_names = getattr(getattr(table, "schema", None), "names", None)
@@ -99,14 +104,7 @@ def table_input_columns(table: TableInput) -> list[str]:
     if _is_pandas_table_input(table):
         return [str(column) for column in list(table.columns)]
     if isinstance(table, list):
-        if not table:
-            return []
-        columns = list(table[0].keys())
-        for row in table[1:]:
-            for key in row.keys():
-                if key not in columns:
-                    columns.append(key)
-        return [str(column) for column in columns]
+        return [str(column) for column in _row_columns(table)]
     raise TypeError(f"table must be {TABLE_INPUT_DESCRIPTION}")
 
 
@@ -161,17 +159,8 @@ def table_to_columns(
         columns = [str(column) for column in raw_columns]
         data = {str(column): _column_to_list(table[column]) for column in raw_columns}
     elif isinstance(table, list):
-        if not table:
-            return [], {}, 0
-        columns = list(table[0].keys())
-        for row in table[1:]:
-            for key in row.keys():
-                if key not in columns:
-                    columns.append(key)
-        data = {column: [] for column in columns}
-        for row in table:
-            for column in columns:
-                data[column].append(row.get(column))
+        columns = _row_columns(table)
+        data = {column: [row.get(column) for row in table] for column in columns}
     else:
         raise TypeError(f"table must be {TABLE_INPUT_DESCRIPTION}")
 

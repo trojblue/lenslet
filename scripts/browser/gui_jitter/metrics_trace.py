@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from collections.abc import Iterator
+from typing import Any, Literal
+
+from scripts.browser.gui_jitter.painted_frames import index_painted_frames
 
 
 def requested_field_ownership_violations(surfaces: dict[str, Any]) -> list[str]:
@@ -88,6 +91,17 @@ def virtual_card_continuity_violations(
     return list(dict.fromkeys(violations))
 
 
+def _reset_surfaces(trace: dict[str, Any], previous_key: str) -> Iterator[dict[str, Any]]:
+    for frame in trace.get("frames", []):
+        surfaces = frame.get("surfaces") if isinstance(frame, dict) else None
+        panel = surfaces.get("metrics_panel") if isinstance(surfaces, dict) else None
+        if not isinstance(panel, dict):
+            continue
+        reset_key = panel.get("attrs", {}).get("data", {}).get("data-presentation-reset-key")
+        if reset_key and reset_key != previous_key:
+            yield surfaces
+
+
 def virtual_field_reset_summary(
     trace: dict[str, Any],
     *,
@@ -96,15 +110,9 @@ def virtual_field_reset_summary(
 ) -> dict[str, Any]:
     states = {field: [] for _, field, _ in expectations}
     violations: list[str] = []
-    for frame in trace.get("frames", []):
-        surfaces = frame.get("surfaces") if isinstance(frame, dict) else None
-        panel = surfaces.get("metrics_panel") if isinstance(surfaces, dict) else None
-        panel_data = panel.get("attrs", {}).get("data", {}) if isinstance(panel, dict) else {}
-        reset_key = panel_data.get("data-presentation-reset-key")
-        if not reset_key or reset_key == previous_reset_key:
-            continue
+    for surfaces in _reset_surfaces(trace, previous_reset_key):
         for surface_name, field, _ in expectations:
-            surface = surfaces.get(surface_name) if isinstance(surfaces, dict) else None
+            surface = surfaces.get(surface_name)
             cards = surface.get("facetCards", []) if isinstance(surface, dict) else []
             card = next(
                 (value for value in cards if isinstance(value, dict) and value.get("key") == field),
@@ -210,10 +218,10 @@ def summarize_trace(
     }
 
 
-def _matches_histogram(snapshot: Any, field: str, domain: tuple[str, str] | None) -> bool:
+def _expected_histogram(field: str, domain: tuple[str, str] | None) -> dict[str, Any]:
     """Unfiltered fields expose the scale as placeholders while the exact inputs stay empty."""
     low, high = domain or ("", "")
-    return snapshot == {
+    return {
         "plot": f"{field} distribution from {low} to {high}" if domain else None,
         "plotted": domain is not None,
         "fields": [
@@ -232,36 +240,33 @@ def _matches_histogram(snapshot: Any, field: str, domain: tuple[str, str] | None
 def target_field_trace_summary(
     trace: dict[str, Any],
     *,
-    action_id: str,
-    anchor_names: tuple[str, ...],
-    card_attribute: str,
-    card_surface: str,
+    kind: Literal["metric", "categorical"] = "categorical",
     previous_field: str,
     field: str,
-    field_label: str,
-    required_names: tuple[str, ...],
-    selector_surface: str,
     terminal_state: str,
     forbidden_texts: tuple[str, ...],
     expected_text: str,
     max_delta_px: float,
     metric_domains: dict[str, tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
+    card_surface = f"{kind}_card"
+    selector_surface = f"{kind}_selector"
+    card_attribute = "data-metric-card-host" if kind == "metric" else "data-categorical-card"
+    action_id = f"select-metric-{field}" if kind == "metric" else f"select-{field}"
+    field_label = f"metric {field}" if kind == "metric" else field
     summary = summarize_trace(
         trace,
-        anchor_names=anchor_names,
-        required_names=required_names,
+        anchor_names=(card_surface, "next_control"),
+        required_names=(card_surface, selector_surface, "next_control"),
         max_delta_px=max_delta_px,
     )
-    target_card_texts: list[str] = []
-    post_action_frames = 0
+    frames = trace.get("frames", [])
+    marked = index_painted_frames(frames).get(action_id, [])
+    histograms = {key: _expected_histogram(key, domain) for key, domain in (metric_domains or {}).items()}
+    target_card_texts: set[str] = set()
     first_post_action_frame: dict[str, Any] | None = None
-    for frame in trace.get("frames", []):
-        marker = frame.get("marker") if isinstance(frame, dict) else None
-        if not isinstance(marker, dict) or marker.get("actionId") != action_id:
-            continue
-        post_action_frames += 1
-        surfaces = frame.get("surfaces") if isinstance(frame, dict) else None
+    for index in marked:
+        surfaces = frames[index].get("surfaces")
         if not isinstance(surfaces, dict):
             continue
         selector = surfaces.get(selector_surface)
@@ -280,33 +285,20 @@ def target_field_trace_summary(
         }
         if first_post_action_frame is None:
             first_post_action_frame = frame_state
-        complete_previous = (
-            selector_field == previous_field
-            and card_field == previous_field
-            and card_state != "pending"
-            and "Loading values" not in card_text
-        )
-        complete_target = (
-            selector_field == field
-            and card_field == field
-            and card_state == terminal_state
-            and expected_text in card_text
-            and "Loading values" not in card_text
-        )
-        if metric_domains:
+        complete = selector_field == card_field and "Loading values" not in card_text
+        if histograms:
             snapshot = card.get("histogram") if isinstance(card, dict) else None
             frame_state["histogram"] = snapshot
-            complete_previous = complete_previous and _matches_histogram(
-                snapshot, previous_field, metric_domains[previous_field],
-            )
-            complete_target = complete_target and _matches_histogram(snapshot, field, metric_domains[field])
-        if not complete_previous and not complete_target:
+            complete = complete and selector_field in histograms and snapshot == histograms[selector_field]
+        retained = selector_field == previous_field and card_state != "pending"
+        promoted = selector_field == field and card_state == terminal_state and expected_text in card_text
+        if not complete or not (retained or promoted):
             summary["violations"].append(
                 f"{field} painted an incomplete or mixed field frame: {frame_state!r}"
             )
-        if selector_text.strip() == field:
-            target_card_texts.append(card_text)
-    if post_action_frames == 0:
+        if selector_field == field:
+            target_card_texts.add(card_text)
+    if not marked:
         summary["violations"].append(f"{field_label} has no earliest post-action painted frame")
     if not target_card_texts:
         summary["violations"].append(f"{field_label} never owned a painted frame")
@@ -314,9 +306,9 @@ def target_field_trace_summary(
         summary["violations"].append(f"{field_label} painted data from the previous field")
     if not any(expected_text in text for text in target_card_texts):
         summary["violations"].append(f"{field_label} never painted {expected_text!r}")
-    summary["post_action_frame_count"] = post_action_frames
+    summary["post_action_frame_count"] = len(marked)
     summary["first_post_action_frame"] = first_post_action_frame
-    summary["target_card_texts"] = sorted(set(target_card_texts))
+    summary["target_card_texts"] = sorted(target_card_texts)
     summary["violations"] = list(dict.fromkeys(summary["violations"]))
     return summary
 
@@ -326,23 +318,15 @@ def single_field_reset_summary(
     *,
     previous_reset_key: str,
 ) -> dict[str, Any]:
-    frames: list[dict[str, Any]] = []
-    for frame in trace.get("frames", []):
-        surfaces = frame.get("surfaces") if isinstance(frame, dict) else None
-        panel = surfaces.get("metrics_panel") if isinstance(surfaces, dict) else None
-        panel_data = panel.get("attrs", {}).get("data", {}) if isinstance(panel, dict) else {}
-        reset_key = panel_data.get("data-presentation-reset-key")
-        if reset_key and reset_key != previous_reset_key:
-            frames.append(frame)
-
     violations: list[str] = []
     states: list[dict[str, Any]] = []
-    for frame in frames:
-        surfaces = frame["surfaces"]
-        metric_selector = surfaces.get("metric_selector", {})
-        metric_card = surfaces.get("metric_card", {})
-        categorical_selector = surfaces.get("categorical_selector", {})
-        categorical_card = surfaces.get("categorical_card", {})
+    pending_histogram = _expected_histogram("quality_score", None)
+    ready_histogram = _expected_histogram("quality_score", ("10", "20"))
+    for surfaces in _reset_surfaces(trace, previous_reset_key):
+        metric_selector = surfaces.get("metric_selector") or {}
+        metric_card = surfaces.get("metric_card") or {}
+        categorical_selector = surfaces.get("categorical_selector") or {}
+        categorical_card = surfaces.get("categorical_card") or {}
         metric_data = metric_card.get("attrs", {}).get("data", {})
         categorical_data = categorical_card.get("attrs", {}).get("data", {})
         state = {
@@ -364,11 +348,11 @@ def single_field_reset_summary(
         metric_pending = (
             state["metricState"] == "pending"
             and "Loading values for this metric" in state["metricText"]
-            and _matches_histogram(state["histogram"], "quality_score", None)
+            and state["histogram"] == pending_histogram
         )
         metric_target = (
             state["metricState"] == "ready"
-            and _matches_histogram(state["histogram"], "quality_score", ("10", "20"))
+            and state["histogram"] == ready_histogram
         )
         if not metric_pending and not metric_target:
             violations.append(f"hard reset retained or mixed the metric snapshot: {state!r}")
@@ -393,7 +377,7 @@ def single_field_reset_summary(
     if not any(state["categoricalState"] == "empty" for state in states):
         violations.append("hard reset never painted the terminal categorical target")
     return {
-        "frame_count": len(frames),
+        "frame_count": len(states),
         "first_frame": states[0] if states else None,
         "terminal_frame": states[-1] if states else None,
         "states": states,

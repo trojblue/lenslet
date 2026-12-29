@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
-from io import BufferedReader, BytesIO
-from pathlib import Path
 import random
 import struct
 import zlib
+from io import BufferedReader, BytesIO
+from pathlib import Path
 
 import httpx
 import pytest
@@ -20,6 +19,7 @@ from lenslet.storage.source.media import MediaReadService
 from lenslet.storage.table import TableStorage, TableStorageOptions
 from lenslet.web.browse import build_image_metadata
 from lenslet.web.metadata import read_jpeg_info, read_png_info, read_webp_info
+from tests.helpers import app_client
 
 
 def _original(ext: str, *, text: str = "late prompt") -> bytes:
@@ -45,7 +45,8 @@ def _original(ext: str, *, text: str = "late prompt") -> bytes:
 
 
 @pytest.mark.parametrize(("ext", "route"), [("jpg", "thumb"), ("png", "preview"), ("webp", "thumb")])
-def test_inspector_reuses_only_the_current_remote_header(
+@pytest.mark.anyio
+async def test_inspector_reuses_only_the_current_remote_header(
     ext: str, route: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     original = _original(ext)
@@ -72,10 +73,10 @@ def test_inspector_reuses_only_the_current_remote_header(
         reads.append(str(request.url))
         return httpx.Response(200, content=original)
 
-    async def check() -> None:
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test", headers={"Origin": "http://test"},
-        ) as client:
+    with httpx.Client(transport=httpx.MockTransport(fetch)) as remote:
+        monkeypatch.setattr(MediaReadService, "_ensure_http_client", lambda self: remote)
+        monkeypatch.setattr(MediaReadService, "get_presigned_url", lambda self, uri: upstream)
+        async with app_client(app, headers={"Origin": "http://test"}) as client:
             first = {"path": f"/one.{ext}"}
             second = {"path": f"/two.{ext}"}
             rendered = await client.get(f"/{route}", params=first)
@@ -95,13 +96,9 @@ def test_inspector_reuses_only_the_current_remote_header(
             assert reads == [upstream, upstream]
             assert (await client.get("/file", params=second)).content == original
 
-    with httpx.Client(transport=httpx.MockTransport(fetch)) as client:
-        monkeypatch.setattr(MediaReadService, "_ensure_http_client", lambda self: client)
-        monkeypatch.setattr(MediaReadService, "get_presigned_url", lambda self, uri: upstream)
-        asyncio.run(check())
 
-
-def test_metadata_forbids_browser_storage_and_respects_restricted_originals(
+@pytest.mark.anyio
+async def test_metadata_forbids_browser_storage_and_respects_restricted_originals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     app = create_app_from_table(
@@ -114,18 +111,13 @@ def test_metadata_forbids_browser_storage_and_respects_restricted_originals(
         text, policy = next(replies)
         return httpx.Response(200, content=_original("png", text=text), headers={"Cache-Control": policy})
 
-    async def check() -> None:
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test",
-        ) as client:
+    with httpx.Client(transport=httpx.MockTransport(fetch)) as remote:
+        monkeypatch.setattr(MediaReadService, "_ensure_http_client", lambda self: remote)
+        async with app_client(app) as client:
             for prompt in ("first", "second", "third", "third"):
                 result = await client.get("/metadata", params={"path": "/photo.png"})
                 assert result.headers.get("cache-control") == "no-store"
                 assert result.json()["meta"]["quick_fields"]["prompt"] == prompt
-
-    with httpx.Client(transport=httpx.MockTransport(fetch)) as client:
-        monkeypatch.setattr(MediaReadService, "_ensure_http_client", lambda self: client)
-        asyncio.run(check())
 
 
 def test_large_or_uncacheable_headers_and_expired_entries_fall_back_to_a_real_read(

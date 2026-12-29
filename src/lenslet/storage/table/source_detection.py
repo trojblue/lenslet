@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from ..source.paths import extract_name, is_supported_image
 
-MEDIA_SOURCE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+TABLE_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,11 +16,13 @@ class SourceColumnScore:
     score: float
     total: int
     matches: int = 0
-    image_name_matches: int = 0
-    non_image_name_matches: int = 0
-    name_priority: int = 0
+    usable: int = 0
     loadable_ratio: float = 0.0
     image_name_ratio: float = 0.0
+
+    @property
+    def rank(self) -> tuple[float, float, float, int]:
+        return self.score, self.image_name_ratio, self.loadable_ratio, self.total
 
 
 _EXACT_SOURCE_NAME_PRIORITIES = {
@@ -81,27 +83,7 @@ def normalized_source_text(value: object) -> str | None:
 
 
 def is_remote_source(value: str) -> bool:
-    return value.startswith("s3://") or value.startswith("http://") or value.startswith("https://")
-
-
-def source_loadability_score(
-    values: Iterable[object],
-    is_loadable_value: Callable[[str], bool],
-    *,
-    sample_size: int | None = None,
-) -> tuple[int, int]:
-    total = 0
-    matches = 0
-    for raw_value in values:
-        value = normalized_source_text(raw_value)
-        if value is None:
-            continue
-        total += 1
-        if is_loadable_value(value):
-            matches += 1
-        if sample_size is not None and total >= sample_size:
-            break
-    return total, matches
+    return value.startswith(("s3://", "http://", "https://"))
 
 
 def source_column_name_priority(name: str) -> int:
@@ -127,21 +109,27 @@ def score_source_column_values(
     is_loadable_value: Callable[[str], bool],
     loadable_threshold: float,
     sample_size: int | None = None,
+    allow_extensionless: Callable[[int, str], bool] | None = None,
 ) -> SourceColumnScore | None:
     total = 0
     matches = 0
+    usable = 0
     image_name_matches = 0
     non_image_name_matches = 0
-    for raw_value in values:
+    for row, raw_value in enumerate(values):
         value = normalized_source_text(raw_value)
         if value is None:
             continue
         total += 1
+        filename = extract_name(value)
+        supported = is_supported_image(filename, TABLE_IMAGE_EXTS)
         if is_loadable_value(value):
             matches += 1
-        if _supported_image_source_name(value):
+            if supported or (allow_extensionless is not None and allow_extensionless(row, value)):
+                usable += 1
+        if supported:
             image_name_matches += 1
-        elif _has_non_image_suffix(value):
+        elif os.path.splitext(filename)[1]:
             non_image_name_matches += 1
         if sample_size is not None and total >= sample_size:
             break
@@ -163,27 +151,9 @@ def score_source_column_values(
         score=score,
         total=total,
         matches=matches,
-        image_name_matches=image_name_matches,
-        non_image_name_matches=non_image_name_matches,
-        name_priority=name_priority,
+        usable=usable,
         loadable_ratio=loadable_ratio,
         image_name_ratio=image_name_ratio,
-    )
-
-
-def better_source_column(candidate: SourceColumnScore, current: SourceColumnScore | None) -> bool:
-    if current is None:
-        return True
-    return (
-        candidate.score,
-        candidate.image_name_ratio,
-        candidate.loadable_ratio,
-        candidate.total,
-    ) > (
-        current.score,
-        current.image_name_ratio,
-        current.loadable_ratio,
-        current.total,
     )
 
 
@@ -204,7 +174,7 @@ def best_source_column_name(
             loadable_threshold=loadable_threshold,
             sample_size=sample_size,
         )
-        if score is not None and better_source_column(score, best):
+        if score is not None and (best is None or score.rank > best.rank):
             best = score
     return best.name if best is not None else None
 
@@ -212,15 +182,3 @@ def best_source_column_name(
 def _normalized_column_name(name: str) -> str:
     split_camel = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(name))
     return re.sub(r"[^a-z0-9]+", "_", split_camel.lower()).strip("_")
-
-
-def _supported_image_source_name(value: str) -> bool:
-    return is_supported_image(extract_name(value), MEDIA_SOURCE_EXTS)
-
-
-def _has_non_image_suffix(value: str) -> bool:
-    name = extract_name(value)
-    if not name:
-        return False
-    suffix = os.path.splitext(name)[1].lower()
-    return bool(suffix and suffix not in MEDIA_SOURCE_EXTS)

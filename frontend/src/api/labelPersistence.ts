@@ -13,21 +13,12 @@ export type LabelPersistenceSnapshot = {
   error: string | null
 }
 
-type PendingAcceptedEvent = {
-  identity: AcceptedEventIdentity
-  path: string
-}
-
 export type LabelPersistenceRepair = {
   path: string
   token: number
 }
 
 export type LabelPersistenceStatusSource = 'sync' | 'health' | 'event'
-
-function identityKey(identity: AcceptedEventIdentity): string {
-  return `${identity.boot_epoch}:${identity.event_id}`
-}
 
 const refreshListeners = new Set<() => void>()
 
@@ -41,8 +32,10 @@ export function subscribeLabelPersistenceRefresh(listener: () => void): () => vo
 }
 
 export class LabelPersistenceTracker {
-  private readonly pending = new Map<string, PendingAcceptedEvent>()
-  private readonly uncertain = new Map<string, string>()
+  // Both collections belong to bootEpoch. A restart moves every outstanding
+  // path into repairs before the new server can reuse event numbers.
+  private readonly pending = new Map<number, string>()
+  private readonly uncertain = new Set<string>()
   private readonly repairs = new Map<string, number>()
   private readonly retiredEpochs = new Set<string>()
   private readonly listeners = new Set<(snapshot: LabelPersistenceSnapshot) => void>()
@@ -57,33 +50,27 @@ export class LabelPersistenceTracker {
   // watermark. Restore the wait, never the write. A new epoch will request
   // the same path repair as a restart while the tab stayed open.
   restorePending(path: string, epoch: string, eventId: number | null): void {
-    if (this.bootEpoch === null) this.bootEpoch = epoch
+    this.bootEpoch ??= epoch
     if (this.bootEpoch !== epoch) this.addRepair(path)
-    else if (eventId === null) this.uncertain.set(path, epoch)
-    else if (eventId > this.durableEventId) {
-      const identity = { boot_epoch: epoch, event_id: eventId }
-      this.pending.set(identityKey(identity), { path, identity })
-    }
+    else if (eventId === null) this.uncertain.add(path)
+    else if (eventId > this.durableEventId) this.pending.set(eventId, path)
     this.notify()
   }
 
   observeMutation(path: string, response: SidecarMutationResponse): void {
-    const accepted = response.accepted_event
-    if (!accepted) {
-      const responseEpoch = response.durable_watermark.boot_epoch
-      if (this.bootEpoch === null) this.bootEpoch = responseEpoch
-      if (responseEpoch !== this.bootEpoch) {
-        this.addRepair(path)
-        requestLabelPersistenceRefresh()
-      } else if (response.persistence === 'pending') {
-        this.uncertain.set(path, responseEpoch)
-      } else {
-        this.uncertain.delete(path)
-      }
-      this.notify()
-      return
+    const { accepted_event: accepted, durable_watermark: watermark, persistence } = response
+    if (accepted) return this.observeAccepted(path, accepted, persistence, watermark)
+
+    this.bootEpoch ??= watermark.boot_epoch
+    if (this.bootEpoch !== watermark.boot_epoch) {
+      this.addRepair(path)
+      requestLabelPersistenceRefresh()
+    } else if (persistence === 'pending') {
+      this.uncertain.add(path)
+    } else {
+      this.uncertain.delete(path)
     }
-    this.observeAccepted(path, accepted, response.persistence, response.durable_watermark)
+    this.notify()
   }
 
   // Unchanged PATCHes have no event ID and share the workspace's pending
@@ -98,7 +85,7 @@ export class LabelPersistenceTracker {
     _persistence: 'pending' | 'saved',
     watermark: AcceptedEventIdentity,
   ): void {
-    if (this.bootEpoch === null) this.bootEpoch = accepted.boot_epoch
+    this.bootEpoch ??= accepted.boot_epoch
     if (accepted.boot_epoch !== this.bootEpoch || this.retiredEpochs.has(accepted.boot_epoch)) {
       this.addRepair(path)
       requestLabelPersistenceRefresh()
@@ -108,16 +95,7 @@ export class LabelPersistenceTracker {
     if (watermark.boot_epoch === this.bootEpoch) {
       this.durableEventId = Math.max(this.durableEventId, watermark.event_id)
     }
-    const alreadyDurable = (
-      accepted.event_id <= this.durableEventId
-      || (
-        watermark.boot_epoch === accepted.boot_epoch
-        && accepted.event_id <= watermark.event_id
-      )
-    )
-    if (!alreadyDurable) {
-      this.pending.set(identityKey(accepted), { identity: accepted, path })
-    }
+    if (accepted.event_id > this.durableEventId) this.pending.set(accepted.event_id, path)
     this.notify()
   }
 
@@ -125,22 +103,18 @@ export class LabelPersistenceTracker {
     status: LabelPersistenceState,
     source: LabelPersistenceStatusSource = 'sync',
   ): LabelPersistenceRepair[] {
-    if (
-      this.bootEpoch !== null
-      && this.bootEpoch !== status.boot_epoch
-      && (source !== 'sync' || this.retiredEpochs.has(status.boot_epoch))
-    ) {
+    const previousEpoch = this.bootEpoch
+    const restart = previousEpoch !== null && previousEpoch !== status.boot_epoch
+    const unconfirmedRestart = restart && (source !== 'sync' || this.retiredEpochs.has(status.boot_epoch))
+    const unconfirmedRecovery = this.error !== null && status.state !== 'failed' && source !== 'sync'
+    if (unconfirmedRestart || unconfirmedRecovery) {
       requestLabelPersistenceRefresh()
-      return Array.from(this.repairs, ([path, token]) => ({ path, token }))
+      return this.pendingRepairs()
     }
-    if (this.error !== null && status.state !== 'failed' && source !== 'sync') {
-      requestLabelPersistenceRefresh()
-      return Array.from(this.repairs, ([path, token]) => ({ path, token }))
-    }
-    if (this.bootEpoch !== null && this.bootEpoch !== status.boot_epoch) {
-      this.retireEpoch(this.bootEpoch)
-      for (const pending of this.pending.values()) this.addRepair(pending.path)
-      for (const path of this.uncertain.keys()) this.addRepair(path)
+    if (restart) {
+      this.retireEpoch(previousEpoch)
+      for (const path of this.pending.values()) this.addRepair(path)
+      for (const path of this.uncertain) this.addRepair(path)
       this.pending.clear()
       this.uncertain.clear()
       this.durableEventId = 0
@@ -160,24 +134,10 @@ export class LabelPersistenceTracker {
       this.durableEventId = status.durable_watermark.event_id
       this.workspacePending = status.enabled ? status.pending_count : 0
     }
-    for (const [key, pending] of this.pending) {
-      if (pending.identity.boot_epoch !== status.boot_epoch) {
-        this.addRepair(pending.path)
-        this.pending.delete(key)
-        continue
-      }
-      if (pending.identity.event_id <= status.durable_watermark.event_id) {
-        this.pending.delete(key)
-      }
+    for (const id of this.pending.keys()) {
+      if (id <= status.durable_watermark.event_id) this.pending.delete(id)
     }
-    for (const [path, bootEpoch] of this.uncertain) {
-      if (bootEpoch !== status.boot_epoch) {
-        this.addRepair(path)
-        this.uncertain.delete(path)
-      } else if (status.state === 'saved' && status.pending_count === 0) {
-        this.uncertain.delete(path)
-      }
-    }
+    if (status.state === 'saved' && status.pending_count === 0) this.uncertain.clear()
     this.error = status.state === 'failed'
       ? status.error || 'Label storage is unavailable. Retry after storage recovers.'
       : null
@@ -185,6 +145,10 @@ export class LabelPersistenceTracker {
       requestLabelPersistenceRefresh()
     }
     this.notify()
+    return this.pendingRepairs()
+  }
+
+  private pendingRepairs(): LabelPersistenceRepair[] {
     return Array.from(this.repairs, ([path, token]) => ({ path, token }))
   }
 

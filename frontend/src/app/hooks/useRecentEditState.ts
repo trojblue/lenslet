@@ -2,23 +2,14 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { LAST_EDIT_RELATIVE_MS, RECENT_EDIT_FLASH_MS } from '../../lib/constants'
 import { formatAbsoluteTime, formatRelativeTime, parseTimestampMs } from '../../lib/util'
 
-function formatTimestampLabel(timestampMs: number, nowMs: number): string {
+export function formatTimestampLabel(timestampMs: number, nowMs: number): string {
   if (nowMs - timestampMs < LAST_EDIT_RELATIVE_MS) {
     return formatRelativeTime(timestampMs, nowMs)
   }
   return formatAbsoluteTime(timestampMs)
 }
 
-export type RecentEditState = {
-  recentEditActive: boolean
-  hasEdits: boolean
-  lastEditedNow: number
-  lastEditedLabel: string
-  updateLastEdited: (updatedAt?: string | null) => void
-  formatTimestampLabel: (timestampMs: number, nowMs: number) => string
-}
-
-export function useRecentEditState(): RecentEditState {
+export function useRecentEditState() {
   const [lastEditedAt, setLastEditedAt] = useState<number | null>(null)
   const [recentEditAt, setRecentEditAt] = useState<number | null>(null)
   const [recentEditActive, setRecentEditActive] = useState(false)
@@ -43,29 +34,23 @@ export function useRecentEditState(): RecentEditState {
 
   const updateLastEdited = useCallback((updatedAt?: string | null) => {
     const now = Date.now()
-    const parsed = parseTimestampMs(updatedAt)
-    const candidate = parsed ?? now
-    const safeCandidate = candidate > now ? now : candidate
-    setLastEditedAt((prev) => {
-      if (prev == null) return safeCandidate
-      return prev > safeCandidate ? prev : safeCandidate
-    })
+    // A peer clock can run ahead and events can arrive out of order.
+    const edited = Math.min(now, parseTimestampMs(updatedAt) ?? now)
+    setLastEditedAt(prev => Math.max(prev ?? edited, edited))
     setRecentEditAt(now)
     setLastEditedNow(now)
   }, [])
 
-  const hasEdits = lastEditedAt != null
-  const lastEditedLabel = useMemo(() => {
-    if (!hasEdits || lastEditedAt == null) return 'No edits yet.'
-    return formatTimestampLabel(lastEditedAt, lastEditedNow)
-  }, [hasEdits, lastEditedAt, lastEditedNow])
+  const lastEditedLabel = useMemo(
+    () => lastEditedAt == null ? 'No edits yet.' : formatTimestampLabel(lastEditedAt, lastEditedNow),
+    [lastEditedAt, lastEditedNow],
+  )
 
   return {
     recentEditActive,
-    hasEdits,
+    hasEdits: lastEditedAt != null,
     lastEditedNow,
     lastEditedLabel,
     updateLastEdited,
-    formatTimestampLabel,
   }
 }

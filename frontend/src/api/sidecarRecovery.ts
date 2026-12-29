@@ -1,8 +1,6 @@
-import type { PendingSidecarEdit } from './items'
+import { editedBaseline, type EditBaseline as Before, type PendingSidecarEdit, type UpdateFields as Fields } from './sidecarEdits'
 import type { AcceptedAnnotation } from './sidecarReceipts'
 
-type Fields = PendingSidecarEdit['fields']
-type Before = NonNullable<PendingSidecarEdit['baseline']>
 export type RecoveryEntry = [string, Fields, Before]
 type Receipt = [string, AcceptedAnnotation]
 export type AnnotationColumn = { id: string | null; name: string | null }
@@ -74,20 +72,6 @@ function restoreReceipt(value: unknown, pool: NotePool): value is Receipt {
   return restoreEntry([path, fields, before], pool)
     && typeof epoch === 'string' && !!epoch && Number.isSafeInteger(version) && version > 0
     && (eventId === null || (Number.isSafeInteger(eventId) && eventId > 0))
-}
-
-// Keep only what is needed to recognize an intervening change. In particular,
-// a shared tag operation doesn't need any of the photo's independent tags.
-export function editedBaseline(fields: Fields, baseline?: Before): Before {
-  const before: Before = {}
-  if (fields.notes !== undefined) before.notes = baseline?.notes ?? ''
-  if (fields.star !== undefined) before.star = baseline?.star ?? null
-  if (fields.tags !== undefined) {
-    const tags = baseline?.tags ?? []
-    const change = fields.tags
-    before.tags = Array.isArray(change) ? tags : tags.filter(t => change.add.includes(t) || change.remove.includes(t))
-  }
-  return before
 }
 
 export function recoveryEntry(path: string, edit: PendingSidecarEdit): RecoveryEntry {

@@ -6,7 +6,7 @@ import type {
   RankingInstance,
 } from '../types'
 
-export type SaveStatus = 'idle' | 'saving' | 'saved' | 'error' | 'conflict'
+type SaveStatus = 'idle' | 'saving' | 'saved' | 'error' | 'conflict'
 
 export type InstanceSession = {
   board: RankingBoardState
@@ -51,7 +51,7 @@ export function canNavigateNext(
   return isBoardComplete(session.board)
 }
 
-export function isValidIsoTimestamp(value: unknown): value is string {
+function isValidIsoTimestamp(value: unknown): value is string {
   if (typeof value !== 'string') return false
   const parsed = Date.parse(value)
   return Number.isFinite(parsed)

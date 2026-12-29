@@ -44,7 +44,11 @@ def assemble_indexes(
     row_to_path: dict[int, str] = {}
     dimensions: dict[str, tuple[int, int]] = {}
     dir_children: dict[str, set[str]] = {}
-    seen_folders: set[str] = set()
+
+    def create_index(norm: str) -> Any:
+        index = index_factory(path="/" + norm, generated_at=generated_at, items=[], dirs=[])
+        indexes[norm] = index
+        return index
 
     for row in rows:
         items[row.logical_path] = row.item
@@ -58,37 +62,21 @@ def assemble_indexes(
 
         index = indexes.get(row.folder_norm)
         if index is None:
-            index = index_factory(
-                path="/" + row.folder_norm if row.folder_norm else "/",
-                generated_at=generated_at,
-                items=[],
-                dirs=[],
-            )
-            indexes[row.folder_norm] = index
+            index = create_index(row.folder_norm)
+            parts = row.folder_norm.split("/") if row.folder_norm else []
+            for depth, child in enumerate(parts):
+                parent = "/".join(parts[:depth])
+                dir_children.setdefault(parent, set()).add(child)
         index.items.append(row.item)
 
-        if row.folder_norm not in seen_folders:
-            seen_folders.add(row.folder_norm)
-            parts = row.folder_norm.split("/") if row.folder_norm else []
-            for depth in range(len(parts)):
-                parent = "/".join(parts[:depth])
-                child = parts[depth]
-                dir_children.setdefault(parent, set()).add(child)
-
     if "" not in indexes:
-        indexes[""] = index_factory(path="/", generated_at=generated_at, items=[], dirs=[])
-
+        create_index("")
     for parent, children in dir_children.items():
         index = indexes.get(parent)
         if index is None:
-            index = index_factory(
-                path="/" + parent if parent else "/",
-                generated_at=generated_at,
-                items=[],
-                dirs=[],
-            )
-            indexes[parent] = index
+            index = create_index(parent)
         index.dirs = sorted(children)
+
     return IndexAssemblyResult(
         indexes=indexes,
         items=items,

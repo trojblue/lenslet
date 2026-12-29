@@ -5,10 +5,11 @@ import os
 import re
 import sys
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from socket import socket
+from tempfile import TemporaryFile
 from urllib.parse import urlparse
 
 from .browse_args import BrowseCliArgs, _normalize_browse_args, _parse_browse_args_or_exit
@@ -19,13 +20,15 @@ from .. import server as server_api
 from ..degraded import report_degraded_feature
 from ..embeddings.config import EmbeddingConfig, parse_embedding_columns, parse_embedding_metrics
 from ..indexing_status import CliIndexingReporter
-from ..storage.table.input import TableInput
+from ..storage.s3 import create_s3_client
 from ..storage.table.launch import TableLaunchRequest, TableLaunchResult, detect_source_column, prepare_table_launch
+from ..storage.table.pyarrow_runtime import require_pyarrow_parquet
 from ..terminal_banner import banner_row, server_banner
 from ..web.auth import trusted_write_origins_for_host
 from ..web.app.launch_session import (
     LaunchSessionFlag,
     build_launch_session_payload,
+    redacted_launch_target,
     workspace_detail_label,
 )
 from ..web.models import LaunchSessionPayload
@@ -34,14 +37,6 @@ from ..workspace import Workspace, acquire_workspace_lock
 
 class BrowseCliError(CliError):
     """Raised for browse command failures that should become CLI exit code 1."""
-
-
-def _is_remote_uri(value: str) -> bool:
-    try:
-        parsed = urlparse(value)
-    except ValueError:
-        return False
-    return parsed.scheme in {"s3", "http", "https", "hf"}
 
 
 def _looks_like_hf_dataset(value: str) -> bool:
@@ -66,16 +61,36 @@ def _load_remote_table(
     if is_hf_table_uri(uri):
         return load_hf_parquet_table(uri, preferred_source_column=source_column)
 
-    try:
-        import unibox as ub
-    except ImportError as exc:
-        raise RuntimeError(
-            'remote table loading requires unibox. Install with: pip install "lenslet[remote]"'
-        ) from exc
-    table = ub.loads(uri)
-    if hasattr(table, "to_pandas"):
-        table = table.to_pandas()
-    return RemoteTableLoadResult(table=table)
+    # Parquet needs a seekable footer. Stream to disk so large downloads don't
+    # coexist in memory with a second copy of the decoded Arrow columns.
+    parsed = urlparse(uri)
+    with TemporaryFile() as file:
+        if parsed.scheme == "s3":
+            if not parsed.netloc or not parsed.path.lstrip("/"):
+                raise ValueError("expected s3://bucket/path/to/table.parquet")
+            try:
+                _, client = create_s3_client()
+                with closing(client):
+                    client.download_fileobj(parsed.netloc, parsed.path.lstrip("/"), file)
+            except ImportError:
+                raise
+            except Exception as exc:
+                raise RuntimeError(f"S3 download failed ({type(exc).__name__})") from exc
+        else:
+            import httpx
+
+            try:
+                with httpx.stream("GET", uri, follow_redirects=True, timeout=30) as response:
+                    response.raise_for_status()
+                    for chunk in response.iter_bytes():
+                        file.write(chunk)
+            except httpx.HTTPStatusError as exc:
+                raise RuntimeError(f"HTTP {exc.response.status_code}") from exc
+            except (httpx.InvalidURL, httpx.HTTPError) as exc:
+                raise RuntimeError(f"HTTP download failed ({type(exc).__name__})") from exc
+        file.seek(0)
+        with require_pyarrow_parquet().ParquetFile(file) as parquet:
+            return RemoteTableLoadResult(table=parquet.read())
 
 
 @dataclass(frozen=True)
@@ -84,22 +99,18 @@ class BrowseTarget:
     target: Path | None
     is_table_file: bool
     is_remote_table: bool
-    remote_kind: str | None = None
     remote_uri: str | None = None
+
+    @property
+    def remote_kind(self) -> str:
+        return "hf_dataset" if is_hf_table_uri(self.remote_uri or "") else "remote_parquet"
 
     @property
     def is_dataset_dir(self) -> bool:
         return not self.is_remote_table and not self.is_table_file
 
     def with_table_target(self, target: Path) -> "BrowseTarget":
-        return BrowseTarget(
-            raw_target=self.raw_target,
-            target=target,
-            is_table_file=True,
-            is_remote_table=False,
-            remote_kind=None,
-            remote_uri=None,
-        )
+        return BrowseTarget(self.raw_target, target, is_table_file=True, is_remote_table=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,39 +137,29 @@ def _resolve_embedding_config_or_exit(args: BrowseCliArgs) -> EmbeddingConfig:
 
 
 def _resolve_browse_target_or_exit(raw_target: str) -> BrowseTarget:
+    scheme, separator, rest = raw_target.partition("://")
+    if separator and scheme.lower() in {"http", "https", "s3", "hf"}:
+        uri = f"{scheme.lower()}://{rest}"
+        try:
+            parsed = urlparse(uri)
+            if not parsed.hostname or parsed.port == 0:
+                raise ValueError
+        except ValueError as exc:
+            raise BrowseCliError("invalid remote table host or port") from exc
+        return BrowseTarget(raw_target, None, is_table_file=False, is_remote_table=True, remote_uri=uri)
+
     candidate = Path(raw_target).expanduser()
     if candidate.exists():
         target = candidate.resolve()
-        is_table_file = target.is_file() and target.suffix.lower() == ".parquet"
-        if target.is_file() and not is_table_file:
+        is_file = target.is_file()
+        if is_file and target.suffix.lower() != ".parquet":
             raise BrowseCliError(f"'{raw_target}' is not a .parquet file")
-        if not target.is_file() and not target.is_dir():
+        if not is_file and not target.is_dir():
             raise BrowseCliError(f"'{raw_target}' is not a valid directory or .parquet file")
-        return BrowseTarget(
-            raw_target=raw_target,
-            target=target,
-            is_table_file=is_table_file,
-            is_remote_table=False,
-        )
-    if _is_remote_uri(raw_target):
-        remote_kind = "hf" if urlparse(raw_target).scheme == "hf" else "remote"
-        return BrowseTarget(
-            raw_target=raw_target,
-            target=None,
-            is_table_file=False,
-            is_remote_table=True,
-            remote_kind=remote_kind,
-            remote_uri=raw_target,
-        )
+        return BrowseTarget(raw_target, target, is_table_file=is_file, is_remote_table=False)
+
     if _looks_like_hf_dataset(raw_target):
-        return BrowseTarget(
-            raw_target=raw_target,
-            target=None,
-            is_table_file=False,
-            is_remote_table=True,
-            remote_kind="hf",
-            remote_uri=f"hf://{raw_target}",
-        )
+        return BrowseTarget(raw_target, None, is_table_file=False, is_remote_table=True, remote_uri=f"hf://{raw_target}")
     raise BrowseCliError(f"'{raw_target}' does not exist")
 
 
@@ -212,7 +213,7 @@ def _remote_launch_session(
     *,
     source_column: str | None,
 ) -> LaunchSessionPayload:
-    kind = "hf_dataset" if target_info.remote_kind == "hf" else "remote_parquet"
+    kind = target_info.remote_kind
     loaded_from_label = "Hugging Face dataset" if kind == "hf_dataset" else "Remote Parquet"
     return build_launch_session_payload(
         kind=kind,
@@ -223,25 +224,11 @@ def _remote_launch_session(
     )
 
 
-def _local_table_launch_session(
-    *,
-    raw_target: str,
-    kind: str,
-    workspace: Workspace | None,
-) -> LaunchSessionPayload:
+def _local_launch_session(kind: str, target: Path, workspace: Workspace | None) -> LaunchSessionPayload:
     return build_launch_session_payload(
         kind=kind,
-        raw_target=raw_target,
-        loaded_from_label="Local Parquet",
-        detail_label=workspace_detail_label(_workspace_mode_label(workspace)),
-    )
-
-
-def _local_folder_launch_session(target: Path, workspace: Workspace | None) -> LaunchSessionPayload:
-    return build_launch_session_payload(
-        kind="local_folder",
         raw_target=str(target),
-        loaded_from_label="Local folder",
+        loaded_from_label="Local folder" if kind == "local_folder" else "Local Parquet",
         detail_label=workspace_detail_label(_workspace_mode_label(workspace)),
     )
 
@@ -358,13 +345,13 @@ def _resolve_browse_port_or_exit(host: str, requested_port: int | None) -> int:
 
 def _display_target_for_banner(target_info: BrowseTarget) -> str:
     if target_info.is_remote_table:
-        return target_info.remote_uri or target_info.raw_target
+        return redacted_launch_target(target_info.raw_target, kind=target_info.remote_kind)
     return str(_local_browse_target_or_exit(target_info))
 
 
 def _storage_label_for_banner(target_info: BrowseTarget) -> str:
     if target_info.is_remote_table:
-        return "Table index (hf dataset)" if target_info.remote_kind == "hf" else "Table index (remote)"
+        return "Table index (hf dataset)" if target_info.remote_kind == "hf_dataset" else "Table index (remote)"
     target = _local_browse_target_or_exit(target_info)
     if target_info.is_table_file:
         return "Table index (parquet file)"
@@ -468,10 +455,8 @@ def _prepare_dataset_workspace_or_exit(
         else:
             if preindex_result.workspace.root != dataset_workspace.root:
                 print(f"[lenslet] Preindex workspace: {preindex_result.workspace.root}")
-            if preindex_result.reused:
-                print(f"[lenslet] Preindex cache hit: {preindex_result.image_count} images.")
-            else:
-                print(f"[lenslet] Preindex ready: {preindex_result.image_count} images.")
+            status = "cache hit" if preindex_result.reused else "ready"
+            print(f"[lenslet] Preindex {status}: {preindex_result.image_count} images.")
             preindex_signature = preindex_result.signature
             dataset_workspace = preindex_result.workspace
     if args.no_write:
@@ -509,11 +494,12 @@ def _trusted_write_origins_for_browse_launch(args: BrowseCliArgs, port: int) -> 
 def _create_remote_table_app_or_exit(plan: BrowseLaunchPlan) -> object:
     args = plan.args
     target_info = plan.target_info
-    remote_label = target_info.remote_uri or target_info.raw_target
+    uri = target_info.remote_uri or target_info.raw_target
     try:
-        loaded_table = _load_remote_table(remote_label, source_column=args.source_column)
+        loaded_table = _load_remote_table(uri, source_column=args.source_column)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
-        raise BrowseCliError(f"failed to load remote table '{remote_label}': {exc}") from exc
+        label = _display_target_for_banner(target_info)
+        raise BrowseCliError(f"failed to load remote table '{label}': {exc}") from exc
     source_column = args.source_column or loaded_table.source_column
     workspace = Workspace.for_dataset(None, can_write=False)
     if args.trust_remote_paths:
@@ -586,11 +572,7 @@ def _create_table_file_app_or_exit(plan: BrowseLaunchPlan, target: Path) -> obje
             workspace=workspace,
             og_preview=args.og_preview,
             embedding_table_path=str(target),
-            launch_session=_local_table_launch_session(
-                raw_target=str(target),
-                kind="local_parquet",
-                workspace=workspace,
-            ),
+            launch_session=_local_launch_session("local_parquet", target, workspace),
             storage_mode="table",
             storage_origin="parquet",
             refresh="static",
@@ -603,13 +585,16 @@ def _create_table_file_app_or_exit(plan: BrowseLaunchPlan, target: Path) -> obje
 def _create_directory_app_or_exit(plan: BrowseLaunchPlan, target: Path) -> object:
     args = plan.args
     items_path = target / "items.parquet"
+    workspace = plan.dataset_workspace
     table_launch = None
     if items_path.is_file():
-        table_launch = _launch_local_table(
-            args, items_path, plan.dataset_workspace, plan.embedding_config, standalone=False,
-        )
+        table_launch = _launch_local_table(args, items_path, workspace, plan.embedding_config, standalone=False)
         _emit_table_launch_notices(table_launch)
-        _emit_table_launch_summary(table_launch, workspace=plan.dataset_workspace)
+        _emit_table_launch_summary(table_launch, workspace=workspace)
+        session = _local_launch_session("local_items_parquet", items_path, workspace)
+    else:
+        session = _local_launch_session("local_folder", target, workspace)
+
     options = server_api.LocalAppOptions(
         browse=plan.browse_options,
         embedding=plan.embedding_options,
@@ -618,17 +603,9 @@ def _create_directory_app_or_exit(plan: BrowseLaunchPlan, target: Path) -> objec
         path_column=args.path_column,
         skip_dimension_probe=args.skip_dimension_probe,
         og_preview=args.og_preview,
-        workspace=plan.dataset_workspace,
+        workspace=workspace,
         preindex_signature=plan.preindex_signature,
-        launch_session=(
-            _local_table_launch_session(
-                raw_target=str(items_path),
-                kind="local_items_parquet",
-                workspace=plan.dataset_workspace,
-            )
-            if table_launch is not None
-            else _local_folder_launch_session(target, plan.dataset_workspace)
-        ),
+        launch_session=session,
         trusted_write_origins=plan.trusted_write_origins,
         allow_remote_writes=args.allow_remote_writes,
     )

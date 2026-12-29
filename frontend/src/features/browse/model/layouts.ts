@@ -10,8 +10,6 @@ type LayoutOptions = {
   captionH: number
 }
 
-export type Layout = (opts: LayoutOptions) => LayoutResult
-
 export function flatLayout({ containerW, gap, targetCell, aspect, captionH }: LayoutOptions): LayoutResult {
   // The slider sets a target. In a split window, two slightly smaller
   // photos can be much closer to it than a single full-width photo.

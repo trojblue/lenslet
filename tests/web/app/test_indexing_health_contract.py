@@ -1,17 +1,16 @@
 from __future__ import annotations
 
-import asyncio
 import re
 import threading
 import time
 from pathlib import Path
 
-import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from PIL import Image
 
 import lenslet.web.app.local as local_app
+from lenslet.indexing_status import IndexingListener
 from lenslet.server import (
     BrowseAppOptions,
     LocalAppOptions,
@@ -20,16 +19,17 @@ from lenslet.server import (
     create_app_from_datasets,
     create_app_from_table,
 )
+from lenslet.storage.local import LocalStorage
 from lenslet.web.models import (
     MAX_EXPORT_COMPARISON_PATHS_V2,
     MAX_EXPORT_COMPARISON_PATHS_V2_GIF,
 )
-from lenslet.storage.local import LocalStorage
+from lenslet.workspace import Workspace
+from tests.helpers import app_client, make_image
 
 
 def _make_image(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (12, 9), color=(24, 96, 148)).save(path, format="JPEG")
+    make_image(path, (12, 9), (24, 96, 148))
 
 
 def _wait_for_indexing_state(
@@ -50,33 +50,18 @@ def _wait_for_indexing_state(
 
 
 def _create_memory_app(
-    root_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    **kwargs,
-):
-    indexing_listener = kwargs.pop("indexing_listener", None)
-
-    def _disable_preindex(
-        _root_path: str,
-        workspace,
-        *,
-        thumb_size: int,
-        thumb_quality: int,
-        skip_dimension_probe: bool,
-        preindex_signature: str | None = None,
-    ):
-        _ = _root_path
-        _ = thumb_size
-        _ = thumb_quality
-        _ = skip_dimension_probe
+    root_path: Path, monkeypatch: pytest.MonkeyPatch, *,
+    indexing_listener: IndexingListener | None = None,
+) -> FastAPI:
+    def disable_preindex(
+        _root: str, workspace: Workspace, *, thumb_size: int, thumb_quality: int,
+        skip_dimension_probe: bool, preindex_signature: str | None = None,
+    ) -> tuple[None, Workspace, str | None]:
         return None, workspace, preindex_signature
 
-    monkeypatch.setattr(local_app, "ensure_preindex_storage", _disable_preindex)
-    return create_app(
-        str(root_path),
-        options=LocalAppOptions(browse=BrowseAppOptions(indexing_listener=indexing_listener)),
-        **kwargs,
-    )
+    monkeypatch.setattr(local_app, "ensure_preindex_storage", disable_preindex)
+    options = BrowseAppOptions(indexing_listener=indexing_listener)
+    return create_app(str(root_path), options=LocalAppOptions(browse=options))
 
 
 def test_memory_health_reports_running_then_ready_indexing_state(
@@ -117,37 +102,49 @@ def test_memory_health_reports_running_then_ready_indexing_state(
         assert "error" not in ready
 
 
-def test_memory_indexing_listener_receives_running_then_ready(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def _fail_directory_read(_storage: LocalStorage, _path: str) -> None:
+    raise RuntimeError("forced warm index failure")
+
+
+@pytest.mark.parametrize("target", ["ready", "error"])
+def test_memory_indexing_listener_receives_running_then_terminal_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str,
 ) -> None:
-    _make_image(tmp_path / "gallery" / "a.jpg")
-    _make_image(tmp_path / "gallery" / "b.jpg")
+    if target == "error":
+        _make_image(tmp_path / "broken.jpg")
+        monkeypatch.setattr(LocalStorage, "list_dir", _fail_directory_read)
+    else:
+        _make_image(tmp_path / "gallery" / "a.jpg")
+        _make_image(tmp_path / "gallery" / "b.jpg")
 
     events: list[dict] = []
     app = _create_memory_app(tmp_path, monkeypatch, indexing_listener=events.append)
     with TestClient(app) as client:
-        _wait_for_indexing_state(client, "ready")
+        _wait_for_indexing_state(client, target)
 
     states = [event.get("state") for event in events]
     assert "running" in states
-    assert "ready" in states
-    assert states.index("running") < states.index("ready")
+    assert target in states
+    assert states.index("running") < states.index(target)
 
 
-def test_memory_health_reports_error_when_warm_index_fails(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("failure", ["directory", "item"])
+def test_memory_health_reports_indexing_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
 ) -> None:
+    if failure == "directory":
+        monkeypatch.setattr(LocalStorage, "list_dir", _fail_directory_read)
+    else:
+        _make_image(tmp_path / "good.jpg")
+        resolve = LocalStorage.resolve_path
+
+        def fail_item(storage: LocalStorage, path: str) -> str:
+            if path.endswith("/broken.jpg"):
+                raise OSError("forced item failure")
+            return resolve(storage, path)
+
+        monkeypatch.setattr(LocalStorage, "resolve_path", fail_item)
     _make_image(tmp_path / "broken.jpg")
-
-    def _failing_list_dir(self: LocalStorage, path: str):
-        _ = self
-        _ = path
-        raise RuntimeError("forced warm index failure")
-
-    monkeypatch.setattr(LocalStorage, "list_dir", _failing_list_dir)
-
     app = _create_memory_app(tmp_path, monkeypatch)
     with TestClient(app) as client:
         errored = _wait_for_indexing_state(client, "error")
@@ -159,76 +156,20 @@ def test_memory_health_reports_error_when_warm_index_fails(
     assert errored.get("finished_at")
 
 
-def test_memory_health_reports_error_when_item_indexing_fails(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _make_image(tmp_path / "good.jpg")
-    _make_image(tmp_path / "broken.jpg")
-
-    original_resolve_path = LocalStorage.resolve_path
-
-    def _failing_resolve_path(self: LocalStorage, path: str) -> str:
-        if path.endswith("/broken.jpg"):
-            raise OSError("forced item failure")
-        return original_resolve_path(self, path)
-
-    monkeypatch.setattr(LocalStorage, "resolve_path", _failing_resolve_path)
-
-    app = _create_memory_app(tmp_path, monkeypatch)
-    with TestClient(app) as client:
-        errored = _wait_for_indexing_state(client, "error")
-
-    assert errored["scope"] == "/"
-    assert errored.get("generation")
-    assert errored.get("error") == "failed to build index"
+def _gallery_app(root: Path, mode: str, *, base_dir: bool = False) -> FastAPI:
+    image = root / "gallery" / "a.jpg"
+    if mode == "memory":
+        return create_app(str(root))
+    if mode == "dataset":
+        return create_app_from_datasets({"demo": [str(image)]})
+    options = TableAppOptions(base_dir=str(root)) if base_dir else None
+    return create_app_from_table([{"path": "/gallery/a.jpg", "source": str(image)}], options=options)
 
 
-def test_memory_indexing_listener_receives_error_state(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _make_image(tmp_path / "broken.jpg")
-
-    def _failing_list_dir(self: LocalStorage, path: str):
-        _ = self
-        _ = path
-        raise RuntimeError("forced warm index failure")
-
-    monkeypatch.setattr(LocalStorage, "list_dir", _failing_list_dir)
-    events: list[dict] = []
-
-    app = _create_memory_app(tmp_path, monkeypatch, indexing_listener=events.append)
-    with TestClient(app) as client:
-        _wait_for_indexing_state(client, "error")
-
-    states = [event.get("state") for event in events]
-    assert "running" in states
-    assert "error" in states
-    assert states.index("running") < states.index("error")
-
-
-@pytest.mark.parametrize(
-    "build_app",
-    [
-        pytest.param(
-            lambda root: create_app_from_table(
-                [{"path": "/gallery/a.jpg", "source": str(root / "gallery" / "a.jpg")}],
-            ),
-            id="table",
-        ),
-        pytest.param(
-            lambda root: create_app_from_datasets({"demo": [str(root / "gallery" / "a.jpg")]}),
-            id="dataset",
-        ),
-    ],
-)
-def test_static_modes_health_report_ready_indexing_state(
-    tmp_path: Path,
-    build_app,
-) -> None:
+@pytest.mark.parametrize("mode", ["table", "dataset"])
+def test_static_modes_health_report_ready_indexing_state(tmp_path: Path, mode: str) -> None:
     _make_image(tmp_path / "gallery" / "a.jpg")
-    app = build_app(tmp_path)
+    app = _gallery_app(tmp_path, mode)
 
     with TestClient(app) as client:
         health = client.get("/health")
@@ -256,36 +197,12 @@ def test_health_reports_compare_export_capability_contract(tmp_path: Path) -> No
     assert compare_export.get("max_paths_v2_gif") == MAX_EXPORT_COMPARISON_PATHS_V2_GIF
 
 
-@pytest.mark.parametrize(
-    "build_app",
-    [
-        pytest.param(
-            lambda root: create_app(str(root / "memory")),
-            id="memory",
-        ),
-        pytest.param(
-            lambda root: create_app_from_table(
-                [{"path": "/gallery/a.jpg", "source": str(root / "table" / "gallery" / "a.jpg")}],
-                options=TableAppOptions(base_dir=str(root / "table")),
-            ),
-            id="table",
-        ),
-        pytest.param(
-            lambda root: create_app_from_datasets(
-                {"demo": [str(root / "dataset" / "gallery" / "a.jpg")]},
-            ),
-            id="dataset",
-        ),
-    ],
-)
-def test_browse_modes_health_report_deterministic_workspace_id(
-    tmp_path: Path,
-    build_app,
-) -> None:
+@pytest.mark.parametrize("mode", ["memory", "table", "dataset"])
+def test_browse_modes_health_report_deterministic_workspace_id(tmp_path: Path, mode: str) -> None:
     _make_image(tmp_path / "memory" / "a.jpg")
     _make_image(tmp_path / "table" / "gallery" / "a.jpg")
     _make_image(tmp_path / "dataset" / "gallery" / "a.jpg")
-    app = build_app(tmp_path)
+    app = _gallery_app(tmp_path / mode, mode, base_dir=True)
 
     with TestClient(app) as client:
         first = client.get("/health")
@@ -323,7 +240,8 @@ def test_table_workspace_id_differs_for_distinct_tables_with_same_base_dir(tmp_p
     assert workspace_id_a != workspace_id_b
 
 
-def test_browser_scope_rejects_stale_requests_and_survives_source_switch(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_browser_scope_rejects_stale_requests_and_survives_source_switch(tmp_path: Path) -> None:
     _make_image(tmp_path / "a.jpg")
     _make_image(tmp_path / "b.jpg")
     app = create_app_from_table(
@@ -334,27 +252,21 @@ def test_browser_scope_rejects_stale_requests_and_survives_source_switch(tmp_pat
         ),
     )
 
-    async def check() -> None:
-        transport = httpx.ASGITransport(app=app)
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=transport, base_url="http://test", headers={"Origin": "http://test"},
-        ) as client:
-            initial = (await client.get("/health")).json()
-            client.headers["X-Lenslet-Workspace"] = "another-workspace"
-            change = {"source_column": "alternate"}
-            stale = await client.post("/table/source-column", json=change)
-            assert stale.status_code == 409
-            assert stale.json()["error"] == "workspace_changed"
-            assert (await client.get("/file?path=/photo.jpg")).status_code == 409
-            assert (await client.patch("/item?path=/photo.jpg", content=b"invalid")).status_code == 409
-            del client.headers["X-Lenslet-Workspace"]
-            events = await client.get("/events?lenslet_workspace=stale")
-            assert events.text == "event: workspace-changed\ndata: {}\n\n"
-            client.headers["X-Lenslet-Workspace"] = initial["workspace_id"]
-            assert (await client.get("/table/source-columns")).json()["current"] == "original"
-            assert (await client.post("/table/source-column", json=change)).status_code == 200
-            refreshed = (await client.get("/health")).json()
-            assert refreshed["workspace_id"] == initial["workspace_id"]
-            assert refreshed["table_launch_status"]["source_column"] == "alternate"
-
-    asyncio.run(check())
+    async with app_client(app, headers={"Origin": "http://test"}) as client:
+        initial = (await client.get("/health")).json()
+        client.headers["X-Lenslet-Workspace"] = "another-workspace"
+        change = {"source_column": "alternate"}
+        stale = await client.post("/table/source-column", json=change)
+        assert stale.status_code == 409
+        assert stale.json()["error"] == "workspace_changed"
+        assert (await client.get("/file?path=/photo.jpg")).status_code == 409
+        assert (await client.patch("/item?path=/photo.jpg", content=b"invalid")).status_code == 409
+        del client.headers["X-Lenslet-Workspace"]
+        events = await client.get("/events?lenslet_workspace=stale")
+        assert events.text == "event: workspace-changed\ndata: {}\n\n"
+        client.headers["X-Lenslet-Workspace"] = initial["workspace_id"]
+        assert (await client.get("/table/source-columns")).json()["current"] == "original"
+        assert (await client.post("/table/source-column", json=change)).status_code == 200
+        refreshed = (await client.get("/health")).json()
+        assert refreshed["workspace_id"] == initial["workspace_id"]
+        assert refreshed["table_launch_status"]["source_column"] == "alternate"

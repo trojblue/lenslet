@@ -2,7 +2,7 @@
 
 Lenslet turns an image folder or Parquet table into a browser gallery. Filter by model scores, annotate images and share an ordered review. Your edits stay separate from the original images.
 
-Lenslet runs on Python 3.10–3.13. Replace `./runs` with your image folder.
+Lenslet runs on Python 3.11–3.13. Replace `./runs` with your image folder.
 
 ```bash
 python -m pip install lenslet

@@ -10,6 +10,7 @@ from PIL import Image
 from lenslet.server import TableAppOptions, create_app_from_table
 from lenslet.web.hotpath import HotpathTelemetry, HotpathTimingMiddleware
 from lenslet.workspace import Workspace
+from tests.helpers import query_headers
 
 
 def _timing_names(response) -> set[str]:
@@ -42,10 +43,7 @@ def _table_client(tmp_path: Path, *, writable: bool = False) -> TestClient:
             trusted_write_origins=("http://testserver",) if writable else (),
         ),
     )
-    return TestClient(app, headers={
-        "X-Lenslet-Client-Session": "request-timing-tests",
-        "X-Lenslet-Query-Revision": "1",
-    })
+    return TestClient(app, headers=query_headers("request-timing-tests"))
 
 
 def test_query_and_facet_routes_emit_named_server_timing_and_health_counts(

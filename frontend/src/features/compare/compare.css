@@ -151,19 +151,12 @@
 
 .media-error-overlay-compare {
   pointer-events: auto;
-  cursor: default;
   top: 0;
   padding: 8px 12px 12px;
   font-size: 13px;
   overflow-wrap: anywhere;
-  overflow: auto;
-  justify-content: safe center;
-  background: var(--bg);
-  outline-offset: -2px;
-  z-index: 4;
 }
 
-.media-error-overlay-compare > * { flex-shrink: 0; }
 .media-error-overlay-compare > strong { text-wrap: balance; }
 .media-error-overlay-compare[data-side="A"] { right: 50%; }
 .media-error-overlay-compare[data-side="B"] { left: 50%; }

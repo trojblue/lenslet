@@ -28,17 +28,18 @@ from lenslet.server import (
 from lenslet.storage.source.media import MediaReadService
 from lenslet.storage.table import TableStorage
 from lenslet.storage.table.launch import TableLaunchRequest, prepare_table_launch
-from lenslet.storage.thumbnail_cache import ReadThumbnail, ReducedImage, ThumbnailProfile, ThumbnailResult
+from lenslet.storage.thumbnail_cache import (
+    ReadThumbnail,
+    ReducedImage,
+    ThumbnailProfile,
+    ThumbnailResult,
+)
 from lenslet.web.context import get_app_context
 from lenslet.web.models import LaunchSessionPayload
 from lenslet.workspace import Workspace
+from tests.helpers import app_client, local_client, make_image, query_headers
 
 ORIGIN = "http://test"
-
-
-def _make_image(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (8, 6), color=(20, 40, 60)).save(path, format="JPEG")
 
 
 def _write_parquet(path: Path, data: dict) -> None:
@@ -77,7 +78,7 @@ def test_table_source_columns_disabled_outside_table_mode() -> None:
 
 
 def test_single_image_column_needs_no_link_identifier(tmp_path: Path) -> None:
-    _make_image(tmp_path / "a.jpg")
+    make_image(tmp_path / "a.jpg")
     app = create_app_from_table(
         [{"source": "a.jpg", "caption": "Dune", "rating": 3}],
         options=TableAppOptions(base_dir=str(tmp_path), source_column="source", skip_dimension_probe=True),
@@ -90,7 +91,7 @@ def test_single_image_column_needs_no_link_identifier(tmp_path: Path) -> None:
 def test_health_can_identify_named_image_choices_without_sampling_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _make_image(tmp_path / "a.jpg")
+    make_image(tmp_path / "a.jpg")
     app = create_app_from_table(
         [{"source": "a.jpg", "path": "first.jpg", "caption": "Dune"}],
         options=TableAppOptions(
@@ -109,11 +110,12 @@ def test_health_can_identify_named_image_choices_without_sampling_metadata(
     (True, False, False, False),
     (True, True, False, True),
 ])
-def test_table_source_access_follows_request_permissions(
+@pytest.mark.anyio
+async def test_table_source_access_follows_request_permissions(
     tmp_path: Path, writable: bool, public: bool, trusted: bool, allowed: bool,
 ) -> None:
-    _make_image(tmp_path / "a.jpg")
-    _make_image(tmp_path / "b.jpg")
+    make_image(tmp_path / "a.jpg")
+    make_image(tmp_path / "b.jpg")
     session = LaunchSessionPayload(
         kind="local_parquet", loaded_from_label="Local Parquet",
         target_label=".../images.parquet", title_label="images.parquet",
@@ -129,30 +131,25 @@ def test_table_source_access_follows_request_permissions(
         ),
     )
 
-    async def check() -> None:
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url=ORIGIN,
-        ) as client:
-            for headers in ({"Origin": "https://review.example.test"}, {}):
-                health = (await client.get("/health", headers=headers)).json()
-                assert health["table_launch_status"]["can_switch_source"] is allowed
-                if writable:
-                    expected = session.detail_label if allowed else "Read-only session"
-                    assert health["launch_session"]["detail_label"] == expected
-                change = await client.post("/table/source-column", headers=headers, json={"source_column": "alternate"})
-                assert change.status_code == (200 if allowed else 403)
-                active = (await client.get("/table/source-columns", headers=headers)).json()
-                assert active["current"] == ("alternate" if allowed else "original")
-            if trusted:
-                owner = (await client.get("/health", headers={"Referer": ORIGIN + "/"})).json()
-                assert owner["table_launch_status"]["can_switch_source"] is True
-                assert owner["can_write"] is writable
-                if writable:
-                    assert owner["launch_session"]["detail_label"] == session.detail_label
-            events = get_app_context(app).runtime.broker.replay(0)
-            assert sum(event["event"] == "table-source" for event in events) == int(allowed)
-
-    asyncio.run(check())
+    async with app_client(app, base_url=ORIGIN) as client:
+        for headers in ({"Origin": "https://review.example.test"}, {}):
+            health = (await client.get("/health", headers=headers)).json()
+            assert health["table_launch_status"]["can_switch_source"] is allowed
+            if writable:
+                expected = session.detail_label if allowed else "Read-only session"
+                assert health["launch_session"]["detail_label"] == expected
+            change = await client.post("/table/source-column", headers=headers, json={"source_column": "alternate"})
+            assert change.status_code == (200 if allowed else 403)
+            active = (await client.get("/table/source-columns", headers=headers)).json()
+            assert active["current"] == ("alternate" if allowed else "original")
+        if trusted:
+            owner = (await client.get("/health", headers={"Referer": ORIGIN + "/"})).json()
+            assert owner["table_launch_status"]["can_switch_source"] is True
+            assert owner["can_write"] is writable
+            if writable:
+                assert owner["launch_session"]["detail_label"] == session.detail_label
+        events = get_app_context(app).runtime.broker.replay(0)
+        assert sum(event["event"] == "table-source" for event in events) == int(allowed)
 
 
 def test_table_source_column_route_switches_read_only_table_source(
@@ -229,193 +226,171 @@ def test_table_source_column_route_switches_read_only_table_source(
     assert restored.json()["source_column_id"] == original_id
 
 
-def test_stale_column_cannot_read_or_export_a_different_image_at_the_same_path(tmp_path: Path) -> None:
+@pytest.fixture
+def photo_pair(tmp_path: Path) -> Path:
     for color in ("red", "blue"):
         Image.new("RGB", (8, 6), color=color).save(tmp_path / f"{color}.png")
-    app = _same_path_table(tmp_path)
+    return tmp_path
 
-    async def check() -> None:
-        transport = httpx.ASGITransport(app=app)
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=transport, base_url=ORIGIN, headers={"Origin": ORIGIN},
-        ) as client:
-            params = {"path": "/photo.png"}
+
+@pytest.mark.anyio
+async def test_stale_column_cannot_read_or_export_a_different_image_at_the_same_path(
+    photo_pair: Path,
+) -> None:
+    app = _same_path_table(photo_pair)
+
+    async with local_client(app, origin=ORIGIN) as client:
+        params = {"path": "/photo.png"}
+        column = (await client.get("/table/source-columns")).json()["source_column_id"]
+        headers = {"X-Lenslet-Image-Column": column, **query_headers("column-read")}
+        query = {"path": "/", "recursive": True, "limit": 1}
+        red = await client.get("/file", params=params, headers=headers)
+        assert red.content == (photo_pair / "red.png").read_bytes()
+        switch = await client.post("/table/source-column", json={"source_column": "alternate"})
+        assert switch.status_code == 200
+        export = {"v": 2, "paths": ["/photo.png", "/photo.png"]}
+        for stale in (
+            await client.get("/file", params=params, headers=headers),
+            await client.get("/thumb", params=params, headers=headers),
+            await client.get("/preview", params=params, headers=headers),
+            await client.get("/item/detail", params=params, headers=headers),
+            await client.get("/item", params=params, headers=headers),
+            await client.get("/metadata", params=params, headers=headers),
+            await client.post("/export-comparison", json=export, headers=headers),
+            await client.get("/folders", params={"recursive": "1"}, headers=headers),
+            await client.get("/folders/fields", headers=headers),
+            await client.get("/folders/paths", headers=headers),
+            await client.get("/folders/facets", headers=headers),
+            await client.post("/folders/facets", json=query, headers=headers),
+            await client.post("/folders/query", json=query, headers=headers),
+            await client.post("/folders/query", json={**query, "window_paths": ["/photo.png"]}, headers=headers),
+            await client.get("/search", params={"q": "photo"}, headers=headers),
+        ):
+            assert stale.status_code == 409
+            assert stale.json() == {"detail": "image_column_changed"}
+        headers["X-Lenslet-Image-Column"] = switch.json()["source_column_id"]
+        blue = await client.get("/file", params=params, headers=headers)
+        assert blue.content == (photo_pair / "blue.png").read_bytes()
+        assert (await client.get("/thumb", params=params, headers=headers)).status_code == 200
+        assert (await client.get("/metadata", params=params, headers=headers)).status_code == 200
+        assert (await client.get("/item/detail", params=params, headers=headers)).status_code == 200
+        assert (await client.get("/item", params=params)).status_code == 200
+        assert (await client.post("/export-comparison", json=export, headers=headers)).status_code == 200
+        assert (await client.get("/folders", params={"recursive": "1"}, headers=headers)).status_code == 200
+        assert (await client.post("/folders/query", json=query, headers=headers)).status_code == 200
+        assert (await client.post("/folders/facets", json=query, headers=headers)).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_stale_image_column_cannot_edit_or_replay_another_columns_write(photo_pair: Path) -> None:
+    params = {"path": "/photo.png"}
+    patch = {"base_version": 1, "set_notes": "red photo"}
+    event = None
+    # Check the live cache and its durable replay after restarting.
+    for _ in range(2):
+        app = _same_path_table(photo_pair, writable=True)
+        async with local_client(app, origin=ORIGIN) as client:
             column = (await client.get("/table/source-columns")).json()["source_column_id"]
-            headers = {
-                "X-Lenslet-Image-Column": column,
-                "X-Lenslet-Client-Session": "column-read",
-                "X-Lenslet-Query-Revision": "1",
-            }
-            query = {"path": "/", "recursive": True, "limit": 1}
-            red = await client.get("/file", params=params, headers=headers)
-            assert red.content == (tmp_path / "red.png").read_bytes()
+            headers = {"X-Lenslet-Image-Column": column, "Idempotency-Key": "red-note"}
+            accepted = await client.patch("/item", params=params, json=patch, headers=headers)
+            assert accepted.status_code == 200
+            if event is None:
+                event = accepted.json()["accepted_event"]
+            assert event == accepted.json()["accepted_event"]
+
             switch = await client.post("/table/source-column", json={"source_column": "alternate"})
             assert switch.status_code == 200
-            export = {"v": 2, "paths": ["/photo.png", "/photo.png"]}
             for stale in (
-                await client.get("/file", params=params, headers=headers),
-                await client.get("/thumb", params=params, headers=headers),
-                await client.get("/preview", params=params, headers=headers),
-                await client.get("/item/detail", params=params, headers=headers),
-                await client.get("/item", params=params, headers=headers),
-                await client.get("/metadata", params=params, headers=headers),
-                await client.post("/export-comparison", json=export, headers=headers),
-                await client.get("/folders", params={"recursive": "1"}, headers=headers),
-                await client.get("/folders/fields", headers=headers),
-                await client.get("/folders/paths", headers=headers),
-                await client.get("/folders/facets", headers=headers),
-                await client.post("/folders/facets", json=query, headers=headers),
-                await client.post("/folders/query", json=query, headers=headers),
-                await client.post("/folders/query", json={**query, "window_paths": ["/photo.png"]}, headers=headers),
-                await client.get("/search", params={"q": "photo"}, headers=headers),
+                await client.patch("/item", params=params, json=patch, headers=headers),
+                await client.patch("/item", params=params, json={"base_version": 2, "set_star": 5},
+                                   headers={**headers, "Idempotency-Key": "late-rating"}),
+                await client.put("/item", params=params, json={"version": 2, "tags": ["late"]}, headers=headers),
             ):
                 assert stale.status_code == 409
                 assert stale.json() == {"detail": "image_column_changed"}
             headers["X-Lenslet-Image-Column"] = switch.json()["source_column_id"]
-            blue = await client.get("/file", params=params, headers=headers)
-            assert blue.content == (tmp_path / "blue.png").read_bytes()
-            assert (await client.get("/thumb", params=params, headers=headers)).status_code == 200
-            assert (await client.get("/metadata", params=params, headers=headers)).status_code == 200
-            assert (await client.get("/item/detail", params=params, headers=headers)).status_code == 200
-            assert (await client.get("/item", params=params)).status_code == 200
-            assert (await client.post("/export-comparison", json=export, headers=headers)).status_code == 200
-            assert (await client.get("/folders", params={"recursive": "1"}, headers=headers)).status_code == 200
-            assert (await client.post("/folders/query", json=query, headers=headers)).status_code == 200
-            assert (await client.post("/folders/facets", json=query, headers=headers)).status_code == 200
-
-    asyncio.run(check())
+            wrong_key = await client.patch("/item", params=params, json=patch, headers=headers)
+            assert wrong_key.status_code == 400
+            assert wrong_key.json()["error"] == "idempotency_key_reused"
+            assert (await client.get("/item", params=params)).json()["version"] == 2
 
 
-def test_stale_image_column_cannot_edit_or_replay_another_columns_write(tmp_path: Path) -> None:
-    for color in ("red", "blue"):
-        Image.new("RGB", (8, 6), color=color).save(tmp_path / f"{color}.png")
-
-    async def check() -> None:
-        params = {"path": "/photo.png"}
-        patch = {"base_version": 1, "set_notes": "red photo"}
-        event = None
-        # Check the live cache and its durable replay after restarting.
-        for _ in range(2):
-            app = _same_path_table(tmp_path, writable=True)
-            async with app.router.lifespan_context(app), httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url=ORIGIN, headers={"Origin": ORIGIN},
-            ) as client:
-                column = (await client.get("/table/source-columns")).json()["source_column_id"]
-                headers = {"X-Lenslet-Image-Column": column, "Idempotency-Key": "red-note"}
-                accepted = await client.patch("/item", params=params, json=patch, headers=headers)
-                assert accepted.status_code == 200
-                if event is None:
-                    event = accepted.json()["accepted_event"]
-                assert event == accepted.json()["accepted_event"]
-
-                switch = await client.post("/table/source-column", json={"source_column": "alternate"})
-                assert switch.status_code == 200
-                for stale in (
-                    await client.patch("/item", params=params, json=patch, headers=headers),
-                    await client.patch("/item", params=params, json={"base_version": 2, "set_star": 5},
-                                       headers={**headers, "Idempotency-Key": "late-rating"}),
-                    await client.put("/item", params=params, json={"version": 2, "tags": ["late"]}, headers=headers),
-                ):
-                    assert stale.status_code == 409
-                    assert stale.json() == {"detail": "image_column_changed"}
-                headers["X-Lenslet-Image-Column"] = switch.json()["source_column_id"]
-                wrong_key = await client.patch("/item", params=params, json=patch, headers=headers)
-                assert wrong_key.status_code == 400
-                assert wrong_key.json()["error"] == "idempotency_key_reused"
-                assert (await client.get("/item", params=params)).json()["version"] == 2
-
-    asyncio.run(check())
-
-
-def test_delayed_edits_expire_when_the_same_column_returns(tmp_path: Path) -> None:
-    for color in ("red", "blue"):
-        Image.new("RGB", (8, 6), color=color).save(tmp_path / f"{color}.png")
-
-    async def check() -> None:
-        params = {"path": "/photo.png"}
-        original = None
-        accepted = None
-        for _ in range(2):
-            app = _same_path_table(tmp_path, writable=True)
-            async with app.router.lifespan_context(app), httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url=ORIGIN, headers={"Origin": ORIGIN},
-            ) as client:
-                state = (await client.get("/table/source-columns")).json()
-                publication = state["source_publication"]
-                status = (await client.get("/health")).json()["table_launch_status"]
-                assert publication and status["source_publication"] == publication
-                if original is None:
-                    original = publication
-                else:
-                    assert publication != original
-                headers = {
-                    "X-Lenslet-Image-Column": state["source_column_id"],
-                    "X-Lenslet-Image-Publication": original,
-                    "Idempotency-Key": "accepted",
-                }
-                patch = {"base_version": 1, "set_notes": "saved"}
-                response = await client.patch("/item", params=params, json=patch, headers=headers)
-                assert response.status_code == 200
-                if accepted is None:
-                    accepted = response.json()["accepted_event"]
-                assert accepted == response.json()["accepted_event"]
-                for name in ("original", "alternate", "original"):
-                    switch = await client.post("/table/source-column", json={"source_column": name})
-                    current = switch.json()
-                    assert (current["source_publication"] == publication) == (state["current"] == name)
-                    state, publication = current, current["source_publication"]
-                assert state["source_column_id"] == headers["X-Lenslet-Image-Column"]
+@pytest.mark.anyio
+async def test_delayed_edits_expire_when_the_same_column_returns(photo_pair: Path) -> None:
+    params = {"path": "/photo.png"}
+    original = None
+    accepted = None
+    for _ in range(2):
+        app = _same_path_table(photo_pair, writable=True)
+        async with local_client(app, origin=ORIGIN) as client:
+            state = (await client.get("/table/source-columns")).json()
+            publication = state["source_publication"]
+            status = (await client.get("/health")).json()["table_launch_status"]
+            assert publication and status["source_publication"] == publication
+            if original is None:
+                original = publication
+            else:
                 assert publication != original
-                replay = await client.patch("/item", params=params, json=patch, headers=headers)
-                assert replay.json()["accepted_event"] == accepted
-                headers["Idempotency-Key"] = "withdrawn"
-                for late in (
-                    await client.put("/item", params=params, json={"version": 2, "notes": "late"}, headers=headers),
-                    await client.patch("/item", params=params, json={"base_version": 2, "set_star": 5}, headers=headers),
-                ):
-                    assert late.status_code == 409
-                    assert late.json() == {"detail": "image_column_changed"}
-                assert (await client.get("/item", params=params)).json()["version"] == 2
-
-    asyncio.run(check())
-
-
-def test_patch_checks_only_edited_fields_even_if_a_revision_is_reused(tmp_path: Path) -> None:
-    for color in ("red", "blue"):
-        Image.new("RGB", (8, 6), color=color).save(tmp_path / f"{color}.png")
-
-    async def check() -> None:
-        app = _same_path_table(tmp_path, writable=True)
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url=ORIGIN, headers={"Origin": ORIGIN},
-        ) as client:
-            async def patch(key: str, version: int, **changes: object) -> httpx.Response:
-                return await client.patch(
-                    "/item", params={"path": "/photo.png"}, headers={"Idempotency-Key": key},
-                    json={"base_version": version, **changes},
-                )
-
-            assert (await patch("seed", 1, set_notes="peer", set_tags=["private", "sky"], set_star=2)).status_code == 200
-            for key, before, changes in (
-                ("note", {"notes": "missing"}, {"set_notes": "mine"}),
-                ("rating", {"star": None}, {"set_star": 5}),
-                ("list", {"tags": ["other"]}, {"set_tags": ["boat"]}),
-                ("clear", {"tags": []}, {"set_tags": None}),
-                ("group", {"tags": []}, {"remove_tags": [" sky "]}),
+            headers = {
+                "X-Lenslet-Image-Column": state["source_column_id"],
+                "X-Lenslet-Image-Publication": original,
+                "Idempotency-Key": "accepted",
+            }
+            patch = {"base_version": 1, "set_notes": "saved"}
+            response = await client.patch("/item", params=params, json=patch, headers=headers)
+            assert response.status_code == 200
+            if accepted is None:
+                accepted = response.json()["accepted_event"]
+            assert accepted == response.json()["accepted_event"]
+            for name in ("original", "alternate", "original"):
+                switch = await client.post("/table/source-column", json={"source_column": name})
+                current = switch.json()
+                assert (current["source_publication"] == publication) == (state["current"] == name)
+                state, publication = current, current["source_publication"]
+            assert state["source_column_id"] == headers["X-Lenslet-Image-Column"]
+            assert publication != original
+            replay = await client.patch("/item", params=params, json=patch, headers=headers)
+            assert replay.json()["accepted_event"] == accepted
+            headers["Idempotency-Key"] = "withdrawn"
+            for late in (
+                await client.put("/item", params=params, json={"version": 2, "notes": "late"}, headers=headers),
+                await client.patch("/item", params=params, json={"base_version": 2, "set_star": 5}, headers=headers),
             ):
-                conflict = await patch(key, 2, before=before, **changes)
-                assert conflict.status_code == 409
-                assert conflict.json()["current"]["notes"] == "peer"
-                assert conflict.json()["current"]["version"] == 2
-            group = await patch("member", 2, before={"tags": ["sky"]}, remove_tags=["sky"])
-            assert group.json()["sidecar"]["tags"] == ["private"]
-            note = await patch("resolved", 3, before={"notes": "peer"}, set_notes="mine")
-            assert note.json()["sidecar"]["star"] == 2
-
-    asyncio.run(check())
+                assert late.status_code == 409
+                assert late.json() == {"detail": "image_column_changed"}
+            assert (await client.get("/item", params=params)).json()["version"] == 2
 
 
-def test_same_path_media_revalidates_after_an_image_column_switch(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_patch_checks_only_edited_fields_even_if_a_revision_is_reused(photo_pair: Path) -> None:
+    app = _same_path_table(photo_pair, writable=True)
+    async with local_client(app, origin=ORIGIN) as client:
+        async def patch(key: str, version: int, **changes: object) -> httpx.Response:
+            return await client.patch(
+                "/item", params={"path": "/photo.png"}, headers={"Idempotency-Key": key},
+                json={"base_version": version, **changes},
+            )
+
+        assert (await patch("seed", 1, set_notes="peer", set_tags=["private", "sky"], set_star=2)).status_code == 200
+        for key, before, changes in (
+            ("note", {"notes": "missing"}, {"set_notes": "mine"}),
+            ("rating", {"star": None}, {"set_star": 5}),
+            ("list", {"tags": ["other"]}, {"set_tags": ["boat"]}),
+            ("clear", {"tags": []}, {"set_tags": None}),
+            ("group", {"tags": []}, {"remove_tags": [" sky "]}),
+        ):
+            conflict = await patch(key, 2, before=before, **changes)
+            assert conflict.status_code == 409
+            assert conflict.json()["current"]["notes"] == "peer"
+            assert conflict.json()["current"]["version"] == 2
+        group = await patch("member", 2, before={"tags": ["sky"]}, remove_tags=["sky"])
+        assert group.json()["sidecar"]["tags"] == ["private"]
+        note = await patch("resolved", 3, before={"notes": "peer"}, set_notes="mine")
+        assert note.json()["sidecar"]["star"] == 2
+
+
+@pytest.mark.anyio
+async def test_same_path_media_revalidates_after_an_image_column_switch(tmp_path: Path) -> None:
     # Ordinary stat-based ETags collide for two equally sized images with
     # the same timestamp, even when the actual files are different.
     for color in ("red", "blue"):
@@ -425,46 +400,41 @@ def test_same_path_media_revalidates_after_an_image_column_switch(tmp_path: Path
     assert (tmp_path / "red.png").stat().st_size == (tmp_path / "blue.png").stat().st_size
     app = _same_path_table(tmp_path)
 
-    async def check() -> None:
-        transport = httpx.ASGITransport(app=app)
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=transport, base_url=ORIGIN, headers={"Origin": ORIGIN},
-        ) as client:
-            params = {"path": "/photo.png"}
-            routes = ("/file", "/thumb", "/preview")
-            original = {route: await client.get(route, params=params) for route in routes}
-            for route, response in original.items():
-                assert response.status_code == 200
-                assert response.headers["cache-control"] == "private, no-cache"
-                headers = {"If-None-Match": f'"old", W/{response.headers["etag"]}'}
-                cached = await client.get(route, params=params, headers=headers)
-                assert cached.status_code == 304
-                assert cached.headers["etag"] == response.headers["etag"]
-                assert cached.headers["cache-control"] == "private, no-cache"
-                assert not cached.content
-            change = await client.post("/table/source-column", json={"source_column": "alternate"})
-            assert change.status_code == 200
-            for route, response in original.items():
-                headers = {"If-None-Match": response.headers["etag"]}
-                updated = await client.get(route, params=params, headers=headers)
-                assert updated.status_code == 200
-                assert updated.content != response.content
-                assert updated.headers["etag"] != response.headers["etag"]
-            part = await client.get("/file", params=params, headers={"Range": "bytes=0-7"})
-            assert part.status_code == 206
-            assert part.content == (tmp_path / "blue.png").read_bytes()[:8]
-
-    asyncio.run(check())
+    async with local_client(app, origin=ORIGIN) as client:
+        params = {"path": "/photo.png"}
+        routes = ("/file", "/thumb", "/preview")
+        original = {route: await client.get(route, params=params) for route in routes}
+        for route, response in original.items():
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "private, no-cache"
+            headers = {"If-None-Match": f'"old", W/{response.headers["etag"]}'}
+            cached = await client.get(route, params=params, headers=headers)
+            assert cached.status_code == 304
+            assert cached.headers["etag"] == response.headers["etag"]
+            assert cached.headers["cache-control"] == "private, no-cache"
+            assert not cached.content
+        change = await client.post("/table/source-column", json={"source_column": "alternate"})
+        assert change.status_code == 200
+        for route, response in original.items():
+            headers = {"If-None-Match": response.headers["etag"]}
+            updated = await client.get(route, params=params, headers=headers)
+            assert updated.status_code == 200
+            assert updated.content != response.content
+            assert updated.headers["etag"] != response.headers["etag"]
+        part = await client.get("/file", params=params, headers={"Range": "bytes=0-7"})
+        assert part.status_code == 206
+        assert part.content == (tmp_path / "blue.png").read_bytes()[:8]
 
 
 @pytest.mark.parametrize(("path", "alternate"), [
     ("sample.jpg", "alternate.png"),
     ("sample.png", "alternate.asset"),
 ])
-def test_media_and_metadata_follow_the_source_format_when_the_gallery_name_stays_fixed(
+@pytest.mark.anyio
+async def test_media_and_metadata_follow_the_source_format_when_the_gallery_name_stays_fixed(
     tmp_path: Path, path: str, alternate: str,
 ) -> None:
-    _make_image(tmp_path / "original.jpg")
+    make_image(tmp_path / "original.jpg")
     info = PngInfo()
     info.add_itxt("qfty_meta", '{"prompt":"beta prompt","model":"beta-model"}')
     Image.new("RGB", (16, 8), "blue").save(tmp_path / alternate, format="PNG", pnginfo=info)
@@ -476,29 +446,24 @@ def test_media_and_metadata_follow_the_source_format_when_the_gallery_name_stays
         ),
     )
 
-    async def check() -> None:
-        transport = httpx.ASGITransport(app=app)
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=transport, base_url=ORIGIN, headers={"Origin": ORIGIN},
-        ) as client:
-            params = {"path": f"/{path}"}
-            for column, fmt in (("alternate", "png"), ("original", "jpeg")):
-                change = await client.post("/table/source-column", json={"source_column": column})
-                assert change.status_code == 200
-                [item] = (await client.get("/folders")).json()["items"]
-                media = await client.get("/file", params=params)
-                metadata = await client.get("/metadata", params=params)
-                assert item["mime"] == media.headers["content-type"] == f"image/{fmt}"
-                assert metadata.json()["format"] == fmt
-                if fmt == "png":
-                    assert metadata.json()["meta"]["quick_view_defaults"]["prompt"] == "beta prompt"
-
-    asyncio.run(check())
+    async with local_client(app, origin=ORIGIN) as client:
+        params = {"path": f"/{path}"}
+        for column, fmt in (("alternate", "png"), ("original", "jpeg")):
+            change = await client.post("/table/source-column", json={"source_column": column})
+            assert change.status_code == 200
+            [item] = (await client.get("/folders")).json()["items"]
+            media = await client.get("/file", params=params)
+            metadata = await client.get("/metadata", params=params)
+            assert item["mime"] == media.headers["content-type"] == f"image/{fmt}"
+            assert metadata.json()["format"] == fmt
+            if fmt == "png":
+                assert metadata.json()["meta"]["quick_view_defaults"]["prompt"] == "beta prompt"
 
 
 @pytest.mark.parametrize("pause_at", ["queued", "after_decode"])
 @pytest.mark.parametrize("compact", [False, True])
-def test_delayed_thumbnail_cannot_replace_new_image_or_dimensions(
+@pytest.mark.anyio
+async def test_delayed_thumbnail_cannot_replace_new_image_or_dimensions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pause_at: str, compact: bool,
 ) -> None:
     Image.new("RGB", (34, 16), "red").save(tmp_path / "red.png")
@@ -538,38 +503,33 @@ def test_delayed_thumbnail_cannot_replace_new_image_or_dimensions(
 
         monkeypatch.setattr(TableStorage, "_render_thumbnail", pause_after_decode)
 
-    async def check() -> None:
-        transport = httpx.ASGITransport(app=app)
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=transport, base_url=ORIGIN, headers={"Origin": ORIGIN},
-        ) as client:
-            params = {"path": "/photo.png", "compact": compact}
-            first = asyncio.create_task(client.get("/thumb", params=params))
-            try:
-                assert await asyncio.to_thread(started.wait, 3)
-                change = await client.post("/table/source-column", json={"source_column": "alternate"})
-                assert change.status_code == 200
-                current = await asyncio.wait_for(client.get("/thumb", params=params), timeout=3)
-            finally:
-                release.set()
-                previous = await first
+    async with local_client(app, origin=ORIGIN) as client:
+        params = {"path": "/photo.png", "compact": compact}
+        first = asyncio.create_task(client.get("/thumb", params=params))
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            change = await client.post("/table/source-column", json={"source_column": "alternate"})
+            assert change.status_code == 200
+            current = await asyncio.wait_for(client.get("/thumb", params=params), timeout=3)
+        finally:
+            release.set()
+            previous = await first
 
-            with Image.open(BytesIO(previous.content)) as original, Image.open(BytesIO(current.content)) as updated:
-                assert original.size == (34, 16)
-                assert updated.size == (29, 35)
-            assert original_snapshot.get_dimensions("/photo.png") == (34, 16)
-            assert previous.headers.get("X-Lenslet-Thumbnail") == ("compact" if compact else None)
-            assert original_snapshot.get_cached_thumbnail("/photo.png") == (None if compact else previous.content)
-            assert (await client.get("/thumb", params=params)).content == current.content
-            assert storage.get_dimensions("/photo.png") == (29, 35)
-            folder = await client.get("/folders", params={"path": "/", "recursive": "1"})
-            [item] = folder.json()["items"]
-            assert (item["width"], item["height"]) == (29, 35)
-
-    asyncio.run(check())
+        with Image.open(BytesIO(previous.content)) as original, Image.open(BytesIO(current.content)) as updated:
+            assert original.size == (34, 16)
+            assert updated.size == (29, 35)
+        assert original_snapshot.get_dimensions("/photo.png") == (34, 16)
+        assert previous.headers.get("X-Lenslet-Thumbnail") == ("compact" if compact else None)
+        assert original_snapshot.get_cached_thumbnail("/photo.png") == (None if compact else previous.content)
+        assert (await client.get("/thumb", params=params)).content == current.content
+        assert storage.get_dimensions("/photo.png") == (29, 35)
+        folder = await client.get("/folders", params={"path": "/", "recursive": "1"})
+        [item] = folder.json()["items"]
+        assert (item["width"], item["height"]) == (29, 35)
 
 
-def test_denied_column_leaves_the_live_table_intact_during_and_after_the_probe(
+@pytest.mark.anyio
+async def test_denied_column_leaves_the_live_table_intact_during_and_after_the_probe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     started, release = Event(), Event()
@@ -583,7 +543,7 @@ def test_denied_column_leaves_the_live_table_intact_during_and_after_the_probe(
 
     monkeypatch.setattr(MediaReadService, "remote_header_info", deny)
     for name in ("red.jpg", "blue.jpg"):
-        _make_image(tmp_path / name)
+        make_image(tmp_path / name)
     app = create_app_from_table(
         [
             {"path": "photo.jpg", "original": "red.jpg", "candidate": "s3://bucket/one.jpg"},
@@ -595,35 +555,29 @@ def test_denied_column_leaves_the_live_table_intact_during_and_after_the_probe(
         ),
     )
 
-    async def check() -> None:
-        transport = httpx.ASGITransport(app=app)
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=transport, base_url=ORIGIN, headers={"Origin": ORIGIN},
-        ) as client:
-            async def check_current() -> None:
-                status = (await client.get("/health")).json()["table_launch_status"]
-                assert status["source_column"] == "original"
-                sibling = await client.get("/file", params={"path": "/sibling.jpg"})
-                assert sibling.content == (tmp_path / "blue.jpg").read_bytes()
+    async with local_client(app, origin=ORIGIN) as client:
+        async def check_current() -> None:
+            status = (await client.get("/health")).json()["table_launch_status"]
+            assert status["source_column"] == "original"
+            sibling = await client.get("/file", params={"path": "/sibling.jpg"})
+            assert sibling.content == (tmp_path / "blue.jpg").read_bytes()
 
-            payload = {"source_column": "candidate"}
-            pending = asyncio.create_task(client.post("/table/source-column", json=payload))
-            try:
-                assert await asyncio.to_thread(started.wait, 3)
-                await check_current()
-            finally:
-                release.set()
-                response = await pending
-            assert response.status_code == 403
-            assert (await client.post("/table/source-column", json=payload)).status_code == 403
-            assert (await client.get("/table/source-columns")).json()["current"] == "original"
+        payload = {"source_column": "candidate"}
+        pending = asyncio.create_task(client.post("/table/source-column", json=payload))
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
             await check_current()
-
-    asyncio.run(check())
+        finally:
+            release.set()
+            response = await pending
+        assert response.status_code == 403
+        assert (await client.post("/table/source-column", json=payload)).status_code == 403
+        assert (await client.get("/table/source-columns")).json()["current"] == "original"
+        await check_current()
 
 
 def test_health_exposes_redacted_table_launch_status(tmp_path: Path) -> None:
-    _make_image(tmp_path / "media" / "a.jpg")
+    make_image(tmp_path / "media" / "a.jpg")
     client = TestClient(
         create_app_from_table(
             [
@@ -674,10 +628,7 @@ def test_health_exposes_redacted_table_launch_status(tmp_path: Path) -> None:
     assert item["original_media"]["mode"] == "local_streaming"
     assert item["original_media"]["redacted_origin"] == "[local path]"
 
-    query = client.post("/folders/query", headers={
-        "X-Lenslet-Client-Session": "source-policy-test",
-        "X-Lenslet-Query-Revision": "1",
-    }, json={
+    query = client.post("/folders/query", headers=query_headers("source-policy-test"), json={
         "path": "/",
         "recursive": True,
         "offset": 0,
@@ -795,7 +746,7 @@ def test_projected_parquet_source_column_switch_keeps_q_metric_keys(
     monkeypatch,
 ) -> None:
     monkeypatch.setattr(TableStorage, "_source_header_is_image", lambda self, source: False)
-    _make_image(tmp_path / "unused.jpg")
+    make_image(tmp_path / "unused.jpg")
     _write_parquet(
         tmp_path / "items.parquet",
         {

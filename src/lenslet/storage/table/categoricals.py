@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from typing import Any
 
 from .display import is_internal_metric_key
@@ -136,32 +136,9 @@ def infer_categorical_columns(
     *,
     columns: Sequence[str],
     data: Mapping[str, Any],
-    source_column: str | None,
-    path_column: str | None,
-    name_column: str | None,
-    mime_column: str | None,
-    width_column: str | None,
-    height_column: str | None,
-    size_column: str | None,
-    mtime_column: str | None,
-    metrics_column: str | None,
+    display_columns: Collection[str | None],
     max_unique_values: int = CATEGORICAL_MAX_UNIQUE_VALUES,
 ) -> tuple[str, ...]:
-    display_columns = {
-        column
-        for column in (
-            source_column,
-            path_column,
-            name_column,
-            mime_column,
-            width_column,
-            height_column,
-            size_column,
-            mtime_column,
-            metrics_column,
-        )
-        if column
-    }
     selected: list[str] = []
     for column in columns:
         if column in display_columns:

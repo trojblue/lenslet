@@ -10,25 +10,58 @@ import { OverviewSection } from '../OverviewSection'
 import { QuickViewSection } from '../QuickViewSection'
 import { buildGifExportTooltip, SelectionExportSection } from '../SelectionExportSection'
 
-const noop = (..._args: unknown[]) => {}
-const noopPath = (_path: Array<string | number>) => {}
+const noop = () => {}
+const section = { open: true, onToggle: noop }
+const exportControls = {
+  compareExportLabelsText: '',
+  onCompareExportLabelsTextChange: noop,
+  compareExportEmbedMetadata: true,
+  onCompareExportEmbedMetadataChange: noop,
+  compareExportReverseOrder: false,
+  onCompareExportReverseOrderChange: noop,
+  compareExportHighQualityGif: false,
+  onCompareExportHighQualityGifChange: noop,
+  compareExportBusy: false,
+  compareExportMode: null,
+  onComparisonExport: noop,
+  compareExportError: null,
+}
+const metadataControls = {
+  ...section,
+  metadataLoading: false,
+  metadataActionLabel: 'Copy all',
+  metadataActionAriaLabel: 'Copy all metadata',
+  onMetadataAction: noop,
+  metadataActionDisabled: false,
+  onToggleShowPilInfo: noop,
+  metaLoaded: true,
+  metaError: null,
+  onMetaPathCopy: noop,
+}
+const quickViewControls = {
+  ...section,
+  onCopyQuickViewValue: noop,
+  onQuickViewCustomPathsDraftChange: noop,
+  onSaveQuickViewCustomPaths: noop,
+  quickViewCustomPathsError: null,
+}
+const compareControls = {
+  ...section,
+  compareMetaError: null,
+  compareIncludePilInfo: false,
+  onToggleCompareIncludePilInfo: noop,
+  onReload: noop,
+  compareCopiedPath: null,
+  onCopyCompareValue: noop,
+  compareMatrix: null,
+  compareSelectionTruncatedCount: 0,
+}
+
+const columns = ['a.png', 'b.png', 'c.png'].map(label => ({ path: '/images/' + label, label }))
 
 function buildCompareMatrix(): CompareMetadataMatrixResult {
   return {
-    columns: [
-      {
-        path: '/images/a.png',
-        label: 'a.png',
-      },
-      {
-        path: '/images/b.png',
-        label: 'b.png',
-      },
-      {
-        path: '/images/c.png',
-        label: 'c.png',
-      },
-    ],
+    columns,
     rows: [
       {
         key: 'prompt.steps',
@@ -52,24 +85,7 @@ function buildCompareMatrix(): CompareMetadataMatrixResult {
 describe('inspector metadata section rendering', () => {
   function renderSelection(count: number) {
     return renderToStaticMarkup(
-      <OverviewSection
-        open
-        onToggle={noop}
-        selectedCount={count}
-        totalSize={4096}
-        compareExportLabelsText=""
-        onCompareExportLabelsTextChange={noop}
-        compareExportEmbedMetadata
-        onCompareExportEmbedMetadataChange={noop}
-        compareExportReverseOrder={false}
-        onCompareExportReverseOrderChange={noop}
-        compareExportHighQualityGif={false}
-        onCompareExportHighQualityGifChange={noop}
-        compareExportBusy={false}
-        compareExportMode={null}
-        onComparisonExport={noop}
-        compareExportError={null}
-      />,
+      <OverviewSection {...section} {...exportControls} selectedCount={count} totalSize={4096} />,
     )
   }
 
@@ -115,23 +131,13 @@ describe('inspector metadata section rendering', () => {
   it('renders metadata copy status with typed metadata output', () => {
     const html = renderToStaticMarkup(
       <MetadataSection
-        open
-        onToggle={noop}
-        metadataLoading={false}
-        metadataActionLabel="Copy all"
-        metadataActionAriaLabel="Copy all metadata"
-        onMetadataAction={noop}
-        metadataActionDisabled={false}
+        {...metadataControls}
         hasPilInfo
         showPilInfo={false}
-        onToggleShowPilInfo={noop}
         metaValueCopiedPath="prompt.values[0].score"
         metaHeightClass="h-48"
-        metaLoaded
         metaDisplayNode={buildJsonRenderNode({ prompt: { values: [{ score: 0.72 }] } })}
         metaContent=""
-        metaError={null}
-        onMetaPathCopy={noopPath}
       />,
     )
 
@@ -145,8 +151,7 @@ describe('inspector metadata section rendering', () => {
   it('keeps dataset values copyable at full precision and extra fields behind a closed disclosure', () => {
     const html = renderToStaticMarkup(
       <BasicsSection
-        open
-        onToggle={noop}
+        {...section}
         multi={false}
         onFindSimilar={noop}
         canFindSimilar
@@ -220,23 +225,14 @@ describe('inspector metadata section rendering', () => {
   it('keeps file-only images compact and distinguishes a genuinely empty record', () => {
     const render = (hasPilInfo: boolean, showPilInfo = false, open = true) => renderToStaticMarkup(
       <MetadataSection
+        {...metadataControls}
         open={open}
-        onToggle={noop}
-        metadataLoading={false}
-        metadataActionLabel="Copy all"
-        metadataActionAriaLabel="Copy all metadata"
-        onMetadataAction={noop}
-        metadataActionDisabled={false}
         hasPilInfo={hasPilInfo}
         showPilInfo={showPilInfo}
-        onToggleShowPilInfo={noop}
         metaValueCopiedPath={null}
         metaHeightClass="h-32"
-        metaLoaded
         metaDisplayNode={hasPilInfo ? buildJsonRenderNode({ pil_info: { mode: 'RGB' } }) : null}
         metaContent="No embedded metadata"
-        metaError={null}
-        onMetaPathCopy={noopPath}
         sortableEnabled
       />,
     )
@@ -262,8 +258,7 @@ describe('inspector metadata section rendering', () => {
   it('renders quick view rows with copy feedback and collapsed custom path controls', () => {
     const html = renderToStaticMarkup(
       <QuickViewSection
-        open
-        onToggle={noop}
+        {...quickViewControls}
         rows={[
           {
             id: 'default:prompt',
@@ -285,11 +280,7 @@ describe('inspector metadata section rendering', () => {
           },
         ]}
         quickViewCopiedRowId="default:prompt"
-        onCopyQuickViewValue={noop}
         quickViewCustomPathsDraft={'quick_fields.parameters\nfound_text_chunks[0].keyword'}
-        onQuickViewCustomPathsDraftChange={noop}
-        onSaveQuickViewCustomPaths={noop}
-        quickViewCustomPathsError={null}
       />,
     )
 
@@ -311,15 +302,10 @@ describe('inspector metadata section rendering', () => {
   it('does not synthesize placeholder rows for an empty settled quick view', () => {
     const html = renderToStaticMarkup(
       <QuickViewSection
-        open
-        onToggle={noop}
+        {...quickViewControls}
         rows={[]}
         quickViewCopiedRowId={null}
-        onCopyQuickViewValue={noop}
         quickViewCustomPathsDraft=""
-        onQuickViewCustomPathsDraftChange={noop}
-        onSaveQuickViewCustomPaths={noop}
-        quickViewCustomPathsError={null}
       />,
     )
 
@@ -330,19 +316,11 @@ describe('inspector metadata section rendering', () => {
   it('offers a single disclosure to request metadata when automatic loading is off', () => {
     const html = renderToStaticMarkup(
       <CompareMetadataSection
+        {...compareControls}
         open={false}
-        onToggle={noop}
         compareMetaState="idle"
-        compareMetaError={null}
         compareColumns={[]}
         hasPilInfo={false}
-        compareIncludePilInfo={false}
-        onToggleCompareIncludePilInfo={noop}
-        onReload={noop}
-        compareCopiedPath={null}
-        onCopyCompareValue={noop}
-        compareMatrix={null}
-        compareSelectionTruncatedCount={0}
       />,
     )
     expect(html).toContain('Metadata differences')
@@ -353,21 +331,10 @@ describe('inspector metadata section rendering', () => {
   it('renders table-oriented compare metadata with summary and over-cap messaging', () => {
     const html = renderToStaticMarkup(
       <CompareMetadataSection
-        open
-        onToggle={noop}
+        {...compareControls}
         compareMetaState="loaded"
-        compareMetaError={null}
-        compareColumns={[
-          { path: '/images/a.png', label: 'a.png' },
-          { path: '/images/b.png', label: 'b.png' },
-          { path: '/images/c.png', label: 'c.png' },
-        ]}
+        compareColumns={columns}
         hasPilInfo
-        compareIncludePilInfo={false}
-        onToggleCompareIncludePilInfo={noop}
-        onReload={noop}
-        compareCopiedPath={null}
-        onCopyCompareValue={noop}
         compareMatrix={buildCompareMatrix()}
         compareSelectionTruncatedCount={1}
       />,
@@ -425,22 +392,11 @@ describe('inspector metadata section rendering', () => {
   it('renders compare metadata errors when compare loading fails', () => {
     const html = renderToStaticMarkup(
       <CompareMetadataSection
-        open
-        onToggle={noop}
+        {...compareControls}
         compareMetaState="error"
         compareMetaError="metadata failed"
-        compareColumns={[
-          { path: '/images/a.png', label: 'a.png' },
-          { path: '/images/b.png', label: 'b.png' },
-        ]}
+        compareColumns={columns.slice(0, 2)}
         hasPilInfo
-        compareIncludePilInfo={false}
-        onToggleCompareIncludePilInfo={noop}
-        onReload={noop}
-        compareCopiedPath={null}
-        onCopyCompareValue={noop}
-        compareMatrix={null}
-        compareSelectionTruncatedCount={0}
       />,
     )
 
@@ -448,23 +404,7 @@ describe('inspector metadata section rendering', () => {
   })
 
   it('describes both GIF quality and Export GIF with one shared hint', () => {
-    const html = renderToStaticMarkup(
-      <SelectionExportSection
-        selectedCount={2}
-        compareExportLabelsText=""
-        onCompareExportLabelsTextChange={noop}
-        compareExportEmbedMetadata
-        onCompareExportEmbedMetadataChange={noop}
-        compareExportReverseOrder={false}
-        onCompareExportReverseOrderChange={noop}
-        compareExportHighQualityGif={false}
-        onCompareExportHighQualityGifChange={noop}
-        compareExportBusy={false}
-        compareExportMode={null}
-        onComparisonExport={noop}
-        compareExportError={null}
-      />,
-    )
+    const html = renderToStaticMarkup(<SelectionExportSection {...exportControls} selectedCount={2} />)
 
     expect(html).toContain('Export PNG')
     expect(html).toContain('Export GIF')
@@ -479,19 +419,11 @@ describe('inspector metadata section rendering', () => {
   it('keeps GIF guidance available while a PNG is exporting at the high quality GIF setting', () => {
     const html = renderToStaticMarkup(
       <SelectionExportSection
+        {...exportControls}
         selectedCount={2}
-        compareExportLabelsText=""
-        onCompareExportLabelsTextChange={noop}
-        compareExportEmbedMetadata
-        onCompareExportEmbedMetadataChange={noop}
-        compareExportReverseOrder={false}
-        onCompareExportReverseOrderChange={noop}
         compareExportHighQualityGif
-        onCompareExportHighQualityGifChange={noop}
         compareExportBusy
         compareExportMode="png"
-        onComparisonExport={noop}
-        compareExportError={null}
       />,
     )
 

@@ -1,25 +1,38 @@
 import { describe, expect, it, vi } from 'vitest'
+import { deferred, makeViewport } from '../../../../lib/__tests__/fixtures'
 import type { HoverPreviewRequest } from '../../../../api/client'
 import {
+  type HoverPreviewCallbacks,
+  type HoverPreviewFetcher,
+  type HoverPreviewRuntime,
   HOVER_PREVIEW_CAPTION_HEIGHT_PX,
   HoverPreviewRequestController,
   getHoverPreviewPosition,
   getHoverPreviewSurfaceSize,
 } from '../hoverPreview'
 
-function deferredBlob(): HoverPreviewRequest & { resolve: (blob: Blob) => void; reject: (error: unknown) => void } {
-  let resolve!: (blob: Blob) => void
-  let reject!: (error: unknown) => void
-  const promise = new Promise<Blob>((res, rej) => {
-    resolve = res
-    reject = rej
-  })
-  return { promise, abort: vi.fn(), resolve, reject }
+function deferredBlob() {
+  return { ...deferred<Blob>(), abort: vi.fn() }
+}
+
+function previewSession(...requests: HoverPreviewRequest[]) {
+  const fetcher = vi.fn<HoverPreviewFetcher>()
+  for (const request of requests) fetcher.mockReturnValueOnce(request)
+  const createObjectURL = vi.fn<HoverPreviewRuntime['createObjectURL']>()
+  const revokeObjectURL = vi.fn<HoverPreviewRuntime['revokeObjectURL']>()
+  const onReady = vi.fn<HoverPreviewCallbacks['onReady']>()
+  const onError = vi.fn<NonNullable<HoverPreviewCallbacks['onError']>>()
+  const controller = new HoverPreviewRequestController(
+    fetcher,
+    { createObjectURL, revokeObjectURL },
+    { onReady, onError },
+  )
+  return { controller, createObjectURL, revokeObjectURL, onReady, onError }
 }
 
 describe('hover preview positioning', () => {
   it('centers the restored large preview surface inside visible viewport bounds', () => {
-    const viewport = { left: 20, top: 50, width: 320, height: 240, right: 340, bottom: 290 }
+    const viewport = makeViewport(320, 240, { left: 20, top: 50 })
     const surfaceSize = getHoverPreviewSurfaceSize(viewport)
     const pos = getHoverPreviewPosition({
       surfaceSize,
@@ -33,8 +46,8 @@ describe('hover preview positioning', () => {
   })
 
   it('reserves 80vw and 80vh for the image and uses the available width on narrow screens', () => {
-    const large = getHoverPreviewSurfaceSize({ left: 0, top: 0, width: 1200, height: 900, right: 1200, bottom: 900 })
-    const small = getHoverPreviewSurfaceSize({ left: 0, top: 0, width: 180, height: 140, right: 180, bottom: 140 })
+    const large = getHoverPreviewSurfaceSize(makeViewport(1200, 900))
+    const small = getHoverPreviewSurfaceSize(makeViewport(180, 140))
 
     expect(large).toEqual({ width: 960, height: 720 + HOVER_PREVIEW_CAPTION_HEIGHT_PX })
     expect(small).toEqual({ width: 164, height: 124 })
@@ -44,14 +57,7 @@ describe('hover preview positioning', () => {
 describe('HoverPreviewRequestController', () => {
   it('aborts the previous request when a new preview begins', () => {
     const first = deferredBlob()
-    const second = deferredBlob()
-    const controller = new HoverPreviewRequestController(
-      vi.fn()
-        .mockReturnValueOnce(first)
-        .mockReturnValueOnce(second),
-      { createObjectURL: vi.fn(), revokeObjectURL: vi.fn() },
-      { onReady: vi.fn() },
-    )
+    const { controller } = previewSession(first, deferredBlob())
 
     controller.begin('/a.jpg')
     controller.begin('/b.jpg')
@@ -62,17 +68,8 @@ describe('HoverPreviewRequestController', () => {
   it('ignores stale responses after a newer request starts', async () => {
     const first = deferredBlob()
     const second = deferredBlob()
-    const onReady = vi.fn()
-    const controller = new HoverPreviewRequestController(
-      vi.fn()
-        .mockReturnValueOnce(first)
-        .mockReturnValueOnce(second),
-      {
-        createObjectURL: vi.fn((blob: Blob) => `blob:${blob.size}`),
-        revokeObjectURL: vi.fn(),
-      },
-      { onReady },
-    )
+    const { controller, createObjectURL, onReady } = previewSession(first, second)
+    createObjectURL.mockImplementation(blob => 'blob:' + blob.size)
 
     controller.begin('/a.jpg')
     controller.begin('/b.jpg')
@@ -90,16 +87,8 @@ describe('HoverPreviewRequestController', () => {
   it('keeps fast replacement output when the previous request resolves late', async () => {
     const first = deferredBlob()
     const second = deferredBlob()
-    const onReady = vi.fn()
-    const createObjectURL = vi.fn().mockReturnValue('blob:fresh')
-    const revokeObjectURL = vi.fn()
-    const controller = new HoverPreviewRequestController(
-      vi.fn()
-        .mockReturnValueOnce(first)
-        .mockReturnValueOnce(second),
-      { createObjectURL, revokeObjectURL },
-      { onReady },
-    )
+    const { controller, createObjectURL, revokeObjectURL, onReady } = previewSession(first, second)
+    createObjectURL.mockReturnValue('blob:fresh')
 
     controller.begin('/a.jpg')
     controller.begin('/b.jpg')
@@ -118,13 +107,7 @@ describe('HoverPreviewRequestController', () => {
 
   it('aborts and ignores the current request when cleared before it resolves', async () => {
     const first = deferredBlob()
-    const createObjectURL = vi.fn()
-    const onReady = vi.fn()
-    const controller = new HoverPreviewRequestController(
-      vi.fn().mockReturnValueOnce(first),
-      { createObjectURL, revokeObjectURL: vi.fn() },
-      { onReady },
-    )
+    const { controller, createObjectURL, onReady } = previewSession(first)
 
     controller.begin('/a.jpg')
     controller.clear()
@@ -139,19 +122,8 @@ describe('HoverPreviewRequestController', () => {
   it('revokes object URLs when replacing or clearing previews', async () => {
     const first = deferredBlob()
     const second = deferredBlob()
-    const revokeObjectURL = vi.fn()
-    const controller = new HoverPreviewRequestController(
-      vi.fn()
-        .mockReturnValueOnce(first)
-        .mockReturnValueOnce(second),
-      {
-        createObjectURL: vi.fn()
-          .mockReturnValueOnce('blob:first')
-          .mockReturnValueOnce('blob:second'),
-        revokeObjectURL,
-      },
-      { onReady: vi.fn() },
-    )
+    const { controller, createObjectURL, revokeObjectURL } = previewSession(first, second)
+    createObjectURL.mockReturnValueOnce('blob:first').mockReturnValueOnce('blob:second')
 
     controller.begin('/a.jpg')
     first.resolve(new Blob(['a']))
@@ -168,11 +140,8 @@ describe('HoverPreviewRequestController', () => {
   it('offers only the current hover after a column change with the same filename', async () => {
     const first = { ...deferredBlob(), claimForViewer: vi.fn() }
     const next = { ...deferredBlob(), claimForViewer: vi.fn() }
-    const controller = new HoverPreviewRequestController(
-      vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(next),
-      { createObjectURL: vi.fn(), revokeObjectURL: vi.fn() },
-      { onReady: vi.fn() },
-    )
+    const { controller } = previewSession(first, next)
+
     controller.begin('/photo.jpg')
     first.resolve(new Blob(['old']))
     await first.promise
@@ -186,12 +155,7 @@ describe('HoverPreviewRequestController', () => {
 
   it('reports active backend preview failures with typed media errors', async () => {
     const first = deferredBlob()
-    const onError = vi.fn()
-    const controller = new HoverPreviewRequestController(
-      vi.fn().mockReturnValueOnce(first),
-      { createObjectURL: vi.fn(), revokeObjectURL: vi.fn() },
-      { onReady: vi.fn(), onError },
-    )
+    const { controller, onError } = previewSession(first)
 
     controller.begin('/missing.jpg')
     first.reject(new Error('remote source timed out'))
@@ -210,12 +174,7 @@ describe('HoverPreviewRequestController', () => {
 
   it('does not report errors from cleared hover preview requests', async () => {
     const first = deferredBlob()
-    const onError = vi.fn()
-    const controller = new HoverPreviewRequestController(
-      vi.fn().mockReturnValueOnce(first),
-      { createObjectURL: vi.fn(), revokeObjectURL: vi.fn() },
-      { onReady: vi.fn(), onError },
-    )
+    const { controller, onError } = previewSession(first)
 
     controller.begin('/old.jpg')
     controller.clear()

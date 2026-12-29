@@ -66,7 +66,7 @@ from scripts.browser.overall_cleanup.transforms import (
     assert_surface_wheel_zoomed,
     assert_transform_stable,
     collect_compare_divider_split,
-    collect_transformed_image_center,
+    collect_image_centers,
     set_range_value,
     wait_for_image_ready,
     zoom_and_pan_surface,
@@ -77,6 +77,13 @@ from scripts.browser.overall_cleanup.support import (
     _SCREENSHOT_CAPTURE_ERRORS,
     _SCRIPT_RUN_ERRORS,
 )
+
+DESKTOP_VIEWPORT = {"width": 1440, "height": 920}
+VIEWER_DIALOG = '[role="dialog"][aria-label="Image viewer"]'
+COMPARE_DIALOG = '[role="dialog"][aria-label="Compare images"]'
+COMPARE_STAGE = ".compare-stage"
+COMPARE_IMAGE_A = "img[data-compare-image='a'][data-resource-kind='full']"
+COMPARE_IMAGE_B = "img[data-compare-image='b'][data-resource-kind='full']"
 
 
 def parse_args() -> argparse.Namespace:
@@ -113,234 +120,165 @@ def parse_args() -> argparse.Namespace:
 
 
 def run_preflight_checks(
-    browser: Any,
-    base_url: str,
-    timeout_ms: float,
-    screenshot_dir: Path,
+    browser: Any, base_url: str, timeout_ms: float, screenshot_dir: Path,
 ) -> dict[str, Any]:
-    mobile_context = browser.new_context(
-        accept_downloads=True,
-        viewport={"width": 390, "height": 844},
-        has_touch=True,
-        is_mobile=True,
-    )
-    coarse_context = browser.new_context(
-        accept_downloads=True,
-        viewport={"width": 900, "height": 700},
-        has_touch=True,
-    )
-    reduced_context = browser.new_context(
-        accept_downloads=True,
-        viewport={"width": 1024, "height": 700},
+    contexts: list[Any] = []
+    checks: dict[str, Any] = {}
+    profiles = (
+        ("mobile_viewer_navigation", verify_mobile_viewer_navigation, 390, 844, {"has_touch": True, "is_mobile": True}),
+        ("coarse_pointer_actions", exercise_touch_menus, 900, 700, {"has_touch": True}),
+        ("reduced_motion", verify_reduced_motion, 1024, 700, {}),
     )
     try:
-        mobile_page = mobile_context.new_page()
-        mobile_page.set_default_timeout(timeout_ms)
-        mobile_page.goto(base_url, wait_until="domcontentloaded")
-        mobile_nav = verify_mobile_viewer_navigation(mobile_page, timeout_ms)
-
-        coarse_page = coarse_context.new_page()
-        coarse_page.set_default_timeout(timeout_ms)
-        coarse_page.goto(base_url, wait_until="domcontentloaded")
-        coarse_actions = exercise_touch_menus(coarse_page, timeout_ms)
-
-        reduced_page = reduced_context.new_page()
-        reduced_page.set_default_timeout(timeout_ms)
-        reduced_page.goto(base_url, wait_until="domcontentloaded")
-        reduced_motion = verify_reduced_motion(reduced_page, timeout_ms)
-        return {
-            "mobile_viewer_navigation": mobile_nav,
-            "coarse_pointer_actions": coarse_actions,
-            "reduced_motion": reduced_motion,
-        }
-    except Exception as exc:
-        paths = capture_context_screenshots(
-            [mobile_context, coarse_context, reduced_context],
-            screenshot_dir,
-            "interaction_polish_preflight_failure",
-        )
-        raise OverallCleanupBrowserFailure(f"{exc}{screenshot_suffix(paths)}") from exc
-    finally:
-        mobile_context.close()
-        coarse_context.close()
-        reduced_context.close()
-
-
-def verify_viewer_zoom_load_race(
-    browser: Any,
-    base_url: str,
-    timeout_ms: float,
-    screenshot_dir: Path,
-) -> dict[str, Any]:
-    context = browser.new_context(accept_downloads=True, viewport={"width": 1440, "height": 920})
-    page = context.new_page()
-    page.add_init_script("localStorage.setItem('viewerQuality', 'original')")
-    page.set_default_timeout(timeout_ms)
-    try:
-        page.goto(base_url, wait_until="domcontentloaded")
-        page.get_by_role("grid", name="Gallery").wait_for(state="visible", timeout=timeout_ms)
-        first_cell_id = wait_for_visible_grid_cell_ids(page, minimum_count=1, timeout_ms=timeout_ms)[0]
-        original = HeldOriginal(page, path_from_grid_cell_id(first_cell_id))
-        page.locator(f"[id='{first_cell_id}']").first.evaluate("(element) => element.focus()")
-        page.keyboard.press("Enter")
-        dialog_selector = '[role="dialog"][aria-label="Image viewer"]'
-        image_selector = f"{dialog_selector} img[data-viewer-image='full']"
-        page.locator(dialog_selector).first.wait_for(state="visible", timeout=timeout_ms)
-        set_range_value(page, 'input[aria-label="Zoom level"]', 200)
-        page.get_by_role("slider", name="Zoom level").focus()
-        before_path = page.locator(dialog_selector).first.get_attribute("data-current-path")
-        page.keyboard.press("d")
-        page.keyboard.press("Control+A")
-        after_control_keys_path = page.locator(dialog_selector).first.get_attribute("data-current-path")
-        if after_control_keys_path != before_path:
-            raise OverallCleanupBrowserFailure(
-                f"Viewer navigation fired from a focused control: {before_path!r} -> {after_control_keys_path!r}."
+        for name, verify, width, height, options in profiles:
+            context = browser.new_context(
+                accept_downloads=True, viewport={"width": width, "height": height},
+                **options,
             )
-        route_state = original.release()
-        wait_for_image_ready(page, image_selector, timeout_ms, expected_path=path_from_grid_cell_id(first_cell_id))
-        page.wait_for_function(
-            """() => {
-              const input = document.querySelector('input[aria-label="Zoom level"]')
-              return input instanceof HTMLInputElement && Number(input.value) >= 195 && Number(input.value) <= 205
-            }""",
-            timeout=timeout_ms,
-        )
-        zoom_value = page.locator('input[aria-label="Zoom level"]').first.input_value()
-        rendered = collect_transformed_image_center(
-            page, container_selector=dialog_selector, image_selector=image_selector, name="zoom-after-load",
-        )
-        if abs(float(rendered["transform"]["scaleX"]) - 2) > 0.05:
-            raise OverallCleanupBrowserFailure(f"Image pixels did not reflect the 200% zoom request: {rendered!r}")
-        image_alt = assert_useful_image_alt(page, image_selector, "viewer zoom race", {"viewer"})
-        success_screenshots = capture_context_screenshots(
-            [context],
-            screenshot_dir,
-            "viewer_zoom_load_race_success",
-        )
-        page.keyboard.press("Escape")
-        page.locator(dialog_selector).first.wait_for(state="hidden", timeout=timeout_ms)
-        return {
-            "delayed_file_requests": route_state,
-            "invoking_cell_id": first_cell_id,
-            "zoom_value": zoom_value,
-            "image_alt": image_alt,
-            "control_keys_path_stable": before_path == after_control_keys_path,
-            "screenshots": success_screenshots,
-        }
+            contexts.append(context)
+            page = context.new_page()
+            page.set_default_timeout(timeout_ms)
+            page.goto(base_url, wait_until="domcontentloaded")
+            checks[name] = verify(page, timeout_ms)
+        return checks
     except Exception as exc:
-        paths = capture_context_screenshots([context], screenshot_dir, "viewer_zoom_load_race_failure")
+        paths = capture_context_screenshots(contexts, screenshot_dir, "interaction_polish_preflight_failure")
         raise OverallCleanupBrowserFailure(f"{exc}{screenshot_suffix(paths)}") from exc
     finally:
-        context.close()
+        for context in contexts:
+            context.close()
 
 
-def verify_compare_late_load_freeze(
-    browser: Any,
-    base_url: str,
-    timeout_ms: float,
-    screenshot_dir: Path,
-) -> dict[str, Any]:
-    context = browser.new_context(accept_downloads=True, viewport={"width": 1440, "height": 920})
-    page = context.new_page()
-    page.set_default_timeout(timeout_ms)
-    try:
-        page.goto(base_url, wait_until="domcontentloaded")
-        page.get_by_role("grid", name="Gallery").wait_for(state="visible", timeout=timeout_ms)
-        visible = wait_for_visible_grid_cell_ids(page, minimum_count=2, timeout_ms=timeout_ms)
-        delayed_path = path_from_grid_cell_id(visible[1])
-        original = HeldOriginal(page, delayed_path)
-        selected_cell_ids = select_two_visible_images(page, timeout_ms)
-        set_right_panel_open(page, open_state=True, timeout_ms=10_000)
-        page.get_by_role("button", name="Compare selection", exact=True).click()
-        dialog_selector = '[role="dialog"][aria-label="Compare images"]'
-        stage_selector = ".compare-stage"
-        image_a_selector = "img[data-compare-image='a'][data-resource-kind='full']"
-        image_b_selector = "img[data-compare-image='b'][data-resource-kind='full']"
-        page.locator(dialog_selector).first.wait_for(state="visible", timeout=timeout_ms)
-        wait_for_image_ready(page, image_a_selector, timeout_ms, expected_path=path_from_grid_cell_id(visible[0]))
-        preview = "img[data-compare-image='b'][data-resource-kind='thumbnail']"
-        wait_for_image_ready(page, preview, timeout_ms)
-        if page.locator(preview).get_attribute("data-current-path") != delayed_path:
-            raise OverallCleanupBrowserFailure("The comparison preview belongs to the wrong image.")
-        divider = page.locator(".compare-divider-hit").first
-        box = divider.bounding_box()
-        if not box:
-            raise OverallCleanupBrowserFailure("Missing compare divider for late-load freeze check.")
-        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-        page.mouse.down()
-        page.mouse.move(box["x"] + 180, box["y"] + box["height"] / 2, steps=6)
-        page.mouse.up()
-        before_late_load = collect_transformed_image_center(
-            page,
-            container_selector=stage_selector,
-            image_selector=image_a_selector,
-            name="compare-a-before-late-load",
+def verify_viewer_zoom_load_race(page: Any, timeout_ms: float) -> dict[str, Any]:
+    first_cell_id = wait_for_visible_grid_cell_ids(page, minimum_count=1, timeout_ms=timeout_ms)[0]
+    original = HeldOriginal(page, path_from_grid_cell_id(first_cell_id))
+    page.locator(f"[id='{first_cell_id}']").first.evaluate("(element) => element.focus()")
+    page.keyboard.press("Enter")
+    image_selector = f"{VIEWER_DIALOG} img[data-viewer-image='full']"
+    dialog = page.locator(VIEWER_DIALOG).first
+    dialog.wait_for(state="visible", timeout=timeout_ms)
+    set_range_value(page, 'input[aria-label="Zoom level"]', 200)
+    page.get_by_role("slider", name="Zoom level").focus()
+    before_path = dialog.get_attribute("data-current-path")
+    page.keyboard.press("d")
+    page.keyboard.press("Control+A")
+    after_control_keys_path = dialog.get_attribute("data-current-path")
+    if after_control_keys_path != before_path:
+        raise OverallCleanupBrowserFailure(
+            f"Viewer navigation fired from a focused control: {before_path!r} -> {after_control_keys_path!r}."
         )
-        slider = page.get_by_role("slider", name="Comparison divider")
-        split = slider.input_value()
-        if float(split) < 55:
-            raise OverallCleanupBrowserFailure("Divider did not move while the original image was pending.")
-        route_state = original.release()
-        wait_for_image_ready(page, image_b_selector, timeout_ms)
-        after_late_load = collect_transformed_image_center(
-            page,
-            container_selector=stage_selector,
-            image_selector=image_a_selector,
-            name="compare-a-after-late-load",
-        )
-        assert_transform_stable(before_late_load, after_late_load, "compare A")
-        if slider.input_value() != split or page.locator(image_b_selector).get_attribute("data-current-path") != delayed_path:
-            raise OverallCleanupBrowserFailure("Image or divider changed when the original loaded.")
-        close_button = page.locator(dialog_selector).get_by_role("button", name="Back to grid", exact=True)
-        close_button.focus()
-        before_path = page.locator(dialog_selector).first.get_attribute("data-compare-a-path")
-        page.keyboard.press("a")
-        page.keyboard.press("Alt+ArrowLeft")
-        after_control_keys_path = page.locator(dialog_selector).first.get_attribute("data-compare-a-path")
-        if before_path != after_control_keys_path:
-            raise OverallCleanupBrowserFailure(
-                f"Compare navigation fired from a focused control/modifier combo: {before_path!r} -> {after_control_keys_path!r}."
-            )
-        image_alt_a = assert_useful_image_alt(page, image_a_selector, "compare late-load A", {"compare A", "thumb A"})
-        image_alt_b = assert_useful_image_alt(page, image_b_selector, "compare late-load B", {"compare B", "thumb B"})
-        success_screenshots = capture_context_screenshots(
-            [context],
-            screenshot_dir,
-            "compare_late_load_success",
-        )
-        page.keyboard.press("Escape")
-        page.locator(dialog_selector).first.wait_for(state="hidden", timeout=timeout_ms)
-        return {
-            "selected_cell_ids": selected_cell_ids,
-            "delayed_path": delayed_path,
-            "delayed_file_requests": route_state,
-            "before_late_load": before_late_load,
-            "after_late_load": after_late_load,
-            "control_keys_path_stable": before_path == after_control_keys_path,
-            "image_alt": {"a": image_alt_a, "b": image_alt_b},
-            "screenshots": success_screenshots,
-        }
-    except Exception as exc:
-        paths = capture_context_screenshots([context], screenshot_dir, "compare_late_load_failure")
-        raise OverallCleanupBrowserFailure(f"{exc}{screenshot_suffix(paths)}") from exc
-    finally:
-        context.close()
-
-
-def run_interaction_polish_sprint1_checks(
-    browser: Any,
-    base_url: str,
-    timeout_ms: float,
-    screenshot_dir: Path,
-) -> dict[str, Any]:
+    route_state = original.release()
+    wait_for_image_ready(page, image_selector, timeout_ms, expected_path=path_from_grid_cell_id(first_cell_id))
+    page.wait_for_function(
+        """() => {
+          const input = document.querySelector('input[aria-label="Zoom level"]')
+          return input instanceof HTMLInputElement && Number(input.value) >= 195 && Number(input.value) <= 205
+        }""",
+        timeout=timeout_ms,
+    )
+    zoom_value = page.locator('input[aria-label="Zoom level"]').first.input_value()
+    rendered = collect_image_centers(page, VIEWER_DIALOG, ("zoom-after-load", image_selector))[0]
+    if abs(float(rendered["transform"]["scaleX"]) - 2) > 0.05:
+        raise OverallCleanupBrowserFailure(f"Image pixels did not reflect the 200% zoom request: {rendered!r}")
+    image_alt = assert_useful_image_alt(page, image_selector, "viewer zoom race", {"viewer"})
     return {
-        "viewer_zoom_load_race": verify_viewer_zoom_load_race(browser, base_url, timeout_ms, screenshot_dir),
-        "compare_late_load_freeze": verify_compare_late_load_freeze(browser, base_url, timeout_ms, screenshot_dir),
+        "delayed_file_requests": route_state,
+        "invoking_cell_id": first_cell_id,
+        "zoom_value": zoom_value,
+        "image_alt": image_alt,
+        "control_keys_path_stable": before_path == after_control_keys_path,
     }
 
 
+def verify_compare_late_load_freeze(page: Any, timeout_ms: float) -> dict[str, Any]:
+    visible = wait_for_visible_grid_cell_ids(page, minimum_count=2, timeout_ms=timeout_ms)
+    delayed_path = path_from_grid_cell_id(visible[1])
+    original = HeldOriginal(page, delayed_path)
+    selected_cell_ids = select_two_visible_images(page, timeout_ms)
+    set_right_panel_open(page, open_state=True, timeout_ms=10_000)
+    page.get_by_role("button", name="Compare selection", exact=True).click()
+    dialog = page.locator(COMPARE_DIALOG).first
+    dialog.wait_for(state="visible", timeout=timeout_ms)
+    wait_for_image_ready(page, COMPARE_IMAGE_A, timeout_ms, expected_path=path_from_grid_cell_id(visible[0]))
+    preview = "img[data-compare-image='b'][data-resource-kind='thumbnail']"
+    wait_for_image_ready(page, preview, timeout_ms)
+    if page.locator(preview).get_attribute("data-current-path") != delayed_path:
+        raise OverallCleanupBrowserFailure("The comparison preview belongs to the wrong image.")
+    divider = page.locator(".compare-divider-hit").first
+    box = divider.bounding_box()
+    if not box:
+        raise OverallCleanupBrowserFailure("Missing compare divider for late-load freeze check.")
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(box["x"] + 180, box["y"] + box["height"] / 2, steps=6)
+    page.mouse.up()
+    before_late_load = collect_image_centers(
+        page, COMPARE_STAGE, ("compare-a-before-late-load", COMPARE_IMAGE_A),
+    )[0]
+    slider = page.get_by_role("slider", name="Comparison divider")
+    split = slider.input_value()
+    if float(split) < 55:
+        raise OverallCleanupBrowserFailure("Divider did not move while the original image was pending.")
+    route_state = original.release()
+    wait_for_image_ready(page, COMPARE_IMAGE_B, timeout_ms)
+    after_late_load = collect_image_centers(
+        page, COMPARE_STAGE, ("compare-a-after-late-load", COMPARE_IMAGE_A),
+    )[0]
+    assert_transform_stable(before_late_load, after_late_load, "compare A")
+    if slider.input_value() != split or page.locator(COMPARE_IMAGE_B).get_attribute("data-current-path") != delayed_path:
+        raise OverallCleanupBrowserFailure("Image or divider changed when the original loaded.")
+    close_button = page.locator(COMPARE_DIALOG).get_by_role("button", name="Back to grid", exact=True)
+    close_button.focus()
+    before_path = dialog.get_attribute("data-compare-a-path")
+    page.keyboard.press("a")
+    page.keyboard.press("Alt+ArrowLeft")
+    after_control_keys_path = dialog.get_attribute("data-compare-a-path")
+    if before_path != after_control_keys_path:
+        raise OverallCleanupBrowserFailure(
+            f"Compare navigation fired from a focused control/modifier combo: {before_path!r} -> {after_control_keys_path!r}."
+        )
+    image_alt_a = assert_useful_image_alt(page, COMPARE_IMAGE_A, "compare late-load A", {"compare A", "thumb A"})
+    image_alt_b = assert_useful_image_alt(page, COMPARE_IMAGE_B, "compare late-load B", {"compare B", "thumb B"})
+    return {
+        "selected_cell_ids": selected_cell_ids,
+        "delayed_path": delayed_path,
+        "delayed_file_requests": route_state,
+        "before_late_load": before_late_load,
+        "after_late_load": after_late_load,
+        "control_keys_path_stable": before_path == after_control_keys_path,
+        "image_alt": {"a": image_alt_a, "b": image_alt_b},
+    }
+
+
+def run_interaction_polish_sprint1_checks(
+    browser: Any, base_url: str, timeout_ms: float, screenshot_dir: Path,
+) -> dict[str, Any]:
+    checks: dict[str, Any] = {}
+    for key, prefix, dialog, verify in (
+        ("viewer_zoom_load_race", "viewer_zoom_load_race", VIEWER_DIALOG, verify_viewer_zoom_load_race),
+        ("compare_late_load_freeze", "compare_late_load", COMPARE_DIALOG, verify_compare_late_load_freeze),
+    ):
+        with browser.new_context(accept_downloads=True, viewport=DESKTOP_VIEWPORT) as context:
+            page = context.new_page()
+            page.set_default_timeout(timeout_ms)
+            if dialog == VIEWER_DIALOG:
+                page.add_init_script("localStorage.setItem('viewerQuality', 'original')")
+            try:
+                page.goto(base_url, wait_until="domcontentloaded")
+                page.get_by_role("grid", name="Gallery").wait_for()
+                result = verify(page, timeout_ms)
+                result["screenshots"] = capture_context_screenshots([context], screenshot_dir, f"{prefix}_success")
+                page.keyboard.press("Escape")
+                page.locator(dialog).first.wait_for(state="hidden")
+                checks[key] = result
+            except Exception as exc:
+                paths = capture_context_screenshots([context], screenshot_dir, f"{prefix}_failure")
+                raise OverallCleanupBrowserFailure(f"{exc}{screenshot_suffix(paths)}") from exc
+    return checks
+
+
 def verify_stable_controls_layout(page: Any, timeout_ms: float) -> dict[str, Any]:
-    page.set_viewport_size({"width": 1440, "height": 920})
+    page.set_viewport_size(DESKTOP_VIEWPORT)
     page.get_by_role("grid", name="Gallery").wait_for(state="visible", timeout=timeout_ms)
 
     def activate_tool(name: str) -> None:
@@ -452,48 +390,6 @@ def verify_stable_controls_layout(page: Any, timeout_ms: float) -> dict[str, Any
     }
 
 
-def run_stable_controls_browser_checks(base_url: str, timeout_ms: float) -> dict[str, Any]:
-    playwright_import = import_playwright()
-    sync_playwright = playwright_import[2]
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
-        context = browser.new_context(accept_downloads=True, viewport={"width": 1440, "height": 920})
-        try:
-            page = context.new_page()
-            page.set_default_timeout(timeout_ms)
-            page.goto(base_url, wait_until="domcontentloaded")
-            return verify_stable_controls_layout(page, timeout_ms)
-        finally:
-            context.close()
-            browser.close()
-
-
-def run_sprint1_browser_checks(base_url: str, timeout_ms: float, screenshot_dir: Path) -> dict[str, Any]:
-    playwright_import = import_playwright()
-    sync_playwright = playwright_import[2]
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
-        try:
-            context = browser.new_context(accept_downloads=True, viewport={"width": 1440, "height": 920})
-            page = context.new_page()
-            page.set_default_timeout(timeout_ms)
-            page.goto(base_url, wait_until="domcontentloaded")
-            stable_controls_layout = verify_stable_controls_layout(page, timeout_ms)
-            context.close()
-            return {
-                "preflight": run_preflight_checks(browser, base_url, timeout_ms, screenshot_dir),
-                "interaction_polish_sprint1": run_interaction_polish_sprint1_checks(
-                    browser,
-                    base_url,
-                    timeout_ms,
-                    screenshot_dir,
-                ),
-                "stable_controls_layout": stable_controls_layout,
-            }
-        finally:
-            browser.close()
-
-
 def _cancel_viewer_position(page: Any, total: int, timeout_ms: float) -> str:
     trigger = "button.viewer-progress"
     assert_focus_inside(page, trigger, "viewer position button")
@@ -515,16 +411,15 @@ def _cancel_viewer_position(page: Any, total: int, timeout_ms: float) -> str:
 
 
 def verify_viewer_resize_focus(page: Any, timeout_ms: float) -> dict[str, Any]:
-    page.set_viewport_size({"width": 1440, "height": 920})
+    page.set_viewport_size(DESKTOP_VIEWPORT)
     page.get_by_role("grid", name="Gallery").wait_for(state="visible", timeout=timeout_ms)
     first_cell_id = wait_for_visible_grid_cell_ids(page, minimum_count=1, timeout_ms=timeout_ms)[0]
     first_cell_selector = f"[id='{first_cell_id}']"
     total = int(page.locator(".toolbar-count").text_content().partition(" ")[0].replace(",", ""))
     page.locator(first_cell_selector).first.evaluate("(element) => element.focus()")
     page.keyboard.press("Enter")
-    dialog_selector = '[role="dialog"][aria-label="Image viewer"]'
-    image_selector = f"{dialog_selector} img[data-viewer-image='preview']"
-    page.locator(dialog_selector).first.wait_for(state="visible", timeout=timeout_ms)
+    image_selector = f"{VIEWER_DIALOG} img[data-viewer-image='preview']"
+    page.locator(VIEWER_DIALOG).first.wait_for(state="visible", timeout=timeout_ms)
     viewer_path = path_from_grid_cell_id(first_cell_id)
     wait_for_image_ready(page, image_selector, timeout_ms, expected_path=viewer_path)
     image_alt = assert_useful_image_alt(page, image_selector, "viewer", {"viewer"})
@@ -552,19 +447,12 @@ def verify_viewer_resize_focus(page: Any, timeout_ms: float) -> dict[str, Any]:
         raise OverallCleanupBrowserFailure("A hidden gallery cell remained interactive under the viewer.")
     focus_outline = assert_focused_element_has_visible_outline(page, "viewer toolbar controls")
 
-    before_zoom = collect_transformed_image_center(
-        page,
-        container_selector=dialog_selector,
-        image_selector=image_selector,
-        name="viewer-before-wheel",
-    )
-    zoom_and_pan_surface(page, dialog_selector)
-    before_resize = collect_transformed_image_center(
-        page,
-        container_selector=dialog_selector,
-        image_selector=image_selector,
-        name="viewer-after-pan-before-resize",
-    )
+    def center(name: str) -> dict[str, Any]:
+        return collect_image_centers(page, VIEWER_DIALOG, (name, image_selector))[0]
+
+    before_zoom = center("viewer-before-wheel")
+    zoom_and_pan_surface(page, VIEWER_DIALOG)
+    before_resize = center("viewer-after-pan-before-resize")
     assert_surface_wheel_zoomed(before_zoom, before_resize, "viewer")
     assert_meaningfully_off_center(before_resize, "viewer")
 
@@ -577,18 +465,13 @@ def verify_viewer_resize_focus(page: Any, timeout_ms: float) -> dict[str, Any]:
         page.set_viewport_size({"width": width, "height": height})
         wait_for_image_ready(page, image_selector, timeout_ms, expected_path=viewer_path)
         page.wait_for_timeout(260)
-        after = collect_transformed_image_center(
-            page,
-            container_selector=dialog_selector,
-            image_selector=image_selector,
-            name=name,
-        )
+        after = center(name)
         assert_center_preserved(previous, after)
         resize_evidence.append(after)
         previous = after
 
     page.keyboard.press("Escape")
-    page.locator(dialog_selector).first.wait_for(state="hidden", timeout=timeout_ms)
+    page.locator(VIEWER_DIALOG).first.wait_for(state="hidden", timeout=timeout_ms)
     page.wait_for_timeout(160)
     assert_focus_restored(page, first_cell_selector, "viewer invoking grid cell")
     return {
@@ -650,7 +533,7 @@ def run_adaptive_geometry_checks(page: Any, timeout_ms: float) -> list[dict[str,
             grid.locator('[role=row][aria-rowindex="1"]').wait_for(timeout=timeout_ms)
         assert_adaptive_geometry(snapshot)
         evidence.append(snapshot)
-    page.set_viewport_size({"width": 1440, "height": 920})
+    page.set_viewport_size(DESKTOP_VIEWPORT)
     page.get_by_role("grid", name="Gallery").wait_for(state="visible", timeout=timeout_ms)
     page.wait_for_timeout(180)
     return evidence
@@ -662,63 +545,43 @@ def verify_compare_resize_focus(page: Any, timeout_ms: float, selected_cell_ids:
         raise OverallCleanupBrowserFailure("Compare selection is disabled for compare behavior checks.")
     compare_selection.focus()
     compare_selection.click()
-    dialog_selector = '[role="dialog"][aria-label="Compare images"]'
-    stage_selector = ".compare-stage"
-    image_a_selector = "img[data-compare-image='a'][data-resource-kind='full']"
-    image_b_selector = "img[data-compare-image='b'][data-resource-kind='full']"
 
     def wait_for_pair() -> None:
-        for selector, cell_id in zip((image_a_selector, image_b_selector), selected_cell_ids, strict=True):
+        for selector, cell_id in zip((COMPARE_IMAGE_A, COMPARE_IMAGE_B), selected_cell_ids, strict=True):
             wait_for_image_ready(page, selector, timeout_ms, expected_path=path_from_grid_cell_id(cell_id))
 
-    dialog = page.locator(dialog_selector).first
+    dialog = page.locator(COMPARE_DIALOG).first
     dialog.wait_for(state="visible", timeout=timeout_ms)
     wait_for_pair()
-    image_alt_a = assert_useful_image_alt(page, image_a_selector, "compare A", {"compare A", "thumb A"})
-    image_alt_b = assert_useful_image_alt(page, image_b_selector, "compare B", {"compare B", "thumb B"})
-    assert_focus_inside(page, dialog_selector, "compare dialog after open")
+    image_alt_a = assert_useful_image_alt(page, COMPARE_IMAGE_A, "compare A", {"compare A", "thumb A"})
+    image_alt_b = assert_useful_image_alt(page, COMPARE_IMAGE_B, "compare B", {"compare B", "thumb B"})
+    assert_focus_inside(page, COMPARE_DIALOG, "compare dialog after open")
     for _ in range(7):
         page.keyboard.press("Tab")
-        assert_focus_inside(page, dialog_selector, "compare dialog Tab cycle")
+        assert_focus_inside(page, COMPARE_DIALOG, "compare dialog Tab cycle")
     page.keyboard.press("Shift+Tab")
-    assert_focus_inside(page, dialog_selector, "compare dialog Shift+Tab cycle")
+    assert_focus_inside(page, COMPARE_DIALOG, "compare dialog Shift+Tab cycle")
     focus_outline = assert_focused_element_has_visible_outline(page, "compare dialog controls")
 
     layout = collect_layout_evidence(page, "compare-dialog-open")
     divider_lifecycle = verify_compare_divider_lifecycle(page, timeout_ms)
     wait_for_pair()
-    before_zoom_a = collect_transformed_image_center(
-        page,
-        container_selector=stage_selector,
-        image_selector=image_a_selector,
-        name="compare-a-before-wheel",
-    )
-    before_zoom_b = collect_transformed_image_center(
-        page,
-        container_selector=stage_selector,
-        image_selector=image_b_selector,
-        name="compare-b-before-wheel",
-    )
-    zoom_and_pan_surface(page, stage_selector)
-    before_resize_a = collect_transformed_image_center(
-        page,
-        container_selector=stage_selector,
-        image_selector=image_a_selector,
-        name="compare-a-after-pan-before-resize",
-    )
-    before_resize_b = collect_transformed_image_center(
-        page,
-        container_selector=stage_selector,
-        image_selector=image_b_selector,
-        name="compare-b-after-pan-before-resize",
-    )
-    assert_surface_wheel_zoomed(before_zoom_a, before_resize_a, "compare A")
-    assert_surface_wheel_zoomed(before_zoom_b, before_resize_b, "compare B")
-    assert_meaningfully_off_center(before_resize_a, "compare A")
+
+    def centers(name_a: str, name_b: str) -> dict[str, Any]:
+        a, b = collect_image_centers(
+            page, COMPARE_STAGE, (name_a, COMPARE_IMAGE_A), (name_b, COMPARE_IMAGE_B),
+        )
+        return {"a": a, "b": b}
+
+    before_zoom = centers("compare-a-before-wheel", "compare-b-before-wheel")
+    zoom_and_pan_surface(page, COMPARE_STAGE)
+    before_resize = centers("compare-a-after-pan-before-resize", "compare-b-after-pan-before-resize")
+    for side in ("a", "b"):
+        assert_surface_wheel_zoomed(before_zoom[side], before_resize[side], f"compare {side.upper()}")
+    assert_meaningfully_off_center(before_resize["a"], "compare A")
 
     resize_evidence: list[dict[str, Any]] = []
-    previous_a = before_resize_a
-    previous_b = before_resize_b
+    previous = before_resize
     for name, width, height in (
         ("compare-half-width", 720, 900),
         ("compare-short-height", 1024, 480),
@@ -726,23 +589,12 @@ def verify_compare_resize_focus(page: Any, timeout_ms: float, selected_cell_ids:
         page.set_viewport_size({"width": width, "height": height})
         wait_for_pair()
         page.wait_for_timeout(260)
-        after_a = collect_transformed_image_center(
-            page,
-            container_selector=stage_selector,
-            image_selector=image_a_selector,
-            name=f"{name}-a",
-        )
-        after_b = collect_transformed_image_center(
-            page,
-            container_selector=stage_selector,
-            image_selector=image_b_selector,
-            name=f"{name}-b",
-        )
-        assert_center_preserved(previous_a, after_a)
-        assert_center_preserved(previous_b, after_b)
-        resize_evidence.append({"name": name, "a": after_a, "b": after_b})
-        previous_a = after_a
-        previous_b = after_b
+        after = centers(f"{name}-a", f"{name}-b")
+        for side in ("a", "b"):
+            assert_center_preserved(previous[side], after[side])
+        resize_evidence.append({"name": name, **after})
+        previous = after
+
 
     page.keyboard.press("Escape")
     dialog.wait_for(state="hidden", timeout=timeout_ms)
@@ -760,8 +612,8 @@ def verify_compare_resize_focus(page: Any, timeout_ms: float, selected_cell_ids:
         raise OverallCleanupBrowserFailure("Focus did not restore to a selected compare grid cell.")
     return {
         "layout": layout,
-        "before_zoom": {"a": before_zoom_a, "b": before_zoom_b},
-        "before_resize": {"a": before_resize_a, "b": before_resize_b},
+        "before_zoom": before_zoom,
+        "before_resize": before_resize,
         "after_resizes": resize_evidence,
         "divider_lifecycle": divider_lifecycle,
         "focus_outline": focus_outline,
@@ -771,7 +623,7 @@ def verify_compare_resize_focus(page: Any, timeout_ms: float, selected_cell_ids:
 
 
 def verify_compare_divider_lifecycle(page: Any, timeout_ms: float) -> dict[str, Any]:
-    stage = page.locator(".compare-stage").first
+    stage = page.locator(COMPARE_STAGE).first
     divider = page.locator(".compare-divider-hit").first
     stage.wait_for(state="visible", timeout=timeout_ms)
     divider.wait_for(state="visible", timeout=timeout_ms)
@@ -806,34 +658,18 @@ def verify_compare_divider_lifecycle(page: Any, timeout_ms: float) -> dict[str, 
           }
           const stageRect = stage.getBoundingClientRect()
           const dividerRect = divider.getBoundingClientRect()
-          const pointerId = 901
-          const clientY = dividerRect.top + dividerRect.height / 2
-          divider.dispatchEvent(new PointerEvent('pointerdown', {
-            bubbles: true,
-            cancelable: true,
-            pointerId,
-            pointerType: 'mouse',
-            button: 0,
-            buttons: 1,
-            clientX: dividerRect.left + dividerRect.width / 2,
-            clientY,
-          }))
-          divider.dispatchEvent(new PointerEvent('lostpointercapture', {
-            bubbles: false,
-            cancelable: false,
-            pointerId,
+          const pointer = {
+            pointerId: 901,
             pointerType: 'mouse',
             clientX: dividerRect.left + dividerRect.width / 2,
-            clientY,
-          }))
+            clientY: dividerRect.top + dividerRect.height / 2,
+          }
+          const drag = {...pointer, bubbles: true, cancelable: true, buttons: 1}
+          divider.dispatchEvent(new PointerEvent('pointerdown', {...drag, button: 0}))
+          divider.dispatchEvent(new PointerEvent('lostpointercapture', pointer))
           window.dispatchEvent(new PointerEvent('pointermove', {
-            bubbles: true,
-            cancelable: true,
-            pointerId,
-            pointerType: 'mouse',
-            buttons: 1,
+            ...drag,
             clientX: stageRect.left + stageRect.width * 0.1,
-            clientY,
           }))
         }"""
     )
@@ -842,7 +678,7 @@ def verify_compare_divider_lifecycle(page: Any, timeout_ms: float) -> dict[str, 
     assert_compare_split_in_range(after_lost_capture, "after lost capture")
     assert_compare_split_stable(after_resize, after_lost_capture, "after lost capture")
 
-    page.set_viewport_size({"width": 1440, "height": 920})
+    page.set_viewport_size(DESKTOP_VIEWPORT)
     page.wait_for_timeout(220)
     after_restore = collect_compare_divider_split(page, "compare-divider-after-viewport-restore")
     assert_compare_split_in_range(after_restore, "after viewport restore")
@@ -856,16 +692,11 @@ def verify_compare_divider_lifecycle(page: Any, timeout_ms: float) -> dict[str, 
 
 
 def trigger_comparison_export(page: Any) -> dict[str, Any]:
-    export_entries = page.get_by_role("button", name="Export PNG", exact=True)
-    enabled_export_idx: int | None = None
-    for idx in range(export_entries.count()):
-        if export_entries.nth(idx).is_enabled():
-            enabled_export_idx = idx
-            break
-    if enabled_export_idx is None:
+    export_entries = page.get_by_role("button", name="Export PNG", exact=True, disabled=False)
+    if not export_entries.count():
         raise OverallCleanupBrowserFailure("No enabled Export PNG button found.")
 
-    button = export_entries.nth(enabled_export_idx)
+    button = export_entries.first
     button.scroll_into_view_if_needed()
     with page.expect_response(
         lambda response: response.request.method == "POST" and response.url.endswith("/export-comparison")
@@ -916,84 +747,95 @@ def trigger_comparison_export(page: Any) -> dict[str, Any]:
     }
 
 
-def run_browser_checks(base_url: str, timeout_ms: float, screenshot_dir: Path) -> dict[str, Any]:
-    playwright_import = import_playwright()
-    sync_playwright = playwright_import[2]
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
-        try:
-            preflight = run_preflight_checks(browser, base_url, timeout_ms, screenshot_dir)
-            interaction_polish_sprint1 = run_interaction_polish_sprint1_checks(
-                browser,
-                base_url,
-                timeout_ms,
-                screenshot_dir,
-            )
-            context = browser.new_context(accept_downloads=True, viewport={"width": 1440, "height": 920})
-            page = context.new_page()
-            page.set_default_timeout(timeout_ms)
-            media_requests: list[str] = []
-            page.on(
-                "request",
-                lambda request: media_requests.append(request.url) if is_media_request(request.url) else None,
-            )
-            try:
+def _desktop_checks(page: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
+    media_requests: list[str] = []
+    page.on(
+        "request",
+        lambda request: media_requests.append(request.url) if is_media_request(request.url) else None,
+    )
+    page.goto(base_url, wait_until="domcontentloaded")
+    page.get_by_role("grid", name="Gallery").wait_for(state="visible")
+    layout_label = verify_desktop_layout_label(page, timeout_ms)
+    adaptive_geometry = run_adaptive_geometry_checks(page, timeout_ms)
+    menu_bounds = verify_menu_bounds_and_roles(page, timeout_ms)
+    hover_preview = verify_hover_preview(page, timeout_ms, media_requests)
+    stable_controls_layout = verify_stable_controls_layout(page, timeout_ms)
+    viewer_resize_focus = verify_viewer_resize_focus(page, timeout_ms)
+    page.set_viewport_size(DESKTOP_VIEWPORT)
+    page.get_by_role("grid", name="Gallery").wait_for(state="visible", timeout=timeout_ms)
+    before_selection = collect_layout_evidence(page, "browse-ready")
+    selected_cell_ids = select_two_visible_images(page, timeout_ms)
+    set_right_panel_open(page, open_state=True, timeout_ms=10_000)
+    after_selection = collect_layout_evidence(page, "two-selected")
+    compare_resize_focus = verify_compare_resize_focus(page, timeout_ms, selected_cell_ids)
+    page.set_viewport_size(DESKTOP_VIEWPORT)
+    page.get_by_role("grid", name="Gallery").wait_for(state="visible", timeout=timeout_ms)
+    selected = page.locator('[role="gridcell"][aria-selected="true"]')
+    restored = selected.evaluate_all("cells => cells.map(cell => cell.id)")
+    if restored != selected_cell_ids:
+        raise OverallCleanupBrowserFailure(
+            f"Compare changed the selected photos: {selected_cell_ids!r} → {restored!r}."
+        )
+    set_right_panel_open(page, open_state=True, timeout_ms=10_000)
+    export_result = trigger_comparison_export(page)
+    after_export = collect_layout_evidence(page, "export-complete")
+    return {
+        "selected_cell_ids": selected_cell_ids,
+        "layout": [before_selection, after_selection, compare_resize_focus["layout"], after_export],
+        "layout_label": layout_label,
+        "adaptive_geometry": adaptive_geometry,
+        "menu_bounds": menu_bounds,
+        "hover_preview": hover_preview,
+        "ctrl_wheel": stable_controls_layout["wheel"],
+        "stable_controls_layout": stable_controls_layout,
+        "viewer_resize_focus": viewer_resize_focus,
+        "compare_resize_focus": compare_resize_focus,
+        "comparison_export": export_result,
+    }
+
+
+def run_browser_checks(
+    base_url: str,
+    timeout_ms: float,
+    screenshot_dir: Path,
+    *,
+    only_sprint1: bool = False,
+    only_continuity_sprint1: bool = False,
+) -> dict[str, Any]:
+    _, _, sync_playwright = import_playwright()
+    with sync_playwright() as playwright, playwright.chromium.launch(headless=True) as browser:
+        checks: dict[str, Any] = {}
+        if only_sprint1 or only_continuity_sprint1:
+            with browser.new_page(accept_downloads=True, viewport=DESKTOP_VIEWPORT) as page:
+                page.set_default_timeout(timeout_ms)
                 page.goto(base_url, wait_until="domcontentloaded")
-                page.get_by_role("grid", name="Gallery").wait_for(state="visible")
-                layout_label = verify_desktop_layout_label(page, timeout_ms)
-                adaptive_geometry = run_adaptive_geometry_checks(page, timeout_ms)
-                menu_bounds = verify_menu_bounds_and_roles(page, timeout_ms)
-                hover_preview = verify_hover_preview(page, timeout_ms, media_requests)
-                stable_controls_layout = verify_stable_controls_layout(page, timeout_ms)
-                ctrl_wheel = stable_controls_layout["wheel"]
-                viewer_resize_focus = verify_viewer_resize_focus(page, timeout_ms)
-                page.set_viewport_size({"width": 1440, "height": 920})
-                page.get_by_role("grid", name="Gallery").wait_for(state="visible", timeout=timeout_ms)
-                before_selection = collect_layout_evidence(page, "browse-ready")
-                selected_cell_ids = select_two_visible_images(page, timeout_ms)
-                set_right_panel_open(page, open_state=True, timeout_ms=10_000)
-                after_selection = collect_layout_evidence(page, "two-selected")
-                compare_resize_focus = verify_compare_resize_focus(page, timeout_ms, selected_cell_ids)
-                compare_dialog = compare_resize_focus["layout"]
-                page.set_viewport_size({"width": 1440, "height": 920})
-                page.get_by_role("grid", name="Gallery").wait_for(state="visible", timeout=timeout_ms)
-                selected = page.locator('[role="gridcell"][aria-selected="true"]')
-                restored = selected.evaluate_all("cells => cells.map(cell => cell.id)")
-                if restored != selected_cell_ids:
-                    raise OverallCleanupBrowserFailure(
-                        f"Compare changed the selected photos: {selected_cell_ids!r} → {restored!r}."
-                    )
-                set_right_panel_open(page, open_state=True, timeout_ms=10_000)
-                export_result = trigger_comparison_export(page)
-                after_export = collect_layout_evidence(page, "export-complete")
-                return {
-                    "selected_cell_ids": selected_cell_ids,
-                    "layout": [before_selection, after_selection, compare_dialog, after_export],
-                    "layout_label": layout_label,
-                    "adaptive_geometry": adaptive_geometry,
-                    "menu_bounds": menu_bounds,
-                    "hover_preview": hover_preview,
-                    "ctrl_wheel": ctrl_wheel,
-                    "stable_controls_layout": stable_controls_layout,
-                    "preflight": preflight,
-                    "interaction_polish_sprint1": interaction_polish_sprint1,
-                    "viewer_resize_focus": viewer_resize_focus,
-                    "compare_resize_focus": compare_resize_focus,
-                    "comparison_export": export_result,
-                }
+                stable = verify_stable_controls_layout(page, timeout_ms)
+            if only_continuity_sprint1:
+                return stable
+            checks["stable_controls_layout"] = stable
+
+        checks["preflight"] = run_preflight_checks(browser, base_url, timeout_ms, screenshot_dir)
+        checks["interaction_polish_sprint1"] = run_interaction_polish_sprint1_checks(
+            browser, base_url, timeout_ms, screenshot_dir,
+        )
+        if only_sprint1:
+            return checks
+
+        with browser.new_page(accept_downloads=True, viewport=DESKTOP_VIEWPORT) as page:
+            page.set_default_timeout(timeout_ms)
+            try:
+                checks.update(_desktop_checks(page, base_url, timeout_ms))
             except _BROWSER_SCENARIO_ERRORS as exc:
-                screenshot_dir.mkdir(parents=True, exist_ok=True)
                 screenshot_path = screenshot_dir / "overall_cleanup_failure.png"
                 try:
+                    screenshot_dir.mkdir(parents=True, exist_ok=True)
                     page.screenshot(path=str(screenshot_path), full_page=True)
                 except _SCREENSHOT_CAPTURE_ERRORS:
-                    screenshot_path = Path("")
-                suffix = f" Screenshot: {screenshot_path}" if str(screenshot_path) else ""
+                    suffix = ""
+                else:
+                    suffix = f" Screenshot: {screenshot_path}"
                 raise OverallCleanupBrowserFailure(f"{exc}{suffix}") from exc
-            finally:
-                context.close()
-        finally:
-            browser.close()
+        return checks
 
 
 def server_command(dataset_dir: Path, host: str, port: int) -> list[str]:
@@ -1062,12 +904,11 @@ def main() -> int:
             raise OverallCleanupBrowserFailure(
                 f"Lenslet exited unexpectedly with code {server_proc.returncode}."
             )
-        if args.only_continuity_sprint1:
-            checks = run_stable_controls_browser_checks(base_url, args.browser_timeout_ms)
-        elif args.only_sprint1:
-            checks = run_sprint1_browser_checks(base_url, args.browser_timeout_ms, args.screenshot_dir)
-        else:
-            checks = run_browser_checks(base_url, args.browser_timeout_ms, args.screenshot_dir)
+        checks = run_browser_checks(
+            base_url, args.browser_timeout_ms, args.screenshot_dir,
+            only_sprint1=args.only_sprint1,
+            only_continuity_sprint1=args.only_continuity_sprint1,
+        )
         final_health = wait_for_health(base_url, args.server_timeout_seconds)
         summary = {
             "base_url": base_url,

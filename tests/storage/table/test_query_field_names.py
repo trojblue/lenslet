@@ -3,13 +3,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PIL import Image
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 from lenslet.browse.query import (
-    BrowseFilterAst,
     BrowseQuerySpec,
     BrowseWindowProjection,
     CategoricalInFilter,
@@ -19,13 +17,15 @@ from lenslet.browse.query import (
     MetricRangeFilter,
     MetricSortSpec,
 )
-from lenslet.storage.table import TableStorage, TableStorageOptions
-from lenslet.storage.table.launch import TableLaunchRequest, prepare_table_launch
+from lenslet.storage.table.launch import prepare_table_launch
+from tests.browse.fixtures import all_of
+from tests.helpers import make_image
+from tests.storage.table.fixtures import gallery_request, table_storage
 
 
 @pytest.mark.parametrize("nested", [False, True])
 def test_padded_parquet_fields_keep_their_values_across_queries(tmp_path: Path, nested: bool) -> None:
-    Image.new("RGB", (10, 7)).save(tmp_path / "frame.jpg")
+    make_image(tmp_path / "frame.jpg", (10, 7), "black")
     rows = range(1300)
     scores = (
         {" metrics ": [{" score ": i} for i in rows]}
@@ -40,16 +40,15 @@ def test_padded_parquet_fields_keep_their_values_across_queries(tmp_path: Path, 
     })
     source = tmp_path / "fields.parquet"
     pq.write_table(table, source, row_group_size=300)
-    storage = prepare_table_launch(TableLaunchRequest(
-        parquet_path=source, base_dir=str(tmp_path), source_column="source", path_column="path",
-        cache_dimensions=False, skip_dimension_probe=True,
-    )).storage
+    storage = prepare_table_launch(gallery_request(source, tmp_path)).storage
     assert storage.metric_keys() == ["score"]
     assert storage.categorical_keys() == ["scene"]
 
     spec = BrowseQuerySpec(
         "/", True, 0, 2,
-        filters=BrowseFilterAst((MetricRangeFilter("score", 100, 1200), CategoricalInFilter("scene", ("forest",)))),
+        filters=all_of(
+            MetricRangeFilter("score", 100, 1200), CategoricalInFilter("scene", ("forest",)),
+        ),
         derived_metric=DerivedMetricSpec(
             "review", "Review", 0, (DerivedMetricNumericTerm("score", 2, "invalid"),),
             (DerivedMetricCategoricalTerm("scene", "forest", 1),),
@@ -77,7 +76,7 @@ def test_padded_parquet_fields_keep_their_values_across_queries(tmp_path: Path, 
 
 
 def test_column_aliases_prefer_exact_names_and_keep_other_fields_for_inspection() -> None:
-    storage = TableStorage([
+    rows = [
         {
             "source": "https://example.test/frame.jpg", "path": "frame.jpg",
             " score ": 1, "score": 2, " first": 3, "first ": 4,
@@ -88,7 +87,8 @@ def test_column_aliases_prefer_exact_names_and_keep_other_fields_for_inspection(
             "source": "https://example.test/next.jpg", "path": "next.jpg",
             "metrics": {" quality ": 7},
         },
-    ], options=TableStorageOptions(source_column="source", path_column="path", skip_dimension_probe=True))
+    ]
+    storage = table_storage(rows, source_column="source", path_column="path")
     path = "/frame.jpg"
     assert storage.get_browse_item(path).metrics == {"score": 2, "first": 3, "quality": 6}
     assert storage.categoricals_for_path(path) == {"scene": "forest"}

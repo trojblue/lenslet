@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { BrowseItemPayload } from '../../../../lib/types'
+import { makeItem } from '../../../../lib/__tests__/fixtures'
 import {
   closestMetricPathForValue,
   computeMetricRailHistogram,
@@ -31,18 +31,8 @@ describe('metric-sorted captions', () => {
   })
 })
 
-function makeItem(path: string, score: number | null): BrowseItemPayload {
-  return {
-    path,
-    name: path.split('/').pop() ?? path,
-    mime: 'image/jpeg',
-    width: 1,
-    height: 1,
-    size: 1,
-    has_thumbnail: true,
-    has_metadata: true,
-    metrics: { score },
-  }
+function scoredItem(path: string, score: number | null) {
+  return makeItem(path, { width: 1, height: 1, metrics: { score } })
 }
 
 describe('metric rail model', () => {
@@ -84,10 +74,10 @@ describe('metric rail model', () => {
 
   it('chooses the nearest metric item instead of treating histogram y as rank progress', () => {
     const items = [
-      makeItem('/high.jpg', 100),
-      makeItem('/mid.jpg', 65),
-      makeItem('/low.jpg', 4),
-      makeItem('/missing.jpg', null),
+      scoredItem('/high.jpg', 100),
+      scoredItem('/mid.jpg', 65),
+      scoredItem('/low.jpg', 4),
+      scoredItem('/missing.jpg', null),
     ]
 
     expect(closestMetricPathForValue(items, 'score', 63, 'desc')).toBe('/mid.jpg')
@@ -107,9 +97,9 @@ describe('metric rail model', () => {
   })
 
   it('resolves ties in gallery order, ignoring the unscored tail even at extremes', () => {
-    const missing = makeItem('/missing.jpg', null)
-    const same = [makeItem('/first.jpg', 2), makeItem('/second.jpg', 2)]
-    const higher = makeItem('/higher.jpg', 6)
+    const missing = scoredItem('/missing.jpg', null)
+    const same = [scoredItem('/first.jpg', 2), scoredItem('/second.jpg', 2)]
+    const higher = scoredItem('/higher.jpg', 6)
     const ascending = [...same, higher, missing]
     const descending = [higher, ...same, missing]
     expect(closestMetricPathForValue(ascending, 'score', 4, 'asc')).toBe('/first.jpg')
@@ -117,7 +107,7 @@ describe('metric rail model', () => {
     expect(closestMetricPathForValue(descending, 'score', -10, 'desc')).toBe('/first.jpg')
     expect(closestMetricPathForValue(ascending, 'score', 22, 'asc')).toBe('/higher.jpg')
     expect(closestMetricPathForValue([missing], 'score', 1, 'desc')).toBeNull()
-    const extreme = [makeItem('/a.jpg', 1.7e308), makeItem('/b.jpg', 1.6e308)]
+    const extreme = [scoredItem('/a.jpg', 1.7e308), scoredItem('/b.jpg', 1.6e308)]
     expect(closestMetricPathForValue(extreme, 'score', -1e308, 'desc')).toBe('/b.jpg')
   })
 

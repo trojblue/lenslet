@@ -3,87 +3,24 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import Brand from '../../shared/ui/Brand'
 import { applyThemePreset, buildThemedFaviconHref } from '../runtime'
-
-type FakeLink = {
-  attrs: Map<string, string>
-  setAttribute: (name: string, value: string) => void
-  getAttribute: (name: string) => string | null
-}
-
-function createFakeLink(): HTMLLinkElement {
-  const attrs = new Map<string, string>()
-  const link: FakeLink = {
-    attrs,
-    setAttribute: (name: string, value: string) => {
-      attrs.set(name, value)
-    },
-    getAttribute: (name: string) => attrs.get(name) ?? null,
-  }
-  return link as unknown as HTMLLinkElement
-}
-
-function createFakeDocument(): {
-  doc: Document
-  links: HTMLLinkElement[]
-  getRootAttribute: (name: string) => string | null
-  getRootToken: (token: string) => string
-} {
-  const links: HTMLLinkElement[] = []
-  const rootAttrs = new Map<string, string>()
-  const styleValues = new Map<string, string>()
-  let dynamicLink: HTMLLinkElement | null = null
-
-  const doc = {
-    documentElement: {
-      style: {
-        setProperty: (name: string, value: string) => {
-          styleValues.set(name, value)
-        },
-        getPropertyValue: (name: string) => styleValues.get(name) ?? '',
-      },
-      setAttribute: (name: string, value: string) => {
-        rootAttrs.set(name, value)
-      },
-    },
-    head: {
-      querySelector: (selector: string) => {
-        if (selector !== 'link[rel="icon"]') return null
-        return dynamicLink
-      },
-      appendChild: (node: unknown) => {
-        const link = node as HTMLLinkElement
-        dynamicLink = link
-        links.push(link)
-        return node
-      },
-    },
-    createElement: (_tag: string) => createFakeLink(),
-  } as unknown as Document
-
-  return {
-    doc,
-    links,
-    getRootAttribute: (name: string) => rootAttrs.get(name) ?? null,
-    getRootToken: (token: string) => styleValues.get(token) ?? '',
-  }
-}
+import { createThemeDocument } from './fixtures'
 
 describe('theme runtime apply contracts', () => {
   it('applies preset tokens and remains idempotent on repeated apply', () => {
-    const fake = createFakeDocument()
+    const fake = createThemeDocument()
 
     applyThemePreset('teal', fake.doc)
     applyThemePreset('teal', fake.doc)
 
-    expect(fake.getRootAttribute('data-lenslet-theme')).toBe('teal')
-    expect(fake.getRootToken('--accent')).toBe('#2dd4bf')
+    expect(fake.root.getAttribute('data-lenslet-theme')).toBe('teal')
+    expect(fake.root.style.getPropertyValue('--accent')).toBe('#2dd4bf')
     expect(fake.links).toHaveLength(1)
     expect(fake.links[0].getAttribute('sizes')).toBe('any')
   })
 
   it('updates favicon href when accent changes between presets', () => {
-    const fake = createFakeDocument()
-    const fallback = createFakeLink()
+    const fake = createThemeDocument()
+    const fallback = fake.doc.createElement('link')
     fallback.setAttribute('rel', 'icon')
     fallback.setAttribute('type', 'image/x-icon')
     fallback.setAttribute('href', '/favicon.ico')

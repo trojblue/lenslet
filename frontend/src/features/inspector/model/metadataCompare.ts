@@ -16,18 +16,18 @@ export function compareImageLabel(path: string, paths: readonly string[]): strin
   return label
 }
 
-export interface CompareMetadataMatrixRow {
+interface CompareMetadataMatrixRow {
   key: string
   values: (CompareMetadataValue | null)[]
   missingCount: number
 }
 
-export interface CompareMetadataValue {
+interface CompareMetadataValue {
   text: string
   copyText: string
 }
 
-export interface CompareMetadataMatrixSummary {
+interface CompareMetadataMatrixSummary {
   differingRows: number
   missingValues: number
   totalRows: number
@@ -59,61 +59,21 @@ export interface BuildCompareMetadataMatrixOptions {
 
 export type MetadataPathSegment = string | number
 
-export interface JsonRenderNullNode {
-  kind: 'null'
-  text: 'null'
-}
-
-export interface JsonRenderUndefinedNode {
-  kind: 'undefined'
-  text: 'undefined'
-}
-
-export interface JsonRenderStringNode {
-  kind: 'string'
-  text: string
-}
-
-export interface JsonRenderNumberNode {
-  kind: 'number'
-  text: string
-}
-
-export interface JsonRenderBooleanNode {
-  kind: 'boolean'
-  text: 'true' | 'false'
-}
-
-export interface JsonRenderFallbackNode {
-  kind: 'fallback'
-  text: string
-}
-
-export interface JsonRenderArrayNode {
-  kind: 'array'
-  items: JsonRenderNode[]
-}
-
 export interface JsonRenderObjectEntry {
   key: string
   path: MetadataPathSegment[]
   value: JsonRenderNode
 }
 
-export interface JsonRenderObjectNode {
-  kind: 'object'
-  entries: JsonRenderObjectEntry[]
-}
-
 export type JsonRenderNode =
-  | JsonRenderNullNode
-  | JsonRenderUndefinedNode
-  | JsonRenderStringNode
-  | JsonRenderNumberNode
-  | JsonRenderBooleanNode
-  | JsonRenderFallbackNode
-  | JsonRenderArrayNode
-  | JsonRenderObjectNode
+  | { kind: 'null'; text: 'null' }
+  | { kind: 'undefined'; text: 'undefined' }
+  | { kind: 'string'; text: string }
+  | { kind: 'number'; text: string }
+  | { kind: 'boolean'; text: 'true' | 'false' }
+  | { kind: 'fallback'; text: string }
+  | { kind: 'array'; items: JsonRenderNode[] }
+  | { kind: 'object'; entries: JsonRenderObjectEntry[] }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
@@ -149,39 +109,19 @@ function flattenMeta(
   depth: number,
   opts: { maxDepth: number; maxArray: number }
 ): void {
-  const rootKey = basePath || '(root)'
-
-  if (depth >= opts.maxDepth) {
-    out.set(rootKey, value)
-    return
-  }
-
-  if (Array.isArray(value)) {
-    if (!value.length) {
-      out.set(rootKey, [])
+  if (depth < opts.maxDepth) {
+    if (Array.isArray(value) && value.length && value.length <= opts.maxArray) {
+      value.forEach((item, idx) => flattenMeta(item, appendPath(basePath, idx), out, depth + 1, opts))
       return
     }
-    if (value.length > opts.maxArray) {
-      out.set(rootKey, value)
-      return
+    if (isPlainObject(value)) {
+      const keys = Object.keys(value)
+      for (const key of keys) flattenMeta(value[key], appendPath(basePath, key), out, depth + 1, opts)
+      if (keys.length) return
     }
-    value.forEach((item, idx) => flattenMeta(item, appendPath(basePath, idx), out, depth + 1, opts))
-    return
   }
-
-  if (isPlainObject(value)) {
-    const keys = Object.keys(value)
-    if (!keys.length) {
-      out.set(basePath || '(root)', {})
-      return
-    }
-    for (const key of keys) {
-      flattenMeta(value[key], appendPath(basePath, key), out, depth + 1, opts)
-    }
-    return
-  }
-
-  out.set(rootKey, value)
+  // Empty containers, long arrays and the depth limit each occupy a single cell.
+  out.set(basePath || '(root)', value)
 }
 
 // Keep the original record intact for Copy all. The same immutable record
@@ -295,11 +235,7 @@ export function buildJsonRenderNode(
 }
 
 export function formatPathLabel(path: Array<string | number>): string {
-  let current = ''
-  for (const segment of path) {
-    current = appendPath(current, segment)
-  }
-  return current || '(root)'
+  return path.reduce<string>(appendPath, '') || '(root)'
 }
 
 export function getValueAtPath(root: unknown, path: readonly MetadataPathSegment[]): unknown {

@@ -1,3 +1,4 @@
+import { tagsEqual } from '../lib/tags'
 import { useMemo, useSyncExternalStore } from 'react'
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { api, makeIdempotencyKey } from './client'
@@ -7,13 +8,19 @@ import { browseEntityStore } from '../app/model/browseEntityStore'
 import { LONG_SYNC_THRESHOLD_MS } from '../lib/constants'
 import { FetchError, retryImageRead, withAbortSignal } from '../lib/fetcher'
 import { imagePublication } from '../lib/workspace'
-import type { AcceptedEventIdentity, BrowseItemPayload, Sidecar, SidecarMutationResponse, SidecarPatch } from '../lib/types'
+import type { AcceptedEventIdentity, BrowseItemPayload, Sidecar, SidecarMutationResponse } from '../lib/types'
 import { labelPersistenceTracker, requestLabelPersistenceRefresh, type LabelPersistenceRepair } from './labelPersistence'
 import {
-  bindSidecarHandoff, columnKey, editedBaseline, recoveryEntry, takeSidecarRecovery, type AnnotationColumn, type RecoveryEntry,
+  bindSidecarHandoff, columnKey, recoveryEntry, takeSidecarRecovery, type AnnotationColumn, type RecoveryEntry,
 } from './sidecarRecovery'
 import { SidecarReceipts, type PeerAnnotation } from './sidecarReceipts'
-import { recoveredDecision, splitChanges, splitTagChanges, tagsEqual } from './sidecarReview'
+import {
+  afterSubmission, applyTagChanges, buildPatch, editedBaseline, isEditSatisfied,
+  mergeBaseline, mergeFields, remainingFields, type EditBaseline, type PendingSidecarEdit, type UpdateFields,
+} from './sidecarEdits'
+import { recoveredDecision, splitChanges, splitTagChanges } from './sidecarReview'
+
+export { applyTagChanges, type PendingSidecarEdit }
 
 export const sidecarQueryKey = (path: string, scopeKey?: string) => (
   scopeKey ? ['item', path, scopeKey] as const : ['item', path] as const
@@ -50,26 +57,11 @@ export function updateItemDetailQueryDataForPath(
   queryClient.setQueriesData<BrowseItemPayload>({ queryKey: itemDetailQueryKey(path) }, updater)
 }
 
-type TagChanges = { add: string[]; remove: string[] }
-type UpdateFields = Partial<Pick<Sidecar, 'star' | 'notes'>> & { tags?: string[] | TagChanges }
-type EditBaseline = Pick<BrowseItemPayload, 'star' | 'notes' | 'tags'> & { version?: number }
-
 export type SyncStatus = {
   state: 'idle' | 'syncing' | 'saving' | 'error'
   message?: string
   reviewPath?: string
   reviewRevision?: number
-}
-
-export type PendingSidecarEdit = {
-  fields: UpdateFields
-  baseline?: EditBaseline
-  conflict?: Sidecar
-  contested?: UpdateFields
-  failed?: boolean
-  recovered?: boolean
-  recoveryRead?: { epoch: string | null; version: number }
-  approved?: { fields: UpdateFields; baseline: Sidecar }
 }
 
 type AnnotationSnapshot = {
@@ -348,98 +340,6 @@ export function useLongRunningSidecarSave(): boolean {
   )
 }
 
-function buildPatch(fields: UpdateFields): SidecarPatch {
-  const patch: SidecarPatch = {}
-  if (Object.prototype.hasOwnProperty.call(fields, 'star')) {
-    patch.set_star = fields.star ?? null
-  }
-  if (Object.prototype.hasOwnProperty.call(fields, 'notes')) {
-    patch.set_notes = fields.notes ?? ''
-  }
-  if (Array.isArray(fields.tags)) {
-    patch.set_tags = fields.tags
-  } else if (fields.tags) {
-    if (fields.tags.add.length) patch.add_tags = fields.tags.add
-    if (fields.tags.remove.length) patch.remove_tags = fields.tags.remove
-  }
-  return patch
-}
-
-function normalizeTags(values: string[] | null | undefined): string[] {
-  const out: string[] = []
-  const seen = new Set<string>()
-  for (const raw of values ?? []) {
-    if (typeof raw !== 'string') continue
-    const val = raw.trim()
-    if (!val || seen.has(val)) continue
-    seen.add(val)
-    out.push(val)
-  }
-  return out
-}
-
-export function applyTagChanges(current: string[], change?: UpdateFields['tags']): string[] {
-  if (!change) return current
-  if (Array.isArray(change)) return change
-  const remove = new Set(change.remove)
-  return normalizeTags([...current.filter((tag) => !remove.has(tag)), ...change.add])
-}
-
-// A single-photo edit specifies all tags. A multi-edit only changes the
-// shared tags the user actually added or removed, even during a queued save.
-function mergeFields(previous: UpdateFields | undefined, patch: UpdateFields): UpdateFields {
-  const fields = { ...previous, ...patch }
-  const change = patch.tags
-  if (!previous?.tags || !change || Array.isArray(change)) return fields
-  fields.tags = Array.isArray(previous.tags)
-    ? applyTagChanges(previous.tags, change)
-    : {
-      add: applyTagChanges(previous.tags.add, change),
-      remove: applyTagChanges(previous.tags.remove, { add: change.remove, remove: change.add }),
-    }
-  return fields
-}
-
-// A second field may have been started before or after the first save.
-// Preserve what the user saw when they first edited each field. A mixture
-// of revisions needs a fresh comparison before it can authorize a PATCH.
-function mergeBaseline(previous: PendingSidecarEdit | undefined, patch: UpdateFields, incoming?: EditBaseline) {
-  if (!previous?.baseline || !incoming) return previous?.baseline ?? incoming
-  const { fields, baseline } = previous
-  if (baseline.version !== undefined && baseline.version === incoming.version) return baseline
-  const notes = patch.notes !== undefined && fields.notes === undefined
-  const tags = patch.tags !== undefined && fields.tags === undefined
-  const star = patch.star !== undefined && fields.star === undefined
-  if (!notes && !tags && !star) return baseline
-  return {
-    notes: notes ? incoming.notes : baseline.notes,
-    tags: tags ? incoming.tags : baseline.tags,
-    star: star ? incoming.star : baseline.star,
-  }
-}
-
-function isPatchSatisfied(patch: SidecarPatch, current: Sidecar): boolean {
-  if (patch.set_star !== undefined && (current.star ?? null) !== patch.set_star) {
-    return false
-  }
-  if (patch.set_notes !== undefined && (current.notes ?? '') !== (patch.set_notes ?? '')) {
-    return false
-  }
-  if (patch.set_tags !== undefined) {
-    const wanted = normalizeTags(patch.set_tags)
-    const existing = normalizeTags(current.tags)
-    return tagsEqual(wanted, existing)
-  }
-  const existing = normalizeTags(current.tags)
-  for (const tag of normalizeTags(patch.add_tags)) {
-    if (!existing.includes(tag)) return false
-  }
-  for (const tag of normalizeTags(patch.remove_tags)) {
-    if (existing.includes(tag)) return false
-  }
-  return true
-}
-
 function publishAcceptedEdit(mutation: ActiveMutation, edit: PendingSidecarEdit, response: SidecarMutationResponse) {
   if (mutation.observed && mutation.observed.version > response.sidecar.version) return
   publishAnnotationSnapshot({
@@ -456,7 +356,7 @@ function observeAcceptance(path: string, response: SidecarMutationResponse) {
   const local = localMutations.get(response.mutation_id)
   if (local && local.path !== path) return
   let changed = false
-  if (local?.submitted && !local.accepted && isPatchSatisfied(buildPatch(local.submitted.fields), sidecar)) {
+  if (local?.submitted && !local.accepted && isEditSatisfied(local.submitted.fields, sidecar)) {
     local.accepted = response
     changed = true
     if (local.column === activeColumn) {
@@ -502,7 +402,7 @@ export function observeSidecarUpdate(
     const epoch = labelPersistenceTracker.snapshot().bootEpoch
     if (edit.recoveryRead?.epoch === epoch && current.version <= edit.recoveryRead.version) return
     if (receipts.get(path)?.some(write => write.epoch !== epoch
-      || (write.version >= current.version && !isPatchSatisfied(buildPatch(write.fields), current)))) return
+      || (write.version >= current.version && !isEditSatisfied(write.fields, current)))) return
     const next = recoveredDecision(edit, current, epoch)
     // A matching read removes the need for a decision. It cannot tell us
     // whether the write reached disk. Keep listening for its exact receipt.
@@ -510,7 +410,7 @@ export function observeSidecarUpdate(
       if (mutation.handoff !== edit) continue
       if (next) mutation.handoff = next
       else if (mutation.submitted
-        && isPatchSatisfied(buildPatch(mutation.submitted.fields), current)) mutation.handoff = 'matched'
+        && isEditSatisfied(mutation.submitted.fields, current)) mutation.handoff = 'matched'
     }
     setEdit(path, next)
     return
@@ -597,7 +497,7 @@ export function holdSidecarWrites() {
 // Keep the exact submission, including its publication, through retries.
 async function saveWithRetry(mutation: ActiveMutation, edit: PendingSidecarEdit, version: number, key: string) {
   const { column, path } = mutation
-  const patch = { ...buildPatch(edit.fields), base_version: version }
+  const patch = buildPatch(edit.fields, version)
   const options = {
     idempotencyKey: key, ifMatch: version, publication: imagePublication(),
     before: editedBaseline(edit.fields, edit.baseline),
@@ -639,33 +539,6 @@ async function saveWithRetry(mutation: ActiveMutation, edit: PendingSidecarEdit,
       })
     }
   }
-}
-
-function remainingFields(latest: UpdateFields, sent: UpdateFields): UpdateFields {
-  const next: UpdateFields = {}
-  if (latest.notes !== undefined && latest.notes !== sent.notes) next.notes = latest.notes
-  if (latest.star !== undefined && latest.star !== sent.star) next.star = latest.star
-  const tags = latest.tags
-  const prior = sent.tags
-  if (!tags || tags === prior) return next
-  if (prior && !Array.isArray(tags) && !Array.isArray(prior)) {
-    // Group edits accumulate. Only new or reversed operations remain.
-    const add = tags.add.filter(tag => !prior.add.includes(tag))
-    const remove = tags.remove.filter(tag => !prior.remove.includes(tag))
-    if (add.length || remove.length) next.tags = { add, remove }
-  } else if (!Array.isArray(tags) || !Array.isArray(prior) || !tagsEqual(tags, prior)) {
-    next.tags = tags
-  }
-  return next
-}
-
-// Acknowledgement advances only the fields sent. Apply the same rule in
-// the live queue, when parking a column and when leaving the page.
-function afterSubmission(latest: PendingSidecarEdit, sent: PendingSidecarEdit, sidecar: Sidecar) {
-  const fields = remainingFields(latest.fields, sent.fields)
-  if (!Object.keys(fields).length) return
-  const baseline = mergeBaseline({ fields: sent.fields, baseline: sidecar }, fields, latest.baseline)
-  return { fields, baseline }
 }
 
 function blockConflictingEdit(
@@ -716,7 +589,7 @@ async function saveNext(path: string, rebasesLeft = MAX_AUTOMATIC_REBASES): Prom
       const latest = edits.get(path)
       if (!latest) return true
       publishObservedSidecar(path, current, latest.baseline, mutation.observed)
-      if (isPatchSatisfied(buildPatch(latest.fields), current)) {
+      if (isEditSatisfied(latest.fields, current)) {
         setEdit(path, null)
         return true
       }
@@ -765,7 +638,7 @@ async function saveNext(path: string, rebasesLeft = MAX_AUTOMATIC_REBASES): Prom
       setEdit(path, recoveredDecision(latest, current, labelPersistenceTracker.snapshot().bootEpoch))
       return !edits.has(path)
     }
-    if (isPatchSatisfied(buildPatch(latest.fields), current)) {
+    if (isEditSatisfied(latest.fields, current)) {
       setEdit(path, null)
       return true
     }
@@ -1162,7 +1035,7 @@ async function checkInterruptedSave(path: string, epoch: string, refreshed?: Sid
     return
   }
   const edit = pending ? combineInterruptedEdits(missing, pending, current) : missing
-  if (isPatchSatisfied(buildPatch(edit.fields), current)) {
+  if (isEditSatisfied(edit.fields, current)) {
     if (pending) setEdit(path, null)
     return
   }

@@ -17,60 +17,43 @@ def wait_for_image_ready(page: Any, selector: str, timeout_ms: float, *, expecte
         timeout=timeout_ms,
     )
 
-def collect_transformed_image_center(
-    page: Any,
-    *,
-    container_selector: str,
-    image_selector: str,
-    name: str,
-) -> dict[str, Any]:
-    snapshot = page.evaluate(
-        """({ containerSelector, imageSelector, name }) => {
-          const rectPayload = (rect) => ({
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            left: rect.left,
-            right: rect.right,
-            top: rect.top,
-            bottom: rect.bottom,
+def collect_image_centers(
+    page: Any, container_selector: str, *targets: tuple[str, str],
+) -> list[dict[str, Any]]:
+    """Measure each (name, selector) pair against the same frame and stage bounds."""
+    snapshots = page.evaluate(
+        """([selector, targets]) => {
+          const container = document.querySelector(selector)?.getBoundingClientRect()
+          if (!container) return null
+          return targets.map(([name, selector]) => {
+            const img = document.querySelector(selector)
+            if (!(img instanceof HTMLImageElement) || !img.naturalWidth || !img.naturalHeight) return null
+            const transform = getComputedStyle(img).transform
+            const matrix = new DOMMatrixReadOnly(transform && transform !== 'none' ? transform : undefined)
+            const {a: scaleX, d: scaleY, e: tx, f: ty} = matrix
+            if (!scaleX || !scaleY) return null
+            return {
+              name,
+              container: container.toJSON(),
+              naturalWidth: img.naturalWidth,
+              naturalHeight: img.naturalHeight,
+              transform: {scaleX, scaleY, tx, ty},
+              normalizedCenter: {
+                x: (container.width / 2 - tx) / (img.naturalWidth * scaleX),
+                y: (container.height / 2 - ty) / (img.naturalHeight * scaleY),
+              },
+            }
           })
-          const container = document.querySelector(containerSelector)
-          const img = document.querySelector(imageSelector)
-          if (!container || !(img instanceof HTMLImageElement)) return null
-          const containerRect = container.getBoundingClientRect()
-          const transform = window.getComputedStyle(img).transform
-          const matrix = new DOMMatrixReadOnly(transform && transform !== 'none' ? transform : undefined)
-          const scaleX = matrix.a
-          const scaleY = matrix.d
-          if (!scaleX || !scaleY || !img.naturalWidth || !img.naturalHeight) return null
-          return {
-            name,
-            container: rectPayload(containerRect),
-            naturalWidth: img.naturalWidth,
-            naturalHeight: img.naturalHeight,
-            transform: {
-              scaleX,
-              scaleY,
-              tx: matrix.e,
-              ty: matrix.f,
-            },
-            normalizedCenter: {
-              x: ((containerRect.width / 2) - matrix.e) / (img.naturalWidth * scaleX),
-              y: ((containerRect.height / 2) - matrix.f) / (img.naturalHeight * scaleY),
-            },
-          }
         }""",
-        {
-            "containerSelector": container_selector,
-            "imageSelector": image_selector,
-            "name": name,
-        },
+        [container_selector, targets],
     )
-    if not isinstance(snapshot, dict):
-        raise OverallCleanupBrowserFailure(f"Failed to collect transformed image center for {name}.")
-    return snapshot
+    if not isinstance(snapshots, list) or len(snapshots) != len(targets):
+        raise OverallCleanupBrowserFailure(f"Failed to measure image centers in {container_selector}: {targets!r}.")
+    for (name, _), snapshot in zip(targets, snapshots, strict=True):
+        if not isinstance(snapshot, dict):
+            raise OverallCleanupBrowserFailure(f"Failed to collect transformed image center for {name}.")
+    return snapshots
+
 
 def assert_center_preserved(before: dict[str, Any], after: dict[str, Any], *, tolerance: float = 0.055) -> None:
     before_center = before.get("normalizedCenter")

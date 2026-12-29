@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-from scripts.browser.gui_jitter.metrics_controller import configure_facets
+from scripts.browser.gui_jitter.metrics_controller import configure_facets, wait_for_facet_event
 from scripts.browser.gui_jitter.metrics_trace import summarize_trace
 from scripts.browser.gui_jitter.painted_frames import (
     start_painted_frame_trace,
@@ -29,6 +29,12 @@ _SELECTORS = {
     "name": "[data-derived-score-name]",
     "weight": '[data-derived-numeric-weight="0"]',
 }
+
+
+def _hold_next_query(page: Any) -> list[Any]:
+    pending: list[Any] = []
+    page.route("**/folders/query", lambda route: pending.append(route), times=1)
+    return pending
 
 
 def exercise_applied_scores(browser: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
@@ -54,8 +60,7 @@ def exercise_applied_scores(browser: Any, base_url: str, timeout_ms: float) -> d
             if action == "reset":
                 _open_score_reset(page)
             trigger = page.get_by_role("option" if action == "reset" else "button", name=name, exact=True)
-            held: list[Any] = []
-            page.route("**/folders/query", lambda route: held.append(route), times=1)
+            held = _hold_next_query(page)
             page.evaluate(_WATCH_SCORE)
             with page.expect_request("**/folders/query"):
                 trigger.click()
@@ -319,8 +324,7 @@ def _reorder_in_viewer(browser: Any, base_url: str, timeout_ms: float) -> dict[s
             page, key, {"/metrics/item_1584.jpg": 0, target: 1},
             positions=("Previous orderImage 1", "Previous orderImage 2"),
         )
-        pending: list[Any] = []
-        page.route("**/folders/query", lambda route: pending.append(route), times=1)
+        pending = _hold_next_query(page)
         page.keyboard.press("ArrowRight")
         page.wait_for_function("rankedStep.held >= 3 || rankedStep.failure")
         if not pending or pending[0].request.post_data_json.get("window_paths") != [target]:
@@ -366,8 +370,7 @@ def _step_during_rank(page: Any, rank: Any) -> None:
       };
       sample();
     }""")
-    pending: list[Any] = []
-    page.route("**/folders/query", lambda route: pending.append(route), times=1)
+    pending = _hold_next_query(page)
     with page.expect_request("**/folders/query"):
         rank.click()
     page.keyboard.press("ArrowRight")
@@ -389,8 +392,7 @@ def _rank_during_lookup(page: Any, rank: Any, key: str) -> int:
     page.get_by_role("button", name="Apply score", exact=True).click()
     page.locator(".viewer-progress small").wait_for()
     rank.wait_for()
-    pending: list[Any] = []
-    page.route("**/folders/query", lambda route: pending.append(route), times=1)
+    pending = _hold_next_query(page)
     _watch_ranked_step(
         page, key, {current: 0, target: 1}, positions=("Previous orderImage 1,585", "Image 1"),
     )
@@ -459,8 +461,7 @@ def _rank_outside_results(page: Any, base_url: str) -> int:
       };
       sample();
     }""")
-    pending: list[Any] = []
-    page.route("**/folders/query", lambda route: pending.append(route), times=1)
+    pending = _hold_next_query(page)
     with page.expect_request("**/folders/query"):
         rank.tap()
     page.keyboard.press("ArrowRight")
@@ -505,8 +506,7 @@ def _retry_compact_rank(page: Any, opener: Any, rank: Any) -> None:
     retry = page.get_by_role("button", name="Retry", exact=True)
     retry.wait_for()
     opener.tap()
-    pending: list[Any] = []
-    page.route("**/folders/query", lambda route: pending.append(route), times=1)
+    pending = _hold_next_query(page)
     with page.expect_request("**/folders/query"):
         retry.press("Enter")
     retry.wait_for(state="detached")
@@ -849,62 +849,49 @@ def _identity_violations(
     terminal_state: str,
     submission: tuple[str, str] | None = None,
 ) -> list[str]:
-    violations: list[str] = []
+    violations: set[str] = set()
     for frame in trace.get("frames", []):
         surfaces = frame.get("surfaces", {})
-        term = surfaces.get("numeric_term") or {}
-        selector = surfaces.get("numeric_selector") or {}
-        term_attrs = term.get("attrs", {})
-        term_data = term_attrs.get("data", {})
-        presented = term_data.get("data-facet-presented-field")
-        requested = term_data.get("data-facet-requested-field")
-        histogram = surfaces.get("numeric_histogram") or {}
-        histogram_data = histogram.get("attrs", {}).get("data", {})
-        histogram_state = (
-            (surfaces.get("numeric_histogram_content") or {})
-            .get("attrs", {})
-            .get("data", {})
-            .get("data-facet-state")
-        )
-        selector_text = str(selector.get("text") or "").strip()
+        attrs = (surfaces.get("numeric_term") or {}).get("attrs", {})
+        data = attrs.get("data", {})
+        if data.get("data-facet-requested-field") != metric_key:
+            continue
+        presented = data.get("data-facet-presented-field")
+        retained = presented != metric_key
         editor = surfaces.get("formula") or {}
         mode = editor.get("attrs", {}).get("data", {}).get("data-formula-mode")
         formula = str(editor.get("value") or "")
         name = (surfaces.get("name") or {}).get("value")
-        if requested == metric_key:
-            if submission and presented != metric_key:
-                if mode != "updating" or (formula, name) != submission:
-                    violations.append(f"{metric_key} lost the submitted formula or retained score")
-            elif (
-                mode != "current" or not presented or presented not in formula
-                or (presented != metric_key and metric_key in formula)
-                or not name or not formula.startswith((f"{name} =", f"[{name}] ="))
-            ):
-                violations.append(f"{metric_key} formula did not match the displayed score and metric")
-        if requested == metric_key and presented != metric_key:
+        if submission and retained:
+            if mode != "updating" or (formula, name) != submission:
+                violations.add(f"{metric_key} lost the submitted formula or retained score")
+        elif (
+            mode != "current" or not presented or presented not in formula
+            or (retained and metric_key in formula)
+            or not name or not formula.startswith((f"{name} =", f"[{name}] ="))
+        ):
+            violations.add(f"{metric_key} formula did not match the displayed score and metric")
+
+        selector = surfaces.get("numeric_selector") or {}
+        histogram = (surfaces.get("numeric_histogram") or {}).get("attrs", {}).get("data", {})
+        content = surfaces.get("numeric_histogram_content") or {}
+        state = content.get("attrs", {}).get("data", {}).get("data-facet-state")
+        matches = (
+            str(selector.get("text") or "").strip() == presented
+            and histogram.get("data-facet-presented-field") == presented
+        )
+        if retained:
             if (
-                term_attrs.get("inert") is not True
-                or term_attrs.get("ariaBusy") != "true"
-                or term_attrs.get("ariaDisabled") != "true"
-                or selector_text != presented
-                or histogram_data.get("data-facet-presented-field") != presented
-                or histogram_state == "pending"
+                not matches or state == "pending" or attrs.get("inert") is not True
+                or attrs.get("ariaBusy") != "true" or attrs.get("ariaDisabled") != "true"
             ):
-                violations.append(
-                    f"{metric_key} mixed its pending numeric row with the retained metric"
-                )
-        if requested == metric_key and presented == metric_key:
-            if (
-                term_attrs.get("inert") is True
-                or term_attrs.get("ariaBusy") is not None
-                or selector_text != metric_key
-                or histogram_data.get("data-facet-presented-field") != metric_key
-                or histogram_state != terminal_state
-            ):
-                violations.append(
-                    f"{metric_key} presented before terminal numeric state {terminal_state}"
-                )
-    return sorted(set(violations))
+                violations.add(f"{metric_key} mixed its pending numeric row with the retained metric")
+        elif (
+            not matches or state != terminal_state
+            or attrs.get("inert") is True or attrs.get("ariaBusy") is not None
+        ):
+            violations.add(f"{metric_key} presented before terminal numeric state {terminal_state}")
+    return sorted(violations)
 
 
 def _exercise_numeric_case(
@@ -1047,12 +1034,7 @@ def _exercise_formula_transition(
     )
     page.evaluate("() => { window.location.hash = '#/metrics'; }")
     _wait_for_scope_presentation(page, "/metrics", timeout_ms)
-    page.wait_for_function(
-        """expected => window.__lensletFacetController.requests.slice(expected.count)
-          .some(request => request.metricFields.includes(expected.key))""",
-        arg={"count": request_count, "key": target},
-        timeout=timeout_ms,
-    )
+    wait_for_facet_event(page, "requests", "metric", target, timeout_ms, since=request_count)
     _wait_for_terminal_metric(page, target, "ready", timeout_ms)
     for frame in stop_painted_frame_trace(page)["frames"]:
         editor = frame["surfaces"].get("formula") or {}

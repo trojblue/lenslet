@@ -5,7 +5,7 @@ import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from stat import S_ISREG
-from typing import Any, NamedTuple
+from typing import Any, Literal
 
 from ..image_media import ImageMime, normalize_image_mime, read_dimensions_fast
 from ..local_io import map_local_io
@@ -14,12 +14,13 @@ from .index_types import TableIndexData, TableIndexInput
 from ..source.paths import (
     LocalSourcePathError,
     extract_name,
+    extract_remote_name,
     is_http_url,
     is_s3_uri,
     is_supported_image,
     normalize_item_path,
 )
-from .row_paths import RowPaths
+from .row_paths import RowPaths, http_gallery_path
 from .schema import coerce_dimension, coerce_int, coerce_timestamp
 from .source_detection import normalized_source_text, table_path_text
 
@@ -67,19 +68,6 @@ class LocalSkipCounts:
             raise ValueError(f"unknown local source skip reason: {reason}")
 
 
-class RowIdentity(NamedTuple):
-    source: str
-    name: str
-    logical_path: str
-    mime: ImageMime
-    is_s3: bool
-    is_http: bool
-
-    @property
-    def is_local(self) -> bool:
-        return not self.is_s3 and not self.is_http
-
-
 @dataclass(frozen=True, slots=True)
 class LocalSourceResolution:
     resolved_path: str | None
@@ -94,18 +82,17 @@ class LocalSourceResolution:
         return local_dimension_key(self.resolved_path, self.stat)
 
 
-class ScannedRow(NamedTuple):
-    identity: RowIdentity
-    size: int
-    mtime: float
-    dimensions: tuple[int, int]
-    local_key: str | None
-
-
-def _can_scan_uniform_http_rows(context: TableIndexInput, columns: IndexColumns) -> bool:
-    _ = columns
-    table = context.table
-    return table.source_kind == "http" and table.extensionless_source_all_trusted
+@dataclass(slots=True)
+class ScannedRow:
+    source: str
+    name: str
+    logical_path: str
+    mime: ImageMime
+    kind: Literal["http", "s3", "local"]
+    size: int = 0
+    mtime: float = 0.0
+    dimensions: tuple[int, int] = (0, 0)
+    local_key: str | None = None
 
 
 def _row_mime(
@@ -147,13 +134,18 @@ def _resolve_row_identity(
     columns: IndexColumns,
     idx: int,
     paths: RowPaths,
-) -> RowIdentity | None:
+) -> ScannedRow | None:
     source = normalized_source_text(columns.source_values[idx])
     logical_path = paths.resolve(idx, source)
     if source is None or not logical_path:
         return None
 
-    source_name = extract_name(source)
+    kind: Literal["http", "s3", "local"] = "local"
+    if is_http_url(source):
+        kind = "http"
+    elif is_s3_uri(source):
+        kind = "s3"
+    source_name = extract_name(source) if kind == "local" else extract_remote_name(source)
     name = columns.name_values[idx]
     image_name = _image_name_for_row(
         context,
@@ -166,7 +158,7 @@ def _resolve_row_identity(
         return None
 
     mime = _row_mime(context, columns.mime_values[idx], source_name, logical_path, image_name)
-    return RowIdentity(source, image_name, logical_path, mime, is_s3_uri(source), is_http_url(source))
+    return ScannedRow(source, image_name, logical_path, mime, kind)
 
 
 def _resolve_local_source(
@@ -202,12 +194,62 @@ def _resolve_local_source(
     return LocalSourceResolution(resolved_path=resolved, stat=stat)
 
 
+def _trusted_http_rows(
+    context: TableIndexInput, columns: IndexColumns, row_paths: RowPaths,
+) -> Iterator[ScannedRow | None]:
+    """Read a uniformly trusted HTTP source without per-row filesystem checks."""
+    table = context.table
+    has_path_column = table.path_column is not None
+    has_name_column = table.name_column is not None
+    has_size_column = table.size_column is not None
+    has_mtime_column = table.mtime_column is not None
+    has_dimensions = table.width_column is not None or table.height_column is not None
+
+    for row_idx in range(table.row_count):
+        source = normalized_source_text(columns.source_values[row_idx])
+        if has_path_column:
+            logical_path = row_paths.resolve(row_idx, source)
+            if not source or not is_http_url(source) or not logical_path:
+                yield None
+                continue
+            source_name = extract_remote_name(source)
+        else:
+            if not source or not is_http_url(source):
+                yield None
+                continue
+            # Parse the URL once. Only the gallery path receives a suffix.
+            path = http_gallery_path(source)
+            if not path:
+                yield None
+                continue
+            source_name = path.rpartition("/")[2]
+            logical_path = row_paths.reserve(row_idx, path)
+        explicit_name = table_path_text(columns.name_values[row_idx]) if has_name_column else ""
+        image_name = explicit_name or source_name or extract_name(logical_path) or "image"
+        mime_value = columns.mime_values[row_idx]
+        if mime_value is None and not has_path_column and not explicit_name:
+            # The URL provides both names, so there are no other extensions to inspect.
+            mime = context.source_resolver.guess_mime(image_name)
+        else:
+            mime = _row_mime(context, mime_value, source_name, logical_path, image_name)
+        size = (coerce_int(columns.size_values[row_idx]) or 0) if has_size_column else 0
+        mtime = (coerce_timestamp(columns.mtime_values[row_idx]) or 0.0) if has_mtime_column else 0.0
+        dims = (0, 0)
+        if has_dimensions:
+            dims = coerce_dimension(columns.width_values[row_idx]), coerce_dimension(columns.height_values[row_idx])
+        if table.dimension_overrides and not all(dims):
+            dims = _cached_dimensions_for_row(table, row_idx, source, logical_path) or dims
+        yield ScannedRow(source, image_name, logical_path, mime, "http", size, mtime, dims)
+
+
 def scan_rows(
     context: TableIndexInput,
     columns: IndexColumns,
     paths: RowPaths,
 ) -> Iterator[ScannedRow | str | None]:
     """Return one media row, local skip reason or unsupported marker per input."""
+    if context.table.trusted_http:
+        return _trusted_http_rows(context, columns, paths)
     # Assign duplicate names serially, before checking any paths on disk. A
     # missing row must reserve the same name even when a later read wins.
     identities = (
@@ -235,17 +277,19 @@ def scan_rows(
 
     remote = LocalSourceResolution(resolved_path=None)
 
-    def read(task: tuple[int, RowIdentity | None]) -> ScannedRow | str | None:
+    def read(task: tuple[int, ScannedRow | None]) -> ScannedRow | str | None:
         idx, identity = task
         if identity is None:
             return None
         dimensions = (coerce_dimension(columns.width_values[idx]), coerce_dimension(columns.height_values[idx]))
-        source = resolve(identity.source, idx, dimensions) if identity.is_local else remote
+        local = identity.kind == "local"
+        source = resolve(identity.source, idx, dimensions) if local else remote
         if source.skip_reason:
             return source.skip_reason
-        size = _resolved_file_size(columns.size_values[idx], source)
-        mtime = _resolved_file_mtime(columns.mtime_values[idx], source, is_local=identity.is_local)
-        return ScannedRow(identity, size, mtime, *_resolved_dimensions(context, dimensions, idx, identity, source))
+        identity.size = _resolved_file_size(columns.size_values[idx], source)
+        identity.mtime = _resolved_file_mtime(columns.mtime_values[idx], source, is_local=local)
+        identity.dimensions, identity.local_key = _resolved_dimensions(context, dimensions, idx, identity, source)
+        return identity
 
     if context.table.source_kind == "local" and context.policy.allow_local:
         return map_local_io(read, enumerate(identities))
@@ -291,7 +335,7 @@ def _resolved_dimensions(
     context: TableIndexInput,
     dimensions: tuple[int, int],
     idx: int,
-    identity: RowIdentity,
+    identity: ScannedRow,
     local_source: LocalSourceResolution,
 ) -> tuple[tuple[int, int], str | None]:
     # Reopening an image column can reuse the stat already required for
@@ -306,11 +350,11 @@ def _resolved_dimensions(
         return dimensions, None
     if local_key is None and context.table.dimension_overrides is not None:
         local_key = local_source.dimension_key()
-    if not identity.is_local or local_key is not None:
+    if identity.kind != "local" or local_key is not None:
         cached = _cached_dimensions_for_row(context.table, idx, identity.source, identity.logical_path, local_key)
         if cached is not None:
             return cached, local_key
-    if not identity.is_local or not context.policy.probe_local_dimensions or local_source.resolved_path is None:
+    if identity.kind != "local" or not context.policy.probe_local_dimensions or local_source.resolved_path is None:
         return dimensions, None
 
     dims = read_dimensions_fast(local_source.resolved_path)

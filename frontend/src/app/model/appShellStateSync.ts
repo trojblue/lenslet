@@ -1,6 +1,6 @@
 import type { Query, QueryClient, QueryFunctionContext, QueryKey } from '@tanstack/react-query'
 import type {
-  CompareOrderMode,
+  GalleryPreferences,
   BrowseFolderPayload,
   BrowseItemPayload,
   BrowseSearchResultsPayload,
@@ -18,30 +18,18 @@ type QueryLike = {
   }
 }
 
-export type ItemCacheUpdatePayload = BrowseEntityPatch
-export type ItemCacheUpdateOptions = BrowseEntityPatchOptions
-
 export type AnnotationProjection = {
   mutationId: string
   changedFields: readonly string[]
-  item: ItemCacheUpdatePayload
+  item: BrowseEntityPatch
   replaceMutableMetrics?: boolean
 }
 
-export type ViewerQuality = 'preview' | 'original'
-
-export type PersistedAppShellSettings = {
+export type PersistedAppShellSettings = GalleryPreferences & {
   viewMode: ViewMode
   gridItemSize: number
   leftOpen?: boolean
   rightOpen?: boolean
-  autoloadImageMetadata: boolean
-  compareOrderMode: CompareOrderMode
-  compactCaptions: boolean
-  showMagnifier: boolean
-  viewerQuality?: ViewerQuality
-  preloadThumbnails: boolean
-  proxyHttpOriginals: boolean
 }
 
 export type DeferredWriteScheduler<T> = {
@@ -49,9 +37,6 @@ export type DeferredWriteScheduler<T> = {
   flush: () => void
   cancel: () => void
 }
-
-type TimeoutHandle = ReturnType<typeof globalThis.setTimeout>
-type IdleCommitHandle = number | TimeoutHandle
 
 function isIndexedQueryKey(queryKey: QueryKey): boolean {
   return Array.isArray(queryKey)
@@ -64,8 +49,8 @@ function queryId(query: QueryLike): string {
 
 function patchItemCollection<T extends { items: BrowseItemPayload[] }>(
   oldData: T | undefined,
-  payload: ItemCacheUpdatePayload,
-  options: ItemCacheUpdateOptions,
+  payload: BrowseEntityPatch,
+  options: BrowseEntityPatchOptions,
 ): T | undefined {
   if (!oldData) return oldData
 
@@ -133,16 +118,12 @@ export class ItemQueryPathIndex {
   }
 
   getQueryKeys(path: string): QueryKey[] {
-    const hashes = this.hashesByPath.get(path)
-    if (!hashes || !hashes.size) {
-      return []
-    }
     const keys: QueryKey[] = []
+    const hashes = this.hashesByPath.get(path)
+    if (!hashes) return keys
     for (const hash of hashes) {
       const key = this.entries.get(hash)?.key
-      if (key) {
-        keys.push(key)
-      }
+      if (key) keys.push(key)
     }
     return keys
   }
@@ -164,8 +145,8 @@ export class ItemQueryPathIndex {
 export function patchIndexedItemQueries(
   queryClient: QueryClient,
   index: ItemQueryPathIndex,
-  payload: ItemCacheUpdatePayload,
-  options: ItemCacheUpdateOptions = {},
+  payload: BrowseEntityPatch,
+  options: BrowseEntityPatchOptions = {},
 ): void {
   // Folder and search responses contain full items. Infinite browse pages
   // store paths only and read live annotations from the entity store.
@@ -268,10 +249,7 @@ export class AnnotationReconciler {
 
   constructor(
     private readonly queryClient: QueryClient,
-    private readonly project: (
-      payload: ItemCacheUpdatePayload,
-      options: ItemCacheUpdateOptions,
-    ) => void,
+    private readonly project: (payload: BrowseEntityPatch, options: BrowseEntityPatchOptions) => void,
     private readonly now: () => number = () => globalThis.performance?.now() ?? Date.now(),
   ) {}
 
@@ -400,64 +378,47 @@ function isReconciliationQueryKey(queryKey: QueryKey): boolean {
     && (queryKey[0] === 'folder-query' || queryKey[0] === 'folder-facets')
 }
 
-function scheduleIdleCommit(callback: () => void): IdleCommitHandle {
-  const requestIdle = (globalThis as {
-    requestIdleCallback?: (cb: () => void) => number
-  }).requestIdleCallback
-  if (typeof requestIdle === 'function') {
-    return requestIdle(callback)
-  }
-  return globalThis.setTimeout(callback, 0)
-}
-
-function cancelIdleCommit(handle: IdleCommitHandle): void {
-  const cancelIdle = (globalThis as {
-    cancelIdleCallback?: (id: number) => void
-  }).cancelIdleCallback
-  if (typeof cancelIdle === 'function' && typeof handle === 'number') {
-    cancelIdle(handle)
-    return
-  }
-  globalThis.clearTimeout(handle as TimeoutHandle)
-}
-
 export function createDeferredWriteScheduler<T>(
   write: (snapshot: T) => void,
   delayMs = 200,
 ): DeferredWriteScheduler<T> {
-  let timeoutId: TimeoutHandle | null = null
-  let idleId: IdleCommitHandle | null = null
+  let timeoutId: ReturnType<typeof globalThis.setTimeout> | undefined
+  let idleId: number | undefined
   let pending: T | null = null
 
-  const clearScheduled = () => {
-    if (timeoutId != null) {
-      globalThis.clearTimeout(timeoutId)
-      timeoutId = null
+  function clearScheduled() {
+    if (timeoutId !== undefined) globalThis.clearTimeout(timeoutId)
+    if (idleId !== undefined) {
+      if (typeof globalThis.cancelIdleCallback === 'function') globalThis.cancelIdleCallback(idleId)
+      else globalThis.clearTimeout(idleId)
     }
-    if (idleId != null) {
-      cancelIdleCommit(idleId)
-      idleId = null
-    }
+    timeoutId = undefined
+    idleId = undefined
   }
 
-  const commit = () => {
+  function commit() {
+    timeoutId = undefined
+    idleId = undefined
     if (pending == null) return
     const snapshot = pending
     pending = null
     write(snapshot)
   }
 
+  function waitForIdle() {
+    timeoutId = undefined
+    if (typeof globalThis.requestIdleCallback === 'function') {
+      idleId = globalThis.requestIdleCallback(commit)
+    } else {
+      timeoutId = globalThis.setTimeout(commit, 0)
+    }
+  }
+
   return {
     schedule(snapshot) {
-      pending = snapshot
       clearScheduled()
-      timeoutId = globalThis.setTimeout(() => {
-        timeoutId = null
-        idleId = scheduleIdleCommit(() => {
-          idleId = null
-          commit()
-        })
-      }, delayMs)
+      pending = snapshot
+      timeoutId = globalThis.setTimeout(waitForIdle, delayMs)
     },
     flush() {
       clearScheduled()

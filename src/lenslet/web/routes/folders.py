@@ -1,56 +1,23 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Hashable, Iterator
 from contextlib import contextmanager
 from typing import TypeVar
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
-from ...browse.query import (
-    BrowseFacetFields,
-    BrowseFilterAst,
-    BrowseFilterClause,
-    BrowseQuerySpec,
-    BrowseWindowProjection,
-    BuiltinSortSpec,
-    CategoricalInFilter,
-    DateRangeFilter,
-    DerivedMetricCategoricalTerm,
-    DerivedMetricNumericTerm,
-    DerivedMetricSpec,
-    HeightCompareFilter,
-    MetricMissingFilter,
-    MetricRangeFilter,
-    MetricSortSpec,
-    NameContainsFilter,
-    NameNotContainsFilter,
-    NotesContainsFilter,
-    NotesNotContainsFilter,
-    OrderEdit,
-    SortTerm,
-    StarsInFilter,
-    StarsNotInFilter,
-    UnavailableSortMetric,
-    UrlContainsFilter,
-    UrlNotContainsFilter,
-    WidthCompareFilter,
-    browse_analysis_query_key,
-    browse_facet_request_token,
-    browse_query_request_token,
-    validate_sort_metrics,
-)
+from ...browse import query
 from ...diagnostics import mark_request_handler_started, request_phase
 from ...storage.base import BrowseStorage
 from ...storage.table.query_coordinator import (
     AnalysisBusy,
     AnalysisDisconnected,
-    AnalysisLease,
+    AnalysisKind,
     AnalysisSuperseded,
 )
 from ...storage.table.query_engine import (
     TableFilterAnalysis,
-    TableOrderAnalysis,
     TableQueryStale,
 )
 from ...storage.table.storage import TableStorage
@@ -68,31 +35,7 @@ from ..browse import (
     table_snapshot_for_read,
 )
 from ..context import get_request_context
-from ..models import (
-    BrowseFacetsPayload,
-    BrowseFieldCapabilitiesPayload,
-    BrowseFolderPathsPayload,
-    BrowseFolderPayload,
-    BrowseQueryCategoricalInClausePayload,
-    BrowseQueryDateRangeClausePayload,
-    BrowseQueryDerivedMetricPayload,
-    BrowseQueryFilterClausePayload,
-    BrowseQueryHeightCompareClausePayload,
-    BrowseQueryMetricMissingClausePayload,
-    BrowseQueryMetricRangeClausePayload,
-    BrowseQueryMetricSortPayload,
-    BrowseQueryNameContainsClausePayload,
-    BrowseQueryNameNotContainsClausePayload,
-    BrowseQueryNotesContainsClausePayload,
-    BrowseQueryNotesNotContainsClausePayload,
-    BrowseQueryRequest,
-    BrowseQueryResponse,
-    BrowseQueryStarsInClausePayload,
-    BrowseQueryStarsNotInClausePayload,
-    BrowseQueryUrlContainsClausePayload,
-    BrowseQueryUrlNotContainsClausePayload,
-    BrowseQueryWidthCompareClausePayload,
-)
+from .. import models
 from ..paths import canonical_path
 
 
@@ -112,8 +55,7 @@ def _analysis_owner(request: Request) -> tuple[str, int]:
     if (
         not session
         or len(session) > _MAX_CLIENT_SESSION_LENGTH
-        or session != session.strip()
-        or any(ord(character) < 33 or ord(character) > 126 for character in session)
+        or any(not 33 <= ord(character) <= 126 for character in session)
     ):
         raise HTTPException(400, "invalid analysis client session")
     try:
@@ -126,11 +68,7 @@ def _analysis_owner(request: Request) -> tuple[str, int]:
 
 
 def _analysis_busy() -> HTTPException:
-    return HTTPException(
-        503,
-        "analysis_busy",
-        headers={"Retry-After": "1"},
-    )
+    return HTTPException(503, "analysis_busy", headers={"Retry-After": "1"})
 
 
 def _analysis_superseded() -> HTTPException:
@@ -150,182 +88,123 @@ def _folder_source(request: Request) -> Iterator[BrowseStorage]:
         raise _analysis_superseded()
 
 
-def _raise_storage_query_error(exc: ValueError | FileNotFoundError) -> None:
-    if isinstance(exc, FileNotFoundError):
-        raise HTTPException(404, "folder not found") from exc
-    raise HTTPException(400, "invalid path") from exc
+class _AnalysisRequest:
+    """Use one client revision and disconnect probe across all stages of a request."""
 
+    def __init__(self, request: Request) -> None:
+        self.session, self.revision = _analysis_owner(request)
+        self.coordinator = get_request_context(request).runtime.query_coordinator
+        self.disconnected = request.is_disconnected
 
-async def _acquire_table_filter(
-    storage: TableStorage,
-    spec: BrowseQuerySpec,
-    request: Request,
-    session: str,
-    revision: int,
-) -> TableFilterAnalysis:
-    coordinator = get_request_context(request).runtime.query_coordinator
-    for _attempt in range(_STALE_RETRIES):
+    async def acquire(
+        self,
+        kind: AnalysisKind,
+        key: Hashable,
+        operation: Callable[[Callable[[], bool]], T],
+    ) -> T:
         try:
-            key = storage.table_filter_key(spec)
-            with request_phase("analysis"):
-                lease = await coordinator.acquire(
-                    "filter",
-                    (storage.source_generation, key),
-                    lambda cancel: storage.analyze_table_filter(spec, key, cancel),
-                    client_session=session,
-                    query_revision=revision,
-                    disconnected=request.is_disconnected,
-                )
-            analysis = storage.refresh_table_filter(spec, lease.value)
-            validate_sort_metrics(spec.sort, analysis.metric_keys)
-            return analysis
+            lease = await self.coordinator.acquire(
+                kind,
+                key,
+                operation,
+                client_session=self.session,
+                query_revision=self.revision,
+                disconnected=self.disconnected,
+            )
+            return lease.value
         except AnalysisBusy as exc:
             raise _analysis_busy() from exc
         except AnalysisSuperseded as exc:
             raise _analysis_superseded() from exc
-        except TableQueryStale:
-            continue
-        except UnavailableSortMetric as exc:
+
+    async def generic(self, kind: str, token: str, operation: Callable[[], T]) -> T:
+        try:
+            return await self.acquire("generic", (kind, token), lambda _cancel: operation())
+        except query.UnavailableSortMetric as exc:
             raise HTTPException(422, str(exc)) from exc
-        except (ValueError, FileNotFoundError) as exc:
-            _raise_storage_query_error(exc)
-    raise _analysis_busy()
 
-
-async def _acquire_table_order(
-    storage: TableStorage,
-    spec: BrowseQuerySpec,
-    analysis: TableFilterAnalysis,
-    request: Request,
-    session: str,
-    revision: int,
-) -> TableOrderAnalysis:
-    coordinator = get_request_context(request).runtime.query_coordinator
-    key = storage.table_order_key(spec, analysis)
-    try:
-        with request_phase("ordering"):
-            lease = await coordinator.acquire(
-                "order",
-                (storage.source_generation, key),
-                lambda cancel: storage.order_table_analysis(
-                    spec, analysis, key, cancel,
-                ),
-                client_session=session,
-                query_revision=revision,
-                disconnected=request.is_disconnected,
-            )
-    except AnalysisBusy as exc:
-        raise _analysis_busy() from exc
-    except AnalysisSuperseded as exc:
-        raise _analysis_superseded() from exc
-    return lease.value
+    async def table_filter(self, storage: TableStorage, spec: query.BrowseQuerySpec) -> TableFilterAnalysis:
+        for _attempt in range(_STALE_RETRIES):
+            try:
+                key = storage.table_filter_key(spec)
+                with request_phase("analysis"):
+                    cached = await self.acquire(
+                        "filter",
+                        (storage.source_generation, key),
+                        lambda cancel: storage.analyze_table_filter(spec, key, cancel),
+                    )
+                analysis = storage.refresh_table_filter(spec, cached)
+                query.validate_sort_metrics(spec.sort, analysis.metric_keys)
+                return analysis
+            except TableQueryStale:
+                continue
+            except query.UnavailableSortMetric as exc:
+                raise HTTPException(422, str(exc)) from exc
+            except FileNotFoundError as exc:
+                raise HTTPException(404, "folder not found") from exc
+            except ValueError as exc:
+                raise HTTPException(400, "invalid path") from exc
+        raise _analysis_busy()
 
 
 async def _coordinated_table_query(
+    owner: _AnalysisRequest,
     storage: TableStorage,
-    spec: BrowseQuerySpec,
-    request: Request,
+    spec: query.BrowseQuerySpec,
     to_item: ToItemFn,
-    session: str,
-    revision: int,
-) -> BrowseQueryResponse:
-    coordinator = get_request_context(request).runtime.query_coordinator
-    analysis = await _acquire_table_filter(
-        storage, spec, request, session, revision,
-    )
-    ordered = await _acquire_table_order(
-        storage, spec, analysis, request, session, revision,
-    )
+) -> models.BrowseQueryResponse:
+    analysis = await owner.table_filter(storage, spec)
+    key = storage.table_order_key(spec, analysis)
+    with request_phase("ordering"):
+        ordered = await owner.acquire(
+            "order",
+            (storage.source_generation, key),
+            lambda cancel: storage.order_table_analysis(spec, analysis, key, cancel),
+        )
+
+    def project(_cancel: Callable[[], bool]) -> models.BrowseQueryResponse:
+        result = storage.query_browse_scope_from_analysis(
+            spec, analysis, ordered, convert=lambda row: to_item(storage, row),
+        )
+        return build_folder_query_from_result(storage, result, spec, to_item)
+
     projection_key = (
         "window",
         ordered.key,
-        browse_query_request_token(spec),
+        query.browse_query_request_token(spec),
         # Rating facets affect the dependency manifest even for identical rows.
         spec.facet_fields,
         id(analysis),
     )
-    try:
-        with request_phase("projection"):
-            lease = await coordinator.acquire(
-                "request",
-                projection_key,
-                lambda _cancel: build_folder_query_from_result(
-                    storage,
-                    storage.query_browse_scope_from_analysis(
-                        spec, analysis, ordered, convert=lambda row: to_item(storage, row),
-                    ),
-                    spec,
-                    to_item,
-                ),
-                client_session=session,
-                query_revision=revision,
-                disconnected=request.is_disconnected,
-            )
-    except AnalysisBusy as exc:
-        raise _analysis_busy() from exc
-    except AnalysisSuperseded as exc:
-        raise _analysis_superseded() from exc
-    return lease.value
+    with request_phase("projection"):
+        return await owner.acquire("request", projection_key, project)
 
 
-async def _coordinated_table_facets(
-    storage: TableStorage,
-    spec: BrowseQuerySpec,
+async def _coordinated_facets(
     request: Request,
-    session: str,
-    revision: int,
-) -> BrowseFacetsPayload:
-    coordinator = get_request_context(request).runtime.query_coordinator
-    analysis = await _acquire_table_filter(
-        storage, spec, request, session, revision,
-    )
-    facet_key = (browse_facet_request_token(spec), id(analysis))
-    try:
+    spec: query.BrowseQuerySpec,
+    to_item: ToItemFn,
+) -> models.BrowseFacetsPayload:
+    owner = _AnalysisRequest(request)
+    with _folder_source(request) as storage:
+        if not isinstance(storage, TableStorage):
+            token = (
+                query.browse_analysis_query_key(spec)
+                if request.method == "GET"
+                else query.browse_facet_request_token(spec)
+            )
+            return await owner.generic("facets", token, lambda: build_folder_facets(storage, spec, to_item))
+        analysis = await owner.table_filter(storage, spec)
+        facet_key = (query.browse_facet_request_token(spec), id(analysis))
         with request_phase("facet"):
-            lease = await coordinator.acquire(
+            return await owner.acquire(
                 "request",
                 facet_key,
                 lambda cancel: build_folder_facets_from_summary(
                     storage.facet_summary_for_query_from_analysis(spec, analysis, cancel=cancel),
                     spec,
                 ),
-                client_session=session,
-                query_revision=revision,
-                disconnected=request.is_disconnected,
             )
-    except AnalysisBusy as exc:
-        raise _analysis_busy() from exc
-    except AnalysisSuperseded as exc:
-        raise _analysis_superseded() from exc
-    return lease.value
-
-
-async def _coordinated_generic_request(
-    *,
-    kind: str,
-    key: str,
-    operation: Callable[[], T],
-    request: Request,
-    session: str,
-    revision: int,
-) -> T:
-    coordinator = get_request_context(request).runtime.query_coordinator
-    try:
-        lease: AnalysisLease[T] = await coordinator.acquire(
-            "generic",
-            (kind, key),
-            lambda _cancel: operation(),
-            client_session=session,
-            query_revision=revision,
-            disconnected=request.is_disconnected,
-        )
-    except UnavailableSortMetric as exc:
-        raise HTTPException(422, str(exc)) from exc
-    except AnalysisBusy as exc:
-        raise _analysis_busy() from exc
-    except AnalysisSuperseded as exc:
-        raise _analysis_superseded() from exc
-    return lease.value
 
 
 def _collect_folder_paths(storage: BrowseStorage) -> list[str]:
@@ -344,90 +223,77 @@ def _collect_folder_paths(storage: BrowseStorage) -> list[str]:
         if index is None:
             continue
         for child_name in getattr(index, "dirs", []) or []:
-            queue.append(canonical_path(storage.join(path, child_name)))
+            queue.append(storage.join(path, child_name))
 
     return sorted(seen, key=lambda value: (value != "/", value))
 
 
-def _query_filter_clause(clause: BrowseQueryFilterClausePayload) -> BrowseFilterClause:
-    if isinstance(clause, BrowseQueryStarsInClausePayload):
-        return StarsInFilter(values=tuple(clause.starsIn.values))
-    if isinstance(clause, BrowseQueryStarsNotInClausePayload):
-        return StarsNotInFilter(values=tuple(clause.starsNotIn.values))
-    if isinstance(clause, BrowseQueryNameContainsClausePayload):
-        return NameContainsFilter(value=clause.nameContains.value)
-    if isinstance(clause, BrowseQueryNameNotContainsClausePayload):
-        return NameNotContainsFilter(value=clause.nameNotContains.value)
-    if isinstance(clause, BrowseQueryNotesContainsClausePayload):
-        return NotesContainsFilter(value=clause.notesContains.value)
-    if isinstance(clause, BrowseQueryNotesNotContainsClausePayload):
-        return NotesNotContainsFilter(value=clause.notesNotContains.value)
-    if isinstance(clause, BrowseQueryUrlContainsClausePayload):
-        return UrlContainsFilter(value=clause.urlContains.value)
-    if isinstance(clause, BrowseQueryUrlNotContainsClausePayload):
-        return UrlNotContainsFilter(value=clause.urlNotContains.value)
-    if isinstance(clause, BrowseQueryDateRangeClausePayload):
-        return DateRangeFilter(from_value=clause.dateRange.from_, to_value=clause.dateRange.to)
-    if isinstance(clause, BrowseQueryWidthCompareClausePayload):
-        return WidthCompareFilter(op=clause.widthCompare.op, value=clause.widthCompare.value)
-    if isinstance(clause, BrowseQueryHeightCompareClausePayload):
-        return HeightCompareFilter(op=clause.heightCompare.op, value=clause.heightCompare.value)
-    if isinstance(clause, BrowseQueryMetricMissingClausePayload):
-        return MetricMissingFilter(key=clause.metricMissing.key)
-    if isinstance(clause, BrowseQueryMetricRangeClausePayload):
-        return MetricRangeFilter(
-            key=clause.metricRange.key,
-            min_value=clause.metricRange.min,
-            max_value=clause.metricRange.max,
-        )
-    if isinstance(clause, BrowseQueryCategoricalInClausePayload):
-        return CategoricalInFilter(
-            key=clause.categoricalIn.key,
-            values=tuple(clause.categoricalIn.values),
-        )
+def _query_filter_clause(clause: models.BrowseQueryFilterClausePayload) -> query.BrowseFilterClause:
+    match clause:
+        case models.BrowseQueryStarsInClausePayload(starsIn=term):
+            return query.StarsInFilter(tuple(term.values))
+        case models.BrowseQueryStarsNotInClausePayload(starsNotIn=term):
+            return query.StarsNotInFilter(tuple(term.values))
+        case models.BrowseQueryNameContainsClausePayload(nameContains=term):
+            return query.NameContainsFilter(term.value)
+        case models.BrowseQueryNameNotContainsClausePayload(nameNotContains=term):
+            return query.NameNotContainsFilter(term.value)
+        case models.BrowseQueryNotesContainsClausePayload(notesContains=term):
+            return query.NotesContainsFilter(term.value)
+        case models.BrowseQueryNotesNotContainsClausePayload(notesNotContains=term):
+            return query.NotesNotContainsFilter(term.value)
+        case models.BrowseQueryUrlContainsClausePayload(urlContains=term):
+            return query.UrlContainsFilter(term.value)
+        case models.BrowseQueryUrlNotContainsClausePayload(urlNotContains=term):
+            return query.UrlNotContainsFilter(term.value)
+        case models.BrowseQueryDateRangeClausePayload(dateRange=term):
+            return query.DateRangeFilter(term.from_, term.to)
+        case models.BrowseQueryWidthCompareClausePayload(widthCompare=term):
+            return query.WidthCompareFilter(term.op, term.value)
+        case models.BrowseQueryHeightCompareClausePayload(heightCompare=term):
+            return query.HeightCompareFilter(term.op, term.value)
+        case models.BrowseQueryMetricMissingClausePayload(metricMissing=term):
+            return query.MetricMissingFilter(term.key)
+        case models.BrowseQueryMetricRangeClausePayload(metricRange=term):
+            return query.MetricRangeFilter(term.key, term.min, term.max)
+        case models.BrowseQueryCategoricalInClausePayload(categoricalIn=term):
+            return query.CategoricalInFilter(term.key, tuple(term.values))
     raise TypeError(f"unsupported browse query filter clause: {clause!r}")
 
 
-def _query_derived_metric_spec(payload: BrowseQueryDerivedMetricPayload | None) -> DerivedMetricSpec | None:
+def _query_derived_metric_spec(
+    payload: models.BrowseQueryDerivedMetricPayload | None,
+) -> query.DerivedMetricSpec | None:
     if payload is None:
         return None
-    return DerivedMetricSpec(
+    return query.DerivedMetricSpec(
         id=payload.id,
         name=payload.name,
         intercept=payload.intercept,
         numeric_terms=tuple(
-            DerivedMetricNumericTerm(
-                key=term.key,
-                weight=term.weight,
-                missing=term.missing,
-                z_normalize=term.z_normalize,
-            )
+            query.DerivedMetricNumericTerm(term.key, term.weight, term.missing, term.z_normalize)
             for term in payload.numeric_terms
         ),
         categorical_terms=tuple(
-            DerivedMetricCategoricalTerm(
-                key=term.key,
-                value=term.value,
-                weight=term.weight,
-            )
+            query.DerivedMetricCategoricalTerm(term.key, term.value, term.weight)
             for term in payload.categorical_terms
         ),
     )
 
 
-def _query_spec_from_payload(body: BrowseQueryRequest) -> BrowseQuerySpec:
-    then_by = tuple(SortTerm(term.kind, term.key, term.dir) for term in body.sort.then_by)
+def _query_spec_from_payload(body: models.BrowseQueryRequest) -> query.BrowseQuerySpec:
+    then_by = tuple(query.SortTerm(term.kind, term.key, term.dir) for term in body.sort.then_by)
     sort = (
-        MetricSortSpec(key=body.sort.key, direction=body.sort.dir, then_by=then_by)
-        if isinstance(body.sort, BrowseQueryMetricSortPayload)
-        else BuiltinSortSpec(key=body.sort.key, direction=body.sort.dir, then_by=then_by)
+        query.MetricSortSpec(key=body.sort.key, direction=body.sort.dir, then_by=then_by)
+        if isinstance(body.sort, models.BrowseQueryMetricSortPayload)
+        else query.BuiltinSortSpec(key=body.sort.key, direction=body.sort.dir, then_by=then_by)
     )
-    return BrowseQuerySpec(
+    return query.BrowseQuerySpec(
         path=canonical_path(body.path),
         recursive=body.recursive,
         offset=body.offset,
         limit=body.limit,
-        filters=BrowseFilterAst(
+        filters=query.BrowseFilterAst(
             and_clauses=tuple(_query_filter_clause(clause) for clause in body.filters.and_)
         ),
         sort=sort,
@@ -435,12 +301,12 @@ def _query_spec_from_payload(body: BrowseQueryRequest) -> BrowseQuerySpec:
         random_seed=None if body.random_seed is None else str(body.random_seed),
         derived_metric=_query_derived_metric_spec(body.derived_metric),
         unsupported_metric_intent=body.unsupported_metric_intent,
-        projection=BrowseWindowProjection(
+        projection=query.BrowseWindowProjection(
             metric_keys=tuple(body.projection.metric_keys),
             categorical_keys=tuple(body.projection.categorical_keys),
         ),
         facet_fields=(
-            BrowseFacetFields(
+            query.BrowseFacetFields(
                 include_ratings=body.facet_fields.include_ratings,
                 metric_keys=tuple(body.facet_fields.metric_keys),
                 categorical_keys=tuple(body.facet_fields.categorical_keys),
@@ -456,7 +322,10 @@ def _query_spec_from_payload(body: BrowseQueryRequest) -> BrowseQuerySpec:
         anchor_before=body.anchor_before,
         anchor_value=body.anchor_value,
         window_paths=tuple(canonical_path(path) for path in body.window_paths or ()),
-        order_check=tuple(OrderEdit(edit.index, canonical_path(edit.path), edit.insert) for edit in body.order_check or ()),
+        order_check=tuple(
+            query.OrderEdit(edit.index, canonical_path(edit.path), edit.insert)
+            for edit in body.order_check or ()
+        ),
     )
 
 
@@ -468,38 +337,31 @@ def register_folder_routes(
     async def _analysis_disconnected(_request: Request, _exc: AnalysisDisconnected) -> Response:
         return Response(status_code=204)
 
-    @app.get("/folders/fields", response_model=BrowseFieldCapabilitiesPayload)
+    @app.get("/folders/fields", response_model=models.BrowseFieldCapabilitiesPayload)
     def get_folder_fields(
         request: Request,
         path: str = "/",
         recursive: bool = True,
-    ) -> BrowseFieldCapabilitiesPayload:
+    ) -> models.BrowseFieldCapabilitiesPayload:
         with _folder_source(request) as storage:
             return build_folder_field_capabilities(storage, path, recursive=recursive)
 
-    @app.post("/folders/query", response_model=BrowseQueryResponse)
+    @app.post("/folders/query", response_model=models.BrowseQueryResponse)
     async def post_folder_query(
-        body: BrowseQueryRequest,
+        body: models.BrowseQueryRequest,
         request: Request,
-    ) -> BrowseQueryResponse:
+    ) -> models.BrowseQueryResponse:
         mark_request_handler_started()
         spec = _query_spec_from_payload(body)
-        session, revision = _analysis_owner(request)
+        owner = _AnalysisRequest(request)
         with _folder_source(request) as storage:
             if isinstance(storage, TableStorage):
-                return await _coordinated_table_query(
-                    storage, spec, request, to_item, session, revision,
-                )
-            return await _coordinated_generic_request(
-                kind="query",
-                key=browse_query_request_token(spec),
-                operation=lambda: build_folder_query(storage, spec, to_item),
-                request=request,
-                session=session,
-                revision=revision,
+                return await _coordinated_table_query(owner, storage, spec, to_item)
+            return await owner.generic(
+                "query", query.browse_query_request_token(spec), lambda: build_folder_query(storage, spec, to_item),
             )
 
-    @app.get("/folders", response_model=BrowseFolderPayload)
+    @app.get("/folders", response_model=models.BrowseFolderPayload)
     def get_folder(
         request: Request,
         path: str = "/",
@@ -507,12 +369,12 @@ def register_folder_routes(
         count_only: bool = False,
         offset: int = Query(0, ge=0),
         limit: int | None = Query(None, gt=0, le=RECURSIVE_WINDOW_MAX_LIMIT),
-    ) -> BrowseFolderPayload:
+    ) -> models.BrowseFolderPayload:
         context = get_request_context(request)
         with _folder_source(request) as storage:
             return build_folder_index(
                 storage,
-                canonical_path(path),
+                path,
                 to_item,
                 recursive=recursive,
                 count_only=count_only,
@@ -522,57 +384,30 @@ def register_folder_routes(
                 hotpath_metrics=context.runtime.hotpath_metrics,
             )
 
-    @app.get("/folders/paths", response_model=BrowseFolderPathsPayload)
-    def get_folder_paths(request: Request) -> BrowseFolderPathsPayload:
+    @app.get("/folders/paths", response_model=models.BrowseFolderPathsPayload)
+    def get_folder_paths(request: Request) -> models.BrowseFolderPathsPayload:
         with _folder_source(request) as storage:
-            return BrowseFolderPathsPayload(paths=_collect_folder_paths(storage))
+            return models.BrowseFolderPathsPayload(paths=_collect_folder_paths(storage))
 
-    @app.post("/folders/facets", response_model=BrowseFacetsPayload)
+    @app.post("/folders/facets", response_model=models.BrowseFacetsPayload)
     async def post_folder_facets(
-        body: BrowseQueryRequest,
+        body: models.BrowseQueryRequest,
         request: Request,
-    ) -> BrowseFacetsPayload:
+    ) -> models.BrowseFacetsPayload:
         mark_request_handler_started()
-        spec = _query_spec_from_payload(body)
-        session, revision = _analysis_owner(request)
-        with _folder_source(request) as storage:
-            if isinstance(storage, TableStorage):
-                return await _coordinated_table_facets(
-                    storage, spec, request, session, revision,
-                )
-            return await _coordinated_generic_request(
-                kind="facets",
-                key=browse_facet_request_token(spec),
-                operation=lambda: build_folder_facets(storage, spec, to_item),
-                request=request,
-                session=session,
-                revision=revision,
-            )
+        return await _coordinated_facets(request, _query_spec_from_payload(body), to_item)
 
-    @app.get("/folders/facets", response_model=BrowseFacetsPayload)
+    @app.get("/folders/facets", response_model=models.BrowseFacetsPayload)
     async def get_folder_facets(
         request: Request,
         path: str = "/",
         recursive: bool = True,
-    ) -> BrowseFacetsPayload:
+    ) -> models.BrowseFacetsPayload:
         mark_request_handler_started()
-        spec = BrowseQuerySpec(
+        spec = query.BrowseQuerySpec(
             path=canonical_path(path),
             recursive=recursive,
             offset=0,
             limit=1,
         )
-        session, revision = _analysis_owner(request)
-        with _folder_source(request) as storage:
-            if isinstance(storage, TableStorage):
-                return await _coordinated_table_facets(
-                    storage, spec, request, session, revision,
-                )
-            return await _coordinated_generic_request(
-                kind="facets",
-                key=browse_analysis_query_key(spec),
-                operation=lambda: build_folder_facets(storage, spec, to_item),
-                request=request,
-                session=session,
-                revision=revision,
-            )
+        return await _coordinated_facets(request, spec, to_item)

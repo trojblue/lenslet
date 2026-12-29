@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { deferred } from '../../lib/__tests__/fixtures'
 import { LONG_SYNC_THRESHOLD_MS } from '../../lib/constants'
 import { FetchError } from '../../lib/fetcher'
 import type { Sidecar, SidecarMutationResponse } from '../../lib/types'
 import { api } from '../client'
+import { mockDelayedPatch, mockPatchConflict } from './sidecars'
 import { labelPersistenceTracker, subscribeLabelPersistenceRefresh } from '../labelPersistence'
 import {
   applyTagChanges,
@@ -34,34 +36,43 @@ function saved(version: number): SidecarMutationResponse {
   }
 }
 
+function watchSnapshots() {
+  const publish = vi.fn<Parameters<typeof subscribeAnnotationSnapshots>[0]>()
+  onTestFinished(subscribeAnnotationSnapshots(publish))
+  return publish
+}
+
+function competingNote(method: 'GET' | 'PATCH') {
+  vi.spyOn(api, 'getSidecar').mockResolvedValue(current)
+  vi.spyOn(api, 'patchSidecar').mockRejectedValue(new FetchError(409, 'Conflict', '/item', { current }))
+  return { ...current, notes: 'Original', version: method === 'GET' ? undefined : 2 }
+}
+
 afterEach(() => {
+  vi.useRealTimers()
   discardSidecarEdit(path)
   vi.restoreAllMocks()
 })
 
 describe('annotation writes', () => {
   it('publishes a verified local rating immediately and only once when the live event beats PATCH', async () => {
-    let reply!: (value: SidecarMutationResponse) => void
-    const body = new Promise<SidecarMutationResponse>(resolve => { reply = resolve })
-    const patch = vi.spyOn(api, 'patchSidecar').mockReturnValue(body)
-    const publish = vi.fn()
-    const unsubscribe = subscribeAnnotationSnapshots(publish)
-    try {
-      const save = queueSidecarUpdate(path, { star: 1 }, current)
-      await vi.waitFor(() => expect(patch).toHaveBeenCalledOnce())
-      const mutationId = patch.mock.calls[0][2]!.idempotencyKey!
-      const sidecar = { ...current, version: 4, star: 1 as const }
-      const receipt = saved(4)
-      const response = { ...receipt, sidecar, mutation_id: mutationId, accepted_event: receipt.durable_watermark }
-      observeSidecarUpdate(path, sidecar, response)
-      expect(publish).toHaveBeenCalledWith({ path, sidecar, mutationId, acceptedEvent: response.accepted_event, changedFields: ['star'] })
-      observeSidecarUpdate(path, sidecar, response)
-      reply(response)
-      expect(await save).toBe(true)
-      expect(publish).toHaveBeenCalledOnce()
-    } finally {
-      unsubscribe()
-    }
+    const reply = deferred<SidecarMutationResponse>()
+    const patch = vi.spyOn(api, 'patchSidecar').mockReturnValue(reply.promise)
+    const publish = watchSnapshots()
+    const save = queueSidecarUpdate(path, { star: 1 }, current)
+    await vi.waitFor(() => expect(patch).toHaveBeenCalledOnce())
+    const mutationId = patch.mock.calls[0][2]!.idempotencyKey!
+    const sidecar = { ...current, version: 4, star: 1 as const }
+    const receipt = saved(4)
+    const response = { ...receipt, sidecar, mutation_id: mutationId, accepted_event: receipt.durable_watermark }
+    observeSidecarUpdate(path, sidecar, response)
+    expect(publish).toHaveBeenCalledWith({
+      path, sidecar, mutationId, acceptedEvent: response.accepted_event, changedFields: ['star'],
+    })
+    observeSidecarUpdate(path, sidecar, response)
+    reply.resolve(response)
+    expect(await save).toBe(true)
+    expect(publish).toHaveBeenCalledOnce()
   })
 
   it.each([true, false])('loses the PATCH response body with live acknowledgement %s', async acknowledged => {
@@ -71,27 +82,23 @@ describe('annotation writes', () => {
       vi.spyOn(response, 'text').mockRejectedValue(new TypeError('Connection lost'))
       return response
     })
-    try {
-      const save = queueSidecarUpdate(path, { notes: 'Mine' }, current)
-      await vi.advanceTimersByTimeAsync(0)
-      const keys = () => send.mock.calls.map(([, request]) => new Headers(request?.headers).get('Idempotency-Key'))
-      const key = keys()[0]!
-      expect(isLocalSidecarMutation(key)).toBe(true)
-      if (acknowledged) {
-        const receipt = saved(4)
-        observeSidecarUpdate(path, { ...current, notes: 'Mine', version: 4 }, {
-          ...receipt, mutation_id: key, accepted_event: receipt.durable_watermark,
-        })
-      }
-      await vi.advanceTimersByTimeAsync(acknowledged ? 0 : 3100)
-      expect(vi.getTimerCount()).toBe(0)
-      expect(await save).toBe(acknowledged)
-      expect(keys()).toEqual(acknowledged ? [key] : [key, key, key])
-      if (acknowledged) expect(pendingSidecarEdit(path)).toBeNull()
-      else expect(pendingSidecarEdit(path)).toMatchObject({ failed: true, fields: { notes: 'Mine' } })
-    } finally {
-      vi.useRealTimers()
+    const save = queueSidecarUpdate(path, { notes: 'Mine' }, current)
+    await vi.advanceTimersByTimeAsync(0)
+    const keys = () => send.mock.calls.map(([, request]) => new Headers(request?.headers).get('Idempotency-Key'))
+    const key = keys()[0]!
+    expect(isLocalSidecarMutation(key)).toBe(true)
+    if (acknowledged) {
+      const receipt = saved(4)
+      observeSidecarUpdate(path, { ...current, notes: 'Mine', version: 4 }, {
+        ...receipt, mutation_id: key, accepted_event: receipt.durable_watermark,
+      })
     }
+    await vi.advanceTimersByTimeAsync(acknowledged ? 0 : 3100)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(await save).toBe(acknowledged)
+    expect(keys()).toEqual(acknowledged ? [key] : [key, key, key])
+    if (acknowledged) expect(pendingSidecarEdit(path)).toBeNull()
+    else expect(pendingSidecarEdit(path)).toMatchObject({ failed: true, fields: { notes: 'Mine' } })
   })
 
   it('bounds stalled PATCH bodies without inventing a receipt or dropping the pending edit', async () => {
@@ -104,22 +111,18 @@ describe('annotation writes', () => {
       }))
       return response
     })
-    try {
-      const pending = queueSidecarUpdate(path, { notes: 'Pending' }, current)
-      await vi.advanceTimersByTimeAsync(60_000)
-      expect(send).toHaveBeenCalledTimes(3)
-      const requests = send.mock.calls.map(([, request]) => request!)
-      expect(new Set(requests.map(r => new Headers(r.headers).get('Idempotency-Key'))).size).toBe(1)
-      expect(requests.every(r => r.signal?.aborted)).toBe(true)
-      expect(await pending).toBe(false)
-      for (const release of finish) release()
-      await vi.advanceTimersByTimeAsync(0)
-      expect(pendingSidecarEdit(path)).toMatchObject({ failed: true, fields: { notes: 'Pending' } })
-      expect(syncStatusSnapshot()).toMatchObject({ state: 'error', reviewPath: path })
-      expect(vi.getTimerCount()).toBe(0)
-    } finally {
-      vi.useRealTimers()
-    }
+    const pending = queueSidecarUpdate(path, { notes: 'Pending' }, current)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(send).toHaveBeenCalledTimes(3)
+    const requests = send.mock.calls.map(([, request]) => request!)
+    expect(new Set(requests.map(r => new Headers(r.headers).get('Idempotency-Key'))).size).toBe(1)
+    expect(requests.every(r => r.signal?.aborted)).toBe(true)
+    expect(await pending).toBe(false)
+    for (const release of finish) release()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(pendingSidecarEdit(path)).toMatchObject({ failed: true, fields: { notes: 'Pending' } })
+    expect(syncStatusSnapshot()).toMatchObject({ state: 'error', reviewPath: path })
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('signals only when a save exceeds the threshold or the last overdue save ends', async () => {
@@ -159,7 +162,6 @@ describe('annotation writes', () => {
     } finally {
       unsubscribe()
       for (const done of finish) done()
-      vi.useRealTimers()
     }
   })
 
@@ -204,11 +206,10 @@ describe('annotation writes', () => {
 
   it('reserves the whole batch before yielding but bounds network concurrency', async () => {
     const paths = Array.from({ length: 7 }, (_, index) => `/photos/${index}.jpg`)
-    let release!: () => void
-    const pause = new Promise<void>((resolve) => { release = resolve })
+    const pause = deferred<void>()
     const reads = vi.spyOn(api, 'getSidecar').mockResolvedValue(current)
     const save = vi.spyOn(api, 'patchSidecar').mockImplementation(async () => {
-      await pause
+      await pause.promise
       return saved(4)
     })
     const batch = bulkUpdateSidecars(paths, { star: 4 }, paths.map((path) => ({ path, star: null })))
@@ -218,7 +219,7 @@ describe('annotation writes', () => {
       expect(pendingSidecarEdit(paths[6])?.fields.star).toBe(4)
       void queueSidecarUpdate(paths[6], { star: 2 }, current)
     } finally {
-      release()
+      pause.resolve()
       await batch
     }
     expect(save).toHaveBeenCalledTimes(7)
@@ -228,9 +229,8 @@ describe('annotation writes', () => {
   it('checks durability once after a batch of unchanged ratings, even if the last write fails', async () => {
     const paths = Array.from({ length: 24 }, (_, index) => `/photos/${index}.jpg`)
     const refresh = vi.fn()
-    const unsubscribe = subscribeLabelPersistenceRefresh(refresh)
-    const publish = vi.fn()
-    const stop = subscribeAnnotationSnapshots(publish)
+    onTestFinished(subscribeLabelPersistenceRefresh(refresh))
+    const publish = watchSnapshots()
     const denied = paths[paths.length - 1]
     const save = vi.spyOn(api, 'patchSidecar').mockImplementation(async (path) => {
       if (path === denied) throw new FetchError(403, 'Forbidden', '/item')
@@ -245,28 +245,21 @@ describe('annotation writes', () => {
       discardSidecarEdit(denied)
       expect(syncStatusSnapshot().state).toBe('saving')
     } finally {
-      unsubscribe()
-      stop()
       discardSidecarEdit(denied)
       labelPersistenceTracker.reset()
     }
   })
 
   it('projects a new revision once without reporting an unchanged rating as an edit', async () => {
-    const share = vi.fn()
-    const unsubscribe = subscribeAnnotationSnapshots(share)
+    const share = watchSnapshots()
     vi.spyOn(api, 'getSidecar').mockResolvedValue(current)
     vi.spyOn(api, 'patchSidecar').mockResolvedValue(saved(current.version))
-    try {
-      const before = { ...current, version: undefined, notes: 'Old' }
-      await queueSidecarUpdate(path, { star: null }, before)
-      expect(share).toHaveBeenCalledExactlyOnceWith({ path, sidecar: current, changedFields: ['notes'] })
-      share.mockClear()
-      await queueSidecarUpdate(path, { star: null })
-      expect(share).toHaveBeenCalledExactlyOnceWith({ path, sidecar: current, changedFields: [] })
-    } finally {
-      unsubscribe()
-    }
+    const before = { ...current, version: undefined, notes: 'Old' }
+    await queueSidecarUpdate(path, { star: null }, before)
+    expect(share).toHaveBeenCalledExactlyOnceWith({ path, sidecar: current, changedFields: ['notes'] })
+    share.mockClear()
+    await queueSidecarUpdate(path, { star: null })
+    expect(share).toHaveBeenCalledExactlyOnceWith({ path, sidecar: current, changedFields: [] })
   })
 
   it('does not overwrite a peer edit made while typing a group note', async () => {
@@ -288,10 +281,9 @@ describe('annotation writes', () => {
   })
 
   it('does not report a resolved conflict again after slower photos finish saving', async () => {
-    let finish!: (response: SidecarMutationResponse) => void
-    const slow = new Promise<SidecarMutationResponse>((resolve) => { finish = resolve })
+    const slow = deferred<SidecarMutationResponse>()
     vi.spyOn(api, 'getSidecar').mockResolvedValue(current)
-    vi.spyOn(api, 'patchSidecar').mockReturnValue(slow)
+    vi.spyOn(api, 'patchSidecar').mockReturnValue(slow.promise)
     const other = '/photos/tree.jpg'
     const batch = bulkUpdateSidecars([path, other], { notes: 'Group' }, [
       { path, notes: 'Before' },
@@ -299,7 +291,7 @@ describe('annotation writes', () => {
     ])
     await vi.waitFor(() => expect(pendingSidecarEdit(path)?.conflict).toEqual(current))
     discardSidecarEdit(path)
-    finish(saved(4))
+    slow.resolve(saved(4))
     await batch
     expect(syncStatusSnapshot().reviewPath).toBeUndefined()
   })
@@ -331,8 +323,7 @@ describe('annotation writes', () => {
   })
 
   it('keeps an independent tags edit when accepting the other writer’s notes', async () => {
-    const save = vi.spyOn(api, 'patchSidecar')
-      .mockRejectedValueOnce(new FetchError(409, 'Conflict', '/item', { current }))
+    const save = mockPatchConflict(current)
       .mockResolvedValueOnce(saved(4))
     await queueSidecarUpdate(path, { notes: 'Mine' }, { ...current, notes: 'Original', version: 2 })
     await queueSidecarUpdate(path, { tags: ['clouds'] }, current)
@@ -341,42 +332,28 @@ describe('annotation writes', () => {
     expect(save.mock.calls[1][1]).toEqual({ base_version: 3, set_tags: ['clouds'] })
   })
 
-  it.each(['GET', 'PATCH'])('shares a peer edit learned only from a %s conflict', async (method) => {
-    const original = { ...current, notes: 'Original', version: method === 'GET' ? undefined : 2 }
-    vi.spyOn(api, 'getSidecar').mockResolvedValue(current)
-    vi.spyOn(api, 'patchSidecar').mockRejectedValue(new FetchError(409, 'Conflict', '/item', { current }))
-    const share = vi.fn()
-    const unsubscribe = subscribeAnnotationSnapshots(share)
-    try {
-      await expect(queueSidecarUpdate(path, { notes: 'Mine' }, original)).resolves.toBe(false)
-      discardSidecarEdit(path)
-      expect(share).toHaveBeenCalledExactlyOnceWith({ path, sidecar: current, changedFields: ['notes'] })
-    } finally {
-      unsubscribe()
-    }
+  it.each(['GET', 'PATCH'] as const)('shares a peer edit learned only from a %s conflict', async (method) => {
+    const original = competingNote(method)
+    const share = watchSnapshots()
+    await expect(queueSidecarUpdate(path, { notes: 'Mine' }, original)).resolves.toBe(false)
+    discardSidecarEdit(path)
+    expect(share).toHaveBeenCalledExactlyOnceWith({ path, sidecar: current, changedFields: ['notes'] })
   })
 
   it('retains peer changes read before a failed independent edit is discarded', async () => {
     const peer = { ...current, tags: ['shore'], star: 4 as const }
     vi.spyOn(api, 'getSidecar').mockResolvedValue(peer)
     vi.spyOn(api, 'patchSidecar').mockRejectedValue(new FetchError(400, 'Invalid', '/item'))
-    const share = vi.fn()
-    const unsubscribe = subscribeAnnotationSnapshots(share)
-    try {
-      const before = { notes: current.notes, tags: current.tags, star: null }
-      await expect(queueSidecarUpdate(path, { notes: 'Mine' }, before)).resolves.toBe(false)
-      discardSidecarEdit(path)
-      expect(share).toHaveBeenCalledExactlyOnceWith({ path, sidecar: peer, changedFields: ['tags', 'star'] })
-    } finally {
-      unsubscribe()
-    }
+    const share = watchSnapshots()
+    const before = { notes: current.notes, tags: current.tags, star: null }
+    await expect(queueSidecarUpdate(path, { notes: 'Mine' }, before)).resolves.toBe(false)
+    discardSidecarEdit(path)
+    expect(share).toHaveBeenCalledExactlyOnceWith({ path, sidecar: peer, changedFields: ['tags', 'star'] })
   })
 
-  it.each(['GET', 'PATCH'])('reviews the latest live change after a delayed %s conflict', async (method) => {
-    const original = { ...current, notes: 'Original', version: method === 'GET' ? undefined : 2 }
+  it.each(['GET', 'PATCH'] as const)('reviews the latest live change after a delayed %s conflict', async (method) => {
     const newer = { ...current, version: 4, notes: 'Updated again' }
-    vi.spyOn(api, 'getSidecar').mockResolvedValue(current)
-    vi.spyOn(api, 'patchSidecar').mockRejectedValue(new FetchError(409, 'Conflict', '/item', { current }))
+    const original = competingNote(method)
     const saving = queueSidecarUpdate(path, { notes: 'Mine' }, original)
     await Promise.resolve()
     observeSidecarUpdate(path, newer)
@@ -385,8 +362,7 @@ describe('annotation writes', () => {
   })
 
   it('skips a duplicate write when the live update already meets the request', async () => {
-    const save = vi.spyOn(api, 'patchSidecar')
-      .mockRejectedValueOnce(new FetchError(409, 'Conflict', '/item', { current }))
+    const save = mockPatchConflict(current)
     const saving = queueSidecarUpdate(path, { notes: 'Water' }, { ...current, notes: 'Dry', version: 2 })
     await Promise.resolve()
     observeSidecarUpdate(path, current)
@@ -396,8 +372,7 @@ describe('annotation writes', () => {
   })
 
   it('saves just the independent tags when a peer resolves the competing note', async () => {
-    const save = vi.spyOn(api, 'patchSidecar')
-      .mockRejectedValueOnce(new FetchError(409, 'Conflict', '/item', { current }))
+    const save = mockPatchConflict(current)
       .mockResolvedValueOnce(saved(5))
     await queueSidecarUpdate(path, { notes: 'Mine' }, { ...current, version: 2, notes: 'Before' })
     await queueSidecarUpdate(path, { tags: ['shore'] }, current)
@@ -407,8 +382,7 @@ describe('annotation writes', () => {
   })
 
   it.each([null, 5] as const)('keeps a reverted note under review when the peer rating is %s', async star => {
-    const save = vi.spyOn(api, 'patchSidecar')
-      .mockRejectedValueOnce(new FetchError(409, 'Conflict', '/item', { current }))
+    const save = mockPatchConflict(current)
       .mockResolvedValueOnce(saved(6))
     await queueSidecarUpdate(path, { notes: 'Mine', star: 3 }, { ...current, notes: '', version: 2 })
     const reverted = { ...current, notes: '', star, version: 4 }
@@ -424,7 +398,7 @@ describe('annotation writes', () => {
   })
 
   it('does not replay a note a peer withdrew during a rating conflict', async () => {
-    const save = vi.spyOn(api, 'patchSidecar').mockRejectedValueOnce(new FetchError(409, 'Conflict', '/item', { current }))
+    const save = mockPatchConflict(current)
     await queueSidecarUpdate(path, { notes: 'Mine', star: 3 }, { ...current, notes: '', version: 2 })
     observeSidecarUpdate(path, { ...current, notes: 'Mine', star: 4, version: 4 })
     expect(splitSidecarConflict(pendingSidecarEdit(path)!).review).toEqual({ star: 3 })
@@ -436,9 +410,8 @@ describe('annotation writes', () => {
   })
 
   it('preserves the disputed rating and tags when both return to their original values', async () => {
-    const peer = { ...current, star: 4, tags: ['rain'] }
-    const save = vi.spyOn(api, 'patchSidecar')
-      .mockRejectedValueOnce(new FetchError(409, 'Conflict', '/item', { current: peer }))
+    const peer: Sidecar = { ...current, star: 4, tags: ['rain'] }
+    const save = mockPatchConflict(peer)
       .mockResolvedValueOnce(saved(5))
     await queueSidecarUpdate(path, { notes: 'Mine', star: 3, tags: ['sky'] }, { ...current, version: 2 })
     observeSidecarUpdate(path, { ...current, version: 4 })
@@ -451,8 +424,7 @@ describe('annotation writes', () => {
   })
 
   it('rebases a note after a peer changes only the tags during the save', async () => {
-    const save = vi.spyOn(api, 'patchSidecar')
-      .mockRejectedValueOnce(new FetchError(409, 'Conflict', '/item', { current }))
+    const save = mockPatchConflict(current)
       .mockResolvedValueOnce(saved(4))
     const original = { ...current, tags: ['pond'], version: 2 }
     await expect(queueSidecarUpdate(path, { notes: 'Mine' }, original)).resolves.toBe(true)
@@ -466,8 +438,7 @@ describe('annotation writes', () => {
 
   it.each([2, 3])('reviews competing values even when a restart returns revision %s', async version => {
     const peer = { ...current, version, notes: 'Replacement' }
-    const save = vi.spyOn(api, 'patchSidecar')
-      .mockRejectedValueOnce(new FetchError(409, 'Conflict', '/item', { current: peer }))
+    const save = mockPatchConflict(peer)
       .mockResolvedValueOnce(saved(version + 1))
     await expect(queueSidecarUpdate(path, { notes: 'Mine' }, current)).resolves.toBe(false)
     expect(pendingSidecarEdit(path)?.conflict).toEqual(peer)
@@ -479,8 +450,7 @@ describe('annotation writes', () => {
 
   it('rechecks an unrelated change against a restored lower revision', async () => {
     const peer = { ...current, version: 1, star: 4 as const }
-    const save = vi.spyOn(api, 'patchSidecar')
-      .mockRejectedValueOnce(new FetchError(409, 'Conflict', '/item', { current: peer }))
+    const save = mockPatchConflict(peer)
       .mockResolvedValueOnce(saved(2))
     await expect(queueSidecarUpdate(path, { tags: { add: ['sky'], remove: [] } }, current)).resolves.toBe(true)
     expect(save.mock.calls[1][1]).toEqual({ base_version: 1, add_tags: ['sky'] })
@@ -490,8 +460,7 @@ describe('annotation writes', () => {
   it('saves the latest draft across two unrelated edits using the newest live version', async () => {
     const next = { ...current, star: 3 as const, version: 4 }
     const live = { ...next, tags: ['lake', 'shore'], version: 5 }
-    const save = vi.spyOn(api, 'patchSidecar')
-      .mockRejectedValueOnce(new FetchError(409, 'Conflict', '/item', { current }))
+    const save = mockPatchConflict(current)
       .mockImplementationOnce(async () => {
         void queueSidecarUpdate(path, { notes: 'Revised' })
         observeSidecarUpdate(path, live)
@@ -547,8 +516,7 @@ describe('annotation writes', () => {
   it('protects a tag changed while the author typed during a separate note rebase', async () => {
     const original = { ...current, version: 2, tags: [] }
     const accepted = { ...current, version: 4, notes: 'Mine' }
-    const save = vi.spyOn(api, 'patchSidecar')
-      .mockRejectedValueOnce(new FetchError(409, 'Conflict', '/item', { current }))
+    const save = mockPatchConflict(current)
       .mockImplementationOnce(async () => {
         void queueSidecarUpdate(path, { tags: ['mist'] }, original)
         return { ...saved(4), sidecar: accepted }
@@ -595,66 +563,52 @@ describe('annotation writes', () => {
   })
 
   it('sends subsequent changes after the first acknowledgement, including explicit clears', async () => {
-    let acknowledge!: (response: SidecarMutationResponse) => void
-    const first = new Promise<SidecarMutationResponse>((resolve) => { acknowledge = resolve })
-    const save = vi.spyOn(api, 'patchSidecar')
-      .mockReturnValueOnce(first)
-      .mockResolvedValueOnce(saved(5))
+    const { save, reply } = mockDelayedPatch()
+    save.mockResolvedValueOnce(saved(5))
     const events: string[][] = []
-    const unsubscribe = subscribeAnnotationSnapshots(({ changedFields }) => events.push(changedFields))
-    try {
-      const notes = queueSidecarUpdate(path, { notes: 'Cloud forest' }, current)
-      await Promise.resolve()
-      const key = save.mock.calls[0][2]?.idempotencyKey
-      expect(isLocalSidecarMutation(key)).toBe(true)
-      const tags = queueSidecarUpdate(path, { tags: [] }, current)
-      const rating = queueSidecarUpdate(path, { star: 3 })
-      const reset = queueSidecarUpdate(path, { star: null })
-      expect(save).toHaveBeenCalledTimes(1)
-      expect(pendingSidecarEdit(path)?.fields).toEqual({ notes: 'Cloud forest', tags: [], star: null })
-      acknowledge(saved(4))
-      await expect(Promise.all([notes, tags, rating, reset])).resolves.toEqual([true, true, true, true])
-      expect(save.mock.calls.map(([, patch]) => patch)).toEqual([
-        { base_version: 3, set_notes: 'Cloud forest' },
-        { base_version: 4, set_tags: [], set_star: null },
-      ])
-      expect(events).toEqual([['notes'], ['star', 'tags']])
-      expect(pendingSidecarEdit(path)).toBeNull()
-      expect(isLocalSidecarMutation(key)).toBe(false)
-    } finally {
-      unsubscribe()
-    }
+    onTestFinished(subscribeAnnotationSnapshots(({ changedFields }) => events.push(changedFields)))
+    const notes = queueSidecarUpdate(path, { notes: 'Cloud forest' }, current)
+    await Promise.resolve()
+    const key = save.mock.calls[0][2]?.idempotencyKey
+    expect(isLocalSidecarMutation(key)).toBe(true)
+    const tags = queueSidecarUpdate(path, { tags: [] }, current)
+    const rating = queueSidecarUpdate(path, { star: 3 })
+    const reset = queueSidecarUpdate(path, { star: null })
+    expect(save).toHaveBeenCalledTimes(1)
+    expect(pendingSidecarEdit(path)?.fields).toEqual({ notes: 'Cloud forest', tags: [], star: null })
+    reply.resolve(saved(4))
+    await expect(Promise.all([notes, tags, rating, reset])).resolves.toEqual([true, true, true, true])
+    expect(save.mock.calls.map(([, patch]) => patch)).toEqual([
+      { base_version: 3, set_notes: 'Cloud forest' },
+      { base_version: 4, set_tags: [], set_star: null },
+    ])
+    expect(events).toEqual([['notes'], ['star', 'tags']])
+    expect(pendingSidecarEdit(path)).toBeNull()
+    expect(isLocalSidecarMutation(key)).toBe(false)
   })
 
   it('ignores late acknowledgements superseded during this write only', async () => {
-    let acknowledge!: (response: SidecarMutationResponse) => void
-    const first = new Promise<SidecarMutationResponse>((resolve) => { acknowledge = resolve })
-    vi.spyOn(api, 'patchSidecar')
-      .mockReturnValueOnce(first)
-      .mockResolvedValueOnce(saved(2))
+    const { save, reply } = mockDelayedPatch()
+    save.mockResolvedValueOnce(saved(2))
     const events: number[] = []
-    const unsubscribe = subscribeAnnotationSnapshots(({ sidecar }) => events.push(sidecar.version))
-    try {
-      const pending = queueSidecarUpdate(path, { notes: 'Mine' }, current)
-      await Promise.resolve()
-      observeSidecarUpdate(path, { ...current, version: 5, notes: 'Written later' })
-      acknowledge(saved(4))
-      await expect(pending).resolves.toBe(true)
-      expect(events).toEqual([])
-      // A refreshed source can reuse a path at a lower version.
-      const fresh = queueSidecarUpdate(path, { notes: 'Fresh' }, { ...current, version: 1 })
-      await Promise.resolve()
-      observeSidecarUpdate('/different.jpg', { ...current, version: 9 })
-      await expect(fresh).resolves.toBe(true)
-      expect(events).toEqual([2])
-    } finally {
-      unsubscribe()
-    }
+    onTestFinished(subscribeAnnotationSnapshots(({ sidecar }) => events.push(sidecar.version)))
+    const pending = queueSidecarUpdate(path, { notes: 'Mine' }, current)
+    await Promise.resolve()
+    expect(save).toHaveBeenCalledOnce()
+    observeSidecarUpdate(path, { ...current, version: 5, notes: 'Written later' })
+    reply.resolve(saved(4))
+    await expect(pending).resolves.toBe(true)
+    expect(events).toEqual([])
+    // A refreshed source can reuse a path at a lower version.
+    const fresh = queueSidecarUpdate(path, { notes: 'Fresh' }, { ...current, version: 1 })
+    await Promise.resolve()
+    observeSidecarUpdate('/different.jpg', { ...current, version: 9 })
+    await expect(fresh).resolves.toBe(true)
+    expect(events).toEqual([2])
   })
 
   it('retains all fields after a real conflict and waits for explicit resolution', async () => {
-    const save = vi.spyOn(api, 'patchSidecar')
-      .mockRejectedValueOnce(new FetchError(409, 'Conflict', '/item', { current }))
+    const save = mockPatchConflict(current)
       .mockResolvedValueOnce(saved(4))
     const original = { ...current, version: 2, tags: ['water'] }
     await queueSidecarUpdate(path, { tags: ['mist', 'fog'] }, original)

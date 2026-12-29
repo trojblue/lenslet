@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { FetchError } from '../../../lib/fetcher'
 import {
+  type ExportComparisonPayloadV2Args,
   DEFAULT_EXPORT_COMPARISON_EMBED_METADATA,
   EXPORT_COMPARISON_MIN_SELECTIONS_MESSAGE,
   MAX_EXPORT_COMPARISON_LABEL_CHARS,
@@ -63,6 +64,20 @@ describe('comparison export drafts', () => {
 })
 
 describe('comparison export helpers', () => {
+  const pngOptions = {
+    labelsText: '',
+    embedMetadata: true,
+    reverseOrder: false,
+    outputFormat: 'png' as const,
+    highQualityGif: false,
+  }
+
+  function buildExport(overrides: Partial<ExportComparisonPayloadV2Args>) {
+    return buildExportComparisonPayload({ ...pngOptions, paths: ['/a.png', '/b.png'], ...overrides })
+  }
+
+  const numberedPaths = (length: number) => Array.from({ length }, (_, index) => '/f' + index + '.png')
+
   it('gives a recovery action without showing private server details', () => {
     const source = 'https://invalid.test/private?signature=secret'
     const failure = (error: string) => new FetchError(400, source, '/export-comparison', { error, message: source })
@@ -90,14 +105,7 @@ describe('comparison export helpers', () => {
   })
 
   it('builds v2 payloads for 2-path exports', () => {
-    const result = buildExportComparisonPayload({
-      paths: ['/a.png', '/b.png'],
-      labelsText: 'Prompt A\nPrompt B',
-      embedMetadata: true,
-      reverseOrder: false,
-      outputFormat: 'png',
-      highQualityGif: false,
-    })
+    const result = buildExport({ labelsText: 'Prompt A\nPrompt B' })
 
     expect(result.ok).toBe(true)
     if (!result.ok) return
@@ -110,14 +118,7 @@ describe('comparison export helpers', () => {
   })
 
   it('preserves second-line mapping when first line is blank', () => {
-    const result = buildExportComparisonPayload({
-      paths: ['/a.png', '/b.png'],
-      labelsText: '\nPrompt B',
-      embedMetadata: true,
-      reverseOrder: false,
-      outputFormat: 'png',
-      highQualityGif: false,
-    })
+    const result = buildExport({ labelsText: '\nPrompt B' })
 
     expect(result.ok).toBe(true)
     if (!result.ok) return
@@ -125,14 +126,7 @@ describe('comparison export helpers', () => {
   })
 
   it('validates label count against selected paths', () => {
-    const result = buildExportComparisonPayload({
-      paths: ['/a.png', '/b.png'],
-      labelsText: 'A\nB\nC',
-      embedMetadata: true,
-      reverseOrder: false,
-      outputFormat: 'png',
-      highQualityGif: false,
-    })
+    const result = buildExport({ labelsText: 'A\nB\nC' })
 
     expect(result.ok).toBe(false)
     if (result.ok) return
@@ -141,57 +135,24 @@ describe('comparison export helpers', () => {
 
   it('counts Unicode code points against the per-label server limit', () => {
     const label = '🌊'.repeat(MAX_EXPORT_COMPARISON_LABEL_CHARS)
-    const args = {
-      paths: ['/a.png', '/b.png'],
-      embedMetadata: true,
-      reverseOrder: false,
-      outputFormat: 'png' as const,
-      highQualityGif: false,
-    }
-    const ready = buildExportComparisonPayload({ ...args, labelsText: label })
+    const ready = buildExport({ labelsText: label })
     expect(ready).toMatchObject({ ok: true, payload: { labels: [label] } })
-    expect(buildExportComparisonPayload({ ...args, labelsText: label + '山' }).ok).toBe(false)
+    expect(buildExport({ labelsText: label + '山' }).ok).toBe(false)
     const tooLong = 'é'.repeat(MAX_EXPORT_COMPARISON_LABEL_CHARS + 1)
-    expect(buildExportComparisonPayload({ ...args, labelsText: tooLong }).ok).toBe(false)
+    expect(buildExport({ labelsText: tooLong }).ok).toBe(false)
   })
 
-  it('rejects payloads with fewer than 2 valid paths', () => {
-    const tooFew = buildExportComparisonPayload({
-      paths: ['/a.png'],
-      labelsText: '',
-      embedMetadata: true,
-      reverseOrder: false,
-      outputFormat: 'png',
-      highQualityGif: false,
-    })
-    expect(tooFew.ok).toBe(false)
-    if (!tooFew.ok) {
-      expect(tooFew.message).toContain(EXPORT_COMPARISON_MIN_SELECTIONS_MESSAGE)
-    }
-
-    const hasBlank = buildExportComparisonPayload({
-      paths: ['/a.png', '   ', '/c.png'],
-      labelsText: '',
-      embedMetadata: true,
-      reverseOrder: false,
-      outputFormat: 'png',
-      highQualityGif: false,
-    })
-    expect(hasBlank.ok).toBe(false)
-    if (!hasBlank.ok) {
-      expect(hasBlank.message).toContain(EXPORT_COMPARISON_MIN_SELECTIONS_MESSAGE)
-    }
+  it.each([
+    { paths: ['/a.png'] },
+    { paths: ['/a.png', '   ', '/c.png'] },
+  ])('rejects too few or blank paths in $paths', ({ paths }) => {
+    const result = buildExport({ paths })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.message).toContain(EXPORT_COMPARISON_MIN_SELECTIONS_MESSAGE)
   })
 
   it('sets reverse_order when reverse export is requested', () => {
-    const result = buildExportComparisonPayload({
-      paths: ['/a.png', '/b.png'],
-      labelsText: 'A\nB',
-      embedMetadata: false,
-      reverseOrder: true,
-      outputFormat: 'png',
-      highQualityGif: false,
-    })
+    const result = buildExport({ labelsText: 'A\nB', reverseOrder: true, embedMetadata: false })
 
     expect(result.ok).toBe(true)
     if (!result.ok) return
@@ -209,16 +170,9 @@ describe('comparison export helpers', () => {
   })
 
   it('allows GIF payloads above the PNG path limit', () => {
-    const paths = Array.from({ length: MAX_EXPORT_COMPARISON_PATHS_V2 + 1 }, (_, idx) => `/f${idx}.png`)
-    const labelsText = Array.from({ length: MAX_EXPORT_COMPARISON_PATHS_V2 + 1 }, (_, idx) => `L${idx}`).join('\n')
-    const result = buildExportComparisonPayload({
-      paths,
-      labelsText,
-      embedMetadata: true,
-      reverseOrder: false,
-      outputFormat: 'gif',
-      highQualityGif: false,
-    })
+    const paths = numberedPaths(MAX_EXPORT_COMPARISON_PATHS_V2 + 1)
+    const labelsText = paths.map((_, index) => 'L' + index).join('\n')
+    const result = buildExport({ paths, labelsText, outputFormat: 'gif' })
 
     expect(result.ok).toBe(true)
     if (!result.ok) return
@@ -226,46 +180,19 @@ describe('comparison export helpers', () => {
     expect(result.payload.output_format).toBe('gif')
   })
 
-  it('rejects payloads above format-specific max paths', () => {
-    const pngTooMany = buildExportComparisonPayload({
-      paths: Array.from({ length: MAX_EXPORT_COMPARISON_PATHS_V2 + 1 }, (_, idx) => `/f${idx}.png`),
-      labelsText: '',
-      embedMetadata: true,
-      reverseOrder: false,
-      outputFormat: 'png',
-      highQualityGif: false,
-    })
-    expect(pngTooMany.ok).toBe(false)
-    if (!pngTooMany.ok) {
-      expect(pngTooMany.message).toBe(
-        buildExportComparisonV2MaxPathsMessage(MAX_EXPORT_COMPARISON_PATHS_V2, MAX_EXPORT_COMPARISON_PATHS_V2 + 1),
-      )
-    }
-
-    const gifTooMany = buildExportComparisonPayload({
-      paths: Array.from({ length: MAX_EXPORT_COMPARISON_PATHS_V2_GIF + 1 }, (_, idx) => `/f${idx}.png`),
-      labelsText: '',
-      embedMetadata: true,
-      reverseOrder: false,
-      outputFormat: 'gif',
-      highQualityGif: false,
-    })
-    expect(gifTooMany.ok).toBe(false)
-    if (!gifTooMany.ok) {
-      expect(gifTooMany.message).toBe(
-        buildExportComparisonV2MaxPathsMessage(MAX_EXPORT_COMPARISON_PATHS_V2_GIF, MAX_EXPORT_COMPARISON_PATHS_V2_GIF + 1),
-      )
-    }
+  it.each([
+    ['png', MAX_EXPORT_COMPARISON_PATHS_V2],
+    ['gif', MAX_EXPORT_COMPARISON_PATHS_V2_GIF],
+  ] as const)('rejects %s payloads above %i paths', (outputFormat, limit) => {
+    const result = buildExport({ outputFormat, paths: numberedPaths(limit + 1) })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.message).toBe(buildExportComparisonV2MaxPathsMessage(limit, limit + 1))
   })
 
   it('builds inspector export payloads directly from selected paths', () => {
     const result = buildInspectorComparisonExportPayload({
+      ...pngOptions,
       selectedPaths: ['/a.png', '/b.png'],
-      labelsText: '',
-      embedMetadata: true,
-      reverseOrder: false,
-      outputFormat: 'png',
-      highQualityGif: false,
     })
 
     expect(result.ok).toBe(true)

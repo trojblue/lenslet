@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
 from threading import Event
@@ -10,7 +8,6 @@ from typing import Any
 
 import httpx
 import pytest
-from fastapi import FastAPI
 from PIL import Image
 
 from lenslet.server import TableAppOptions, create_app_from_storage, create_app_from_table
@@ -20,14 +17,9 @@ from lenslet.storage.source.media import MediaReadService
 from lenslet.storage.thumbnail_cache import COMPACT_THUMBNAIL, REMOTE_IDENTITY_PREFIX, ReducedImage
 from lenslet.web.context import get_app_context
 from lenslet.workspace import Workspace
+from tests.helpers import app_client
 
-
-@asynccontextmanager
-async def _client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
-    async with app.router.lifespan_context(app), httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test",
-    ) as client:
-        yield client
+pytestmark = pytest.mark.anyio
 
 
 def _hold_first_decode(monkeypatch: pytest.MonkeyPatch, module: str) -> tuple[Event, Event]:
@@ -46,7 +38,7 @@ def _hold_first_decode(monkeypatch: pytest.MonkeyPatch, module: str) -> tuple[Ev
 
 
 @pytest.mark.parametrize("size,quality", [(384, 70), (448, 70), (384, 90), (256, 80)])
-def test_small_request_preserves_configured_profile_and_regular_thumbnail(
+async def test_small_request_preserves_configured_profile_and_regular_thumbnail(
     tmp_path: Path, size: int, quality: int,
 ) -> None:
     source = tmp_path / "image.jpg"
@@ -59,33 +51,30 @@ def test_small_request_preserves_configured_profile_and_regular_thumbnail(
     regular, _ = make_webp_thumbnail(source.read_bytes(), thumb_size=size, thumb_quality=quality)
     small, _ = make_webp_thumbnail(source.read_bytes(), thumb_size=256, thumb_quality=80)
 
-    async def check() -> None:
-        async with _client(create_app_from_storage(storage)) as client:
-            first = await client.get("/thumb", params=params)
-            assert first.content == (small if compact else regular)
-            assert first.headers["X-Lenslet-Image-Dimensions"] == "640x960"
-            assert first.headers.get("X-Lenslet-Thumbnail") == ("compact" if compact else None)
-            validator = {"If-None-Match": first.headers["etag"]}
-            assert (await client.get("/thumb", params=params, headers=validator)).status_code == 304
-            assert storage.get_cached_thumbnail("/image.jpg") == (None if compact else regular)
-            full = await client.get("/thumb", params={"path": "/image.jpg"})
-            assert full.content == regular
-            assert "X-Lenslet-Thumbnail" not in full.headers
-            assert storage.get_cached_thumbnail("/image.jpg") == regular
-            again = await client.get("/thumb", params=params)
-            assert again.content == regular
-            assert "X-Lenslet-Thumbnail" not in again.headers
-            source.unlink()
-            Image.new("RGB", (500, 700), "blue").save(source)
-            changed = await client.get("/thumb", params=params, headers=validator)
-            assert changed.headers["X-Lenslet-Image-Dimensions"] == "500x700"
-            assert changed.content != first.content
-
-    asyncio.run(check())
+    async with app_client(create_app_from_storage(storage)) as client:
+        first = await client.get("/thumb", params=params)
+        assert first.content == (small if compact else regular)
+        assert first.headers["X-Lenslet-Image-Dimensions"] == "640x960"
+        assert first.headers.get("X-Lenslet-Thumbnail") == ("compact" if compact else None)
+        validator = {"If-None-Match": first.headers["etag"]}
+        assert (await client.get("/thumb", params=params, headers=validator)).status_code == 304
+        assert storage.get_cached_thumbnail("/image.jpg") == (None if compact else regular)
+        full = await client.get("/thumb", params={"path": "/image.jpg"})
+        assert full.content == regular
+        assert "X-Lenslet-Thumbnail" not in full.headers
+        assert storage.get_cached_thumbnail("/image.jpg") == regular
+        again = await client.get("/thumb", params=params)
+        assert again.content == regular
+        assert "X-Lenslet-Thumbnail" not in again.headers
+        source.unlink()
+        Image.new("RGB", (500, 700), "blue").save(source)
+        changed = await client.get("/thumb", params=params, headers=validator)
+        assert changed.headers["X-Lenslet-Image-Dimensions"] == "500x700"
+        assert changed.content != first.content
 
 
 @pytest.mark.parametrize("compact", [False, True])
-def test_refresh_detaches_old_work_and_its_measurements(
+async def test_refresh_detaches_old_work_and_its_measurements(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compact: bool,
 ) -> None:
     started, release = _hold_first_decode(monkeypatch, "memory.media")
@@ -94,29 +83,26 @@ def test_refresh_detaches_old_work_and_its_measurements(
     storage = MemoryStorage(str(tmp_path))
     params = {"path": "/image.jpg", "compact": compact}
 
-    async def check() -> None:
-        async with _client(create_app_from_storage(storage)) as client:
-            prior = asyncio.create_task(client.get("/thumb", params=params))
-            try:
-                assert await asyncio.to_thread(started.wait, 3)
-                replacement = tmp_path / "next.jpg"
-                Image.new("RGB", (1200, 720), "blue").save(replacement)
-                replacement.replace(source)
-                storage.invalidate_subtree("/")
-                current = await asyncio.wait_for(client.get("/thumb", params=params), 3)
-            finally:
-                release.set()
-                previous = await prior
-            assert previous.headers["X-Lenslet-Image-Dimensions"] == "640x960"
-            assert current.headers["X-Lenslet-Image-Dimensions"] == "1200x720"
-            assert storage.get_dimensions("/image.jpg") == (1200, 720)
-            assert (await client.get("/thumb", params=params)).content == current.content
-
-    asyncio.run(check())
+    async with app_client(create_app_from_storage(storage)) as client:
+        prior = asyncio.create_task(client.get("/thumb", params=params))
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            replacement = tmp_path / "next.jpg"
+            Image.new("RGB", (1200, 720), "blue").save(replacement)
+            replacement.replace(source)
+            storage.invalidate_subtree("/")
+            current = await asyncio.wait_for(client.get("/thumb", params=params), 3)
+        finally:
+            release.set()
+            previous = await prior
+        assert previous.headers["X-Lenslet-Image-Dimensions"] == "640x960"
+        assert current.headers["X-Lenslet-Image-Dimensions"] == "1200x720"
+        assert storage.get_dimensions("/image.jpg") == (1200, 720)
+        assert (await client.get("/thumb", params=params)).content == current.content
 
 
 @pytest.mark.parametrize("no_store", [False, True])
-def test_compact_table_aliases_keep_measurements_and_origin_cache_policy(
+async def test_compact_table_aliases_keep_measurements_and_origin_cache_policy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_store: bool,
 ) -> None:
     data = BytesIO()
@@ -131,7 +117,9 @@ def test_compact_table_aliases_keep_measurements_and_origin_cache_policy(
         headers = {"Cache-Control": "no-store"} if no_store else {}
         return httpx.Response(200, stream=httpx.ByteStream(data.getvalue()), headers=headers)
 
-    async def check() -> None:
+    with httpx.Client(transport=httpx.MockTransport(fetch)) as upstream:
+        monkeypatch.setattr(MediaReadService, "_ensure_http_client", lambda self: upstream)
+        monkeypatch.setattr(MediaReadService, "get_presigned_url", lambda self, uri: url)
         app = create_app_from_table(
             [{"path": path, "source": source} for path in ("a.png", "b.png")],
             options=TableAppOptions(
@@ -152,7 +140,7 @@ def test_compact_table_aliases_keep_measurements_and_origin_cache_policy(
             return saved
 
         monkeypatch.setattr(cache, "set", store)
-        async with _client(app) as client:
+        async with app_client(app) as client:
             first = asyncio.create_task(client.get("/thumb", params={"path": "/a.png", "compact": 1}))
             try:
                 assert await asyncio.to_thread(started.wait, 3)
@@ -175,8 +163,3 @@ def test_compact_table_aliases_keep_measurements_and_origin_cache_policy(
         key = COMPACT_THUMBNAIL.key(REMOTE_IDENTITY_PREFIX + source)
         assert key is not None
         assert (cache.get(key) is None) == no_store
-
-    with httpx.Client(transport=httpx.MockTransport(fetch)) as upstream:
-        monkeypatch.setattr(MediaReadService, "_ensure_http_client", lambda self: upstream)
-        monkeypatch.setattr(MediaReadService, "get_presigned_url", lambda self, uri: url)
-        asyncio.run(check())

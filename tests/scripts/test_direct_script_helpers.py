@@ -1,151 +1,79 @@
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-SCRIPTS_DIR = REPO_ROOT / "scripts"
-EXPERIMENTAL_SCRIPTS_DIR = SCRIPTS_DIR / "experimental"
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
-if str(EXPERIMENTAL_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(EXPERIMENTAL_SCRIPTS_DIR))
-
-import embed_parquet_embeddings  # noqa: E402
-import examples.programmatic_api_example as programmatic_api_example  # noqa: E402
-import fast_table_source_index as fast_index  # noqa: E402
-import lint_repo  # noqa: E402
-import setup_dev  # noqa: E402
-import scripts.smoke_harness as smoke_harness  # noqa: E402
-from scripts.browser import waits as browser_waits  # noqa: E402
-from scripts.browser.gui_smoke import acceptance as gui_smoke_acceptance  # noqa: E402
-from scripts.browser.gui_smoke import fixtures as gui_smoke_fixtures  # noqa: E402
-from scripts.browser.gui_smoke import inspector as gui_smoke_inspector  # noqa: E402
-from scripts.browser.gui_smoke import scenarios as gui_smoke_scenarios  # noqa: E402
-from scripts.browser.overall_cleanup import fixtures as overall_cleanup_fixtures  # noqa: E402
-from scripts.browser.responsive_geometry import catalog as responsive_geometry_catalog  # noqa: E402
-from scripts.browser.responsive_geometry import fixtures as responsive_geometry_fixtures  # noqa: E402
-from scripts.browser.viewer_probe import config as viewer_probe_config  # noqa: E402
-from scripts.browser.viewer_probe import fixtures as viewer_probe_fixtures  # noqa: E402
-from scripts.browser.viewer_probe import flicker_back as viewer_flicker_back_browser  # noqa: E402
-from scripts.browser.viewer_probe import interaction_checks as viewer_probe_interaction_checks  # noqa: E402
-from scripts.browser.viewer_probe import interactions as viewer_probe_interactions  # noqa: E402
-from scripts.browser.viewer_probe import page as viewer_probe_page  # noqa: E402
-
-BROWSER_SCRIPT_FILES = (
-    "scripts/browser/waits.py",
-    "scripts/browser/gui_smoke/acceptance.py",
-    "scripts/browser/gui_smoke/fixtures.py",
-    "scripts/browser/gui_smoke/inspector.py",
-    "scripts/browser/gui_smoke/scenarios.py",
-    "scripts/browser/gui_jitter/probe.py",
-    "scripts/browser/gui_jitter/fixtures.py",
-    "scripts/browser/gui_jitter/grid.py",
-    "scripts/browser/gui_jitter/grid_dom.py",
-    "scripts/browser/gui_jitter/inspector.py",
-    "scripts/browser/gui_jitter/shared.py",
-    "scripts/browser/gui_jitter/toolbar.py",
-    "scripts/browser/viewer_probe/flicker_back.py",
-    "scripts/browser/viewer_probe/back.py",
-    "scripts/browser/viewer_probe/config.py",
-    "scripts/browser/viewer_probe/fixtures.py",
-    "scripts/browser/viewer_probe/inspector.py",
-    "scripts/browser/viewer_probe/interaction_checks.py",
-    "scripts/browser/viewer_probe/interactions.py",
-    "scripts/browser/viewer_probe/open.py",
-    "scripts/browser/viewer_probe/open_checks.py",
-    "scripts/browser/viewer_probe/page.py",
-    "scripts/browser/responsive_geometry/catalog.py",
-    "scripts/browser/responsive_geometry/errors.py",
-    "scripts/browser/responsive_geometry/evidence.py",
-    "scripts/browser/responsive_geometry/fixtures.py",
-    "scripts/browser/responsive_geometry/harness.py",
-    "scripts/browser/responsive_geometry/types.py",
-    "scripts/browser/overall_cleanup/browser.py",
-    "scripts/browser/overall_cleanup/fixtures.py",
-    "scripts/browser/overall_cleanup/focus.py",
-    "scripts/browser/overall_cleanup/grid.py",
-    "scripts/browser/overall_cleanup/hover.py",
-    "scripts/browser/overall_cleanup/media_requests.py",
-    "scripts/browser/overall_cleanup/menus.py",
-    "scripts/browser/overall_cleanup/mobile.py",
-    "scripts/browser/overall_cleanup/panels.py",
-    "scripts/browser/overall_cleanup/screenshots.py",
-    "scripts/browser/overall_cleanup/surfaces.py",
-    "scripts/browser/overall_cleanup/transforms.py",
-    "scripts/browser/overall_cleanup/support.py",
-    "scripts/browser/large_tree/smoke.py",
-    "scripts/browser/large_tree/baselines.json",
-)
-
-LEGACY_BROWSER_SCRIPT_FILES = (
-    "scripts/browser_waits.py",
-    "scripts/gui_smoke_acceptance.py",
-    "scripts/gui_smoke_fixtures.py",
-    "scripts/gui_smoke_inspector.py",
-    "scripts/gui_smoke_scenarios.py",
-    "scripts/gui_jitter_probe.py",
-    "scripts/gui_jitter_fixtures.py",
-    "scripts/gui_jitter_grid.py",
-    "scripts/gui_jitter_grid_dom.py",
-    "scripts/gui_jitter_inspector.py",
-    "scripts/gui_jitter_shared.py",
-    "scripts/gui_jitter_toolbar.py",
-    "scripts/viewer_flicker_back_browser.py",
-    "scripts/viewer_probe_back.py",
-    "scripts/viewer_probe_config.py",
-    "scripts/viewer_probe_fixtures.py",
-    "scripts/viewer_probe_interaction_checks.py",
-    "scripts/viewer_probe_interactions.py",
-    "scripts/viewer_probe_open.py",
-    "scripts/viewer_probe_open_checks.py",
-    "scripts/viewer_probe_page.py",
-    "scripts/responsive_geometry_catalog.py",
-    "scripts/responsive_geometry_errors.py",
-    "scripts/responsive_geometry_evidence.py",
-    "scripts/responsive_geometry_fixtures.py",
-    "scripts/responsive_geometry_harness.py",
-    "scripts/responsive_geometry_types.py",
-    "scripts/overall_cleanup_browser.py",
-    "scripts/overall_cleanup_fixtures.py",
-    "scripts/overall_cleanup_interactions.py",
-    "scripts/overall_cleanup_support.py",
-    "scripts/playwright_large_tree_smoke.py",
-    "scripts/playwright_large_tree_smoke_baselines.json",
-)
-
-
-class _WaitPage:
-    def __init__(self) -> None:
-        self.calls: list[dict] = []
-
-    def wait_for_function(self, script: str, *, arg=None, timeout=None) -> None:
-        self.calls.append({"script": script, "arg": arg, "timeout": timeout})
+from examples import programmatic_api_example
+from scripts import embed_parquet_embeddings, lint_repo, setup_dev, smoke_harness
+from scripts.browser import waits as browser_waits
+from scripts.browser.gui_smoke import acceptance as gui_smoke_acceptance
+from scripts.browser.gui_smoke import fixtures as gui_smoke_fixtures
+from scripts.browser.gui_smoke import inspector as gui_smoke_inspector
+from scripts.browser.gui_smoke import scenarios as gui_smoke_scenarios
+from scripts.browser.overall_cleanup import fixtures as overall_cleanup_fixtures
+from scripts.browser.responsive_geometry import catalog as responsive_geometry_catalog
+from scripts.browser.responsive_geometry import fixtures as responsive_geometry_fixtures
+from scripts.browser.viewer_probe import config as viewer_probe_config
+from scripts.browser.viewer_probe import fixtures as viewer_probe_fixtures
+from scripts.browser.viewer_probe import flicker_back as viewer_flicker_back_browser
+from scripts.browser.viewer_probe import interaction_checks as viewer_probe_interaction_checks
+from scripts.browser.viewer_probe import interactions as viewer_probe_interactions
+from scripts.browser.viewer_probe import page as viewer_probe_page
+from scripts.experimental import fast_table_source_index as fast_index
 
 
 def test_browser_wait_helpers_pass_bounded_waits_to_page() -> None:
-    page = _WaitPage()
+    page = Mock(spec=["wait_for_function"])
 
     browser_waits.wait_for_animation_frames(page, 123, frames=3)
     browser_waits.wait_for_dom_settled(page, 456, stable_ms=90)
     browser_waits.wait_for_grid_selection_count(page, 2, 789)
 
-    assert [call["arg"] for call in page.calls] == [3, 90, 2]
-    assert [call["timeout"] for call in page.calls] == [123, 456, 789]
-    assert "aria-selected" in page.calls[-1]["script"]
+    calls = page.wait_for_function.call_args_list
+    assert [call.kwargs["arg"] for call in calls] == [3, 90, 2]
+    assert [call.kwargs["timeout"] for call in calls] == [123, 456, 789]
+    assert "aria-selected" in calls[-1].args[0]
 
 
 def test_browser_script_family_layout_contract() -> None:
-    missing = [path for path in BROWSER_SCRIPT_FILES if not (REPO_ROOT / path).exists()]
-    lingering = [path for path in LEGACY_BROWSER_SCRIPT_FILES if (REPO_ROOT / path).exists()]
+    scripts = Path(__file__).resolve().parents[2] / "scripts"
+    browser = scripts / "browser"
+    # The old flat family_module.py entry points moved to browser/family/module.py.
+    families = {
+        "gui_smoke": ("acceptance", "fixtures", "inspector", "scenarios"),
+        "gui_jitter": ("probe", "fixtures", "grid", "grid_dom", "inspector", "shared", "toolbar"),
+        "viewer_probe": (
+            "back", "config", "fixtures", "interaction_checks", "interactions",
+            "open", "open_checks", "page",
+        ),
+        "responsive_geometry": ("catalog", "errors", "evidence", "fixtures", "harness", "types"),
+        "overall_cleanup": ("browser", "fixtures", "support"),
+    }
+    for family, modules in families.items():
+        for module in modules:
+            assert (browser / family / f"{module}.py").is_file()
+            assert not (scripts / f"{family}_{module}.py").exists()
 
-    assert missing == []
-    assert lingering == []
+    for path in (
+        "waits.py", "viewer_probe/flicker_back.py", "viewer_probe/inspector.py",
+        "large_tree/smoke.py", "large_tree/baselines.json",
+    ):
+        assert (browser / path).is_file()
+    for module in (
+        "focus", "grid", "hover", "media_requests", "menus", "mobile",
+        "panels", "screenshots", "surfaces", "transforms",
+    ):
+        assert (browser / "overall_cleanup" / f"{module}.py").is_file()
+    for retired in (
+        "browser_waits.py", "viewer_flicker_back_browser.py", "overall_cleanup_interactions.py",
+        "playwright_large_tree_smoke.py", "playwright_large_tree_smoke_baselines.json",
+    ):
+        assert not (scripts / retired).exists()
 
 
 def test_fast_table_source_index_reports_json_with_atomic_replace(tmp_path: Path) -> None:
@@ -246,24 +174,19 @@ def test_overall_cleanup_atomic_write_preserves_target_on_fsync_error(
     assert list(tmp_path.glob(".payload.bin.*.tmp")) == []
 
 
-def test_embed_parquet_embeddings_parser_builds_expected_options(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "embed_parquet_embeddings.py",
-            "items.parquet",
-            "--image-column",
-            "image",
-            "--embedding-column",
-            "embedding",
-            "--normalize",
-            "--limit",
-            "10",
-        ],
-    )
+def _embedding_args(monkeypatch: pytest.MonkeyPatch, *options: str) -> argparse.Namespace:
+    monkeypatch.setattr(sys, "argv", [
+        "embed_parquet_embeddings.py", "items.parquet", "--image-column", "image", *options,
+    ])
+    return embed_parquet_embeddings._parse_args()
 
-    args = embed_parquet_embeddings._parse_args()
+
+def test_embed_parquet_embeddings_parser_builds_expected_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    args = _embedding_args(
+        monkeypatch, "--embedding-column", "embedding", "--normalize", "--limit", "10",
+    )
 
     assert args.parquet == "items.parquet"
     assert args.image_column == "image"
@@ -276,21 +199,7 @@ def test_embed_parquet_embeddings_parser_builds_expected_options(monkeypatch: py
 def test_embed_parquet_embeddings_parser_keeps_zero_fill_explicit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "embed_parquet_embeddings.py",
-            "items.parquet",
-            "--image-column",
-            "image",
-            "--error-policy",
-            "zero",
-        ],
-    )
-
-    args = embed_parquet_embeddings._parse_args()
-
+    args = _embedding_args(monkeypatch, "--error-policy", "zero")
     assert args.error_policy == "zero"
 
 
@@ -328,30 +237,31 @@ def test_lint_repo_filters_candidates_and_counts_lines(tmp_path: Path, monkeypat
     assert lint_repo.count_lines(Path("src/app.py")) == 2
 
 
-def test_setup_dev_command_helpers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    constraint = tmp_path / "constraints.txt"
+def test_setup_dev_command_helpers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    constraint = tmp_path / setup_dev.DEFAULT_CONSTRAINTS
+    constraint.parent.mkdir()
     constraint.write_text("# pinned\n", encoding="utf-8")
     monkeypatch.setattr(setup_dev, "ROOT", tmp_path)
 
-    assert setup_dev.shell_join(["python", "-m", "pip"]) == "python -m pip"
+    setup_dev.run(["python", "-m", "pip", "dev extras"], dry_run=True)
+    assert capsys.readouterr().out.strip() == "$ python -m pip 'dev extras'"
     assert setup_dev.editable_target("dev, s3") == ".[dev,s3]"
     assert setup_dev.python_constraint_args("none") == []
+    assert setup_dev.python_constraint_args("auto") == ["-c", str(constraint)]
     assert setup_dev.python_constraint_args(str(constraint)) == ["-c", str(constraint)]
     with pytest.raises(SystemExit, match="constraint file does not exist"):
         setup_dev.python_constraint_args(str(tmp_path / "missing.txt"))
 
 
 def test_programmatic_api_example_calls_launch_with_expected_shapes(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[tuple[dict, object]] = []
-
-    def _fake_launch(datasets, options):
-        calls.append((datasets, options))
-
-    monkeypatch.setattr(programmatic_api_example.lenslet, "launch", _fake_launch)
-
+    launch = Mock(return_value=None)
+    monkeypatch.setattr(programmatic_api_example.lenslet, "launch", launch)
     programmatic_api_example.example_mixed()
 
-    datasets, options = calls[-1]
+    launch.assert_called_once()
+    datasets, options = launch.call_args.args
     assert "mixed_dataset" in datasets
     assert any(path.startswith("s3://") for path in datasets["mixed_dataset"])
     assert options.blocking is False

@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -24,16 +21,9 @@ from lenslet.storage.dataset import DatasetStorage
 from lenslet.storage.source.media import MediaReadService
 from lenslet.storage.table import TableStorage, TableStorageOptions
 from lenslet.web.context import get_app_context
+from tests.helpers import app_client, query_headers
 
-
-@asynccontextmanager
-async def _client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
-    async with app.router.lifespan_context(app), httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://test",
-        headers={"X-Lenslet-Client-Session": "visibility", "X-Lenslet-Query-Revision": "1"},
-    ) as client:
-        yield client
+pytestmark = pytest.mark.anyio
 
 
 async def _query(client: httpx.AsyncClient, **fields: Any) -> list[dict[str, Any]]:
@@ -67,7 +57,7 @@ async def _verify_hidden(
 
 
 @pytest.mark.parametrize("prebuilt", [False, True])
-def test_hidden_table_image_columns_keep_gallery_names_and_legitimate_fields(
+async def test_hidden_table_image_columns_keep_gallery_names_and_legitimate_fields(
     tmp_path: Path, prebuilt: bool,
 ) -> None:
     private = tmp_path / "private-location"
@@ -92,34 +82,31 @@ def test_hidden_table_image_columns_keep_gallery_names_and_legitimate_fields(
             skip_dimension_probe=True, show_source=False,
         ))
 
-    async def check() -> None:
-        path = "/Run 2/reference.png"
-        async with _client(app) as client:
-            client.headers["Origin"] = "http://test"
-            for column, name in [("source", "photo.png"), ("alternate", "mask.png")]:
-                state = (await client.post("/table/source-column", json={"source_column": column})).json()
-                assert state["current"] == column
-                client.headers["X-Lenslet-Image-Column"] = state["source_column_id"]
-                await _verify_hidden(client, path, name, "local_streaming", "private-location")
-                params = {"path": path}
-                sidecar = (await client.get("/item", params=params)).json()
-                assert sidecar["table_fields"] == {"class": "bird"}
-                assert (await client.get("/file", params=params)).content == (private / name).read_bytes()
-                data = (await client.get("/folders/facets")).json()
-                assert "private-location" not in str(data)
-                [item] = await _query(client, projection={"metric_keys": ["score"], "categorical_keys": [
-                    "source", "alternate", "class",
-                ]})
-                assert item["categoricals"] == {"class": "bird"}
-                assert item["metrics"] == {"score": 0.4}
-
-    asyncio.run(check())
+    path = "/Run 2/reference.png"
+    async with app_client(app, headers=query_headers("visibility")) as client:
+        client.headers["Origin"] = "http://test"
+        for column, name in [("source", "photo.png"), ("alternate", "mask.png")]:
+            state = (await client.post("/table/source-column", json={"source_column": column})).json()
+            assert state["current"] == column
+            client.headers["X-Lenslet-Image-Column"] = state["source_column_id"]
+            await _verify_hidden(client, path, name, "local_streaming", "private-location")
+            params = {"path": path}
+            sidecar = (await client.get("/item", params=params)).json()
+            assert sidecar["table_fields"] == {"class": "bird"}
+            assert (await client.get("/file", params=params)).content == (private / name).read_bytes()
+            data = (await client.get("/folders/facets")).json()
+            assert "private-location" not in str(data)
+            [item] = await _query(client, projection={"metric_keys": ["score"], "categorical_keys": [
+                "source", "alternate", "class",
+            ]})
+            assert item["categoricals"] == {"class": "bird"}
+            assert item["metrics"] == {"score": 0.4}
     if prebuilt:
         assert storage.table_source_column_state().current == "source"
         assert storage.search("private-location")
 
 
-def test_hidden_table_keeps_sparse_image_fields_private_without_hiding_document_links() -> None:
+async def test_hidden_table_keeps_sparse_image_fields_private_without_hiding_document_links() -> None:
     link = "https://docs.example.test/labels.pdf"
     source = "https://images.example.test/photo.jpg?signature=private-token"
     rows = [
@@ -131,23 +118,20 @@ def test_hidden_table_keeps_sparse_image_fields_private_without_hiding_document_
     ))
     app = create_app_from_storage(storage, options=StorageAppOptions(trusted_write_origins=("http://test",)))
 
-    async def check() -> None:
-        async with _client(app) as client:
-            client.headers["Origin"] = "http://test"
-            for column in ("source", "image_url", "source"):
-                response = await client.post("/table/source-column", json={"source_column": column})
-                assert response.raise_for_status().json()["current"] == column
-                path = "/frame-100.jpg"
-                detail = await client.get("/item/detail", params={"path": path})
-                assert "private-token" not in detail.raise_for_status().text
-                sidecar = await client.get("/item", params={"path": path})
-                assert sidecar.raise_for_status().json()["table_fields"] == {"guide": link}
-
-    asyncio.run(check())
+    async with app_client(app, headers=query_headers("visibility")) as client:
+        client.headers["Origin"] = "http://test"
+        for column in ("source", "image_url", "source"):
+            response = await client.post("/table/source-column", json={"source_column": column})
+            assert response.raise_for_status().json()["current"] == column
+            path = "/frame-100.jpg"
+            detail = await client.get("/item/detail", params={"path": path})
+            assert "private-token" not in detail.raise_for_status().text
+            sidecar = await client.get("/item", params={"path": path})
+            assert sidecar.raise_for_status().json()["table_fields"] == {"guide": link}
 
 
 @pytest.mark.parametrize("mode", ["table", "dataset", "prebuilt-dataset"])
-def test_hidden_signed_urls_use_the_proxy_across_redirects(
+async def test_hidden_signed_urls_use_the_proxy_across_redirects(
     monkeypatch: pytest.MonkeyPatch, mode: str,
 ) -> None:
     source = "https://images.example.test/download/frame.jpg?signature=private-token"
@@ -166,7 +150,7 @@ def test_hidden_signed_urls_use_the_proxy_across_redirects(
         })
 
     async def check(app: FastAPI, path: str) -> None:
-        async with _client(app) as client:
+        async with app_client(app, headers=query_headers("visibility")) as client:
             storage = get_app_context(app).storage
             state = storage.ensure_sidecar(path)
             storage.set_sidecar(path, {**state, "source_url": source, "notes": "reviewed"})
@@ -192,11 +176,11 @@ def test_hidden_signed_urls_use_the_proxy_across_redirects(
                     source_column="source", path_column="path", show_source=False, skip_dimension_probe=True,
                 ),
             )
-            asyncio.run(check(app, "/reference.jpg"))
+            await check(app, "/reference.jpg")
         else:
             datasets = {"Run": [source]}
             if mode == "dataset":
                 app = create_app_from_datasets(datasets, options=DatasetAppOptions(show_source=False))
             else:
                 app = create_app_from_storage(DatasetStorage(datasets), options=StorageAppOptions(show_source=False))
-            asyncio.run(check(app, "/Run/frame.jpg"))
+            await check(app, "/Run/frame.jpg")

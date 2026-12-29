@@ -38,7 +38,7 @@ For each proposed change, examine the existing system and redesign it into the m
 - `pytest` — run tests.
 
 ## Coding Style & Naming Conventions
-- Python 3.10+, 4-space indentation, type hints everywhere.
+- Python 3.11–3.13, 4-space indentation, type hints everywhere.
 - Prefer small, composable functions (<50 lines) and explicit, “minimal/fast/boring” implementations.
 - Prefer boring/stable dependencies; avoid introducing new libraries unless the payoff is clear and documented.
 - Naming: `snake_case` for modules/functions/vars, `CamelCase` for classes.

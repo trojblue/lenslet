@@ -2,7 +2,7 @@ import { LAYOUT_BREAKPOINTS } from '../../lib/breakpoints'
 
 export type LayoutMode = 'phone' | 'narrow' | 'tablet' | 'desktop'
 export type OverlayMode = 'none' | 'viewer' | 'compare'
-export type SidebarSuppressionReason =
+type SidebarSuppressionReason =
   | 'viewport-too-narrow'
   | 'inspector-too-narrow'
   | 'overlay-active'

@@ -48,16 +48,16 @@ class SourceCatalog(Generic[ItemT]):
 
     def items_in_scope(self, path: str) -> list[ItemT]:
         scope_norm = normalize_search_path(path)
-        return [
-            item
-            for item in self.state.items.values()
-            if path_in_scope(logical_path=item.path, scope_norm=scope_norm)
-        ]
+        items = self.state.items.values()
+        if not scope_norm:
+            return list(items)
+        return [item for item in items if path_in_scope(logical_path=item.path, scope_norm=scope_norm)]
 
     def count_in_scope(self, path: str) -> int:
         scope_norm = normalize_search_path(path)
+        if not scope_norm:
+            return self.total_items()
         return sum(
-            1
-            for item in self.state.items.values()
+            1 for item in self.state.items.values()
             if path_in_scope(logical_path=item.path, scope_norm=scope_norm)
         )

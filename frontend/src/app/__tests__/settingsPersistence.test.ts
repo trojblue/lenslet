@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { MemoryStorage } from '../../lib/__tests__/fixtures'
 import {
   createDeferredWriteScheduler,
   type PersistedAppShellSettings,
@@ -8,34 +9,6 @@ import {
   readPersistedSettingsFromStorage,
   writePersistedSettingsToStorage,
 } from '../hooks/usePersistedAppShellSettings'
-
-class MemoryStorage implements Storage {
-  private values = new Map<string, string>()
-
-  get length(): number {
-    return this.values.size
-  }
-
-  clear(): void {
-    this.values.clear()
-  }
-
-  getItem(key: string): string | null {
-    return this.values.get(key) ?? null
-  }
-
-  key(index: number): string | null {
-    return Array.from(this.values.keys())[index] ?? null
-  }
-
-  removeItem(key: string): void {
-    this.values.delete(key)
-  }
-
-  setItem(key: string, value: string): void {
-    this.values.set(key, value)
-  }
-}
 
 function makeSettings(overrides: Partial<PersistedAppShellSettings> = {}): PersistedAppShellSettings {
   return {
@@ -61,48 +34,43 @@ describe('settings persistence scheduling', () => {
   afterEach(() => {
     vi.useRealTimers()
     vi.restoreAllMocks()
-    delete (globalThis as { requestIdleCallback?: unknown }).requestIdleCallback
-    delete (globalThis as { cancelIdleCallback?: unknown }).cancelIdleCallback
+    vi.unstubAllGlobals()
   })
 
   it('coalesces repeated writes and commits the latest snapshot during idle time', () => {
-    const writes: PersistedAppShellSettings[] = []
+    const write = vi.fn<(settings: PersistedAppShellSettings) => void>()
     const requestIdleCallback = vi.fn((callback: () => void) => {
       callback()
       return 1
     })
-    const cancelIdleCallback = vi.fn()
-    Object.assign(globalThis, { requestIdleCallback, cancelIdleCallback })
+    vi.stubGlobal('requestIdleCallback', requestIdleCallback)
+    vi.stubGlobal('cancelIdleCallback', vi.fn())
 
-    const scheduler = createDeferredWriteScheduler<PersistedAppShellSettings>((snapshot) => {
-      writes.push(snapshot)
-    }, 100)
+    const scheduler = createDeferredWriteScheduler(write, 100)
 
     scheduler.schedule(makeSettings({ viewMode: 'grid' }))
     scheduler.schedule(makeSettings({ viewMode: 'adaptive', gridItemSize: 260 }))
 
     vi.advanceTimersByTime(99)
-    expect(writes).toEqual([])
+    expect(write).not.toHaveBeenCalled()
 
     vi.advanceTimersByTime(1)
     expect(requestIdleCallback).toHaveBeenCalledTimes(1)
-    expect(writes).toEqual([makeSettings({ viewMode: 'adaptive', gridItemSize: 260 })])
+    expect(write).toHaveBeenCalledExactlyOnceWith(makeSettings({ viewMode: 'adaptive', gridItemSize: 260 }))
   })
 
   it('flushes the pending snapshot immediately', () => {
-    const writes: PersistedAppShellSettings[] = []
-    const scheduler = createDeferredWriteScheduler<PersistedAppShellSettings>((snapshot) => {
-      writes.push(snapshot)
-    }, 100)
+    const write = vi.fn<(settings: PersistedAppShellSettings) => void>()
+    const scheduler = createDeferredWriteScheduler(write, 100)
 
     const pending = makeSettings({ leftOpen: false })
     scheduler.schedule(pending)
     scheduler.flush()
 
-    expect(writes).toEqual([pending])
+    expect(write).toHaveBeenCalledExactlyOnceWith(pending)
 
     vi.runAllTimers()
-    expect(writes).toEqual([pending])
+    expect(write).toHaveBeenCalledExactlyOnceWith(pending)
   })
 })
 
@@ -118,34 +86,30 @@ describe('settings persistence view-state contract', () => {
     })
   })
 
-  it('persists personal display settings and clears stored analysis state', () => {
+  it('keeps peer choices when the first idle write runs late, even after a local edit', () => {
     const storage = new MemoryStorage()
-    storage.setItem('viewState', JSON.stringify({
-      sort: { kind: 'metric', key: 'saved_score', dir: 'desc' },
-      filters: { and: [{ starsIn: { values: [5] } }] },
-    }))
-    storage.setItem('sortSpec', JSON.stringify({ kind: 'builtin', key: 'name', dir: 'asc' }))
-    storage.setItem('filterAst', JSON.stringify({ and: [{ starsIn: { values: [5] } }] }))
-    storage.setItem('selectedMetric', 'score')
-
-    writePersistedSettingsToStorage(storage, makeSettings({
-      viewMode: 'grid',
-      gridItemSize: 260,
-      compactCaptions: true,
-      showMagnifier: false,
-      viewerQuality: 'original',
-      preloadThumbnails: true,
-      leftOpen: false,
-      compareOrderMode: 'selection',
-      proxyHttpOriginals: true,
-    }))
-
-    expect(storage.getItem('viewState')).toBeNull()
-    expect(storage.getItem('sortSpec')).toBeNull()
-    expect(storage.getItem('filterAst')).toBeNull()
-    expect(storage.getItem('selectedMetric')).toBeNull()
-
+    const initial = makeSettings({ viewerQuality: 'preview' })
+    const peer = { ...initial, compactCaptions: true, showMagnifier: false, viewerQuality: 'original' as const }
+    writePersistedSettingsToStorage(storage, initial, undefined, initial)
+    expect(storage.getItem('viewerQuality')).toBeNull()
+    writePersistedSettingsToStorage(storage, peer, initial)
+    writePersistedSettingsToStorage(storage, initial, undefined, initial)
+    writePersistedSettingsToStorage(storage, { ...initial, gridItemSize: 300 }, undefined, initial)
     expect(readPersistedSettingsFromStorage(storage)).toEqual({
+      compactCaptions: true, showMagnifier: false, viewerQuality: 'original', gridItemSize: 300,
+    })
+  })
+
+  it('persists personal display settings and clears stored analysis state', () => {
+    const filters = { and: [{ starsIn: { values: [5] } }] }
+    const analysis = {
+      viewState: JSON.stringify({ sort: { kind: 'metric', key: 'saved_score', dir: 'desc' }, filters }),
+      sortSpec: JSON.stringify({ kind: 'builtin', key: 'name', dir: 'asc' }),
+      filterAst: JSON.stringify(filters),
+      selectedMetric: 'score',
+    }
+    const storage = new MemoryStorage(analysis)
+    const settings: PersistedAppShellSettings = {
       viewMode: 'grid',
       gridItemSize: 260,
       compactCaptions: true,
@@ -157,7 +121,10 @@ describe('settings persistence view-state contract', () => {
       autoloadImageMetadata: true,
       compareOrderMode: 'selection',
       proxyHttpOriginals: true,
-    })
+    }
+    writePersistedSettingsToStorage(storage, { ...settings })
+    for (const key of Object.keys(analysis)) expect(storage.getItem(key)).toBeNull()
+    expect(readPersistedSettingsFromStorage(storage)).toEqual(settings)
   })
 
   it('saves viewer quality only after a choice and keeps it across writes from another tab', () => {
@@ -183,27 +150,30 @@ describe('settings persistence view-state contract', () => {
   })
 
   it('does not restore legacy separate sort, filter, or selected metric keys', () => {
-    const storage = new MemoryStorage()
-    storage.setItem('sortSpec', JSON.stringify({ kind: 'metric', key: '@derived/rubric_1', dir: 'desc' }))
-    storage.setItem('filterAst', JSON.stringify({ and: [{ metricRange: { key: '@derived/rubric_1', min: 0, max: 1 } }] }))
-    storage.setItem('selectedMetric', '@derived/rubric_1')
+    const key = '@derived/rubric_1'
+    const storage = new MemoryStorage({
+      sortSpec: JSON.stringify({ kind: 'metric', key, dir: 'desc' }),
+      filterAst: JSON.stringify({ and: [{ metricRange: { key, min: 0, max: 1 } }] }),
+      selectedMetric: key,
+    })
 
     expect(readPersistedSettingsFromStorage(storage)).toEqual({})
   })
 
   it('rejects invalid personal settings while retaining independently valid values', () => {
-    const storage = new MemoryStorage()
-    storage.setItem('viewMode', 'masonry')
-    storage.setItem('gridItemSize', '9999')
-    storage.setItem('leftOpen', 'sometimes')
-    storage.setItem('showMagnifier', 'bad')
-    storage.setItem('viewerQuality', 'sometimes')
-    storage.setItem('preloadThumbnails', 'invalid')
-    storage.setItem('compactCaptions', '')
-    storage.setItem('rightOpen', '0')
-    storage.setItem('autoloadImageMetadata', 'true')
-    storage.setItem('compareOrderMode', 'side-by-side')
-    storage.setItem('proxyHttpOriginals', '1')
+    const storage = new MemoryStorage({
+      viewMode: 'masonry',
+      gridItemSize: '9999',
+      leftOpen: 'sometimes',
+      showMagnifier: 'bad',
+      viewerQuality: 'sometimes',
+      preloadThumbnails: 'invalid',
+      compactCaptions: '',
+      rightOpen: '0',
+      autoloadImageMetadata: 'true',
+      compareOrderMode: 'side-by-side',
+      proxyHttpOriginals: '1',
+    })
 
     expect(readPersistedSettingsFromStorage(storage)).toEqual({
       rightOpen: false,

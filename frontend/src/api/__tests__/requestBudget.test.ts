@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { deferred } from '../../lib/__tests__/fixtures'
+import type { BrowseEndpoint, RequestPriority } from '../../lib/browseHotpath'
 import {
   cancelBrowseRequests,
   getBrowseRequestBudgetSnapshot,
@@ -8,14 +10,29 @@ import {
   setLiveRemoteThumbnails,
 } from '../requestBudget'
 
-function createDeferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (reason?: unknown) => void
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res
-    reject = rej
-  })
-  return { promise, resolve, reject }
+function queueRequest(kind: BrowseEndpoint | 'facets', priority?: RequestPriority, onStart?: () => void) {
+  const response = deferred<number>()
+  const task = runWithRequestBudget(kind, () => {
+    onStart?.()
+    return response
+  }, priority)
+  return { ...task, resolve: response.resolve }
+}
+
+function complete(requests: ReturnType<typeof queueRequest>[], value = 1) {
+  for (const request of requests) request.resolve(value)
+  return Promise.all(requests.map(request => request.promise))
+}
+
+function thumbnailBatch() {
+  const started: string[] = []
+  const batch = deferred<void>()
+  const load = (name: string, priority: RequestPriority, response = batch) =>
+    runWithRequestBudget('thumb', () => {
+      started.push(name)
+      return response
+    }, priority)
+  return { started, load, release: batch.resolve }
 }
 
 function observeTransfers() {
@@ -38,38 +55,21 @@ const cold = {
   serverTiming: [{ name: 'thumbnail', duration: 600 }],
 }
 
-beforeEach(() => {
-  resetBrowseRequestBudgetForTests()
-})
+beforeEach(resetBrowseRequestBudgetForTests)
 
 afterEach(() => {
   cancelBrowseRequests()
   resetBrowseRequestBudgetForTests()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
-  delete (globalThis as { window?: unknown }).window
 })
-
-type EndpointName = 'folders' | 'thumb' | 'file'
-type EndpointRun = {
-  endpoint: EndpointName
-  deferred: ReturnType<typeof createDeferred<number>>
-  task: ReturnType<typeof runWithRequestBudget<number>>
-}
 
 describe('browse request budget', () => {
   it('leaves room for opening a photo during cold HTTP/1.1 reads without cancelling the first grid', async () => {
     const { report, disconnect } = observeTransfers()
     vi.stubGlobal('navigator', {})
     const starts: number[] = []
-    const load = (id: number, priority: 'visible' | 'demand') => {
-      const deferred = createDeferred<number>()
-      const task = runWithRequestBudget('thumb', () => {
-        starts.push(id)
-        return deferred
-      }, priority)
-      return { deferred, done: task.promise }
-    }
+    const load = (id: number, priority: RequestPriority) => queueRequest('thumb', priority, () => starts.push(id))
     const photos = Array.from({ length: 10 }, (_, i) => load(i, 'visible'))
     await Promise.resolve()
     expect(starts).toEqual([0, 1, 2, 3, 4, 5])
@@ -77,20 +77,16 @@ describe('browse request budget', () => {
     // The event stream can open after the gallery. Network hints are optional.
     setLiveRemoteThumbnails(true)
     report([cold])
-    for (const photo of photos.slice(0, 2)) photo.deferred.resolve(1)
-    await Promise.all(photos.slice(0, 2).map(photo => photo.done))
+    await complete(photos.slice(0, 2))
     const focus = load(10, 'demand')
     expect(getBrowseRequestBudgetSnapshot().inflight.thumb).toBe(4)
-    photos[2].deferred.resolve(1)
-    await photos[2].done
+    await complete([photos[2]])
     expect(starts).toEqual([0, 1, 2, 3, 4, 5, 10])
 
     report([{ ...cold, serverTiming: [{ name: 'thumbnail', duration: 2 }] }])
-    focus.deferred.resolve(1)
-    await focus.done
+    await complete([focus])
     expect(getBrowseRequestBudgetSnapshot().inflight.thumb).toBe(6)
-    for (const photo of photos) photo.deferred.resolve(1)
-    await Promise.all(photos.map(photo => photo.done))
+    await complete(photos)
     expect(starts.slice(7)).toEqual([6, 7, 8, 9])
     expect(disconnect).toHaveBeenCalledOnce()
   })
@@ -98,8 +94,7 @@ describe('browse request budget', () => {
   it('reserves only on measured server-bound HTTP/1.1 work in the current live remote gallery', async () => {
     const { report } = observeTransfers()
     vi.stubGlobal('navigator', { connection: { effectiveType: '4g', saveData: false } })
-    const pending = createDeferred<number>()
-    const task = runWithRequestBudget('thumb', () => pending)
+    const task = queueRequest('thumb')
     const limit = () => getBrowseRequestBudgetSnapshot().limits.thumb
     report([cold])
     expect(limit()).toBe(6)
@@ -122,16 +117,14 @@ describe('browse request budget', () => {
     setLiveRemoteThumbnails(false)
     setLiveRemoteThumbnails(true)
     expect(limit()).toBe(6)
-    pending.resolve(1)
-    await task.promise
+    await complete([task])
   })
 
   it('keeps one moving read on a slow origin, then immediately admits focus and the settled viewport', async () => {
     const { report } = observeTransfers()
     vi.stubGlobal('navigator', {})
     setLiveRemoteThumbnails(true)
-    const initial = createDeferred<number>()
-    const first = runWithRequestBudget('thumb', () => initial)
+    const first = queueRequest('thumb')
     const ordinary = {
       ...cold, responseStart: 220, responseEnd: 240, serverTiming: [{ name: 'thumbnail', duration: 200 }],
     }
@@ -141,31 +134,22 @@ describe('browse request budget', () => {
     expect(hasSlowThumbnails()).toBe(false)
     report([ordinary])
     expect(hasSlowThumbnails()).toBe(true)
-    initial.resolve(1)
-    await first.promise
+    await complete([first])
 
     // Let the initial grid drain before scrolling. All moving cards stay
     // subscribed, so a focus change or a stop can reuse their requests.
     const started: number[] = []
-    const photos = Array.from({ length: 8 }, (_, i) => {
-      const deferred = createDeferred<number>()
-      const task = runWithRequestBudget('thumb', () => {
-        started.push(i)
-        return deferred
-      }, 'incoming')
-      return { deferred, task }
-    })
+    const photos = Array.from({ length: 8 }, (_, i) => queueRequest('thumb', 'incoming', () => started.push(i)))
     await Promise.resolve()
     expect(started).toEqual([7])
-    photos[1].task.prioritize?.('demand')
+    photos[1].prioritize?.('demand')
     await Promise.resolve()
     expect(started).toEqual([7, 1])
-    for (const photo of photos) photo.task.prioritize?.('visible')
+    for (const photo of photos) photo.prioritize?.('visible')
     await Promise.resolve()
     expect(started).toHaveLength(6)
     expect(new Set(started).size).toBe(6)
-    for (const photo of photos) photo.deferred.resolve(1)
-    await Promise.all(photos.map(({ task }) => task.promise))
+    await complete(photos)
     expect(new Set(started).size).toBe(8)
     cancelBrowseRequests(['thumb'])
     expect(hasSlowThumbnails()).toBe(false)
@@ -175,8 +159,7 @@ describe('browse request budget', () => {
     const { report } = observeTransfers()
     vi.stubGlobal('navigator', {})
     setLiveRemoteThumbnails(true)
-    const pending = createDeferred<number>()
-    const task = runWithRequestBudget('thumb', () => pending)
+    const task = queueRequest('thumb')
     const batch = Array(4).fill({ ...cold, nextHopProtocol: 'h2' })
     for (const change of [{ transferSize: 0 }, { serverTiming: [] }, { responseEnd: 1600 }]) {
       report(batch)
@@ -188,8 +171,7 @@ describe('browse request budget', () => {
     setLiveRemoteThumbnails(false)
     setLiveRemoteThumbnails(true)
     expect(hasSlowThumbnails()).toBe(false)
-    pending.resolve(1)
-    await task.promise
+    await complete([task])
   })
 
   it('borrows thumbnail slots only for incoming rows on a measured fast connection', async () => {
@@ -201,29 +183,22 @@ describe('browse request budget', () => {
       requestStart: 5, responseStart: 185, responseEnd: 201, transferSize: 24000, encodedBodySize: 23700,
       serverTiming: ['queue', 'serialize', 'thumbnail'].map(name => ({ name, duration: 1 })),
     }
-    const queued = (priority: 'incoming' | 'visible') => {
-      const deferred = createDeferred<number>()
-      const task = runWithRequestBudget('thumb', () => deferred, priority)
-      return { deferred, done: task.promise.catch(() => {}) }
-    }
     const snapshot = getBrowseRequestBudgetSnapshot
-    const visible = Array.from({ length: 8 }, () => queued('visible'))
+    const visible = Array.from({ length: 8 }, () => queueRequest('thumb', 'visible'))
     await Promise.resolve()
     report(Array(6).fill(response))
     expect(snapshot().limits.thumb).toBe(6)
-    const arrivals = Array.from({ length: 12 }, () => queued('incoming'))
+    const arrivals = Array.from({ length: 12 }, () => queueRequest('thumb', 'incoming'))
     expect(snapshot().limits.thumb).toBe(10)
-    visible[0].deferred.resolve(1)
-    await visible[0].done
+    await complete([visible[0]])
     expect(snapshot().inflight.thumb).toBe(10)
 
     // A bandwidth drop drains the extra slots without cancelling any work.
     report([{ ...response, responseEnd: 390 }])
-    for (const transfer of [...visible, ...arrivals]) transfer.deferred.resolve(1)
-    await Promise.all([...visible, ...arrivals].map(run => run.done))
+    await complete([...visible, ...arrivals])
     expect(disconnect).toHaveBeenCalledOnce()
     expect(snapshot().limits.thumb).toBe(6)
-    const next = Array.from({ length: 12 }, () => queued('incoming'))
+    const next = Array.from({ length: 12 }, () => queueRequest('thumb', 'incoming'))
     await Promise.resolve()
     for (const change of [
       { nextHopProtocol: 'http/1.1' }, { serverTiming: [] }, { transferSize: 0 },
@@ -257,37 +232,27 @@ describe('browse request budget', () => {
     report(Array(6).fill({ ...response, nextHopProtocol: 'h3' }))
     expect(snapshot().limits.thumb).toBe(10)
     cancelBrowseRequests(['thumb'])
-    await Promise.all(next.map(run => run.done))
+    for (const task of next) await expect(task.promise).rejects.toMatchObject({ name: 'AbortError' })
     expect(disconnect).toHaveBeenCalledTimes(2)
   })
 
   it('does not publish browser globals during module import', async () => {
     vi.resetModules()
-    const windowStub: Window = {} as Window
-    Object.defineProperty(globalThis, 'window', {
-      configurable: true,
-      writable: true,
-      value: windowStub,
-    })
+    vi.stubGlobal('window', {})
 
     await import('../requestBudget')
 
-    expect(windowStub.__lensletBrowseHotpath).toBeUndefined()
+    expect(window.__lensletBrowseHotpath).toBeUndefined()
   })
 
   it('publishes default counters when telemetry is explicitly initialized', async () => {
     vi.resetModules()
-    const windowStub: Window = {} as Window
-    Object.defineProperty(globalThis, 'window', {
-      configurable: true,
-      writable: true,
-      value: windowStub,
-    })
+    vi.stubGlobal('window', {})
     const budget = await import('../requestBudget')
 
     budget.initializeBrowseRequestBudgetTelemetry()
 
-    expect(windowStub.__lensletBrowseHotpath?.requestBudget).toMatchObject({
+    expect(window.__lensletBrowseHotpath?.requestBudget).toMatchObject({
       limits: { folders: 2, thumb: 6, file: 3 },
       inflight: { folders: 0, thumb: 0, file: 0 },
       queued: { folders: 0, thumb: 0, file: 0 },
@@ -295,39 +260,24 @@ describe('browse request budget', () => {
   })
 
   it('keeps endpoint peaks within configured limits', async () => {
-    const endpoints = [
-      { name: 'folders' as const, limit: 2 },
-      { name: 'thumb' as const, limit: 6 },
-      { name: 'file' as const, limit: 3 },
-    ]
-    const runs: EndpointRun[] = []
+    const limits = { folders: 2, thumb: 6, file: 3 }
+    const batches = (['folders', 'thumb', 'file'] as const).map(endpoint =>
+      Array.from({ length: limits[endpoint] + 1 }, () => queueRequest(endpoint)),
+    )
 
-    for (const endpoint of endpoints) {
-      for (let idx = 0; idx < endpoint.limit + 1; idx += 1) {
-        const deferred = createDeferred<number>()
-        const task = runWithRequestBudget(endpoint.name, () => ({ promise: deferred.promise }))
-        runs.push({ endpoint: endpoint.name, deferred, task })
-      }
-    }
+    const queued = getBrowseRequestBudgetSnapshot()
+    expect(queued.inflight).toEqual(limits)
+    expect(queued.queued).toEqual({ folders: 1, thumb: 1, file: 1 })
 
-    const queuedSnapshot = getBrowseRequestBudgetSnapshot()
-    expect(queuedSnapshot.inflight).toEqual({ folders: 2, thumb: 6, file: 3 })
-    expect(queuedSnapshot.queued).toEqual({ folders: 1, thumb: 1, file: 1 })
-
-    for (const endpoint of endpoints) {
-      const endpointRuns = runs.filter((run) => run.endpoint === endpoint.name)
-      endpointRuns[0].deferred.resolve(1)
-      await expect(endpointRuns[0].task.promise).resolves.toBe(1)
+    for (const [first] of batches) {
+      first.resolve(1)
+      await expect(first.promise).resolves.toBe(1)
     }
     await Promise.resolve()
-
-    for (const run of runs.slice(1)) {
-      run.deferred.resolve(2)
-    }
-    await Promise.all(runs.slice(1).map((run) => run.task.promise))
+    await complete(batches.flatMap(batch => batch.slice(1)), 2)
 
     const snapshot = getBrowseRequestBudgetSnapshot()
-    expect(snapshot.peakInflight).toEqual({ folders: 2, thumb: 6, file: 3 })
+    expect(snapshot.peakInflight).toEqual(limits)
     expect(snapshot.inflight).toEqual({ folders: 0, thumb: 0, file: 0 })
     expect(snapshot.queued).toEqual({ folders: 0, thumb: 0, file: 0 })
   })
@@ -335,25 +285,23 @@ describe('browse request budget', () => {
   it('admits chart batches alongside the page without expanding background pagination', async () => {
     const started: number[] = []
     const requests = ['folders', 'facets', 'facets', 'facets', 'facets', 'folders'] as const
-    const work = requests.map(() => createDeferred<number>())
-    const tasks = requests.map((kind, index) => runWithRequestBudget(kind, () => {
-      started.push(index)
-      return { promise: work[index].promise }
-    }, index === 5 ? 'visible' : 'demand'))
+    const tasks = requests.map((kind, index) =>
+      queueRequest(kind, index === 5 ? 'visible' : 'demand', () => started.push(index)),
+    )
     await Promise.resolve()
     expect(started).toEqual([0, 1, 2, 3])
     tasks[4].abort?.()
     await expect(tasks[4].promise).rejects.toMatchObject({ name: 'AbortError' })
     for (const i of [1, 2]) {
-      work[i].resolve(i)
+      tasks[i].resolve(i)
       await tasks[i].promise
     }
     expect(started).toEqual([0, 1, 2, 3])
-    work[3].resolve(3)
+    tasks[3].resolve(3)
     await tasks[3].promise
     expect(started).toEqual([0, 1, 2, 3, 5])
     for (const i of [0, 5]) {
-      work[i].resolve(i)
+      tasks[i].resolve(i)
       await tasks[i].promise
     }
     expect(getBrowseRequestBudgetSnapshot().limits.folders).toBe(2)
@@ -361,39 +309,24 @@ describe('browse request budget', () => {
 
   it('enforces endpoint in-flight caps and queues overflow', async () => {
     const started: number[] = []
-    const d1 = createDeferred<number>()
-    const d2 = createDeferred<number>()
-    const d3 = createDeferred<number>()
-
-    const r1 = runWithRequestBudget('folders', () => {
-      started.push(1)
-      return { promise: d1.promise }
-    })
-    const r2 = runWithRequestBudget('folders', () => {
-      started.push(2)
-      return { promise: d2.promise }
-    })
-    const r3 = runWithRequestBudget('folders', () => {
-      started.push(3)
-      return { promise: d3.promise }
-    })
+    const [first, second, third] = [1, 2, 3].map(id => queueRequest('folders', undefined, () => started.push(id)))
 
     expect(started).toEqual([1, 2])
     expect(getBrowseRequestBudgetSnapshot().inflight.folders).toBe(2)
     expect(getBrowseRequestBudgetSnapshot().queued.folders).toBe(1)
 
-    d1.resolve(11)
-    await expect(r1.promise).resolves.toBe(11)
+    first.resolve(11)
+    await expect(first.promise).resolves.toBe(11)
     await Promise.resolve()
 
     expect(started).toEqual([1, 2, 3])
     expect(getBrowseRequestBudgetSnapshot().inflight.folders).toBe(2)
     expect(getBrowseRequestBudgetSnapshot().queued.folders).toBe(0)
 
-    d2.resolve(22)
-    d3.resolve(33)
-    await expect(r2.promise).resolves.toBe(22)
-    await expect(r3.promise).resolves.toBe(33)
+    second.resolve(22)
+    third.resolve(33)
+    await expect(second.promise).resolves.toBe(22)
+    await expect(third.promise).resolves.toBe(33)
 
     const snapshot = getBrowseRequestBudgetSnapshot()
     expect(snapshot.inflight.folders).toBe(0)
@@ -401,14 +334,7 @@ describe('browse request budget', () => {
   })
 
   it('prioritizes the active photo, then visible photos, then the newest nearby rows', async () => {
-    const started: string[] = []
-    const firstBatch = createDeferred<void>()
-    const load = (name: string, priority: 'demand' | 'visible' | 'prefetch') =>
-      runWithRequestBudget('thumb', () => {
-        started.push(name)
-        return { promise: firstBatch.promise }
-      }, priority)
-
+    const { started, load, release } = thumbnailBatch()
     const previous = load('previous', 'prefetch')
     const canceled = load('left the window', 'prefetch')
     const visible = Array.from({ length: 8 }, (_, i) => load(String(i), 'visible'))
@@ -418,20 +344,14 @@ describe('browse request budget', () => {
     await expect(canceled.promise).rejects.toMatchObject({ name: 'AbortError' })
     expect(started).toEqual(['active', '0', '1', '2', '3', '4'])
     const jump = load('jump', 'demand')
-    firstBatch.resolve()
+    release()
     await Promise.all([...visible, previous, next, active, jump].map(task => task.promise))
     expect(started).toEqual(['active', '0', '1', '2', '3', '4', 'jump', '5', '6', '7', 'next', 'previous'])
     expect(getBrowseRequestBudgetSnapshot().peakInflight.thumb).toBe(6)
   })
 
   it('keeps a viewport slot during fast motion and restores visible order when motion stops', async () => {
-    const started: string[] = []
-    const batch = createDeferred<void>()
-    const load = (name: string, priority: 'visible' | 'incoming' | 'demand') =>
-      runWithRequestBudget('thumb', () => {
-        started.push(name)
-        return { promise: batch.promise }
-      }, priority)
+    const { started, load, release } = thumbnailBatch()
     const visible = Array.from({ length: 7 }, (_, i) => load(`visible-${i}`, 'visible'))
     const arriving = Array.from({ length: 7 }, (_, i) => load(`incoming-${i}`, 'incoming'))
     await Promise.resolve()
@@ -440,7 +360,7 @@ describe('browse request budget', () => {
     ])
     const target = load('destination', 'demand')
     for (const row of arriving) row.prioritize?.('prefetch', true)
-    batch.resolve()
+    release()
     await Promise.all([...visible, ...arriving, target].map(task => task.promise))
     expect(started.slice(6)).toEqual([
       'destination', 'visible-1', 'visible-2', 'visible-3', 'visible-4', 'visible-5', 'visible-6',
@@ -449,56 +369,35 @@ describe('browse request budget', () => {
   })
 
   it('counts the current viewport even when an active transfer scrolls out', async () => {
-    const started: string[] = []
-    const batch = createDeferred<void>()
-    const release = createDeferred<void>()
-    const load = (name: string, priority: 'visible' | 'incoming') =>
-      runWithRequestBudget('thumb', () => {
-        started.push(name)
-        return { promise: name === 'incoming-6' ? release.promise : batch.promise }
-      }, priority)
+    const { started, load, release } = thumbnailBatch()
+    const incoming = deferred<void>()
     const outgoing = load('outgoing', 'visible')
     const current = load('current', 'visible')
-    const arriving = Array.from({ length: 7 }, (_, i) => load(`incoming-${i}`, 'incoming'))
+    const arriving = Array.from({ length: 7 }, (_, i) =>
+      load('incoming-' + i, 'incoming', i === 6 ? incoming : undefined),
+    )
     await Promise.resolve()
     outgoing.prioritize?.('prefetch', true)
-    release.resolve()
+    incoming.resolve()
     await arriving[6].promise
-    batch.resolve()
+    release()
     await Promise.all([outgoing, current, ...arriving].map(task => task.promise))
     expect(started[6]).toBe('current')
   })
 
   it('cancels queued and in-flight endpoint requests', async () => {
-    const d1 = createDeferred<number>()
-    const d2 = createDeferred<number>()
-    const d3 = createDeferred<number>()
-    const d4 = createDeferred<number>()
-    const abortCalls = { count: 0 }
-
-    const makeTask = (deferred: ReturnType<typeof createDeferred<number>>) => runWithRequestBudget('file', () => ({
-      promise: deferred.promise,
-      abort: () => {
-        abortCalls.count += 1
-      },
-    }))
-
-    const r1 = makeTask(d1)
-    const r2 = makeTask(d2)
-    const r3 = makeTask(d3)
-    const r4 = makeTask(d4)
+    const abort = vi.fn()
+    const tasks = Array.from({ length: 4 }, () =>
+      runWithRequestBudget('file', () => ({ promise: new Promise<void>(() => {}), abort })),
+    )
 
     expect(getBrowseRequestBudgetSnapshot().inflight.file).toBe(3)
     expect(getBrowseRequestBudgetSnapshot().queued.file).toBe(1)
 
     cancelBrowseRequests(['file'])
 
-    await expect(r1.promise).rejects.toMatchObject({ name: 'AbortError' })
-    await expect(r2.promise).rejects.toMatchObject({ name: 'AbortError' })
-    await expect(r3.promise).rejects.toMatchObject({ name: 'AbortError' })
-    await expect(r4.promise).rejects.toMatchObject({ name: 'AbortError' })
-
-    expect(abortCalls.count).toBe(3)
+    for (const task of tasks) await expect(task.promise).rejects.toMatchObject({ name: 'AbortError' })
+    expect(abort).toHaveBeenCalledTimes(3)
     const snapshot = getBrowseRequestBudgetSnapshot()
     expect(snapshot.inflight.file).toBe(0)
     expect(snapshot.queued.file).toBe(0)

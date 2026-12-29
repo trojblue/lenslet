@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { makeDerivedMetricSpec } from '../../../lib/__tests__/fixtures'
 import {
   browseProjectionForViewState,
   browseProjectionUnavailableReason,
@@ -91,14 +92,10 @@ describe('resolveBrowseCapabilityKeys', () => {
           { categoricalIn: { key: 'source_column', values: ['target'] } },
         ],
       },
-      derivedMetric: {
-        version: 1,
-        id: 'rubric_1',
+      derivedMetric: makeDerivedMetricSpec({
         name: 'Rubric',
-        intercept: 0,
         numericTerms: [{ key: 'input', weight: 1, missing: 'invalid', zNormalize: false }],
-        categoricalTerms: [],
-      },
+      }),
     })).toEqual({
       metric_keys: ['@derived/rubric_1', 'filtered', 'partial', 'sorted'],
       categorical_keys: ['source_column'],

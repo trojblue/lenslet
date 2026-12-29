@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { QueryClient } from '@tanstack/react-query'
+import { mockAbortableFetch } from './browser'
+import { makeDerivedMetricSpec } from '../../lib/__tests__/fixtures'
 import { BACKEND_BROWSE_PAGE_SIZE } from '../../lib/constants'
 import { bindWorkspace } from '../../lib/workspace'
 import { api, buildFolderQuery } from '../client'
@@ -30,6 +32,21 @@ import {
   type BrowseQueryOptions,
 } from '../folders'
 
+const byName = { kind: 'builtin', key: 'name', dir: 'asc' } as const
+
+function browseOptions(overrides: Partial<BrowseQueryOptions> = {}): BrowseQueryOptions {
+  return {
+    path: '/shots',
+    filters: { and: [] },
+    sort: { kind: 'builtin', key: 'added', dir: 'desc' },
+    ...overrides,
+  }
+}
+
+function mockFolderResponse(payload: unknown) {
+  return vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(payload))
+}
+
 afterEach(() => {
   vi.restoreAllMocks()
   cancelBrowseRequests()
@@ -41,14 +58,8 @@ describe('folder api query helpers', () => {
   it('binds every gallery projection and similarity lookup to the displayed image column', async () => {
     vi.stubGlobal('window', { location: new URL('http://gallery.test') })
     const unbind = bindWorkspace('gallery', 'http://gallery.test', vi.fn(), () => 'original')
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
-      new Response(JSON.stringify({ items: [], folders: [], total_items: 0 }), {
-        status: 200, headers: { 'content-type': 'application/json' },
-      }),
-    )
-    const query = buildBrowseQueryRequest({
-      path: '/', recursive: true, filters: { and: [] }, sort: { kind: 'builtin', key: 'name', dir: 'asc' },
-    })
+    const fetchSpy = mockFolderResponse({ items: [], folders: [], total_items: 0 })
+    const query = buildBrowseQueryRequest(browseOptions({ path: '/', recursive: true, sort: byName }))
     try {
       await Promise.all([
         api.getFolder('/'), api.getFolderCount('/'), api.getFolderFields('/'), api.getFolderPaths(),
@@ -66,45 +77,23 @@ describe('folder api query helpers', () => {
     }
   })
 
-  it('builds recursive query params', () => {
-    const query = buildFolderQuery('/shots', { recursive: true })
-    const params = new URLSearchParams(query)
-
+  it.each([undefined, true])('builds recursive query params (count only %s)', countOnly => {
+    const params = new URLSearchParams(buildFolderQuery('/shots', { recursive: true, countOnly }))
     expect(params.get('path')).toBe('/shots')
     expect(params.get('recursive')).toBe('1')
-  })
-
-  it('builds recursive count-only query params', () => {
-    const query = buildFolderQuery('/shots', { recursive: true, countOnly: true })
-    const params = new URLSearchParams(query)
-
-    expect(params.get('recursive')).toBe('1')
-    expect(params.get('count_only')).toBe('1')
+    expect(params.get('count_only')).toBe(countOnly ? '1' : null)
   })
 
   it('fetches folder paths from the dedicated endpoint', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(
-        JSON.stringify({ paths: ['/', '/shots', '/shots/day-1'] }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      ),
-    )
-
-    await expect(api.getFolderPaths()).resolves.toEqual({
-      paths: ['/', '/shots', '/shots/day-1'],
-    })
+    const result = { paths: ['/', '/shots', '/shots/day-1'] }
+    const fetchSpy = mockFolderResponse(result)
+    await expect(api.getFolderPaths()).resolves.toEqual(result)
     expect(fetchSpy).toHaveBeenCalledTimes(1)
     expect(String(fetchSpy.mock.calls[0][0])).toContain('/folders/paths')
   })
 
   it('fetches recursive folder counts as numbers', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(
-        JSON.stringify({ path: '/shots', generated_at: 1, items: [], folders: [], total_items: 42 }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      ),
-    )
-
+    const fetchSpy = mockFolderResponse({ path: '/shots', generated_at: 1, items: [], folders: [], total_items: 42 })
     await expect(api.getFolderCount('/shots')).resolves.toBe(42)
     const url = new URL(String(fetchSpy.mock.calls[0][0]), 'http://localhost')
     expect(url.pathname).toBe('/folders')
@@ -125,9 +114,7 @@ describe('folder api query helpers', () => {
       started.push(pathname === '/folders' ? searchParams.get('path')! : pathname)
       return Response.json({ items: [], folders: [], total_items: 0 })
     })
-    const body = buildBrowseQueryRequest({
-      path: '/', filters: { and: [] }, sort: { kind: 'builtin', key: 'name', dir: 'asc' },
-    })
+    const body = buildBrowseQueryRequest(browseOptions({ path: '/', sort: byName }))
     // The child tree registers both reads before the parent registers the page.
     await Promise.all([
       client.fetchQuery(folderQueryOptions('/', false, { countOnly: true, priority: tree })),
@@ -140,42 +127,25 @@ describe('folder api query helpers', () => {
   })
 
   it('posts query-shaped folder facets to the dedicated endpoint', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          version: 1,
-          path: '/shots',
-          generated_at: 'test',
-          total_items: 2,
-          metric_keys: [],
-          categorical_keys: ['original_source'],
-          metrics: {},
-          categoricals: {
-            original_source: {
-              values: [{ value: 'gt', population_count: 2 }],
-            },
-          },
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      ),
-    )
-
-    const body = buildBrowseQueryRequest({
+    const categoricals = { original_source: { values: [{ value: 'gt', population_count: 2 }] } }
+    const fetchSpy = mockFolderResponse({
+      version: 1,
       path: '/shots',
+      generated_at: 'test',
+      total_items: 2,
+      metric_keys: [],
+      categorical_keys: ['original_source'],
+      metrics: {},
+      categoricals,
+    })
+
+    const body = buildBrowseQueryRequest(browseOptions({
       recursive: true,
       filters: { and: [{ categoricalIn: { key: 'source', values: ['gt'] } }] },
-      sort: { kind: 'builtin', key: 'added', dir: 'desc' },
       textQuery: 'cat',
       randomSeed: 7,
-    })
-    await expect(api.queryFolderFacets(body)).resolves.toMatchObject({
-      path: '/shots',
-      categoricals: {
-        original_source: {
-          values: [{ value: 'gt', population_count: 2 }],
-        },
-      },
-    })
+    }))
+    await expect(api.queryFolderFacets(body)).resolves.toMatchObject({ path: '/shots', categoricals })
     const [requestUrl, init] = fetchSpy.mock.calls[0]
     const url = new URL(String(requestUrl), 'http://localhost')
     expect(url.pathname).toBe('/folders/facets')
@@ -220,12 +190,7 @@ describe('folder api query helpers', () => {
   })
 
   it('anchors only the initial browse window and keeps analysis identity stable', () => {
-    const base: BrowseQueryOptions = {
-      path: '/shots',
-      recursive: true,
-      filters: { and: [] },
-      sort: { kind: 'builtin', key: 'name', dir: 'asc' },
-    }
+    const base = browseOptions({ recursive: true, sort: byName })
     const anchored = { ...base, anchorPath: '/shots/img0792.jpg' }
 
     expect(buildBrowseQueryRequest(anchored, 0).anchor_path).toBe('/shots/img0792.jpg')
@@ -248,10 +213,10 @@ describe('folder api query helpers', () => {
   })
 
   it('shortens only the first unanchored page without changing the analyzed population', () => {
-    const base: BrowseQueryOptions = {
-      path: '/shots', filters: { and: [{ metricRange: { key: 'score', min: 0.5 } }] },
+    const base = browseOptions({
+      filters: { and: [{ metricRange: { key: 'score', min: 0.5 } }] },
       sort: { kind: 'metric', key: 'score', dir: 'desc' },
-    }
+    })
     const fast = { ...base, initialLimit: 256 }
     expect(buildBrowseQueryRequest(fast)).toMatchObject({ offset: 0, limit: 256 })
     expect(buildBrowseQueryRequest(fast, 256)).toMatchObject({ offset: 256, limit: 1000 })
@@ -265,9 +230,7 @@ describe('folder api query helpers', () => {
   })
 
   it('seeks by filtered index without re-anchoring adjacent pages or changing the population', () => {
-    const base: BrowseQueryOptions = {
-      path: '/shots', filters: { and: [] }, sort: { kind: 'builtin', key: 'name', dir: 'asc' },
-    }
+    const base = browseOptions({ sort: byName })
     const seek = { ...base, anchorIndex: 199999 }
     const resolved = { ...seek, anchorPath: '/shots/chosen.jpg' }
     expect(buildBrowseQueryRequest(seek)).toMatchObject({ offset: 199499, limit: 1000 })
@@ -280,13 +243,11 @@ describe('folder api query helpers', () => {
   })
 
   it('seeks once by score, then refreshes by image without changing the window identity', () => {
-    const initial: BrowseQueryOptions = {
-      path: '/shots',
+    const initial = browseOptions({
       recursive: true,
-      filters: { and: [] },
       sort: { kind: 'metric', key: 'score', dir: 'desc' },
       anchorValue: 0,
-    }
+    })
     const resolved = { ...initial, anchorPath: '/shots/closest.jpg' }
     expect(buildBrowseQueryRequest(initial).anchor_value).toBe(0)
     expect(buildBrowseQueryRequest(resolved).anchor_value).toBeUndefined()
@@ -301,63 +262,34 @@ describe('folder api query helpers', () => {
   })
 
   it('includes valid derived metrics in browse-query request bodies', () => {
-    const request = buildBrowseQueryRequest({
-      path: '/shots',
-      recursive: true,
-      filters: { and: [] },
-      sort: { kind: 'metric', key: '@derived/rubric_1', dir: 'desc' },
-      derivedMetric: {
-        version: 1,
-        id: 'rubric_1',
-        name: 'Rubric score',
-        intercept: 0,
-        numericTerms: [{ key: 'q1', weight: 1, missing: 'invalid', zNormalize: false }],
-        categoricalTerms: [{ key: 'dataset_from', value: 'gt', weight: 3 }],
-      },
-    })
-
-    expect(request.derived_metric).toEqual({
-      version: 1,
-      id: 'rubric_1',
-      name: 'Rubric score',
-      intercept: 0,
-      numericTerms: [{ key: 'q1', weight: 1, missing: 'invalid', zNormalize: false }],
+    const derivedMetric = makeDerivedMetricSpec({
       categoricalTerms: [{ key: 'dataset_from', value: 'gt', weight: 3 }],
     })
+    const request = buildBrowseQueryRequest(browseOptions({
+      recursive: true,
+      sort: { kind: 'metric', key: '@derived/rubric_1', dir: 'desc' },
+      derivedMetric: structuredClone(derivedMetric),
+    }))
+    expect(request.derived_metric).toEqual(derivedMetric)
   })
 
   it('keys analysis queries by semantic request variables only', () => {
-    const base: BrowseQueryOptions = {
-      path: '/shots',
-      recursive: true,
-      filters: { and: [] },
-      sort: { kind: 'builtin', key: 'added', dir: 'desc' },
-      textQuery: '',
-      randomSeed: 1,
-    }
-
+    const base = browseOptions({ recursive: true, textQuery: '', randomSeed: 1 })
     const key = (overrides: Partial<BrowseQueryOptions> = {}) => (
       JSON.stringify(analysisQueryKey({ ...base, ...overrides }))
     )
 
     expect(key({ path: '/other' })).not.toBe(key())
+    const search = { path: '/Album', textQuery: 'source:pixiv rain' }
+    expect(key({ ...search, textQuery: ' source:pixiv   rain ' })).toBe(key(search))
+    expect(key({ ...search, path: '/Album ' })).not.toBe(key(search))
     expect(key({ filters: { and: [{ categoricalIn: { key: 'source', values: ['target'] } }] } })).not.toBe(key())
-    expect(key({ sort: { kind: 'builtin', key: 'name', dir: 'asc' } })).not.toBe(key())
+    expect(key({ sort: byName })).not.toBe(key())
     expect(key({ textQuery: 'cat' })).not.toBe(key())
     expect(key({ randomSeed: 2 })).toBe(key())
-    expect(key({ sort: { kind: 'builtin', key: 'random', dir: 'asc' }, randomSeed: 2 })).not.toBe(
-      key({ sort: { kind: 'builtin', key: 'random', dir: 'asc' } }),
-    )
-    expect(key({
-      derivedMetric: {
-        version: 1,
-        id: 'rubric_1',
-        name: 'Rubric score',
-        intercept: 0,
-        numericTerms: [{ key: 'q1', weight: 1, missing: 'invalid', zNormalize: false }],
-        categoricalTerms: [],
-      },
-    })).not.toBe(key())
+    const random = { kind: 'builtin', key: 'random', dir: 'asc' } as const
+    expect(key({ sort: random, randomSeed: 2 })).not.toBe(key({ sort: random }))
+    expect(key({ derivedMetric: makeDerivedMetricSpec() })).not.toBe(key())
     expect(key({ unsupportedToken: 'derived-filter' })).not.toBe(key())
     expect(key({ unsupportedToken: ' derived-filter ' })).toBe(key({ unsupportedToken: 'derived-filter' }))
     expect(key({ projection: { metric_keys: ['score'], categorical_keys: [] } })).toBe(key())
@@ -366,11 +298,7 @@ describe('folder api query helpers', () => {
   })
 
   it('normalizes facet fields without changing analysis identity', () => {
-    const base: BrowseQueryOptions = {
-      path: '/shots',
-      filters: { and: [] },
-      sort: { kind: 'builtin', key: 'added', dir: 'desc' },
-    }
+    const base = browseOptions()
     const request = buildBrowseQueryRequest({
       ...base,
       facetFields: {
@@ -394,11 +322,10 @@ describe('folder api query helpers', () => {
   })
 
   it('keys the histogram scale by batch without starting a new gallery analysis', () => {
-    const base: BrowseQueryOptions = {
+    const base = browseOptions({
       path: '/runs',
       filters: { and: [{ metricRange: { key: 'score3', max: 1 } }] },
-      sort: { kind: 'builtin', key: 'added', dir: 'desc' },
-    }
+    })
     const keys = Array.from({ length: 25 }, (_, index) => `score${index}`)
     const fields = {
       metric_keys: keys,
@@ -420,9 +347,7 @@ describe('folder api query helpers', () => {
   it('caches separate histogram scales for a literal __proto__ column', () => {
     const client = new QueryClient()
     const key = (max: number) => folderFacetsQueryKey({
-      path: '/runs',
-      filters: { and: [] },
-      sort: { kind: 'builtin', key: 'added', dir: 'desc' },
+      ...browseOptions({ path: '/runs' }),
       facetFields: {
         metric_keys: ['__proto__'], categorical_keys: [],
         histogram_domains: { ['__proto__']: { min: 0, max } },
@@ -494,10 +419,7 @@ describe('folder api query helpers', () => {
   it('shares the first chart read, then requests only changed fields and isolates failures', async () => {
     const client = new QueryClient()
     const pair = { metric_keys: ['quality'], categorical_keys: ['scene'] }
-    const options: BrowseQueryOptions = {
-      path: '/run', generationToken: '1', filters: { and: [] },
-      sort: { kind: 'builtin', key: 'added', dir: 'desc' }, facetFields: pair,
-    }
+    const options = browseOptions({ path: '/run', generationToken: '1', facetFields: pair })
     const first = planFacetBatches(client, options, [])
     const target = { ...options, facetFields: { ...pair, metric_keys: ['detail'] } }
     const cold = planFacetBatches(client, target, [])
@@ -541,10 +463,11 @@ describe('folder api query helpers', () => {
       metric_keys: ['score'], categorical_keys: ['scene'],
       histogram_domains: { score: { min: -1, max: 1 } },
     }
-    const options: BrowseQueryOptions = {
-      path: '/run', filters: { and: [{ metricRange: { key: 'score', min: 0 } }] },
-      sort: { kind: 'builtin', key: 'added', dir: 'desc' }, facetFields: fields,
-    }
+    const options = browseOptions({
+      path: '/run',
+      filters: { and: [{ metricRange: { key: 'score', min: 0 } }] },
+      facetFields: fields,
+    })
     const first = planFacetBatches(client, options, [])
     const changed = { ...fields, categorical_keys: ['split'] }
     const target = { ...options, facetFields: changed }
@@ -577,60 +500,32 @@ describe('folder api query helpers', () => {
   })
 
   it('normalizes unsupported metric intent in browse-query request bodies', () => {
-    const request = buildBrowseQueryRequest({
-      path: '/shots',
-      recursive: true,
-      filters: { and: [] },
-      sort: { kind: 'builtin', key: 'added', dir: 'desc' },
-      unsupportedToken: ' derived   filter ',
-    })
-
+    const options = browseOptions({ recursive: true, unsupportedToken: ' derived   filter ' })
+    const request = buildBrowseQueryRequest(options)
     expect(request.unsupported_metric_intent).toBe('derived filter')
   })
 
   it('keeps window request tokens separate from analysis query identity', () => {
-    const base: BrowseQueryOptions = {
-      path: '/shots',
-      recursive: true,
-      filters: { and: [] },
-      sort: { kind: 'builtin', key: 'added', dir: 'desc' },
-      textQuery: 'cat',
-      randomSeed: 1,
-    }
+    const base = browseOptions({ recursive: true, textQuery: 'cat', randomSeed: 1 })
+    const analysis = analysisQueryKey(base)
+    const token = JSON.stringify(windowRequestToken(base, 0))
+    const generation = { ...base, generationToken: 'gen-2' }
+    const projection = { metric_keys: ['score'], categorical_keys: [] }
 
-    const analysis = JSON.stringify(analysisQueryKey(base))
-    expect(JSON.stringify(analysisQueryKey({ ...base, limit: 20 }))).toBe(analysis)
-    expect(JSON.stringify(windowRequestToken(base, 0))).not.toBe(JSON.stringify(windowRequestToken(base, 20)))
-    expect(JSON.stringify(windowRequestToken(base, 0))).not.toBe(JSON.stringify(windowRequestToken({ ...base, limit: 20 }, 0)))
-    expect(JSON.stringify(windowRequestToken(base, 0))).not.toBe(JSON.stringify(windowRequestToken(base, 0, 'gen-2')))
-    expect(JSON.stringify(browseQueryKey({ ...base, generationToken: 'gen-2' }))).toBe(
-      JSON.stringify(windowRequestToken(base, 0, 'gen-2')),
-    )
-    expect(JSON.stringify(windowRequestToken(base, 0))).not.toBe(JSON.stringify(windowRequestToken({
-      ...base,
-      projection: { metric_keys: ['score'], categorical_keys: [] },
-    }, 0)))
-    expect(JSON.stringify(browseQueryKey(base))).toBe(JSON.stringify(windowRequestToken(base, 0)))
-    expect(JSON.stringify(folderFacetsQueryKey(base))).toBe(JSON.stringify([
-      'folder-facets',
-      analysisQueryKey(base),
-      null,
-      null,
-    ]))
-    expect(folderFacetsQueryKey({ ...base, generationToken: 'gen-2' })).not.toEqual(
-      folderFacetsQueryKey(base),
-    )
+    expect(JSON.stringify(analysisQueryKey({ ...base, limit: 20 }))).toBe(JSON.stringify(analysis))
+    expect(token).not.toBe(JSON.stringify(windowRequestToken(base, 20)))
+    expect(token).not.toBe(JSON.stringify(windowRequestToken({ ...base, limit: 20 }, 0)))
+    expect(token).not.toBe(JSON.stringify(windowRequestToken(base, 0, 'gen-2')))
+    expect(token).not.toBe(JSON.stringify(windowRequestToken({ ...base, projection }, 0)))
+    expect(JSON.stringify(browseQueryKey(generation))).toBe(JSON.stringify(windowRequestToken(base, 0, 'gen-2')))
+    expect(JSON.stringify(browseQueryKey(base))).toBe(token)
+    expect(JSON.stringify(folderFacetsQueryKey(base))).toBe(JSON.stringify(['folder-facets', analysis, null, null]))
+    expect(folderFacetsQueryKey(generation)).not.toEqual(folderFacetsQueryKey(base))
   })
 
   it('keeps the loaded page span only when adding fields to the same browse window', () => {
     const client = new QueryClient()
-    const options: BrowseQueryOptions = {
-      path: '/set',
-      recursive: true,
-      filters: { and: [] },
-      sort: { kind: 'builtin', key: 'added', dir: 'desc' },
-      generationToken: 'session-1',
-    }
+    const options = browseOptions({ path: '/set', recursive: true, generationToken: 'session-1' })
     const window = { pageParams: [0, 1000], pages: [{ offset: 0 }, { offset: 1000 }] }
     client.setQueryData(browseQueryKey(options), window)
     const projected = { ...options, projection: { metric_keys: ['composition'], categorical_keys: [] } }
@@ -649,13 +544,7 @@ describe('folder api query helpers', () => {
   })
 
   it('increments semantic revisions independently from pagination and projection', () => {
-    const base: BrowseQueryOptions = {
-      path: '/shots',
-      recursive: true,
-      filters: { and: [] },
-      sort: { kind: 'builtin', key: 'added', dir: 'desc' },
-      textQuery: '',
-    }
+    const base = browseOptions({ recursive: true, textQuery: '' })
     const firstKey = analysisQueryKey(base)
     const first = semanticQueryRevision(firstKey)
 
@@ -665,26 +554,15 @@ describe('folder api query helpers', () => {
   })
 
   it('tracks semantic revisions independently for browse and population analyses', () => {
-    const base: BrowseQueryOptions = {
-      path: '/shots',
-      filters: { and: [] },
-      sort: { kind: 'builtin', key: 'added', dir: 'desc' },
-    }
+    const base = browseOptions()
     const browseRevision = semanticQueryRevision(analysisQueryKey(base))
-    const populationRevision = semanticQueryRevision(
-      analysisQueryKey({ ...base, textQuery: 'population' }),
-      'metrics-population',
+    const populationRevision = (textQuery: string) => semanticQueryRevision(
+      analysisQueryKey({ ...base, textQuery }), 'metrics-population',
     )
-
+    const initial = populationRevision('population')
     expect(semanticQueryRevision(analysisQueryKey(base))).toBe(browseRevision)
-    expect(semanticQueryRevision(
-      analysisQueryKey({ ...base, textQuery: 'population' }),
-      'metrics-population',
-    )).toBe(populationRevision)
-    expect(semanticQueryRevision(
-      analysisQueryKey({ ...base, textQuery: 'next' }),
-      'metrics-population',
-    )).toBe(populationRevision + 1)
+    expect(populationRevision('population')).toBe(initial)
+    expect(populationRevision('next')).toBe(initial + 1)
     expect(semanticQueryRevision(analysisQueryKey(base))).toBe(browseRevision)
   })
 
@@ -718,11 +596,7 @@ describe('folder api query helpers', () => {
   })
 
   it('starts a reloaded tab above its prior in-memory revision without another storage key', () => {
-    const options: BrowseQueryOptions = {
-      path: '/shots',
-      filters: { and: [] },
-      sort: { kind: 'builtin', key: 'added', dir: 'desc' },
-    }
+    const options = browseOptions()
     vi.spyOn(Date, 'now').mockReturnValue(100)
     resetSemanticQueryRevisionForTests()
     const beforeReload = semanticQueryRevision(analysisQueryKey(options))
@@ -736,8 +610,7 @@ describe('folder api query helpers', () => {
     const score = '@derived/score_v1'
     const raw = '__proto__'
     const body = buildBrowseQueryRequest({
-      path: '/shots',
-      filters: { and: [] },
+      ...browseOptions(),
       sort: { kind: 'metric', key: raw, dir: 'desc' },
       projection: { metric_keys: [raw, score], categorical_keys: [] },
     })
@@ -746,7 +619,7 @@ describe('folder api query helpers', () => {
       metric_keys: [raw, score],
       derived_metric_status: { key: score, status },
     }
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(page)))
+    mockFolderResponse(page)
     const [empty, zero] = (await api.queryFolder(body)).items
     expect(empty.metrics?.[raw]).toBeNull()
     expect(empty.metrics?.[score]).toBe(status === 'applied' ? null : undefined)
@@ -754,30 +627,23 @@ describe('folder api query helpers', () => {
   })
 
   it('uses separate analysis identities with explicit semantic revisions', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
-      new Response(JSON.stringify({
-        path: '/shots',
-        generated_at: 'test',
-        generation_token: 'gen',
-        order_token: 'order',
-        request_token: 'req',
-        analysis_query_key: 'analysis',
-        scope_total: 0,
-        filtered_total: 0,
-        offset: 0,
-        limit: 10,
-        items: [],
-        folders: [],
-        metric_keys: [],
-        categorical_keys: [],
-      }), { status: 200, headers: { 'content-type': 'application/json' } }),
-    )
-    const body = buildBrowseQueryRequest({
+    const fetchSpy = mockFolderResponse({
       path: '/shots',
-      filters: { and: [] },
-      sort: { kind: 'builtin', key: 'added', dir: 'desc' },
+      generated_at: 'test',
+      generation_token: 'gen',
+      order_token: 'order',
+      request_token: 'req',
+      analysis_query_key: 'analysis',
+      scope_total: 0,
+      filtered_total: 0,
+      offset: 0,
       limit: 10,
+      items: [],
+      folders: [],
+      metric_keys: [],
+      categorical_keys: [],
     })
+    const body = buildBrowseQueryRequest(browseOptions({ limit: 10 }))
 
     await api.queryFolder(body, { queryRevision: 7 })
     await api.queryFolderFacets(body, { queryRevision: 7 })
@@ -786,44 +652,22 @@ describe('folder api query helpers', () => {
       analysisChannel: 'metrics-population',
     })
 
-    const firstHeaders = new Headers(fetchSpy.mock.calls[0][1]?.headers)
-    const secondHeaders = new Headers(fetchSpy.mock.calls[1][1]?.headers)
-    const populationHeaders = new Headers(fetchSpy.mock.calls[2][1]?.headers)
-    expect(firstHeaders.get('X-Lenslet-Query-Revision')).toBe('7')
-    expect(secondHeaders.get('X-Lenslet-Query-Revision')).toBe('7')
-    expect(firstHeaders.get('X-Lenslet-Client-Session')).toBeTruthy()
-    expect(secondHeaders.get('X-Lenslet-Client-Session')).toBe(
-      firstHeaders.get('X-Lenslet-Client-Session'),
-    )
-    expect(populationHeaders.get('X-Lenslet-Client-Session')).toBe(
-      `${firstHeaders.get('X-Lenslet-Client-Session')}:metrics-population`,
-    )
-    expect(populationHeaders.get('X-Lenslet-Query-Revision')).toBe('9')
+    const [page, facets, population] = fetchSpy.mock.calls.map(([, init]) => new Headers(init?.headers))
+    const session = page.get('X-Lenslet-Client-Session')
+    expect(session).toBeTruthy()
+    expect(page.get('X-Lenslet-Query-Revision')).toBe('7')
+    expect(facets.get('X-Lenslet-Query-Revision')).toBe('7')
+    expect(facets.get('X-Lenslet-Client-Session')).toBe(session)
+    expect(population.get('X-Lenslet-Client-Session')).toBe(session + ':metrics-population')
+    expect(population.get('X-Lenslet-Query-Revision')).toBe('9')
   })
 
   it('posts browse-query requests with abortable folder request budget coverage', async () => {
     resetBrowseRequestBudgetForTests()
     const controller = new AbortController()
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => (
-      new Promise<Response>((_resolve, reject) => {
-        const signal = init?.signal as AbortSignal
-        expect(signal).toBeInstanceOf(AbortSignal)
-        signal.addEventListener('abort', () => {
-          const error = new Error('aborted')
-          error.name = 'AbortError'
-          reject(error)
-        })
-      })
-    ))
+    const fetchSpy = mockAbortableFetch()
 
-    const body = buildBrowseQueryRequest({
-      path: '/shots',
-      recursive: true,
-      filters: { and: [] },
-      sort: { kind: 'builtin', key: 'added', dir: 'desc' },
-      textQuery: 'cat',
-      randomSeed: 7,
-    })
+    const body = buildBrowseQueryRequest(browseOptions({ recursive: true, textQuery: 'cat', randomSeed: 7 }))
     const promise = api.queryFolder(body, { signal: controller.signal })
 
     expect(getBrowseRequestBudgetSnapshot().inflight.folders).toBe(1)
@@ -839,22 +683,8 @@ describe('folder api query helpers', () => {
 
   it('dequeues browse-query requests when their caller aborts before a budget slot opens', async () => {
     resetBrowseRequestBudgetForTests()
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => (
-      new Promise<Response>((_resolve, reject) => {
-        const signal = init?.signal as AbortSignal
-        signal.addEventListener('abort', () => {
-          const error = new Error('aborted')
-          error.name = 'AbortError'
-          reject(error)
-        })
-      })
-    ))
-    const body = buildBrowseQueryRequest({
-      path: '/shots',
-      recursive: true,
-      filters: { and: [] },
-      sort: { kind: 'builtin', key: 'added', dir: 'desc' },
-    })
+    const fetchSpy = mockAbortableFetch()
+    const body = buildBrowseQueryRequest(browseOptions({ recursive: true }))
     const first = api.queryFolder(body).catch(() => undefined)
     const second = api.queryFolder({ ...body, offset: 1 }).catch(() => undefined)
     const queuedController = new AbortController()

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
+  type BuildCompareMetadataMatrixOptions,
+  type CompareMetadataMatrixInput,
   buildMetadataPathCopyPayload,
   buildJsonRenderNode,
   buildCompareMetadataMatrixFromNormalized,
@@ -14,6 +16,19 @@ import {
   normalizeMetadataRecord,
   normalizeMetadata,
 } from '../metadataCompare'
+
+const matrixOptions = { includePilInfo: false, maxDepth: 8, maxArray: 80 }
+
+function comparePair(
+  left: CompareMetadataMatrixInput['meta'],
+  right: CompareMetadataMatrixInput['meta'],
+  options: Partial<BuildCompareMetadataMatrixOptions> = {},
+) {
+  return buildCompareMetadataMatrix([
+    { path: '/a.png', label: 'A', meta: left },
+    { path: '/b.png', label: 'B', meta: right },
+  ], { ...matrixOptions, ...options })
+}
 
 describe('inspector metadata model utilities', () => {
   it('distinguishes equal filenames while leaving unique labels compact', () => {
@@ -57,12 +72,6 @@ describe('inspector metadata model utilities', () => {
       pil_info: { mode: 'RGBA' },
       nested: { score: 2, tags: ['a', 'b'] },
     }
-    const opts = {
-      includePilInfo: false,
-      maxDepth: 8,
-      maxArray: 80,
-    }
-
     const normalizedA = normalizeMetadataRecord(metaA)
     const normalizedB = normalizeMetadataRecord(metaB)
     expect(buildDisplayMetadata(metaA, false)).toEqual(
@@ -71,23 +80,11 @@ describe('inspector metadata model utilities', () => {
     expect(buildDisplayMetadata(metaA, true)).toEqual(
       buildDisplayMetadataFromNormalized(normalizedA, true),
     )
-    expect(
-      buildCompareMetadataMatrix(
-        [
-          { path: '/a.png', label: 'A', meta: metaA },
-          { path: '/b.png', label: 'B', meta: metaB },
-        ],
-        opts,
-      ),
-    ).toEqual(
-      buildCompareMetadataMatrixFromNormalized(
-        [
-          { path: '/a.png', label: 'A', normalizedMeta: normalizedA },
-          { path: '/b.png', label: 'B', normalizedMeta: normalizedB },
-        ],
-        opts,
-      ),
-    )
+    const normalized = buildCompareMetadataMatrixFromNormalized([
+      { path: '/a.png', label: 'A', normalizedMeta: normalizedA },
+      { path: '/b.png', label: 'B', normalizedMeta: normalizedB },
+    ], matrixOptions)
+    expect(comparePair(metaA, metaB)).toEqual(normalized)
   })
 
   it('builds typed render nodes with stable key-path metadata', () => {
@@ -188,22 +185,16 @@ describe('inspector metadata model utilities', () => {
     const matrix = buildCompareMetadataMatrix([
       { path: '/a.png', label: 'A', meta: plainPng },
       { path: '/b.jpg', label: 'B', meta: plainJpeg },
-    ], { includePilInfo: false, maxDepth: 8, maxArray: 80 })
+    ], matrixOptions)
     expect(matrix?.summary).toEqual({ totalRows: 0, differingRows: 0, missingValues: 0 })
     expect(matrix?.rows).toEqual([])
   })
 
   it('distinguishes missing keys, empty strings, nulls, literal dashes and mixed types', () => {
-    const matrix = buildCompareMetadataMatrix([
-      {
-        path: '/a.png', label: 'A',
-        meta: { absent: null, dash: '—', empty: '', flag: false, steps: 0, same: 'example', value: null },
-      },
-      {
-        path: '/b.png', label: 'B',
-        meta: { empty: 'x', flag: 'false', steps: '0', same: 'example', value: 'null' },
-      },
-    ], { includePilInfo: false, maxDepth: 8, maxArray: 80 })
+    const matrix = comparePair(
+      { absent: null, dash: '—', empty: '', flag: false, steps: 0, same: 'example', value: null },
+      { empty: 'x', flag: 'false', steps: '0', same: 'example', value: 'null' },
+    )
     expect(matrix?.summary).toEqual({ totalRows: 7, differingRows: 6, missingValues: 2 })
     const values = Object.fromEntries(matrix!.rows.map(({ key, values }) => [key, values]))
     expect(values.absent).toEqual([{ text: 'null', copyText: 'null' }, null])
@@ -215,53 +206,26 @@ describe('inspector metadata model utilities', () => {
   })
 
   it('compares unexpanded objects by content and preserves the boundaries of array elements', () => {
-    const matrix = buildCompareMetadataMatrix([
-      { path: '/a.png', label: 'A', meta: { object: { b: 1, a: 'two' }, list: ['a,b', 'c'] } },
-      { path: '/b.png', label: 'B', meta: { object: { a: 'two', b: 1 }, list: ['a', 'b,c'] } },
-    ], { includePilInfo: false, maxDepth: 1, maxArray: 1 })
+    const matrix = comparePair(
+      { object: { b: 1, a: 'two' }, list: ['a,b', 'c'] },
+      { object: { a: 'two', b: 1 }, list: ['a', 'b,c'] },
+      { maxDepth: 1, maxArray: 1 },
+    )
     expect(matrix?.rows.map((row) => row.key)).toEqual(['list'])
   })
 
   it('keeps numbered fields and array indices in reading order', () => {
     const layers = Array.from({ length: 12 }, (_, i) => i)
-    const matrix = buildCompareMetadataMatrix([
-      { path: '/a.png', label: 'A', meta: { layers, step10: 1, step2: 2 } },
-      { path: '/b.png', label: 'B', meta: null },
-    ], { includePilInfo: false, maxDepth: 8, maxArray: 80 })
+    const matrix = comparePair({ layers, step10: 1, step2: 2 }, null)
     expect(matrix?.rows.map((row) => row.key)).toEqual([
       ...layers.map((index) => `layers[${index}]`), 'step2', 'step10',
     ])
   })
 
   it('builds compare matrix rows and excludes pil_info when disabled', () => {
-    const matrix = buildCompareMetadataMatrix(
-      [
-        {
-          path: '/a.png',
-          label: 'A',
-          meta: {
-            score: 1,
-            onlyA: 'left',
-            same: 'value',
-            pil_info: { mode: 'RGB' },
-          },
-        },
-        {
-          path: '/b.png',
-          label: 'B',
-          meta: {
-            score: 2,
-            onlyB: 'right',
-            same: 'value',
-            pil_info: { mode: 'RGBA' },
-          },
-        },
-      ],
-      {
-        includePilInfo: false,
-        maxDepth: 8,
-        maxArray: 80,
-      },
+    const matrix = comparePair(
+      { score: 1, onlyA: 'left', same: 'value', pil_info: { mode: 'RGB' } },
+      { score: 2, onlyB: 'right', same: 'value', pil_info: { mode: 'RGBA' } },
     )
 
     expect(matrix).not.toBeNull()
@@ -271,32 +235,10 @@ describe('inspector metadata model utilities', () => {
   })
 
   it('includes pil_info keys when matrix opts enable them', () => {
-    const matrix = buildCompareMetadataMatrix(
-      [
-        {
-          path: '/a.png',
-          label: 'A',
-          meta: {
-            a: 1,
-            b: 2,
-            pil_info: { mode: 'RGB' },
-          },
-        },
-        {
-          path: '/b.png',
-          label: 'B',
-          meta: {
-            a: 10,
-            b: 20,
-            pil_info: { mode: 'RGBA' },
-          },
-        },
-      ],
-      {
-        includePilInfo: true,
-        maxDepth: 8,
-        maxArray: 80,
-      },
+    const matrix = comparePair(
+      { a: 1, b: 2, pil_info: { mode: 'RGB' } },
+      { a: 10, b: 20, pil_info: { mode: 'RGBA' } },
+      { includePilInfo: true },
     )
 
     expect(matrix).not.toBeNull()
@@ -306,33 +248,7 @@ describe('inspector metadata model utilities', () => {
   })
 
   it('keeps every differing field available to the table', () => {
-    const matrix = buildCompareMetadataMatrix(
-      [
-        {
-          path: '/a.png',
-          label: 'A',
-          meta: {
-            a: 1,
-            b: 2,
-            c: 3,
-          },
-        },
-        {
-          path: '/b.png',
-          label: 'B',
-          meta: {
-            a: 10,
-            b: 20,
-            c: 30,
-          },
-        },
-      ],
-      {
-        includePilInfo: false,
-        maxDepth: 8,
-        maxArray: 80,
-      },
-    )
+    const matrix = comparePair({ a: 1, b: 2, c: 3 }, { a: 10, b: 20, c: 30 })
 
     expect(matrix).not.toBeNull()
     expect(matrix?.summary.differingRows).toBe(3)
@@ -340,30 +256,11 @@ describe('inspector metadata model utilities', () => {
   })
 
   it('supports N-way matrix comparison with stable key ordering', () => {
-    const matrix = buildCompareMetadataMatrix(
-      [
-        {
-          path: '/a.png',
-          label: 'A',
-          meta: { zeta: 1, alpha: 1, shared: 'same' },
-        },
-        {
-          path: '/b.png',
-          label: 'B',
-          meta: { zeta: 2, alpha: 1, beta: true, shared: 'same' },
-        },
-        {
-          path: '/c.png',
-          label: 'C',
-          meta: { zeta: 3, gamma: 'yes', shared: 'same' },
-        },
-      ],
-      {
-        includePilInfo: false,
-        maxDepth: 8,
-        maxArray: 80,
-      },
-    )
+    const matrix = buildCompareMetadataMatrix([
+      { path: '/a.png', label: 'A', meta: { zeta: 1, alpha: 1, shared: 'same' } },
+      { path: '/b.png', label: 'B', meta: { zeta: 2, alpha: 1, beta: true, shared: 'same' } },
+      { path: '/c.png', label: 'C', meta: { zeta: 3, gamma: 'yes', shared: 'same' } },
+    ], matrixOptions)
 
     expect(matrix).not.toBeNull()
     expect(matrix?.columns.map((column) => column.label)).toEqual(['A', 'B', 'C'])

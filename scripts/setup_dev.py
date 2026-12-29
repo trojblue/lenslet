@@ -14,7 +14,7 @@ from typing import Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 
-PY313_CONSTRAINTS = ROOT / "constraints" / "runtime-py313.txt"
+DEFAULT_CONSTRAINTS = "constraints/runtime-py313.txt"
 SETUP_COMMAND_TIMEOUT_SECONDS = 1_800.0
 
 
@@ -28,8 +28,8 @@ def parse_args() -> argparse.Namespace:
         "--constraints",
         default="auto",
         help=(
-            "Python constraints mode: 'auto' uses constraints/runtime-py313.txt on Python 3.13, "
-            "'none' disables constraints, or pass a constraint file path."
+            f"Use the reviewed versions in {DEFAULT_CONSTRAINTS} (auto), "
+            "a custom constraints file, or 'none' to disable constraints."
         ),
     )
     parser.add_argument(
@@ -60,12 +60,8 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def shell_join(command: Sequence[str]) -> str:
-    return " ".join(shlex.quote(part) for part in command)
-
-
 def run(command: Sequence[str], *, cwd: Path = ROOT, dry_run: bool = False) -> None:
-    print(f"$ {shell_join(command)}", flush=True)
+    print(f"$ {shlex.join(command)}", flush=True)
     if dry_run:
         return
     subprocess.run(  # nosec B603 - command is an argv sequence and shell is forced off.
@@ -85,14 +81,8 @@ def require_tool(name: str) -> None:
 def python_constraint_args(mode: str) -> list[str]:
     if mode == "none":
         return []
-    if mode == "auto":
-        if sys.version_info[:2] == (3, 13) and PY313_CONSTRAINTS.exists():
-            return ["-c", str(PY313_CONSTRAINTS)]
-        return []
-    path = Path(mode).expanduser()
-    if not path.is_absolute():
-        path = ROOT / path
-    if not path.exists():
+    path = ROOT / Path(DEFAULT_CONSTRAINTS if mode == "auto" else mode).expanduser()
+    if not path.is_file():
         raise SystemExit(f"constraint file does not exist: {path}")
     return ["-c", str(path)]
 
@@ -119,9 +109,7 @@ def install_python(args: argparse.Namespace) -> None:
 
 def install_frontend(args: argparse.Namespace) -> None:
     require_tool("npm")
-    package_lock = ROOT / "frontend" / "package-lock.json"
-    command = ["npm", "ci" if package_lock.exists() else "install"]
-    run(command, cwd=ROOT / "frontend", dry_run=args.dry_run)
+    run(["npm", "ci", "--ignore-scripts"], cwd=ROOT / "frontend", dry_run=args.dry_run)
 
 
 def install_playwright(args: argparse.Namespace) -> None:

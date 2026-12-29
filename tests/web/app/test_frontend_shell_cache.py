@@ -1,17 +1,18 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
-import httpx
 
 from lenslet.web.frontend import FrontendStaticFiles, load_frontend_shell
+from tests.helpers import app_client
 
 
-def test_only_built_assets_can_be_reused_across_shell_updates(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_only_built_assets_can_be_reused_across_shell_updates(tmp_path: Path) -> None:
     app = FastAPI()
     app.mount("/", FrontendStaticFiles(directory=tmp_path, html=True))
     (tmp_path / "assets").mkdir()
@@ -20,24 +21,21 @@ def test_only_built_assets_can_be_reused_across_shell_updates(tmp_path: Path) ->
     for name in (*versioned, *unversioned):
         (tmp_path / name).write_text(name, encoding="utf-8")
 
-    async def run() -> None:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            for name in versioned:
-                response = await client.get(f"/{name}")
-                assert response.status_code == 200
-                expected = "private, max-age=31536000, immutable"
-                assert response.headers["cache-control"] == expected
-                cached = await client.get(f"/{name}", headers={"If-None-Match": response.headers["etag"]})
-                assert cached.status_code == 304
-                assert cached.headers["cache-control"] == expected
-            for name in ("", *unversioned):
-                response = await client.get(f"/{name}")
-                assert response.status_code == 200
-                assert "immutable" not in response.headers.get("cache-control", "")
-                if name in ("", "index.html"):
-                    assert "no-store" in response.headers["cache-control"]
-
-    asyncio.run(run())
+    async with app_client(app, lifespan=False) as client:
+        for name in versioned:
+            response = await client.get(f"/{name}")
+            assert response.status_code == 200
+            expected = "private, max-age=31536000, immutable"
+            assert response.headers["cache-control"] == expected
+            cached = await client.get(f"/{name}", headers={"If-None-Match": response.headers["etag"]})
+            assert cached.status_code == 304
+            assert cached.headers["cache-control"] == expected
+        for name in ("", *unversioned):
+            response = await client.get(f"/{name}")
+            assert response.status_code == 200
+            assert "immutable" not in response.headers.get("cache-control", "")
+            if name in ("", "index.html"):
+                assert "no-store" in response.headers["cache-control"]
 
 
 def test_load_frontend_shell_reloads_when_mtime_changes(tmp_path: Path) -> None:

@@ -3,172 +3,93 @@ from __future__ import annotations
 import copy
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
-REPO_ROOT = SCRIPTS_DIR.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from scripts.browser.gui_jitter import fixtures as jitter_fixtures  # noqa: E402
-from scripts.browser.gui_jitter import grid as jitter_grid  # noqa: E402
-from scripts.browser.gui_jitter import grid_hover_preview  # noqa: E402
-from scripts.browser.gui_jitter import grid_dom as jitter_grid_dom  # noqa: E402
-from scripts.browser.gui_jitter import inspector as jitter_inspector  # noqa: E402
-from scripts.browser.gui_jitter import metrics as jitter_metrics  # noqa: E402
-from scripts.browser.gui_jitter import metrics_derived as jitter_metrics_derived  # noqa: E402
-from scripts.browser.gui_jitter import metrics_schema as jitter_metrics_schema  # noqa: E402
-from scripts.browser.gui_jitter import probe as jitter_probe  # noqa: E402
-from scripts.browser.gui_jitter import shared as jitter_shared  # noqa: E402
-from scripts.browser.gui_jitter import toolbar as jitter_toolbar  # noqa: E402
-from scripts.browser.overall_cleanup import browser as cleanup_browser  # noqa: E402
-from scripts.browser.overall_cleanup import focus as cleanup_focus  # noqa: E402
-from scripts.browser.overall_cleanup import grid as cleanup_grid  # noqa: E402
-from scripts.browser.overall_cleanup import media_requests as cleanup_media_requests  # noqa: E402
-from scripts.browser.overall_cleanup import mobile as cleanup_mobile  # noqa: E402
-from scripts.browser.overall_cleanup import screenshots as cleanup_screenshots  # noqa: E402
-from scripts.browser.overall_cleanup import surfaces as cleanup_surfaces  # noqa: E402
-from scripts.browser.overall_cleanup import transforms as cleanup_transforms  # noqa: E402
-from scripts.browser.viewer_probe import back as back_probe  # noqa: E402
-from scripts.browser.viewer_probe import flicker_back as viewer_probe_entrypoint  # noqa: E402
-from scripts.browser.viewer_probe import open as open_probe  # noqa: E402
-from scripts.browser.viewer_probe import open_checks as open_checks  # noqa: E402
-from scripts.browser.viewer_probe.config import BACK_CLICK_POINTS, BACK_SAMPLE_X_FRACS, BACK_SAMPLE_Y_FRACS  # noqa: E402
-
-
-class _FakeLocator:
-    def __init__(self, *, attributes: dict[str, str | None] | None = None) -> None:
-        self.attributes = attributes or {}
-        self.waits: list[dict] = []
-
-    @property
-    def first(self) -> "_FakeLocator":
-        return self
-
-    def get_attribute(self, name: str) -> str | None:
-        return self.attributes.get(name)
-
-    def wait_for(self, **kwargs) -> None:
-        self.waits.append(kwargs)
+from scripts.browser.gui_jitter import fixtures as jitter_fixtures
+from scripts.browser.gui_jitter import grid as jitter_grid
+from scripts.browser.gui_jitter import grid_dom as jitter_grid_dom
+from scripts.browser.gui_jitter import grid_hover_preview
+from scripts.browser.gui_jitter import inspector as jitter_inspector
+from scripts.browser.gui_jitter import metrics as jitter_metrics
+from scripts.browser.gui_jitter import metrics_derived as jitter_metrics_derived
+from scripts.browser.gui_jitter import metrics_schema as jitter_metrics_schema
+from scripts.browser.gui_jitter import probe as jitter_probe
+from scripts.browser.gui_jitter import shared as jitter_shared
+from scripts.browser.gui_jitter import toolbar as jitter_toolbar
+from scripts.browser.overall_cleanup import browser as cleanup_browser
+from scripts.browser.overall_cleanup import focus as cleanup_focus
+from scripts.browser.overall_cleanup import grid as cleanup_grid
+from scripts.browser.overall_cleanup import media_requests as cleanup_media_requests
+from scripts.browser.overall_cleanup import mobile as cleanup_mobile
+from scripts.browser.overall_cleanup import screenshots as cleanup_screenshots
+from scripts.browser.overall_cleanup import surfaces as cleanup_surfaces
+from scripts.browser.overall_cleanup import transforms as cleanup_transforms
+from scripts.browser.viewer_probe import back as back_probe
+from scripts.browser.viewer_probe import flicker_back as viewer_probe_entrypoint
+from scripts.browser.viewer_probe import open as open_probe
+from scripts.browser.viewer_probe import open_checks
+from scripts.browser.viewer_probe.config import (
+    BACK_CLICK_POINTS,
+    BACK_SAMPLE_X_FRACS,
+    BACK_SAMPLE_Y_FRACS,
+)
 
 
-class _FakeOverallPage:
-    def __init__(
-        self,
-        evaluate_responses: list[object] | None = None,
-        *,
-        wait_error: Exception | None = None,
-        locators: dict[str, _FakeLocator] | None = None,
-        url: str = "http://lenslet.test/",
-    ) -> None:
-        self.evaluate_responses = list(evaluate_responses or [])
-        self.wait_error = wait_error
-        self.locators = locators or {}
-        self.routes: list[tuple[str, object]] = []
-        self.viewport_sizes: list[dict[str, int]] = []
-        self.gotos: list[str] = []
-        self.media_calls: list[dict] = []
-        self.timeout_waits: list[float] = []
-        self.url = url
-
-    def evaluate(self, _script: str, _arg=None) -> object:
-        if not self.evaluate_responses:
-            raise AssertionError("unexpected evaluate call")
-        response = self.evaluate_responses.pop(0)
-        return response() if callable(response) else response
-
-    def wait_for_function(self, _script: str, *, arg=None, timeout=None) -> None:
-        _ = arg, timeout
-        if self.wait_error is not None:
-            raise self.wait_error
-
-    def wait_for_timeout(self, timeout: float) -> None:
-        self.timeout_waits.append(timeout)
-
-    def locator(self, selector: str) -> _FakeLocator:
-        return self.locators.get(selector, _FakeLocator())
-
-    def route(self, pattern: str, handler) -> None:
-        self.routes.append((pattern, handler))
-
-    def unroute(self, pattern: str, handler: object) -> None:
-        self.routes.remove((pattern, handler))
-
-    def set_viewport_size(self, size: dict[str, int]) -> None:
-        self.viewport_sizes.append(size)
-
-    def goto(self, url: str, **_kwargs) -> None:
-        self.gotos.append(url)
-
-    def get_by_role(self, _role: str, **_kwargs) -> _FakeLocator:
-        return _FakeLocator()
-
-    def emulate_media(self, **kwargs) -> None:
-        self.media_calls.append(kwargs)
+def _page(*evaluations: object, wait_error: Exception | None = None) -> Mock:
+    page = Mock(spec=[
+        "evaluate", "wait_for_function", "wait_for_timeout", "set_viewport_size",
+        "url", "goto", "get_by_role", "emulate_media", "locator",
+    ])
+    page.url = "http://lenslet.test/"
+    page.evaluate.side_effect = evaluations
+    page.wait_for_function.side_effect = wait_error
+    return page
 
 
-class _FakeRoute:
-    def __init__(self, url: str) -> None:
-        self.request = type("_Request", (), {"url": url})()
-        self.continued = 0
+def _image_page(alt: str) -> Mock:
+    page = _page()
+    image = Mock(spec=["first"])
+    image.first.get_attribute.side_effect = {"alt": alt}.get
+    page.locator.side_effect = {"img": image}.get
+    return page
 
-    def continue_(self) -> None:
-        self.continued += 1
 
-
-def _metrics_surface(
-    token: str,
-    text: str,
-    *,
-    field: str | None = None,
-    state: str | None = None,
-) -> dict:
+def _metrics_surface(token: str, text: str | None = None, *, data: dict | None = None) -> dict:
     return {
         "token": token,
         "rect": {"top": 0, "left": 0, "width": 100, "height": 40},
-        "text": text,
+        "text": token if text is None else text,
         "value": None,
         "visible": True,
-        "attrs": {
-            "data": {
-                **({"data-categorical-card": field} if field else {}),
-                **({"data-facet-state": state} if state else {}),
-            },
+        "attrs": {"data": data or {}},
+    }
+
+
+def _facet_frame(field: str, text: str, state: str | None = "ready") -> dict:
+    card = _metrics_surface("card", text)
+    frame = {
+        "surfaces": {
+            "categorical_card": card,
+            "categorical_selector": _metrics_surface("selector", field),
+            "next_control": _metrics_surface("next", "Attributes"),
         },
     }
+    # The unmarked sample precedes the request for review_group.
+    if state is not None:
+        card["attrs"]["data"] = {"data-categorical-card": field, "data-facet-state": state}
+        frame["marker"] = {
+            "actionId": "select-review_group", "expectedPath": "review_group", "startedAt": 1.0,
+        }
+    return frame
 
 
-def _metrics_marker(field: str) -> dict:
-    return {"actionId": f"select-{field}", "expectedPath": field, "startedAt": 1.0}
-
-
-def test_metrics_facet_summary_rejects_previous_field_data_under_target_label() -> None:
-    trace = {
-        "frames": [
-            {
-                "surfaces": {
-                    "categorical_card": _metrics_surface("card", "Population: 10 synthetic"),
-                    "categorical_selector": _metrics_surface("selector", "dataset_from"),
-                    "next_control": _metrics_surface("next", "Attributes"),
-                }
-            },
-            {
-                "marker": _metrics_marker("review_group"),
-                "surfaces": {
-                    "categorical_card": _metrics_surface(
-                        "card", "Population: 10 synthetic", field="review_group", state="ready",
-                    ),
-                    "categorical_selector": _metrics_surface("selector", "review_group"),
-                    "next_control": _metrics_surface("next", "Attributes"),
-                }
-            },
-        ]
-    }
-
+def _facet_violations(*frames: dict) -> list[str]:
     summary = jitter_metrics._target_facet_trace_summary(
-        trace,
+        {"frames": list(frames)},
         previous_field="dataset_from",
         field="review_group",
         terminal_state="ready",
@@ -176,8 +97,31 @@ def test_metrics_facet_summary_rejects_previous_field_data_under_target_label() 
         expected_text="Population: 10",
         max_delta_px=1.0,
     )
+    return summary["violations"]
 
-    assert any("previous field" in violation for violation in summary["violations"])
+
+def test_metrics_facet_summary_rejects_previous_field_data_under_target_label() -> None:
+    violations = _facet_violations(
+        _facet_frame("dataset_from", "Population: 10 synthetic", state=None),
+        _facet_frame("review_group", "Population: 10 synthetic"),
+    )
+    assert any("previous field" in violation for violation in violations)
+
+
+def test_metrics_facet_summary_rejects_pending_to_target_ready_in_one_shell() -> None:
+    violations = _facet_violations(
+        _facet_frame("dataset_from", "Population: 10 synthetic", state=None),
+        _facet_frame("review_group", "Loading values for this field…", state="pending"),
+        _facet_frame("review_group", "Population: 10 review-0"),
+    )
+    assert any("incomplete or mixed field frame" in value for value in violations)
+
+
+def test_metrics_facet_summary_accepts_complete_previous_then_complete_target() -> None:
+    assert _facet_violations(
+        _facet_frame("dataset_from", "Population: 10 synthetic"),
+        _facet_frame("review_group", "Population: 10 review-0"),
+    ) == []
 
 
 def test_metrics_field_ownership_rejects_rendered_keys_missing_from_request() -> None:
@@ -212,13 +156,10 @@ def test_metrics_field_ownership_rejects_rendered_keys_missing_from_request() ->
     assert jitter_metrics._requested_field_ownership_violations(surfaces) == []
 
 
-def _metrics_reset_frame(metric_state: str, metric_text: str, categorical_state: str, categorical_text: str) -> dict:
-    def surface(text: str, data: dict[str, str]) -> dict:
-        value = _metrics_surface(text, text)
-        value["attrs"]["data"] = data
-        return value
-
-    metric = surface(metric_text, {
+def _metrics_reset_frame(
+    metric_state: str, metric_text: str, categorical_state: str, categorical_text: str,
+) -> dict:
+    metric = _metrics_surface(metric_text, data={
         "data-metric-card-host": "quality_score",
         "data-facet-state": metric_state,
     })
@@ -239,11 +180,13 @@ def _metrics_reset_frame(metric_state: str, metric_text: str, categorical_state:
     }
     return {
         "surfaces": {
-            "metrics_panel": surface("panel", {"data-presentation-reset-key": "reset-b"}),
-            "metric_selector": surface("quality_score", {}),
+            "metrics_panel": _metrics_surface("panel", data={
+                "data-presentation-reset-key": "reset-b",
+            }),
+            "metric_selector": _metrics_surface("quality_score"),
             "metric_card": metric,
-            "categorical_selector": surface("review_group", {}),
-            "categorical_card": surface(categorical_text, {
+            "categorical_selector": _metrics_surface("review_group"),
+            "categorical_card": _metrics_surface(categorical_text, data={
                 "data-categorical-card": "review_group",
                 "data-facet-state": categorical_state,
             }),
@@ -307,13 +250,14 @@ def test_metrics_single_field_reset_rejects_retained_previous_snapshot() -> None
     assert any("retained or mixed" in violation for violation in summary["violations"])
 
 
-def _metrics_virtual_surface(cards: list[dict]) -> dict:
-    surface = _metrics_surface("virtual-list", "cards")
-    surface["attrs"]["data"]["data-rendered-field-keys"] = json.dumps(
-        [card["key"] for card in cards]
-    )
-    surface["facetCards"] = cards
-    return surface
+def _virtual_frame(*cards: dict, reset: bool = False) -> dict:
+    data = {"data-rendered-field-keys": json.dumps([card["key"] for card in cards])}
+    surface = _metrics_surface("virtual-list", "cards", data=data)
+    surface["facetCards"] = list(cards)
+    surfaces = {"metric_virtual_list": surface}
+    if reset:
+        surfaces["metrics_panel"] = {"attrs": {"data": {"data-presentation-reset-key": "reset-b"}}}
+    return {"surfaces": surfaces}
 
 
 def _metrics_virtual_card(
@@ -336,26 +280,23 @@ def _metrics_virtual_card(
 
 
 def test_metrics_virtual_card_continuity_allows_neutral_cold_and_inert_retained_cards() -> None:
-    trace = [{"surfaces": {"metric_virtual_list": _metrics_virtual_surface([
-        _metrics_virtual_card("known", "ready", "Population: 10"),
-        _metrics_virtual_card("cold", "pending", "Loading values for this metric…"),
-    ])}}, {"surfaces": {"metric_virtual_list": _metrics_virtual_surface([
-        _metrics_virtual_card("known", "ready", "Population: 10", retained=True),
-        _metrics_virtual_card("cold", "ready", "Population: 12"),
-    ])}}]
+    retained = _metrics_virtual_card("known", "ready", "Population: 10", retained=True)
+    trace = [
+        _virtual_frame(
+            _metrics_virtual_card("known", "ready", "Population: 10"),
+            _metrics_virtual_card("cold", "pending", "Loading values for this metric…"),
+        ),
+        _virtual_frame(retained, _metrics_virtual_card("cold", "ready", "Population: 12")),
+    ]
 
-    assert jitter_metrics._virtual_card_continuity_violations(
-        trace,
-        surface_names=("metric_virtual_list",),
-        initially_settled=frozenset(),
-    ) == []
+    def violations() -> list[str]:
+        return jitter_metrics._virtual_card_continuity_violations(
+            trace, surface_names=("metric_virtual_list",), initially_settled=frozenset(),
+        )
 
-    trace[1]["surfaces"]["metric_virtual_list"]["facetCards"][0]["inert"] = False
-    assert jitter_metrics._virtual_card_continuity_violations(
-        trace,
-        surface_names=("metric_virtual_list",),
-        initially_settled=frozenset(),
-    ) == ["retained Show-all field 'known' was not disabled and inert"]
+    assert violations() == []
+    retained["inert"] = False
+    assert violations() == ["retained Show-all field 'known' was not disabled and inert"]
 
 
 def test_metrics_virtual_field_reset_requires_neutral_first_frame_and_terminal_card() -> None:
@@ -363,20 +304,7 @@ def test_metrics_virtual_field_reset_requires_neutral_first_frame_and_terminal_c
         "contrast_score", "pending", "Loading values for this metric…"
     )
     ready = _metrics_virtual_card("contrast_score", "ready", "Population: 1585")
-    trace = {"frames": [
-        {"surfaces": {
-            "metrics_panel": {
-                "attrs": {"data": {"data-presentation-reset-key": "reset-b"}}
-            },
-            "metric_virtual_list": _metrics_virtual_surface([pending]),
-        }},
-        {"surfaces": {
-            "metrics_panel": {
-                "attrs": {"data": {"data-presentation-reset-key": "reset-b"}}
-            },
-            "metric_virtual_list": _metrics_virtual_surface([ready]),
-        }},
-    ]}
+    trace = {"frames": [_virtual_frame(pending, reset=True), _virtual_frame(ready, reset=True)]}
 
     summary = jitter_metrics._virtual_field_reset_summary(
         trace,
@@ -393,11 +321,9 @@ def _metrics_schema_frame(
     requested: list[str],
     rendered: list[str],
     scroll_top: int = 0,
-    visible: bool = True,
-    action_id: str = "schema-test",
 ) -> dict:
     return {
-        "marker": {"actionId": action_id},
+        "marker": {"actionId": "schema-test"},
         "surfaces": {
             "metrics_panel": {
                 "attrs": {"data": {
@@ -406,7 +332,7 @@ def _metrics_schema_frame(
                 }},
             },
             "metric_virtual_list": {
-                "visible": visible,
+                "visible": True,
                 "scrollTop": scroll_top,
                 "attrs": {"data": {
                     "data-rendered-field-keys": json.dumps(rendered),
@@ -418,31 +344,14 @@ def _metrics_schema_frame(
 
 def test_metrics_schema_transition_requires_top_owned_earliest_frame() -> None:
     schema = [f"metric_{index:02d}" for index in range(30)]
-    expected_batch = schema[:24]
-    frame = _metrics_schema_frame(
-        schema,
-        requested=expected_batch,
-        rendered=expected_batch[:6],
-    )
-
-    summary = jitter_metrics_schema._schema_transition_summary(
-        {"frames": [frame]},
-        schema,
-        True,
-    )
-
+    frame = _metrics_schema_frame(schema, requested=schema[:24], rendered=schema[:6])
+    summary = jitter_metrics_schema._schema_transition_summary({"frames": [frame]}, schema, True)
     assert summary["violations"] == []
 
-    frame["surfaces"]["metric_virtual_list"]["scrollTop"] = 120
-    frame["surfaces"]["metric_virtual_list"]["attrs"]["data"][
-        "data-rendered-field-keys"
-    ] = json.dumps([schema[-1]])
-    summary = jitter_metrics_schema._schema_transition_summary(
-        {"frames": [frame]},
-        schema,
-        True,
+    stale = _metrics_schema_frame(
+        schema, requested=schema[:24], rendered=schema[-1:], scroll_top=120,
     )
-
+    summary = jitter_metrics_schema._schema_transition_summary({"frames": [stale]}, schema, True)
     assert any("retained scrollTop" in violation for violation in summary["violations"])
     assert any("rendered unowned fields" in violation for violation in summary["violations"])
 
@@ -471,102 +380,15 @@ def test_metrics_schema_transition_rejects_stale_first_post_action_frame() -> No
     assert any("earliest post-action frame painted schema" in value for value in summary["violations"])
 
 
-def test_metrics_facet_summary_rejects_pending_to_target_ready_in_one_shell() -> None:
-    trace = {
-        "frames": [
-            {
-                "surfaces": {
-                    "categorical_card": _metrics_surface("card", "Population: 10 synthetic"),
-                    "categorical_selector": _metrics_surface("selector", "dataset_from"),
-                    "next_control": _metrics_surface("next", "Attributes"),
-                }
-            },
-            {
-                "marker": _metrics_marker("review_group"),
-                "surfaces": {
-                    "categorical_card": _metrics_surface(
-                        "card", "Loading values for this field…", field="review_group", state="pending",
-                    ),
-                    "categorical_selector": _metrics_surface("selector", "review_group"),
-                    "next_control": _metrics_surface("next", "Attributes"),
-                }
-            },
-            {
-                "marker": _metrics_marker("review_group"),
-                "surfaces": {
-                    "categorical_card": _metrics_surface(
-                        "card", "Population: 10 review-0", field="review_group", state="ready",
-                    ),
-                    "categorical_selector": _metrics_surface("selector", "review_group"),
-                    "next_control": _metrics_surface("next", "Attributes"),
-                }
-            },
-        ]
-    }
-
-    summary = jitter_metrics._target_facet_trace_summary(
-        trace,
-        previous_field="dataset_from",
-        field="review_group",
-        terminal_state="ready",
-        forbidden_texts=("synthetic",),
-        expected_text="Population: 10",
-        max_delta_px=1.0,
-    )
-
-    assert any("incomplete or mixed field frame" in value for value in summary["violations"])
-
-
-def test_metrics_facet_summary_accepts_complete_previous_then_complete_target() -> None:
-    marker = _metrics_marker("review_group")
-    trace = {
-        "frames": [
-            {
-                "marker": marker,
-                "surfaces": {
-                    "categorical_card": _metrics_surface(
-                        "card", "Population: 10 synthetic", field="dataset_from", state="ready",
-                    ),
-                    "categorical_selector": _metrics_surface("selector", "dataset_from"),
-                    "next_control": _metrics_surface("next", "Attributes"),
-                },
-            },
-            {
-                "marker": marker,
-                "surfaces": {
-                    "categorical_card": _metrics_surface(
-                        "card", "Population: 10 review-0", field="review_group", state="ready",
-                    ),
-                    "categorical_selector": _metrics_surface("selector", "review_group"),
-                    "next_control": _metrics_surface("next", "Attributes"),
-                },
-            },
-        ],
-    }
-
-    summary = jitter_metrics._target_facet_trace_summary(
-        trace,
-        previous_field="dataset_from",
-        field="review_group",
-        terminal_state="ready",
-        forbidden_texts=("synthetic",),
-        expected_text="Population: 10",
-        max_delta_px=1.0,
-    )
-
-    assert summary["violations"] == []
-
-
 def _viewer_frame(
     *,
     path: str = "/sample.jpg",
-    elapsed_ms: int = 0,
     loading_state: str = "ready",
     neutral_loader_visible: bool = False,
 ) -> dict:
     return {
         "frame": 0,
-        "elapsedMs": elapsed_ms,
+        "elapsedMs": 0,
         "loadingState": loading_state,
         "neutralLoaderVisible": neutral_loader_visible,
         "visibleImageCount": 1,
@@ -587,10 +409,10 @@ def _viewer_frame(
     }
 
 
-def test_viewer_open_acceptance_accepts_settled_full_image() -> None:
-    scenario = {
-        "name": "normal-fast-load",
-        "openedPath": "/sample.jpg",
+def _viewer_scenario(name: str, path: str, frame: dict) -> dict:
+    return {
+        "name": name,
+        "openedPath": path,
         "loaderExpected": False,
         "loaderForbidden": True,
         "riskSummary": {
@@ -600,10 +422,10 @@ def test_viewer_open_acceptance_accepts_settled_full_image() -> None:
             "duplicateVisibleImageObserved": False,
             "openFadeClassObserved": False,
         },
-        "samples": {"samples": [_viewer_frame()]},
+        "samples": {"samples": [frame]},
         "settled": {
-            "dialogPath": "/sample.jpg",
-            "imagePath": "/sample.jpg",
+            "dialogPath": path,
+            "imagePath": path,
             "imageCount": 1,
             "opacity": 1.0,
             "loadingState": "ready",
@@ -611,42 +433,16 @@ def test_viewer_open_acceptance_accepts_settled_full_image() -> None:
         },
     }
 
+
+def test_viewer_open_acceptance_accepts_settled_full_image() -> None:
+    scenario = _viewer_scenario("normal-fast-load", "/sample.jpg", _viewer_frame())
     assert open_checks.viewer_acceptance_failures([scenario]) == []
 
 
 def test_viewer_open_acceptance_reports_loader_and_wrong_image() -> None:
-    scenario = {
-        "name": "bad-load",
-        "openedPath": "/expected.jpg",
-        "loaderExpected": False,
-        "loaderForbidden": True,
-        "riskSummary": {
-            "thumbObserved": True,
-            "fallbackObserved": False,
-            "fullImageCrossfadeObserved": False,
-            "duplicateVisibleImageObserved": False,
-            "openFadeClassObserved": False,
-        },
-        "samples": {
-            "samples": [
-                {
-                    **_viewer_frame(
-                        path="/other.jpg",
-                        loading_state="loading",
-                        neutral_loader_visible=True,
-                    ),
-                }
-            ]
-        },
-        "settled": {
-            "dialogPath": "/expected.jpg",
-            "imagePath": "/expected.jpg",
-            "imageCount": 1,
-            "opacity": 1.0,
-            "loadingState": "ready",
-            "neutralLoaderVisible": False,
-        },
-    }
+    frame = _viewer_frame(path="/other.jpg", loading_state="loading", neutral_loader_visible=True)
+    scenario = _viewer_scenario("bad-load", "/expected.jpg", frame)
+    scenario["riskSummary"]["thumbObserved"] = True
 
     failures = open_checks.viewer_acceptance_failures([scenario])
 
@@ -659,101 +455,57 @@ def test_viewer_navigation_acceptance_rejects_zero_visible_images() -> None:
     frame = _viewer_frame(path="/a.jpg", loading_state="pending")
     frame["visibleImages"] = []
     frame["visibleImageCount"] = 0
-    scenario = {
-        "name": "next",
-        "openedPath": "/b.jpg",
-        "navigation": {"from": "/a.jpg", "to": "/b.jpg", "direction": "next"},
-        "loaderExpected": False,
-        "loaderForbidden": False,
-        "riskSummary": {
-            "thumbObserved": False,
-            "fallbackObserved": False,
-            "fullImageCrossfadeObserved": False,
-            "duplicateVisibleImageObserved": False,
-            "openFadeClassObserved": False,
-        },
-        "samples": {"samples": [frame]},
-        "settled": {
-            "dialogPath": "/b.jpg",
-            "imagePath": "/b.jpg",
-            "imageCount": 1,
-            "opacity": 1.0,
-            "loadingState": "ready",
-            "neutralLoaderVisible": False,
-        },
-    }
+    scenario = _viewer_scenario("next", "/b.jpg", frame)
+    scenario["loaderForbidden"] = False
+    scenario["navigation"] = {"from": "/a.jpg", "to": "/b.jpg", "direction": "next"}
 
     failures = open_checks.viewer_acceptance_failures([scenario])
 
     assert any("navigation painted zero visible images" in failure for failure in failures)
 
 
-def test_hover_preview_oracle_rejects_visible_loading_or_undecoded_portal() -> None:
-    frames = [
-        {"surfaceVisible": True, "path": "/a.jpg", "caption": "a.jpg", "state": "loading", "image": None},
-        {
-            "surfaceVisible": True,
-            "path": "/a.jpg",
-            "caption": "a.jpg",
-            "state": "ready",
-            "image": {"complete": True, "naturalWidth": 0, "visible": True, "rgb": None},
-        },
-    ]
+def _visible_hover(path: str, state: str, image: dict | None = None) -> dict:
+    return {
+        "surfaceVisible": True,
+        "path": path,
+        "caption": path.rsplit("/", 1)[-1],
+        "state": state,
+        "image": image,
+    }
 
-    violations = grid_hover_preview.hover_preview_case_violations(
+
+def _hover_image(rgb: list[int] | None, *, width: int = 48) -> dict:
+    return {"complete": True, "naturalWidth": width, "visible": True, "rgb": rgb}
+
+
+def _proxy_violations(frames: list[dict]) -> list[str]:
+    return grid_hover_preview.hover_preview_case_violations(
         "proxy", frames, expected_path="/a.jpg", expected_rgb=[32, 72, 144],
     )
 
-    assert violations == ["hover proxy: visible portal did not own decoded target pixels"]
+
+def test_hover_preview_oracle_rejects_visible_loading_or_undecoded_portal() -> None:
+    loading = _visible_hover("/a.jpg", "loading")
+    undecoded = _visible_hover("/a.jpg", "ready", _hover_image(None, width=0))
+    expected = ["hover proxy: visible portal did not own decoded target pixels"]
+    for frames in ([loading], [undecoded], [loading, undecoded]):
+        assert _proxy_violations(frames) == expected
 
 
 def test_hover_preview_oracle_accepts_first_visible_decoded_target() -> None:
     frames = [
         {"surfaceVisible": False, "path": "/a.jpg", "state": "decoding", "image": None},
-        {
-            "surfaceVisible": True,
-            "path": "/a.jpg",
-            "caption": "a.jpg",
-            "state": "ready",
-            "image": {
-                "complete": True,
-                "naturalWidth": 48,
-                "visible": True,
-                "rgb": [32, 72, 144],
-            },
-        },
+        _visible_hover("/a.jpg", "ready", _hover_image([32, 72, 144])),
     ]
 
-    assert grid_hover_preview.hover_preview_case_violations(
-        "proxy", frames, expected_path="/a.jpg", expected_rgb=[32, 72, 144],
-    ) == []
-
+    assert _proxy_violations(frames) == []
     frames[1]["caption"] = "b.jpg"
-    assert grid_hover_preview.hover_preview_case_violations(
-        "proxy", frames, expected_path="/a.jpg", expected_rgb=[32, 72, 144],
-    ) == ["hover proxy: visible filename did not match '/a.jpg'"]
+    assert _proxy_violations(frames) == ["hover proxy: visible filename did not match '/a.jpg'"]
 
 
 def test_hover_preview_oracle_rejects_mixed_pixels_and_visible_decode() -> None:
-    mixed = [{
-        "surfaceVisible": True,
-        "path": "/scope_a/scope_01.jpg",
-        "caption": "scope_01.jpg",
-        "state": "ready",
-        "image": {
-            "complete": True,
-            "naturalWidth": 48,
-            "visible": True,
-            "rgb": [160, 64, 48],
-        },
-    }]
-    corrupt = [{
-        "surfaceVisible": True,
-        "path": "/sample_011.jpg",
-        "caption": "sample_011.jpg",
-        "state": "decoding",
-        "image": None,
-    }]
+    mixed = [_visible_hover("/scope_a/scope_01.jpg", "ready", _hover_image([160, 64, 48]))]
+    corrupt = [_visible_hover("/sample_011.jpg", "decoding")]
 
     assert grid_hover_preview.hover_preview_case_violations(
         "mixed",
@@ -770,13 +522,7 @@ def test_hover_preview_oracle_rejects_mixed_pixels_and_visible_decode() -> None:
 
 
 def test_hover_preview_error_oracle_rejects_stale_visible_pixels() -> None:
-    frames = [{
-        "surfaceVisible": True,
-        "path": "/sample_011.jpg",
-        "caption": "sample_011.jpg",
-        "state": "error",
-        "image": {"visible": True, "rgb": [190, 64, 88]},
-    }]
+    frames = [_visible_hover("/sample_011.jpg", "error", {"visible": True, "rgb": [190, 64, 88]})]
 
     assert grid_hover_preview.hover_preview_case_violations(
         "corrupt", frames, expected_path="/sample_011.jpg", outcome="error",
@@ -894,18 +640,12 @@ def test_overall_cleanup_path_from_grid_cell_id_decodes_path() -> None:
 
 def test_overall_cleanup_interactions_filter_visible_grid_ids_and_media_urls() -> None:
     visible_ids = ["row-1", "cell-%2Fa.jpg", "cell-%2Fb.jpg", "cell-"]
-    page = _FakeOverallPage([visible_ids, visible_ids])
+    page = _page(visible_ids, visible_ids)
 
-    assert cleanup_grid.visible_grid_cell_ids(page) == [
-        "cell-%2Fa.jpg",
-        "cell-%2Fb.jpg",
-        "cell-",
-    ]
-    assert cleanup_grid.wait_for_visible_grid_cell_ids(page, minimum_count=2, timeout_ms=100) == [
-        "cell-%2Fa.jpg",
-        "cell-%2Fb.jpg",
-        "cell-",
-    ]
+    expected = ["cell-%2Fa.jpg", "cell-%2Fb.jpg", "cell-"]
+    assert cleanup_grid.visible_grid_cell_ids(page) == expected
+    ready = cleanup_grid.wait_for_visible_grid_cell_ids(page, minimum_count=2, timeout_ms=100)
+    assert ready == expected
     assert cleanup_media_requests.is_media_request("http://lenslet.test/thumb?path=%2Fa.jpg") is True
     assert cleanup_media_requests.is_media_request("http://lenslet.test/file?path=%2Fa.jpg") is True
     assert cleanup_media_requests.is_media_request("http://lenslet.test/api/browse") is False
@@ -968,25 +708,21 @@ def test_overall_cleanup_center_and_compare_assertions() -> None:
 
 def _adaptive_snapshot(*, legacy_label: bool = False, row_height: float = 220.0) -> dict:
     rows = []
-    for row_index in range(3):
-        rows.append(
-            {
-                "rowIndex": row_index,
-                "imageHeight": row_height,
-                "cells": [
-                    {
-                        "id": f"cell-{row_index}-a",
-                        "fit": "contain" if row_index < 2 else "cover",
-                        "rect": {"left": 0, "right": 200, "top": row_index * row_height, "bottom": (row_index + 1) * row_height},
-                    },
-                    {
-                        "id": f"cell-{row_index}-b",
-                        "fit": "cover",
-                        "rect": {"left": 210, "right": 410, "top": row_index * row_height, "bottom": (row_index + 1) * row_height},
-                    },
-                ],
-            }
-        )
+    for index in range(3):
+        bounds = {"top": index * row_height, "bottom": (index + 1) * row_height}
+        first_fit = "contain" if index < 2 else "cover"
+        rows.append({
+            "rowIndex": index,
+            "imageHeight": row_height,
+            "cells": [
+                {
+                    "id": f"cell-{index}-{suffix}",
+                    "fit": fit,
+                    "rect": {**bounds, "left": left, "right": left + 200},
+                }
+                for suffix, fit, left in (("a", first_fit, 0), ("b", "cover", 210))
+            ],
+        })
     return {
         "name": "adaptive",
         "targetHeight": 220,
@@ -999,19 +735,23 @@ def _adaptive_snapshot(*, legacy_label: bool = False, row_height: float = 220.0)
     }
 
 
+def _menu(left: int) -> dict:
+    return {
+        "name": "menu",
+        "rect": {"left": left, "right": 190, "top": 20, "bottom": 220},
+        "bounds": {"left": 0, "right": 200, "top": 0, "bottom": 240},
+    }
+
+
+def _transform(tx: float, ty: float, scale: float = 1) -> dict:
+    return {"transform": {"scaleX": scale, "scaleY": 1, "tx": tx, "ty": ty}}
+
+
 def test_overall_cleanup_geometry_assertions_accept_clean_snapshots() -> None:
     cleanup_grid.assert_adaptive_geometry(_adaptive_snapshot())
-    cleanup_surfaces.assert_surface_inside_visible_bounds(
-        {
-            "name": "menu",
-            "rect": {"left": 10, "right": 190, "top": 20, "bottom": 220},
-            "bounds": {"left": 0, "right": 200, "top": 0, "bottom": 240},
-        }
-    )
+    cleanup_surfaces.assert_surface_inside_visible_bounds(_menu(left=10))
     cleanup_transforms.assert_transform_stable(
-        {"transform": {"scaleX": 1, "scaleY": 1, "tx": 10, "ty": 20}},
-        {"transform": {"scaleX": 1.005, "scaleY": 1, "tx": 10.5, "ty": 20.5}},
-        "viewer",
+        _transform(10, 20), _transform(10.5, 20.5, scale=1.005), "viewer",
     )
     cleanup_transforms.assert_meaningfully_off_center({"normalizedCenter": {"x": 0.56, "y": 0.5}}, "viewer")
     cleanup_transforms.assert_surface_wheel_zoomed(
@@ -1022,121 +762,89 @@ def test_overall_cleanup_geometry_assertions_accept_clean_snapshots() -> None:
 
 
 @pytest.mark.parametrize(
-    ("check", "message"),
+    ("check", "args", "message"),
     [
-        (lambda: cleanup_grid.assert_adaptive_geometry(_adaptive_snapshot(legacy_label=True)), "Legacy Masonry"),
         (
-            lambda: cleanup_grid.assert_adaptive_geometry(_adaptive_snapshot(row_height=120)),
-            "too short",
+            cleanup_grid.assert_adaptive_geometry,
+            (_adaptive_snapshot(legacy_label=True),),
+            "Legacy Masonry",
         ),
+        (cleanup_grid.assert_adaptive_geometry, (_adaptive_snapshot(row_height=120),), "too short"),
+        (cleanup_surfaces.assert_surface_inside_visible_bounds, (_menu(left=-5),), "horizontally"),
         (
-            lambda: cleanup_surfaces.assert_surface_inside_visible_bounds(
-                {
-                    "name": "menu",
-                    "rect": {"left": -5, "right": 190, "top": 20, "bottom": 220},
-                    "bounds": {"left": 0, "right": 200, "top": 0, "bottom": 240},
-                }
-            ),
-            "horizontally",
-        ),
-        (
-            lambda: cleanup_transforms.assert_transform_stable(
-                {"transform": {"scaleX": 1, "scaleY": 1, "tx": 0, "ty": 0}},
-                {"transform": {"scaleX": 1, "scaleY": 1, "tx": 4, "ty": 0}},
-                "viewer",
-            ),
+            cleanup_transforms.assert_transform_stable,
+            (_transform(0, 0), _transform(4, 0), "viewer"),
             "transform changed",
         ),
         (
-            lambda: cleanup_transforms.assert_meaningfully_off_center(
-                {"normalizedCenter": {"x": 0.51, "y": 0.5}},
-                "viewer",
-            ),
+            cleanup_transforms.assert_meaningfully_off_center,
+            ({"normalizedCenter": {"x": 0.51, "y": 0.5}}, "viewer"),
             "off-center",
         ),
         (
-            lambda: cleanup_transforms.assert_surface_wheel_zoomed(
-                {"transform": {"scaleX": 1.0}},
-                {"transform": {"scaleX": 1.0}},
-                "viewer",
-            ),
+            cleanup_transforms.assert_surface_wheel_zoomed,
+            ({"transform": {"scaleX": 1.0}}, {"transform": {"scaleX": 1.0}}, "viewer"),
             "did not increase",
         ),
     ],
 )
-def test_overall_cleanup_geometry_assertions_reject_bad_snapshots(check, message: str) -> None:
+def test_overall_cleanup_geometry_assertions_reject_bad_snapshots(
+    check: Callable[..., None], args: tuple, message: str,
+) -> None:
     with pytest.raises(cleanup_browser.OverallCleanupBrowserFailure, match=message):
-        check()
+        check(*args)
 
 
 def test_overall_cleanup_focus_and_alt_helpers_use_fake_page_objects() -> None:
-    cleanup_focus.assert_focus_inside(_FakeOverallPage(), "#dialog", "dialog")
-    cleanup_focus.assert_focus_restored(_FakeOverallPage([True]), "#cell", "cell")
-    assert cleanup_focus.assert_focused_element_has_visible_outline(
-        _FakeOverallPage([
-            {
-                "tag": "BUTTON",
-                "text": "Close",
-                "label": "Close",
-                "outlineStyle": "solid",
-                "outlineWidth": "2px",
-                "boxShadow": "none",
-            }
-        ]),
-        "dialog",
-    )["label"] == "Close"
-    assert cleanup_focus.assert_useful_image_alt(
-        _FakeOverallPage(locators={"img": _FakeLocator(attributes={"alt": "red sample cat"})}),
-        "img",
-        "viewer",
-        {"viewer"},
-    ) == "red sample cat"
+    cleanup_focus.assert_focus_inside(_page(), "#dialog", "dialog")
+    cleanup_focus.assert_focus_restored(_page(True), "#cell", "cell")
+    button = {
+        "tag": "BUTTON",
+        "text": "Close",
+        "label": "Close",
+        "outlineStyle": "solid",
+        "outlineWidth": "2px",
+        "boxShadow": "none",
+    }
+    focused = cleanup_focus.assert_focused_element_has_visible_outline(_page(button), "dialog")
+    assert focused["label"] == "Close"
+    image = _image_page("red sample cat")
+    alt = cleanup_focus.assert_useful_image_alt(image, "img", "viewer", {"viewer"})
+    assert alt == "red sample cat"
 
     with pytest.raises(cleanup_browser.OverallCleanupBrowserFailure, match="Focus escaped"):
-        cleanup_focus.assert_focus_inside(
-            _FakeOverallPage([{"tag": "BODY"}], wait_error=RuntimeError("lost focus")),
-            "#dialog",
-            "dialog",
-        )
+        page = _page({"tag": "BODY"}, wait_error=RuntimeError("lost focus"))
+        cleanup_focus.assert_focus_inside(page, "#dialog", "dialog")
     with pytest.raises(cleanup_browser.OverallCleanupBrowserFailure, match="did not restore"):
-        cleanup_focus.assert_focus_restored(_FakeOverallPage([False, {"tag": "BODY"}]), "#cell", "cell")
+        cleanup_focus.assert_focus_restored(_page(False, {"tag": "BODY"}), "#cell", "cell")
     with pytest.raises(cleanup_browser.OverallCleanupBrowserFailure, match="no visible focus style"):
-        cleanup_focus.assert_focused_element_has_visible_outline(
-            _FakeOverallPage([
-                {
-                    "tag": "BUTTON",
-                    "outlineStyle": "none",
-                    "outlineWidth": "0px",
-                    "boxShadow": "none",
-                }
-            ]),
-            "dialog",
-        )
+        hidden = {
+            "tag": "BUTTON", "outlineStyle": "none", "outlineWidth": "0px", "boxShadow": "none",
+        }
+        cleanup_focus.assert_focused_element_has_visible_outline(_page(hidden), "dialog")
     with pytest.raises(cleanup_browser.OverallCleanupBrowserFailure, match="generic alt"):
-        cleanup_focus.assert_useful_image_alt(
-            _FakeOverallPage(locators={"img": _FakeLocator(attributes={"alt": "viewer"})}),
-            "img",
-            "viewer",
-            {"viewer"},
-        )
+        cleanup_focus.assert_useful_image_alt(_image_page("viewer"), "img", "viewer", {"viewer"})
 
 
 def test_overall_cleanup_holds_only_the_requested_original_until_released() -> None:
-    page = _FakeOverallPage()
+    page = Mock(spec=["route", "unroute"])
     held = cleanup_media_requests.HeldOriginal(page, "/b.jpg")
-    pattern, intercept = page.routes[0]
+    page.route.assert_called_once()
+    pattern, intercept = page.route.call_args.args
     assert pattern == "**/file?*"
     assert callable(intercept)
-    first = _FakeRoute("http://lenslet.test/file?path=%2Fa.jpg")
-    second = _FakeRoute("http://lenslet.test/file?path=%2Fb.jpg")
+    first, second = Mock(), Mock()
+    first.request.url = "http://lenslet.test/file?path=%2Fa.jpg"
+    second.request.url = "http://lenslet.test/file?path=%2Fb.jpg"
 
     intercept(first)
     intercept(second)
-    assert first.continued == 1
-    assert second.continued == 0
+    first.continue_.assert_called_once_with()
+    second.continue_.assert_not_called()
+    page.unroute.assert_not_called()
     assert held.release() == {"count": 2, "delayed": 1}
-    assert second.continued == 1
-    assert not page.routes
+    second.continue_.assert_called_once_with()
+    page.unroute.assert_called_once_with(pattern, intercept)
 
 
 def test_overall_cleanup_pointer_and_motion_helpers_use_fake_pages() -> None:
@@ -1145,10 +853,10 @@ def test_overall_cleanup_pointer_and_motion_helpers_use_fake_pages() -> None:
         "gridAction": {"visible": True, "opacity": "1"},
         "folderAction": {"visible": True, "opacity": "0.98"},
     }
-    coarse_page = _FakeOverallPage([coarse_snapshot])
+    coarse_page = _page(coarse_snapshot)
 
     assert cleanup_mobile.verify_coarse_pointer_actions(coarse_page, timeout_ms=1000) == coarse_snapshot
-    assert coarse_page.viewport_sizes == [{"width": 900, "height": 700}]
+    coarse_page.set_viewport_size.assert_called_once_with({"width": 900, "height": 700})
 
     reduced_snapshot = {
         "reduced": True,
@@ -1156,16 +864,16 @@ def test_overall_cleanup_pointer_and_motion_helpers_use_fake_pages() -> None:
         "probeAnimationName": "none",
         "animated": [],
     }
-    reduced_page = _FakeOverallPage([reduced_snapshot])
+    reduced_page = _page(reduced_snapshot)
 
     assert cleanup_mobile.verify_reduced_motion(reduced_page, timeout_ms=1000) == reduced_snapshot
-    assert reduced_page.media_calls == [{"reduced_motion": "reduce"}]
+    reduced_page.emulate_media.assert_called_once_with(reduced_motion="reduce")
 
     with pytest.raises(cleanup_browser.OverallCleanupBrowserFailure, match="Coarse pointer emulation"):
-        cleanup_mobile.verify_coarse_pointer_actions(_FakeOverallPage([{"coarse": False}]), timeout_ms=1000)
+        cleanup_mobile.verify_coarse_pointer_actions(_page({"coarse": False}), timeout_ms=1000)
     with pytest.raises(cleanup_browser.OverallCleanupBrowserFailure, match="active animation"):
         cleanup_mobile.verify_reduced_motion(
-            _FakeOverallPage([{"reduced": True, "animated": [{"className": "spin"}]}]),
+            _page({"reduced": True, "animated": [{"className": "spin"}]}),
             timeout_ms=1000,
         )
 
@@ -1235,34 +943,23 @@ def test_toolbar_cold_first_frame_contract_detects_responsive_and_persisted_mism
         "sortDir": "asc",
     }
     traces = {
-        "phone": [{
+        mode: [{
             **settings,
-            "layoutMode": "phone",
-            "toolbarHeight": 96,
+            "layoutMode": mode,
+            "toolbarHeight": height,
             "displayedQuery": "sample",
-            "desktopSearchVisible": False,
-            "searchToggleVisible": True,
-        }],
-        "narrow": [{
-            **settings,
-            "layoutMode": "narrow",
-            "toolbarHeight": 48,
-            "displayedQuery": "sample",
-            "desktopSearchVisible": True,
-            "searchToggleVisible": False,
-        }],
-        "desktop": [{
-            **settings,
-            "layoutMode": "desktop",
-            "toolbarHeight": 44,
-            "displayedQuery": "sample",
-            "desktopSearchVisible": True,
-            "searchToggleVisible": False,
-        }],
+            "desktopSearchVisible": mode != "phone",
+            "searchToggleVisible": mode == "phone",
+        }]
+        for mode, height in (("phone", 96), ("narrow", 48), ("desktop", 44))
     }
 
     assert jitter_toolbar.cold_first_frame_violations(traces) == []
-    traces["phone"][0]["layoutMode"] = "desktop"
+    phone = traces["phone"][0]
+    stale = {**phone, "gridItemSize": 120}
+    assert jitter_toolbar.cold_first_frame_violations({**traces, "phone": [stale, phone]})
+
+    phone["layoutMode"] = "desktop"
     assert jitter_toolbar.cold_first_frame_violations(traces) == [
         "phone cold load painted layout 'desktop'",
     ]
@@ -1340,12 +1037,7 @@ def test_jitter_grid_false_zero_detection_distinguishes_unknown_from_settled_emp
         "countLabel": "0 items",
         "filteredLabels": [],
     }
-    unknown = {
-        "phase": "loading",
-        "gridState": "loading",
-        "countLabel": None,
-        "filteredLabels": [],
-    }
+    unknown = {**pending, "countLabel": None}
 
     assert jitter_grid._false_zero_frames([pending, unknown]) == [pending]
 
@@ -1405,59 +1097,39 @@ def test_jitter_grid_identity_trace_requires_atomic_grace_and_inert_rail() -> No
     )
 
 
-def test_derived_numeric_trace_requires_retained_or_terminal_whole_rows() -> None:
-    def surface(
-        *,
-        data: dict[str, str],
-        text: str = "",
-        inert: bool = False,
-        busy: str | None = None,
-        disabled: str | None = None,
-    ) -> dict:
+def _numeric_row(metric: str, name: str, *, retained: bool = False) -> dict:
+    def surface(data: dict[str, str], *, text: str = "", inert: bool = False) -> dict:
         return {
             "text": text,
             "attrs": {
                 "data": data,
                 "inert": inert,
-                "ariaBusy": busy,
-                "ariaDisabled": disabled,
+                "ariaBusy": "true" if inert else None,
+                "ariaDisabled": "true" if inert else None,
             },
         }
 
-    retained = {
+    presented = {"data-facet-presented-field": metric}
+    return {
         "surfaces": {
             "numeric_term": surface(
-                data={
-                    "data-facet-requested-field": "q2",
-                    "data-facet-presented-field": "q1",
-                },
-                inert=True,
-                busy="true",
-                disabled="true",
+                {**presented, "data-facet-requested-field": "q2"}, inert=retained,
             ),
-            "numeric_selector": surface(data={}, text="q1"),
-            "name": {"value": "original"},
-            "formula": {"value": "original = 0 + 1*q1", "attrs": {"data": {"data-formula-mode": "current"}}},
-            "numeric_histogram": surface(data={"data-facet-presented-field": "q1"}),
-            "numeric_histogram_content": surface(data={"data-facet-state": "ready"}),
-        },
-    }
-    terminal = {
-        "surfaces": {
-            "numeric_term": surface(
-                data={
-                    "data-facet-requested-field": "q2",
-                    "data-facet-presented-field": "q2",
-                },
-            ),
-            "numeric_selector": surface(data={}, text="q2"),
-            "name": {"value": "updated"},
-            "formula": {"value": "updated = 0 + 1*q2", "attrs": {"data": {"data-formula-mode": "current"}}},
-            "numeric_histogram": surface(data={"data-facet-presented-field": "q2"}),
-            "numeric_histogram_content": surface(data={"data-facet-state": "ready"}),
+            "numeric_selector": surface({}, text=metric),
+            "name": {"value": name},
+            "formula": {
+                "value": f"{name} = 0 + 1*{metric}",
+                "attrs": {"data": {"data-formula-mode": "current"}},
+            },
+            "numeric_histogram": surface(presented),
+            "numeric_histogram_content": surface({"data-facet-state": "ready"}),
         },
     }
 
+
+def test_derived_numeric_trace_requires_retained_or_terminal_whole_rows() -> None:
+    retained = _numeric_row("q1", "original", retained=True)
+    terminal = _numeric_row("q2", "updated")
     trace = {"frames": [retained, terminal]}
     assert jitter_metrics_derived._identity_violations(trace, "q2", "ready") == []
 

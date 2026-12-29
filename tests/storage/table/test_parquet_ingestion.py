@@ -1,14 +1,19 @@
 import hashlib
 import logging
 import os
+from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
 
+import httpx
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from fastapi.testclient import TestClient
 from PIL import Image
 
 import lenslet.web.app.local as local_app
@@ -20,31 +25,48 @@ from lenslet.server import (
     create_app_from_storage,
     create_app_from_table,
 )
-from lenslet.storage.table import TableStorage, TableStorageOptions, load_parquet_table
-from lenslet.storage.table.launch import ParquetRowFieldProvider, TableLaunchRequest, prepare_table_launch
-from lenslet.storage.table.launch_sources import detect_source_column
 from lenslet.storage.source.media import MediaReadService
+from lenslet.storage.table import TableStorage, load_parquet_table
+from lenslet.storage.table.launch import (
+    ParquetRowFieldProvider,
+    TableLaunchRequest,
+    prepare_table_launch,
+)
+from lenslet.storage.table.launch_sources import detect_source_column
 from lenslet.web.context import get_app_context
+from tests.helpers import LOCAL_ORIGIN, app_client, local_client, make_image, query_headers
+from tests.storage.table.fixtures import gallery_request, table_storage
 
-LOCAL_ORIGIN = "http://localhost:7070"
-
-
-def _trusted_client(app) -> TestClient:
-    return TestClient(app, base_url=LOCAL_ORIGIN, headers={"Origin": LOCAL_ORIGIN})
+QUERY_HEADERS = query_headers("parquet-ingestion-tests")
 
 
-def _trusted_local_options(**overrides: object) -> LocalAppOptions:
-    return LocalAppOptions(trusted_write_origins=(LOCAL_ORIGIN,), **overrides)
+def _write_parquet(path: Path, data: dict[str, Any]) -> None:
+    pq.write_table(pa.table(data), path)
 
 
-def _make_image(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (8, 6), color=(20, 40, 60)).save(path, format="JPEG")
+def _write_gallery(root: Path, columns: dict[str, Any]) -> Path:
+    for name in columns["path"]:
+        make_image(root / name)
+    source = root / "items.parquet"
+    _write_parquet(source, columns)
+    return source
 
 
-def _write_parquet(path: Path, data: dict) -> None:
-    table = pa.table(data)
-    pq.write_table(table, path)
+@asynccontextmanager
+async def _gallery_client(
+    root: Path, columns: dict[str, Any], *, headers: dict[str, str] | None = None,
+) -> AsyncIterator[httpx.AsyncClient]:
+    _write_gallery(root, columns)
+    async with app_client(create_app(str(root)), headers=headers, lifespan=False) as client:
+        yield client
+
+
+async def _get(
+    client: httpx.AsyncClient, endpoint: str, path: str = "/", **params: str,
+) -> dict[str, Any]:
+    response = await client.get(endpoint, params={"path": path, **params})
+    assert response.status_code == 200, response.text
+    return response.json()
 
 
 def _file_hash(path: Path) -> str:
@@ -60,29 +82,17 @@ def test_file_reads_omit_parent_partitions_while_dataset_reads_include_them(tmp_
     assert load_parquet_table(str(tmp_path)).to_pydict() == {"source": ["a.jpg"], "split": ["train"]}
 
 
-def test_parquet_items_and_metrics_inline(tmp_path: Path):
+@pytest.mark.anyio
+async def test_parquet_items_and_metrics_inline(tmp_path: Path) -> None:
     root = tmp_path / "path=training"
-    img_a = root / "a.jpg"
-    img_b = root / "b.jpg"
-    _make_image(img_a)
-    _make_image(img_b)
+    columns = {"path": ["a.jpg", "b.jpg"], "clip_aesthetic": [0.75, 0.12]}
+    async with _gallery_client(root, columns) as client:
+        health = await client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["mode"] == "table"
+        assert health.json().get("refresh", {}).get("enabled") is False
+        payload = await _get(client, "/folders")
 
-    _write_parquet(root / "items.parquet", {
-        "path": ["a.jpg", "b.jpg"],
-        "clip_aesthetic": [0.75, 0.12],
-    })
-
-    app = create_app(str(root))
-    client = TestClient(app)
-
-    health = client.get("/health")
-    assert health.status_code == 200
-    assert health.json()["mode"] == "table"
-    assert health.json().get("refresh", {}).get("enabled") is False
-
-    resp = client.get("/folders", params={"path": "/"})
-    assert resp.status_code == 200
-    payload = resp.json()
     assert len(payload["items"]) == 2
     assert payload["metric_keys"] == ["clip_aesthetic"]
     metrics = [item.get("metrics") for item in payload["items"]]
@@ -90,56 +100,35 @@ def test_parquet_items_and_metrics_inline(tmp_path: Path):
     assert all("__index_level_0__" not in (item_metrics or {}) for item_metrics in metrics)
 
 
-def test_parquet_folder_payload_exposes_sorted_metric_keys(tmp_path: Path):
-    root = tmp_path
-    img_a = root / "gallery" / "a.jpg"
-    img_b = root / "gallery" / "b.jpg"
-    _make_image(img_a)
-    _make_image(img_b)
-
-    _write_parquet(root / "items.parquet", {
+@pytest.mark.anyio
+async def test_parquet_folder_payload_exposes_sorted_metric_keys(tmp_path: Path) -> None:
+    columns = {
         "path": ["gallery/a.jpg", "gallery/b.jpg"],
         "quality_score": [0.8, 0.3],
         "clip_aesthetic": [0.4, 0.2],
         "__index_level_0__": [11, 12],
-    })
-
-    client = TestClient(create_app(str(root)))
-
-    payload = client.get("/folders", params={"path": "/gallery"}).json()
-    recursive_payload = client.get("/folders", params={"path": "/gallery", "recursive": "1"}).json()
-
-    assert payload["metric_keys"] == ["clip_aesthetic", "quality_score"]
-    assert recursive_payload["metric_keys"] == ["clip_aesthetic", "quality_score"]
-    assert all(
-        "__index_level_0__" not in (item.get("metrics") or {})
-        for item in payload["items"]
-    )
-    assert all(
-        "__index_level_0__" not in (item.get("metrics") or {})
-        for item in recursive_payload["items"]
-    )
+    }
+    async with _gallery_client(tmp_path, columns) as client:
+        for params in ({}, {"recursive": "1"}):
+            payload = await _get(client, "/folders", "/gallery", **params)
+            assert payload["metric_keys"] == ["clip_aesthetic", "quality_score"]
+            for item in payload["items"]:
+                assert "__index_level_0__" not in (item.get("metrics") or {})
 
 
-def test_parquet_q_formula_columns_are_metrics_not_table_fields(tmp_path: Path):
-    root = tmp_path
-    img_a = root / "a.jpg"
-    img_b = root / "b.jpg"
-    _make_image(img_a)
-    _make_image(img_b)
-
-    _write_parquet(root / "items.parquet", {
+@pytest.mark.anyio
+async def test_parquet_q_formula_columns_are_metrics_not_table_fields(tmp_path: Path) -> None:
+    columns = {
         "path": ["a.jpg", "b.jpg"],
         "q1": [0.75, 0.25],
         "q2": [0.10, None],
         "q3": [1, 0],
         "dataset_from": ["gt", "synthetic"],
         "image_id": [101, 102],
-    })
-
-    client = TestClient(create_app(str(root)))
-
-    payload = client.get("/folders", params={"path": "/"}).json()
+    }
+    async with _gallery_client(tmp_path, columns) as client:
+        payload = await _get(client, "/folders")
+        item_payload = await _get(client, "/item", "/a.jpg")
 
     assert payload["metric_keys"] == ["image_id", "q1", "q2", "q3"]
     assert payload["categorical_keys"] == ["dataset_from"]
@@ -156,18 +145,14 @@ def test_parquet_q_formula_columns_are_metrics_not_table_fields(tmp_path: Path):
     }
     assert payload["items"][0]["categoricals"] == {"dataset_from": "gt"}
 
-    item_payload = client.get("/item", params={"path": "/a.jpg"}).json()
     assert item_payload["table_fields"] == {"dataset_from": "gt"}
 
 
-def test_parquet_numeric_scalar_columns_are_metrics_without_name_whitelist(tmp_path: Path):
-    root = tmp_path
-    img_a = root / "a.jpg"
-    img_b = root / "b.jpg"
-    _make_image(img_a)
-    _make_image(img_b)
-
-    _write_parquet(root / "items.parquet", {
+@pytest.mark.anyio
+async def test_parquet_numeric_scalar_columns_are_metrics_without_name_whitelist(
+    tmp_path: Path,
+) -> None:
+    columns = {
         "path": ["a.jpg", "b.jpg"],
         "width": [8, 8],
         "height": [6, 6],
@@ -182,11 +167,11 @@ def test_parquet_numeric_scalar_columns_are_metrics_without_name_whitelist(tmp_p
         "skipCount": [1, 0],
         "is_selected": [True, False],
         "string_number": ["0.5", "0.6"],
-    })
-
-    client = TestClient(create_app(str(root)))
-    payload = client.get("/folders", params={"path": "/"}).json()
-    fields = client.get("/folders/fields", params={"path": "/"}).json()
+    }
+    async with _gallery_client(tmp_path, columns) as client:
+        payload = await _get(client, "/folders")
+        fields = await _get(client, "/folders/fields")
+        item_payload = await _get(client, "/item", "/a.jpg")
 
     assert payload["metric_keys"] == [
         "anatomy_pose",
@@ -216,36 +201,32 @@ def test_parquet_numeric_scalar_columns_are_metrics_without_name_whitelist(tmp_p
         "skipCount": 1.0,
     }
 
-    item_payload = client.get("/item", params={"path": "/a.jpg"}).json()
     assert "fresh_value" not in item_payload["table_fields"]
     assert "row_number" not in item_payload["table_fields"]
     assert item_payload["table_fields"]["is_selected"] is True
     assert item_payload["table_fields"]["string_number"] == "0.5"
 
 
-def test_parquet_string_q_columns_remain_visible_table_fields(tmp_path: Path):
-    root = tmp_path
-    img = root / "a.jpg"
-    _make_image(img)
-
-    _write_parquet(root / "items.parquet", {
+@pytest.mark.anyio
+async def test_parquet_string_q_columns_remain_visible_table_fields(tmp_path: Path) -> None:
+    columns = {
         "path": ["a.jpg"],
         "q1": ["0.75"],
-    })
+    }
+    async with _gallery_client(tmp_path, columns) as client:
+        payload = await _get(client, "/folders")
+        item_payload = await _get(client, "/item", "/a.jpg")
 
-    client = TestClient(create_app(str(root)))
-
-    payload = client.get("/folders", params={"path": "/"}).json()
     assert payload["metric_keys"] == []
 
-    item_payload = client.get("/item", params={"path": "/a.jpg"}).json()
     assert item_payload["table_fields"] == {"q1": "0.75"}
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize("projected", [False, True])
-def test_large_identifiers_stay_exact_across_table_projections(tmp_path: Path, projected: bool) -> None:
-    for name in ("a.jpg", "b.jpg"):
-        _make_image(tmp_path / name)
+async def test_large_identifiers_stay_exact_across_table_projections(
+    tmp_path: Path, projected: bool,
+) -> None:
     limit = 2**53 - 1
     columns = {
         "path": ["a.jpg", "b.jpg"],
@@ -256,195 +237,138 @@ def test_large_identifiers_stay_exact_across_table_projections(tmp_path: Path, p
     }
     if projected:
         columns["label"] = ["blue", "green"]
-    _write_parquet(tmp_path / "items.parquet", columns)
-    client = TestClient(create_app(str(tmp_path)))
-    folder = client.get("/folders", params={"path": "/"}).json()
-    assert folder["metric_keys"] == ["safe", "score"]
-    for path, safe, score in (("/a.jpg", -limit, 0.25), ("/b.jpg", limit, 0.75)):
-        detail = client.get("/item/detail", params={"path": path}).json()
-        assert detail["metrics"] == {"safe": safe, "score": score}
-        fields = client.get("/item", params={"path": path}).json()["table_fields"]
-        assert fields["example_id"] == ("3" if path == "/a.jpg" else str(limit + 2))
-        assert fields["metrics"]["original"] == ("1" if path == "/a.jpg" else str(-limit - 2))
-        if path == "/b.jpg":
-            assert fields["seed"] == str(2**64 - 1)
-            if projected:
-                assert fields["label"] == "green"
+    async with _gallery_client(tmp_path, columns) as client:
+        folder = await _get(client, "/folders")
+        assert folder["metric_keys"] == ["safe", "score"]
+        for path, safe, score in (("/a.jpg", -limit, 0.25), ("/b.jpg", limit, 0.75)):
+            detail = await _get(client, "/item/detail", path)
+            assert detail["metrics"] == {"safe": safe, "score": score}
+            fields = (await _get(client, "/item", path))["table_fields"]
+            assert fields["example_id"] == ("3" if path == "/a.jpg" else str(limit + 2))
+            assert fields["metrics"]["original"] == ("1" if path == "/a.jpg" else str(-limit - 2))
+            if path == "/b.jpg":
+                assert fields["seed"] == str(2**64 - 1)
+                if projected:
+                    assert fields["label"] == "green"
 
 
-def test_item_route_skips_optional_table_fields_when_row_provider_fails(tmp_path: Path, caplog):
-    root = tmp_path
-    img = root / "a.jpg"
-    _make_image(img)
+@pytest.mark.anyio
+async def test_item_route_skips_optional_table_fields_when_row_provider_fails(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    image = tmp_path / "a.jpg"
+    make_image(image)
 
     def row_provider(_row_idx: int) -> dict:
         raise OSError("Unexpected end of stream")
 
-    storage = TableStorage(
-        [
-            {
-                "source": str(img),
-                "path": "a.jpg",
-            }
-        ],
-        options=TableStorageOptions(
-            skip_dimension_probe=True,
-            row_field_provider=row_provider,
-            table_field_columns=("label",),
-        ),
+    storage = table_storage(
+        [{"source": str(image), "path": "a.jpg"}],
+        row_field_provider=row_provider,
+        table_field_columns=("label",),
     )
-    client = TestClient(create_app_from_storage(storage))
+    async with app_client(create_app_from_storage(storage), lifespan=False) as client:
+        with caplog.at_level(logging.WARNING, logger="lenslet.storage.table.storage"):
+            payload = await _get(client, "/item", "/a.jpg")
 
-    with caplog.at_level(logging.WARNING, logger="lenslet.storage.table.storage"):
-        response = client.get("/item", params={"path": "/a.jpg"})
-
-    assert response.status_code == 200
-    assert response.json()["table_fields"] is None
+    assert payload["table_fields"] is None
     assert "table field enrichment skipped after row provider failure" in caplog.text
 
 
-def test_parquet_row_field_provider_memoizes_failed_optional_row_group(tmp_path: Path, caplog):
+def test_parquet_row_field_provider_memoizes_failed_optional_row_group(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
     parquet_path = tmp_path / "items.parquet"
     _write_parquet(parquet_path, {"path": ["a.jpg"], "label": ["kept"]})
     provider = ParquetRowFieldProvider(parquet_path, ("label",))
 
-    class _FailingParquetFile:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def read_row_group(self, _row_group: int, *, columns: list[str]):
-            _ = columns
-            self.calls += 1
-            raise OSError("Unexpected end of stream")
-
-    failing = _FailingParquetFile()
+    failing = Mock(spec=pq.ParquetFile)
+    failing.read_row_group.side_effect = OSError("Unexpected end of stream")
     provider._parquet_file = failing
 
     with caplog.at_level(logging.WARNING, logger="lenslet.storage.table.launch"):
         assert provider(0) == {}
         assert provider(0) == {}
 
-    assert failing.calls == 1
+    assert failing.read_row_group.call_count == 1
     assert "table field enrichment skipped for parquet row group 0" in caplog.text
 
 
+def _counting_provider(root: Path, count: int) -> tuple[ParquetRowFieldProvider, list[int]]:
+    source = root / "items.parquet"
+    table = pa.table({
+        "path": [f"item-{index}.jpg" for index in range(count)],
+        "label": [f"value-{index}" for index in range(count)],
+    })
+    pq.write_table(table, source, row_group_size=2)
+    provider = ParquetRowFieldProvider(source, ("label",))
+    calls: list[int] = []
+    file = provider._parquet_file
+
+    class CountingFile:
+        def read_row_group(self, row_group: int, *, columns: list[str]) -> pa.Table:
+            calls.append(row_group)
+            return file.read_row_group(row_group, columns=columns)
+
+    provider._parquet_file = CountingFile()
+    return provider, calls
+
+
 def test_parquet_row_field_provider_bounds_four_group_lru(tmp_path: Path) -> None:
-    parquet_path = tmp_path / "items.parquet"
-    pq.write_table(
-        pa.table({
-            "path": [f"item-{index}.jpg" for index in range(10)],
-            "label": [f"value-{index}" for index in range(10)],
-        }),
-        parquet_path,
-        row_group_size=2,
-    )
-    provider = ParquetRowFieldProvider(parquet_path, ("label",))
-
-    class _CountingParquetFile:
-        def __init__(self, inner) -> None:
-            self.inner = inner
-            self.calls: list[int] = []
-
-        def read_row_group(self, row_group: int, *, columns: list[str]):
-            self.calls.append(row_group)
-            return self.inner.read_row_group(row_group, columns=columns)
-
-    counting = _CountingParquetFile(provider._parquet_file)
-    provider._parquet_file = counting
-
+    provider, calls = _counting_provider(tmp_path, count=10)
     for row_idx in (0, 2, 4, 6, 0, 2, 4, 6):
         assert provider(row_idx) == {"label": f"value-{row_idx}"}
-    assert counting.calls == [0, 1, 2, 3]
+    assert calls == [0, 1, 2, 3]
     assert tuple(provider._row_group_cache) == (0, 1, 2, 3)
 
     assert provider(8) == {"label": "value-8"}
     assert tuple(provider._row_group_cache) == (1, 2, 3, 4)
     assert provider(2) == {"label": "value-2"}
     assert provider(0) == {"label": "value-0"}
-    assert counting.calls == [0, 1, 2, 3, 4, 0]
+    assert calls == [0, 1, 2, 3, 4, 0]
     assert len(provider._row_group_cache) == 4
 
 
 def test_parquet_row_field_provider_serializes_concurrent_group_loads(tmp_path: Path) -> None:
-    parquet_path = tmp_path / "items.parquet"
-    pq.write_table(
-        pa.table({
-            "path": [f"item-{index}.jpg" for index in range(8)],
-            "label": [f"value-{index}" for index in range(8)],
-        }),
-        parquet_path,
-        row_group_size=2,
-    )
-    provider = ParquetRowFieldProvider(parquet_path, ("label",))
-
-    class _CountingParquetFile:
-        def __init__(self, inner) -> None:
-            self.inner = inner
-            self.calls: list[int] = []
-
-        def read_row_group(self, row_group: int, *, columns: list[str]):
-            self.calls.append(row_group)
-            return self.inner.read_row_group(row_group, columns=columns)
-
-    counting = _CountingParquetFile(provider._parquet_file)
-    provider._parquet_file = counting
+    provider, calls = _counting_provider(tmp_path, count=8)
     row_indices = (0, 2, 4, 6) * 8
 
     with ThreadPoolExecutor(max_workers=8) as executor:
         values = list(executor.map(provider, row_indices))
 
     assert values == [{"label": f"value-{row_idx}"} for row_idx in row_indices]
-    assert sorted(counting.calls) == [0, 1, 2, 3]
+    assert sorted(calls) == [0, 1, 2, 3]
     assert len(provider._row_group_cache) == 4
 
 
-def test_parquet_metric_keys_include_schema_backed_q_columns_for_null_only_folder(tmp_path: Path):
-    root = tmp_path
-    null_img = root / "nulls" / "a.jpg"
-    finite_img = root / "finite" / "b.jpg"
-    _make_image(null_img)
-    _make_image(finite_img)
+@pytest.mark.anyio
+async def test_parquet_metric_keys_include_schema_backed_q_columns_for_null_only_folder(
+    tmp_path: Path,
+) -> None:
+    source = _write_gallery(tmp_path, {"path": ["nulls/a.jpg", "finite/b.jpg"], "q1": [None, 0.5]})
+    request = replace(gallery_request(source, tmp_path), source_column="path", path_column=None)
+    storage = prepare_table_launch(request).storage
+    assert storage.metric_keys() == ["q1"]
 
-    _write_parquet(root / "items.parquet", {
-        "path": ["nulls/a.jpg", "finite/b.jpg"],
-        "q1": [None, 0.5],
-    })
-
-    launch_result = prepare_table_launch(
-        TableLaunchRequest(
-            parquet_path=root / "items.parquet",
-            base_dir=str(root),
-            source_column="path",
-            cache_dimensions=False,
-            skip_dimension_probe=True,
-        )
-    )
-    assert launch_result.storage.metric_keys() == ["q1"]
-
-    client = TestClient(create_app_from_storage(launch_result.storage))
-    payload = client.get("/folders", params={"path": "/nulls"}).json()
+    async with app_client(create_app_from_storage(storage), lifespan=False) as client:
+        payload = await _get(client, "/folders", "/nulls")
 
     assert payload["metric_keys"] == ["q1"]
     assert payload["items"][0]["metrics"] == {}
 
 
-def test_parquet_item_payload_exposes_non_metric_row_fields(tmp_path: Path):
-    root = tmp_path
-    img = root / "a.jpg"
-    _make_image(img)
-
-    _write_parquet(root / "items.parquet", {
+@pytest.mark.anyio
+async def test_parquet_item_payload_exposes_non_metric_row_fields(tmp_path: Path) -> None:
+    columns = {
         "path": ["a.jpg"],
         "quality_score": [0.75],
         "image_id": [123],
         "score_reasoning": ["high detail and consistent composition"],
         "__index_level_0__": [7],
-    })
-
-    client = TestClient(create_app(str(root)))
-
-    folder_payload = client.get("/folders", params={"path": "/"}).json()
-    payload = client.get("/item", params={"path": "/a.jpg"}).json()
+    }
+    async with _gallery_client(tmp_path, columns) as client:
+        folder_payload = await _get(client, "/folders")
+        payload = await _get(client, "/item", "/a.jpg")
 
     assert folder_payload["metric_keys"] == ["image_id", "quality_score"]
     assert folder_payload["items"][0]["metrics"] == {
@@ -456,21 +380,17 @@ def test_parquet_item_payload_exposes_non_metric_row_fields(tmp_path: Path):
     }
 
 
-def test_parquet_folder_payload_exposes_low_cardinality_string_categoricals(tmp_path: Path):
-    root = tmp_path
-    img_a = root / "a.jpg"
-    img_b = root / "b.jpg"
-    _make_image(img_a)
-    _make_image(img_b)
-
-    _write_parquet(root / "items.parquet", {
+@pytest.mark.anyio
+async def test_parquet_folder_payload_exposes_low_cardinality_string_categoricals(
+    tmp_path: Path,
+) -> None:
+    columns = {
         "path": ["a.jpg", "b.jpg"],
         "l0p_style_family": ["anime", "photographic"],
-    })
-
-    client = TestClient(create_app(str(root)))
-
-    payload = client.get("/folders", params={"path": "/"}).json()
+    }
+    async with _gallery_client(tmp_path, columns) as client:
+        payload = await _get(client, "/folders")
+        item_payload = await _get(client, "/item", "/a.jpg")
 
     assert payload["metric_keys"] == []
     assert payload["categorical_keys"] == ["l0p_style_family"]
@@ -481,98 +401,59 @@ def test_parquet_folder_payload_exposes_low_cardinality_string_categoricals(tmp_
     assert payload["items"][1]["metric_labels"] is None
     assert payload["items"][1]["categoricals"] == {"l0p_style_family": "photographic"}
 
-    item_payload = client.get("/item", params={"path": "/a.jpg"}).json()
     assert item_payload["table_fields"] == {"l0p_style_family": "anime"}
 
 
-def test_parquet_boolean_columns_are_filterable_categoricals(tmp_path: Path) -> None:
-    root = tmp_path
-    for name in ("a.jpg", "b.jpg", "c.jpg"):
-        _make_image(root / name)
+@pytest.mark.anyio
+async def test_parquet_boolean_columns_are_filterable_categoricals(tmp_path: Path) -> None:
+    columns = {"path": ["a.jpg", "b.jpg", "c.jpg"], "prev_rated_1star": [True, False, None]}
+    async with _gallery_client(tmp_path, columns, headers=QUERY_HEADERS) as client:
+        folder = await _get(client, "/folders")
+        assert folder["categorical_keys"] == ["prev_rated_1star"]
+        assert folder["items"][0]["categoricals"] == {"prev_rated_1star": "true"}
+        assert folder["items"][1]["categoricals"] == {"prev_rated_1star": "false"}
+        assert folder["items"][2]["categoricals"] is None
 
-    _write_parquet(root / "items.parquet", {
-        "path": ["a.jpg", "b.jpg", "c.jpg"],
-        "prev_rated_1star": [True, False, None],
-    })
+        facets = await _get(client, "/folders/facets", recursive="1")
+        assert facets["categoricals"]["prev_rated_1star"]["values"] == [
+            {"value": "false", "population_count": 1},
+            {"value": "true", "population_count": 1},
+        ]
 
-    client = TestClient(create_app(str(root)), headers={
-        "X-Lenslet-Client-Session": "parquet-ingestion-tests",
-        "X-Lenslet-Query-Revision": "1",
-    })
-    folder = client.get("/folders", params={"path": "/"}).json()
-
-    assert folder["categorical_keys"] == ["prev_rated_1star"]
-    assert folder["items"][0]["categoricals"] == {"prev_rated_1star": "true"}
-    assert folder["items"][1]["categoricals"] == {"prev_rated_1star": "false"}
-    assert folder["items"][2]["categoricals"] is None
-
-    facets = client.get("/folders/facets", params={"path": "/", "recursive": "1"}).json()
-    assert facets["categoricals"]["prev_rated_1star"]["values"] == [
-        {"value": "false", "population_count": 1},
-        {"value": "true", "population_count": 1},
-    ]
-
-    filtered = client.post(
-        "/folders/query",
-        json={
+        clause = {"categoricalIn": {"key": "prev_rated_1star", "values": ["false"]}}
+        filtered = await client.post("/folders/query", json={
             "path": "/",
             "recursive": True,
-                "filters": {
-                "and": [
-                    {
-                        "categoricalIn": {
-                            "key": "prev_rated_1star",
-                            "values": ["false"],
-                        },
-                    },
-                    ],
-                },
-                "projection": {
-                    "metric_keys": [],
-                    "categorical_keys": ["prev_rated_1star"],
-                },
-            },
-    )
+            "filters": {"and": [clause]},
+            "projection": {"metric_keys": [], "categorical_keys": ["prev_rated_1star"]},
+        })
     assert filtered.status_code == 200
-    filtered_payload = filtered.json()
-    assert [item["name"] for item in filtered_payload["items"]] == ["b.jpg"]
-    assert (
-        filtered_payload["field_capabilities"]["categoricals"]["prev_rated_1star"][
-            "categorical_input"
-        ]
-        is True
-    )
+    payload = filtered.json()
+    assert [item["name"] for item in payload["items"]] == ["b.jpg"]
+    fields = payload["field_capabilities"]["categoricals"]
+    assert fields["prev_rated_1star"]["categorical_input"] is True
 
 
-def test_parquet_facets_include_categorical_values_outside_first_page(tmp_path: Path):
-    root = tmp_path
-    for name in ("a.jpg", "b.jpg", "c.jpg", "d.jpg"):
-        _make_image(root / name)
-
-    _write_parquet(root / "items.parquet", {
+@pytest.mark.anyio
+async def test_parquet_facets_include_categorical_values_outside_first_page(tmp_path: Path) -> None:
+    columns = {
         "path": ["a.jpg", "b.jpg", "c.jpg", "d.jpg"],
         "original_source": ["ptv03", "gt", "synthetic", "rapidata"],
         "quality_score": [0.1, 0.2, 0.7, 0.9],
-    })
+    }
+    async with _gallery_client(tmp_path, columns, headers=QUERY_HEADERS) as client:
+        page = await _get(client, "/folders", recursive="1", offset="0", limit="2")
+        sources = [item["categoricals"]["original_source"] for item in page["items"]]
+        assert sources == ["ptv03", "gt"]
+        facets = await _get(client, "/folders/facets", recursive="1")
 
-    client = TestClient(create_app(str(root)), headers={
-        "X-Lenslet-Client-Session": "parquet-ingestion-tests",
-        "X-Lenslet-Query-Revision": "1",
-    })
-
-    page = client.get(
-        "/folders",
-        params={"path": "/", "recursive": "1", "offset": "0", "limit": "2"},
-    ).json()
-    assert [item["categoricals"]["original_source"] for item in page["items"]] == ["ptv03", "gt"]
-
-    facets = client.get("/folders/facets", params={"path": "/", "recursive": "1"}).json()
     values = facets["categoricals"]["original_source"]["values"]
     assert {entry["value"] for entry in values} == {"ptv03", "gt", "synthetic", "rapidata"}
     assert facets["metrics"]["quality_score"]["histogram"]["count"] == 4
 
 
-def test_table_app_payload_infers_low_cardinality_string_categoricals():
+@pytest.mark.anyio
+async def test_table_app_payload_infers_low_cardinality_string_categoricals() -> None:
     rows = [
         {
             "image": "https://example.test/images/a.jpg",
@@ -605,7 +486,8 @@ def test_table_app_payload_infers_low_cardinality_string_categoricals():
             allow_local=False,
         ),
     )
-    payload = TestClient(app).get("/folders", params={"path": "/"}).json()
+    async with app_client(app, lifespan=False) as client:
+        payload = await _get(client, "/folders")
 
     assert payload["metric_keys"] == []
     assert payload["categorical_keys"] == ["categorical", "reviewed"]
@@ -619,30 +501,23 @@ def test_table_app_payload_infers_low_cardinality_string_categoricals():
     }
 
 
-def test_parquet_folder_payload_rejects_sixty_value_string_categoricals(tmp_path: Path):
-    root = tmp_path
-    paths = []
-    values = []
-    for idx in range(60):
-        image_path = root / f"img_{idx:02d}.jpg"
-        _make_image(image_path)
-        paths.append(image_path.name)
-        values.append(f"value_{idx:02d}")
-
-    _write_parquet(root / "items.parquet", {
-        "path": paths,
-        "review_bucket": values,
-    })
-
-    client = TestClient(create_app(str(root)))
-
-    payload = client.get("/folders", params={"path": "/"}).json()
+@pytest.mark.anyio
+async def test_parquet_folder_payload_rejects_sixty_value_string_categoricals(
+    tmp_path: Path,
+) -> None:
+    columns = {
+        "path": [f"img_{index:02d}.jpg" for index in range(60)],
+        "review_bucket": [f"value_{index:02d}" for index in range(60)],
+    }
+    async with _gallery_client(tmp_path, columns) as client:
+        payload = await _get(client, "/folders")
 
     assert payload["categorical_keys"] == []
     assert all(item.get("categoricals") is None for item in payload["items"])
 
 
-def test_table_recursive_large_listing_requires_bounded_window() -> None:
+@pytest.mark.anyio
+async def test_table_recursive_large_listing_requires_bounded_window() -> None:
     rows = [
         {
             "source": f"https://example.com/gallery/img_{idx:05d}.jpg",
@@ -656,21 +531,15 @@ def test_table_recursive_large_listing_requires_bounded_window() -> None:
         for idx in range(10_001)
     ]
 
-    storage = TableStorage(rows, options=TableStorageOptions(skip_dimension_probe=True, allow_local=False))
-    client = TestClient(create_app_from_storage(storage))
+    storage = table_storage(rows, allow_local=False)
+    async with app_client(create_app_from_storage(storage), lifespan=False) as client:
+        resp = await client.get("/folders", params={"path": "/gallery", "recursive": "1"})
+        assert resp.status_code == 413
+        assert "safety limit" in resp.json()["detail"]
+        payload = await _get(
+            client, "/folders", "/gallery", recursive="1", offset="100", limit="20",
+        )
 
-    resp = client.get("/folders", params={"path": "/gallery", "recursive": "1"})
-
-    assert resp.status_code == 413
-    assert "safety limit" in resp.json()["detail"]
-
-    window = client.get(
-        "/folders",
-        params={"path": "/gallery", "recursive": "1", "offset": "100", "limit": "20"},
-    )
-
-    assert window.status_code == 200
-    payload = window.json()
     assert payload["total_items"] == 10_001
     assert payload["offset"] == 100
     assert payload["limit"] == 20
@@ -680,7 +549,8 @@ def test_table_recursive_large_listing_requires_bounded_window() -> None:
     assert payload["items"][-1]["path"] == "/gallery/img_00119.jpg"
 
 
-def test_table_direct_count_only_does_not_materialize_folder_items() -> None:
+@pytest.mark.anyio
+async def test_table_direct_count_only_does_not_materialize_folder_items() -> None:
     rows = [
         {
             "source": f"https://example.com/gallery/img_{idx:04d}.jpg",
@@ -690,69 +560,58 @@ def test_table_direct_count_only_does_not_materialize_folder_items() -> None:
         }
         for idx in range(25)
     ]
-    storage = TableStorage(rows, options=TableStorageOptions(skip_dimension_probe=True, allow_local=False))
+    storage = table_storage(rows, allow_local=False)
     row_store = storage._row_store
     assert row_store is not None
 
-    client = TestClient(create_app_from_storage(storage))
-    response = client.get("/folders", params={"path": "/gallery", "count_only": "1"})
-
-    assert response.status_code == 200
-    payload = response.json()
+    async with app_client(create_app_from_storage(storage), lifespan=False) as client:
+        payload = await _get(client, "/folders", "/gallery", count_only="1")
     assert payload["items"] == []
     assert payload["total_items"] == 25
     assert row_store.materialized_item_count == 0
 
 
-def test_views_no_write_mode(tmp_path: Path):
-    root = tmp_path
-    _make_image(root / "only.jpg")
-    _write_parquet(root / "items.parquet", {"image_id": [1], "path": ["only.jpg"]})
-
-    app = create_app(str(root), options=_trusted_local_options(no_write=True))
-    client = _trusted_client(app)
-
-    get_views = client.get("/views")
-    assert get_views.status_code == 200
-    assert get_views.json()["views"] == []
-
-    payload = {"version": 1, "views": [{"id": "demo", "name": "Demo", "pool": {"kind": "folder", "path": "/"}, "view": {"filters": {"and": []}, "sort": {"kind": "builtin", "key": "added", "dir": "desc"}}}]}
-    put_views = client.put("/views", json=payload)
-    assert put_views.status_code == 200
-    assert not (root / ".lenslet").exists()
-    saved = client.get("/views")
-    assert saved.status_code == 200
-    assert saved.json()["views"] == payload["views"]
-
-
-def test_views_persist(tmp_path: Path):
-    root = tmp_path
-    _make_image(root / "only.jpg")
-    _write_parquet(root / "items.parquet", {"image_id": [1], "path": ["only.jpg"]})
-
-    app = create_app(str(root), options=_trusted_local_options(no_write=False))
-    client = _trusted_client(app)
-
-    payload = {"version": 1, "views": [{"id": "demo", "name": "Demo", "pool": {"kind": "folder", "path": "/"}, "view": {"filters": {"and": []}, "sort": {"kind": "builtin", "key": "added", "dir": "desc"}}}]}
-    put_views = client.put("/views", json=payload)
-    assert put_views.status_code == 200
-
-    views_path = root / ".lenslet" / "views.json"
-    assert views_path.exists()
-    saved = client.get("/views")
-    assert saved.status_code == 200
-    assert saved.json()["views"][0]["id"] == "demo"
+@pytest.mark.anyio
+@pytest.mark.parametrize("no_write", [True, False], ids=["no-write", "persist"])
+async def test_parquet_views_round_trip(tmp_path: Path, no_write: bool) -> None:
+    _write_gallery(tmp_path, {"image_id": [1], "path": ["only.jpg"]})
+    options = LocalAppOptions(trusted_write_origins=(LOCAL_ORIGIN,), no_write=no_write)
+    app = create_app(str(tmp_path), options=options)
+    view = {
+        "id": "demo",
+        "name": "Demo",
+        "pool": {"kind": "folder", "path": "/"},
+        "view": {
+            "filters": {"and": []},
+            "sort": {"kind": "builtin", "key": "added", "dir": "desc"},
+        },
+    }
+    async with local_client(app, lifespan=False) as client:
+        if no_write:
+            initial = await client.get("/views")
+            assert initial.status_code == 200
+            assert initial.json()["views"] == []
+        wrote = await client.put("/views", json={"version": 1, "views": [view]})
+        assert wrote.status_code == 200
+        if no_write:
+            assert not (tmp_path / ".lenslet").exists()
+        else:
+            assert (tmp_path / ".lenslet" / "views.json").exists()
+        saved = await client.get("/views")
+        assert saved.status_code == 200
+        assert saved.json()["views"] == [view]
 
 
-def test_standalone_parquet_auto_detects_safe_absolute_source_root(tmp_path: Path):
+@pytest.mark.anyio
+async def test_standalone_parquet_auto_detects_safe_absolute_source_root(tmp_path: Path) -> None:
     outputs = tmp_path / "outputs"
     dataset = tmp_path / "dataset"
     outputs.mkdir(parents=True, exist_ok=True)
 
     img_a = dataset / "a.jpg"
     img_b = dataset / "b.jpg"
-    _make_image(img_a)
-    _make_image(img_b)
+    make_image(img_a)
+    make_image(img_b)
 
     parquet_path = outputs / "items.parquet"
     _write_parquet(parquet_path, {
@@ -775,8 +634,8 @@ def test_standalone_parquet_auto_detects_safe_absolute_source_root(tmp_path: Pat
     assert storage.root == str(dataset)
     assert storage.total_items() == 2
 
-    client = TestClient(create_app_from_storage(storage))
-    health = client.get("/health")
+    async with app_client(create_app_from_storage(storage), lifespan=False) as client:
+        health = await client.get("/health")
     assert health.status_code == 200
     assert health.json()["total_images"] == 2
 
@@ -784,8 +643,8 @@ def test_standalone_parquet_auto_detects_safe_absolute_source_root(tmp_path: Pat
 def test_prepare_table_launch_honors_explicit_logical_path_column(tmp_path: Path) -> None:
     img_a = tmp_path / "images" / "a.jpg"
     img_b = tmp_path / "images" / "b.jpg"
-    _make_image(img_a)
-    _make_image(img_b)
+    make_image(img_a)
+    make_image(img_b)
 
     parquet_path = tmp_path / "items.parquet"
     _write_parquet(
@@ -796,16 +655,10 @@ def test_prepare_table_launch_honors_explicit_logical_path_column(tmp_path: Path
         },
     )
 
-    launch_result = prepare_table_launch(
-        TableLaunchRequest(
-            parquet_path=parquet_path,
-            base_dir=None,
-            source_column="image_uri",
-            path_column="display_path",
-            cache_dimensions=False,
-            skip_dimension_probe=True,
-        )
+    request = replace(
+        gallery_request(parquet_path), source_column="image_uri", path_column="display_path",
     )
+    launch_result = prepare_table_launch(request)
 
     assert [item.path for item in launch_result.storage.items_in_scope("/")] == [
         "logical/alpha.jpg",
@@ -817,7 +670,7 @@ def test_prepare_table_launch_honors_explicit_logical_path_column(tmp_path: Path
 
 def test_create_app_uses_retained_cache_dimensions_launch_result(tmp_path: Path) -> None:
     image_path = tmp_path / "images" / "a.jpg"
-    _make_image(image_path)
+    make_image(image_path)
     parquet_path = tmp_path / "items.parquet"
     _write_parquet(
         parquet_path,
@@ -827,16 +680,8 @@ def test_create_app_uses_retained_cache_dimensions_launch_result(tmp_path: Path)
         },
     )
 
-    launch_result = prepare_table_launch(
-        TableLaunchRequest(
-            parquet_path=parquet_path,
-            base_dir=str(tmp_path),
-            source_column="source",
-            path_column="path",
-            cache_dimensions=True,
-            skip_dimension_probe=True,
-        )
-    )
+    request = replace(gallery_request(parquet_path, tmp_path), cache_dimensions=True)
+    launch_result = prepare_table_launch(request)
     app = local_app.create_local_app(str(tmp_path), options=LocalAppOptions(), table_launch=launch_result)
 
     context = get_app_context(app)
@@ -851,10 +696,10 @@ def test_create_app_uses_retained_cache_dimensions_launch_result(tmp_path: Path)
 
 def test_prepare_table_launch_uses_workspace_dimension_cache_without_source_write(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     image_path = tmp_path / " images" / "a.jpg"
-    _make_image(image_path)
+    make_image(image_path)
     parquet_path = tmp_path / "items.parquet"
     _write_parquet(
         parquet_path,
@@ -866,17 +711,10 @@ def test_prepare_table_launch_uses_workspace_dimension_cache_without_source_writ
     source_hash = _file_hash(parquet_path)
     dimension_cache_dir = tmp_path / "items.parquet.cache" / "dimensions"
 
-    launch_result = prepare_table_launch(
-        TableLaunchRequest(
-            parquet_path=parquet_path,
-            base_dir=str(tmp_path),
-            source_column="source",
-            path_column="path",
-            cache_dimensions=False,
-            dimension_cache_dir=dimension_cache_dir,
-            skip_dimension_probe=True,
-        )
+    request = replace(
+        gallery_request(parquet_path, tmp_path), dimension_cache_dir=dimension_cache_dir,
     )
+    launch_result = prepare_table_launch(request)
 
     assert _file_hash(parquet_path) == source_hash
     assert "width" not in pq.read_table(parquet_path).schema.names
@@ -887,25 +725,12 @@ def test_prepare_table_launch_uses_workspace_dimension_cache_without_source_writ
     }
     assert list(dimension_cache_dir.rglob("*.json"))
 
-    def _fail_dimension_probe(_path: str):
-        raise AssertionError("workspace dimension cache should avoid source probing")
-
     monkeypatch.setattr(
         "lenslet.storage.table.row_scan.read_dimensions_fast",
-        _fail_dimension_probe,
+        lambda path: pytest.fail(f"unexpected dimension probe for {path}"),
     )
 
-    cached_launch = prepare_table_launch(
-        TableLaunchRequest(
-            parquet_path=parquet_path,
-            base_dir=str(tmp_path),
-            source_column="source",
-            path_column="path",
-            cache_dimensions=False,
-            dimension_cache_dir=dimension_cache_dir,
-            skip_dimension_probe=True,
-        )
-    )
+    cached_launch = prepare_table_launch(request)
 
     assert cached_launch.storage.row_dimensions() == [(8, 6)]
     assert _file_hash(parquet_path) == source_hash
@@ -920,15 +745,12 @@ def test_workspace_dimensions_follow_replaced_and_new_local_images(
     # Keep the replaced middle row outside the browse signature's sample.
     monkeypatch.setattr(TableStorage, "BROWSE_SIGNATURE_SAMPLE_SIZE", 1)
     image = tmp_path / "change.jpg"
-    _make_image(tmp_path / "base.jpg")
+    make_image(tmp_path / "base.jpg")
     table = tmp_path / "items.parquet"
     _write_parquet(table, {"source": ["base.jpg", "change.jpg", "new.jpg"]})
-    request = TableLaunchRequest(
-        parquet_path=table,
-        base_dir=str(tmp_path),
-        source_column="source",
-        cache_dimensions=False,
-        skip_dimension_probe=True,
+    request = replace(
+        gallery_request(table, tmp_path),
+        path_column=None,
         dimension_cache_dir=tmp_path / "workspace",
     )
 
@@ -949,7 +771,7 @@ def test_workspace_dimensions_follow_replaced_and_new_local_images(
     assert image.stat().st_size == original.st_size
     assert image.stat().st_mtime_ns == original.st_mtime_ns
     assert first.get_or_build_thumbnail("/change.jpg") != old_thumb
-    _make_image(tmp_path / "new.jpg")
+    make_image(tmp_path / "new.jpg")
     probes: list[str] = []
 
     def probe(path: str) -> tuple[int, int] | None:
@@ -972,44 +794,20 @@ def test_workspace_dimensions_follow_replaced_and_new_local_images(
 
 
 def test_workspace_dimension_cache_is_namespaced_by_source_column(tmp_path: Path) -> None:
-    image_a = tmp_path / "images" / "a.jpg"
-    image_b = tmp_path / "images" / "b.jpg"
-    image_a.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (8, 6), color=(20, 40, 60)).save(image_a, format="JPEG")
-    Image.new("RGB", (5, 4), color=(60, 40, 20)).save(image_b, format="JPEG")
+    make_image(tmp_path / "images" / "a.jpg")
+    make_image(tmp_path / "images" / "b.jpg", (5, 4), (60, 40, 20))
     parquet_path = tmp_path / "items.parquet"
-    _write_parquet(
-        parquet_path,
-        {
-            "source_a": ["images/a.jpg"],
-            "source_b": ["images/b.jpg"],
-            "path": ["gallery/item.jpg"],
-        },
-    )
+    _write_parquet(parquet_path, {
+        "source_a": ["images/a.jpg"],
+        "source_b": ["images/b.jpg"],
+        "path": ["gallery/item.jpg"],
+    })
     dimension_cache_dir = tmp_path / "items.parquet.cache" / "dimensions"
-
-    first = prepare_table_launch(
-        TableLaunchRequest(
-            parquet_path=parquet_path,
-            base_dir=str(tmp_path),
-            source_column="source_a",
-            path_column="path",
-            cache_dimensions=False,
-            dimension_cache_dir=dimension_cache_dir,
-            skip_dimension_probe=True,
-        )
+    request = replace(
+        gallery_request(parquet_path, tmp_path), dimension_cache_dir=dimension_cache_dir,
     )
-    second = prepare_table_launch(
-        TableLaunchRequest(
-            parquet_path=parquet_path,
-            base_dir=str(tmp_path),
-            source_column="source_b",
-            path_column="path",
-            cache_dimensions=False,
-            dimension_cache_dir=dimension_cache_dir,
-            skip_dimension_probe=True,
-        )
-    )
+    first = prepare_table_launch(replace(request, source_column="source_a"))
+    second = prepare_table_launch(replace(request, source_column="source_b"))
 
     assert first.storage.row_dimensions() == [(8, 6)]
     assert second.storage.row_dimensions() == [(5, 4)]
@@ -1032,7 +830,7 @@ def test_table_launch_cache_honors_remote_probe_policy_across_column_switches(
     measure_startup: bool,
     measure_switch: bool,
 ) -> None:
-    _make_image(tmp_path / "local.jpg")
+    make_image(tmp_path / "local.jpg")
     parquet_path = tmp_path / "items.parquet"
     http = "https://images.example.test/cat.jpg"
     s3 = "s3://images/dog.jpg"
@@ -1051,15 +849,13 @@ def test_table_launch_cache_honors_remote_probe_policy_across_column_switches(
         return ((9, 12) if source == alternate else (18, 16)), 123
 
     monkeypatch.setattr(MediaReadService, "remote_header_info", measure)
-    storage = prepare_table_launch(TableLaunchRequest(
-        parquet_path=parquet_path,
-        base_dir=str(tmp_path),
-        source_column="source",
-        path_column="path",
+    request = replace(
+        gallery_request(parquet_path, tmp_path),
         cache_dimensions=cache == "source",
         dimension_cache_dir=tmp_path / "dimensions" if cache == "workspace" else None,
         skip_dimension_probe=not probe,
-    )).storage
+    )
+    storage = prepare_table_launch(request).storage
     assert reads == ([http, s3] if measure_startup else [])
     assert storage.row_dimensions() == [(8, 6)] + [(18, 16) if measure_startup else (0, 0)] * 2
     reads.clear()
@@ -1072,7 +868,7 @@ def test_table_launch_cache_honors_remote_probe_policy_across_column_switches(
 
 def test_prepare_table_launch_caches_extensionless_remote_dimensions(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source_url = "https://images.example.test/r2/encoded-image-key"
     parquet_path = tmp_path / "items.parquet"
@@ -1108,12 +904,12 @@ def test_prepare_table_launch_caches_extensionless_remote_dimensions(
     }
 
 
-def test_parquet_source_detection_ignores_nested_leaf_field_names(tmp_path: Path):
+def test_parquet_source_detection_ignores_nested_leaf_field_names(tmp_path: Path) -> None:
     root = tmp_path
     img_a = root / "dataset" / "a.jpg"
     img_b = root / "dataset" / "b.jpg"
-    _make_image(img_a)
-    _make_image(img_b)
+    make_image(img_a)
+    make_image(img_b)
 
     themes_type = pa.list_(pa.field("element", pa.string()))
     table = pa.table(
@@ -1130,8 +926,8 @@ def test_parquet_source_detection_ignores_nested_leaf_field_names(tmp_path: Path
 
 def test_explicit_remote_source_column_does_not_report_default_root_as_auto_detected(
     tmp_path: Path,
-    capsys,
-):
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     parquet_path = tmp_path / "items.parquet"
     _write_parquet(
         parquet_path,
@@ -1160,7 +956,7 @@ def test_explicit_remote_source_column_does_not_report_default_root_as_auto_dete
 
 def test_table_launch_fails_on_first_s3_authentication_probe(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     parquet_path = tmp_path / "items.parquet"
     sources = ["s3://bucket/a.jpg", "s3://bucket/b.jpg"]

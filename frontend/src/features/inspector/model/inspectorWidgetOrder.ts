@@ -1,4 +1,4 @@
-export const INSPECTOR_WIDGET_IDS = [
+export const INSPECTOR_WIDGET_DEFAULT_ORDER = [
   'quickView',
   'overview',
   'compareMetadata',
@@ -7,16 +7,14 @@ export const INSPECTOR_WIDGET_IDS = [
   'notes',
 ] as const
 
-export type InspectorWidgetId = (typeof INSPECTOR_WIDGET_IDS)[number]
-
-export const INSPECTOR_WIDGET_DEFAULT_ORDER: readonly InspectorWidgetId[] = INSPECTOR_WIDGET_IDS
+export type InspectorWidgetId = (typeof INSPECTOR_WIDGET_DEFAULT_ORDER)[number]
 
 // Keep annotation controls in reach even when an image has many table columns.
 export const INSPECTOR_WIDGET_EDIT_ORDER: readonly InspectorWidgetId[] = [
   'quickView', 'overview', 'notes', 'basics', 'compareMetadata', 'metadata',
 ]
 
-const INSPECTOR_WIDGET_ID_SET: ReadonlySet<string> = new Set(INSPECTOR_WIDGET_IDS)
+const INSPECTOR_WIDGET_ID_SET: ReadonlySet<string> = new Set(INSPECTOR_WIDGET_DEFAULT_ORDER)
 
 export type InspectorWidgetOrderParseResult = {
   order: InspectorWidgetId[]
@@ -28,59 +26,22 @@ export function isInspectorWidgetId(value: string): value is InspectorWidgetId {
 }
 
 export function sanitizeInspectorWidgetOrder(rawOrder: readonly string[] | null | undefined): InspectorWidgetId[] {
-  const seen = new Set<InspectorWidgetId>()
-  const sanitized: InspectorWidgetId[] = []
-
-  if (rawOrder) {
-    for (const candidate of rawOrder) {
-      if (!isInspectorWidgetId(candidate) || seen.has(candidate)) continue
-      seen.add(candidate)
-      sanitized.push(candidate)
-    }
-  }
-
-  for (const widgetId of INSPECTOR_WIDGET_DEFAULT_ORDER) {
-    if (!seen.has(widgetId)) sanitized.push(widgetId)
-  }
-
-  return sanitized
+  const ordered = new Set(rawOrder?.filter(isInspectorWidgetId))
+  for (const id of INSPECTOR_WIDGET_DEFAULT_ORDER) ordered.add(id)
+  return [...ordered]
 }
 
 export function parseStoredInspectorWidgetOrder(raw: string | null): InspectorWidgetOrderParseResult {
-  if (raw === null) {
-    return {
-      order: [...INSPECTOR_WIDGET_DEFAULT_ORDER],
-      shouldRewrite: false,
-    }
-  }
-
   let parsed: unknown
   try {
-    parsed = JSON.parse(raw)
+    parsed = raw === null ? null : JSON.parse(raw)
   } catch {
-    return {
-      order: [...INSPECTOR_WIDGET_DEFAULT_ORDER],
-      shouldRewrite: true,
-    }
+    parsed = null
   }
-
-  if (!Array.isArray(parsed)) {
-    return {
-      order: [...INSPECTOR_WIDGET_DEFAULT_ORDER],
-      shouldRewrite: true,
-    }
-  }
-
-  const parsedStrings = parsed.filter((entry): entry is string => typeof entry === 'string')
-  const order = sanitizeInspectorWidgetOrder(parsedStrings)
-  const parsedOrderMatches =
-    parsed.length === order.length &&
-    parsed.every((entry, idx) => typeof entry === 'string' && entry === order[idx])
-
-  return {
-    order,
-    shouldRewrite: !parsedOrderMatches,
-  }
+  const stored = Array.isArray(parsed) ? parsed : []
+  const order = sanitizeInspectorWidgetOrder(stored)
+  const changed = stored.length !== order.length || stored.some((id, index) => order[index] !== id)
+  return { order, shouldRewrite: raw !== null && changed }
 }
 
 export function reorderInspectorWidgetOrder(
@@ -88,14 +49,13 @@ export function reorderInspectorWidgetOrder(
   activeId: InspectorWidgetId,
   overId: InspectorWidgetId,
 ): InspectorWidgetId[] {
-  const stableOrder = sanitizeInspectorWidgetOrder(order)
-  if (activeId === overId) return stableOrder
+  const next = sanitizeInspectorWidgetOrder(order)
+  if (activeId === overId) return next
 
-  const activeIdx = stableOrder.indexOf(activeId)
-  const overIdx = stableOrder.indexOf(overId)
-  if (activeIdx < 0 || overIdx < 0) return stableOrder
+  const activeIdx = next.indexOf(activeId)
+  const overIdx = next.indexOf(overId)
+  if (activeIdx < 0 || overIdx < 0) return next
 
-  const next = [...stableOrder]
   const [moved] = next.splice(activeIdx, 1)
   next.splice(overIdx, 0, moved)
   return next

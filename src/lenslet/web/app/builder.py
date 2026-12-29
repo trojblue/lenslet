@@ -9,14 +9,14 @@ from fastapi import FastAPI, Request
 
 from ..browse import ToItemFn
 from ..cache.browse import RecursiveBrowseCache
-from ..context import AppContext, RequestContextMiddleware, get_app_runtime, set_app_context
+from ..context import AppContext, RequestContextMiddleware, get_app_context, get_app_runtime, set_app_context
 from ..frontend import mount_frontend
 from ..hotpath import install_hotpath_timing_middleware
-from ..record_update import RecordUpdateFn
 from ..runtime import AppRuntime
 from ...embeddings.index import EmbeddingManager
 from ...indexing_status import IndexingLifecycle
 from .options import StorageMode
+from .shared import build_record_update
 from ..presence_runtime import install_presence_prune_loop
 from ..routes.common import register_common_api_routes
 from ..routes.embeddings import register_embedding_routes
@@ -27,9 +27,6 @@ from ..routes.views import register_views_routes
 from ...storage.base import BrowseAppStorage
 from ...workspace import Workspace
 from ..models import HealthResponse
-
-HealthPayloadFn = Callable[[Request], HealthResponse]
-RegisterRefreshRoutesFn = Callable[[FastAPI], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,29 +40,17 @@ class BrowseAppContextInputs:
     og_preview: bool
 
 
-@dataclass(frozen=True, slots=True)
-class BrowseAppAdapters:
-    include_index_routes: bool
-    to_item: ToItemFn
-    record_update: RecordUpdateFn
-    health_payload: HealthPayloadFn
-    register_refresh_routes: RegisterRefreshRoutesFn
-
-
-@dataclass(frozen=True, slots=True)
-class BrowseAppAssembly:
-    context: BrowseAppContextInputs
-    adapters: BrowseAppAdapters
-    embedding_manager: EmbeddingManager | None
-
-
 def finalize_browse_app(
     app: FastAPI,
-    assembly: BrowseAppAssembly,
+    context: BrowseAppContextInputs,
+    *,
+    to_item: ToItemFn,
+    health_payload: Callable[[Request, AppContext], HealthResponse],
+    register_refresh: Callable[[FastAPI], None],
+    embedding_manager: EmbeddingManager | None = None,
+    include_index_routes: bool = True,
 ) -> FastAPI:
-    context = assembly.context
-    adapters = assembly.adapters
-    set_runtime_context(app, context)
+    set_app_context(app, build_runtime_context(context))
     install_presence_prune_loop(
         app,
         context.runtime.presence_prune_interval,
@@ -76,30 +61,18 @@ def finalize_browse_app(
 
     @app.get("/health", response_model=HealthResponse, response_model_exclude_none=True)
     def health(request: Request) -> HealthResponse:
-        return adapters.health_payload(request)
+        return health_payload(request, get_app_context(app))
 
-    adapters.register_refresh_routes(app)
-
-    register_common_api_routes(
-        app,
-        adapters.to_item,
-        record_update=adapters.record_update,
-    )
+    register_refresh(app)
+    register_common_api_routes(app, to_item, record_update=build_record_update(app))
     register_presence_routes(app)
-    register_embedding_routes(app, assembly.embedding_manager, adapters.to_item)
-    if adapters.include_index_routes:
+    register_embedding_routes(app, embedding_manager, to_item)
+    if include_index_routes:
         register_og_routes(app, enabled=context.og_preview)
         register_index_routes(app, og_preview=context.og_preview)
     register_views_routes(app)
     mount_frontend(app)
     return app
-
-
-def set_runtime_context(
-    app: FastAPI,
-    context: BrowseAppContextInputs,
-) -> AppContext:
-    return set_app_context(app, build_runtime_context(context))
 
 
 def build_runtime_context(context: BrowseAppContextInputs) -> AppContext:

@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-import math
 import numbers
-from typing import Any, TypeAlias
+from typing import Any
 
 from .display import (
     is_internal_metric_key,
@@ -20,7 +19,7 @@ from .index_types import (
     TableSourceResolver,
 )
 from ...metrics import coerce_finite_metric_value
-from .schema import coerce_float, query_column_names
+from .schema import coerce_float, numeric_metric_type, query_column_names
 from .source_detection import normalized_source_text
 
 __all__ = [
@@ -99,30 +98,11 @@ def build_index_columns(
     )
 
 
-def _metric_candidate_columns(context: TableIndexInput) -> list[str]:
-    table = context.table
-    used_columns = {
-        table.source_column,
-        table.path_column,
-        table.name_column,
-        table.mime_column,
-        table.width_column,
-        table.height_column,
-        table.size_column,
-        table.mtime_column,
+def _display_columns(table: TableIndexData) -> set[str | None]:
+    return {
+        table.source_column, table.path_column, table.name_column, table.mime_column,
+        table.width_column, table.height_column, table.size_column, table.mtime_column,
     }
-
-    candidates: list[str] = []
-    for column in table.columns:
-        if column in used_columns:
-            continue
-        if is_internal_metric_key(column):
-            continue
-        values = table.column_values.get(column)
-        if not _column_values_are_numeric_metric(values):
-            continue
-        candidates.append(column)
-    return candidates
 
 
 def _coerce_scalar(value: object) -> object:
@@ -142,11 +122,10 @@ def _coerce_scalar(value: object) -> object:
 def _column_values_are_numeric_metric(values: Any, *, sample_size: int = 256) -> bool:
     if values is None:
         return False
-    typed = _typed_values_are_numeric_metric(values)
+    typed = numeric_metric_type(values)
     if typed is not None:
         return typed
 
-    saw_numeric = False
     checked = 0
     try:
         iterator = iter(values)
@@ -156,36 +135,12 @@ def _column_values_are_numeric_metric(values: Any, *, sample_size: int = 256) ->
         value = _coerce_scalar(raw_value)
         if value is None:
             continue
-        if isinstance(value, float) and math.isnan(value):
-            saw_numeric = True
-            checked += 1
-        elif isinstance(value, bool) or not isinstance(value, numbers.Real):
+        if isinstance(value, bool) or not isinstance(value, numbers.Real):
             return False
-        else:
-            saw_numeric = True
-            checked += 1
+        checked += 1
         if checked >= sample_size:
             break
-    return saw_numeric
-
-
-def _typed_values_are_numeric_metric(values: Any) -> bool | None:
-    dtype = getattr(values, "dtype", None)
-    dtype_kind = getattr(dtype, "kind", None)
-    if isinstance(dtype_kind, str):
-        if dtype_kind == "b":
-            return False
-        if dtype_kind in {"i", "u", "f"}:
-            return True
-
-    type_text = str(getattr(values, "type", "")).lower()
-    if not type_text:
-        return None
-    if type_text.startswith("bool"):
-        return False
-    if type_text.startswith(("int", "uint", "float", "double", "halffloat", "decimal")):
-        return True
-    return None
+    return checked > 0
 
 
 def _needs_exact_column(values: Any) -> bool:
@@ -216,8 +171,14 @@ def _split_numeric_columns(
 ) -> tuple[dict[str, list[Any]], tuple[str, ...]]:
     numeric: dict[str, list[Any]] = {}
     exact: list[str] = []
-    for column in _metric_candidate_columns(context):
-        values = context.table.column_values[column]
+    table = context.table
+    display = _display_columns(table)
+    for column in table.columns:
+        if column in display or is_internal_metric_key(column):
+            continue
+        values = table.column_values.get(column)
+        if values is None or not _column_values_are_numeric_metric(values):
+            continue
         if _needs_exact_column(values):
             exact.append(column)
         else:
@@ -242,24 +203,6 @@ def _metric_map_schema(values: Iterable[object]) -> tuple[dict[object, str], fro
         key for key in keys if not is_internal_metric_key(key) and str(key) not in exact
     )
     return {source: key for key, source in names.items()}, frozenset(exact)
-
-
-def _duplicate_display_columns(context: TableIndexInput) -> set[str]:
-    table = context.table
-    return {
-        column
-        for column in (
-            table.source_column,
-            table.path_column,
-            table.name_column,
-            table.mime_column,
-            table.width_column,
-            table.height_column,
-            table.size_column,
-            table.mtime_column,
-        )
-        if column
-    }
 
 
 def extract_row_metrics(context: TableIndexInput, row_idx: int) -> dict[str, float]:
@@ -305,7 +248,7 @@ def extract_row_display_fields(
 ) -> dict[str, Any]:
     table = context.table
     columns = columns or build_index_columns(context)
-    duplicate_columns = _duplicate_display_columns(context)
+    duplicate_columns = _display_columns(table)
     # The lazy Parquet field provider omits numeric columns. Exact identifiers
     # are already resident in the index, so don't issue another Parquet read.
     if projected is None:
@@ -318,7 +261,7 @@ def extract_row_display_fields(
     for column in fields:
         if is_internal_metric_key(column):
             continue
-        if column in duplicate_columns:
+        if column and column in duplicate_columns:
             continue
 
         if projected is not None and column in projected:

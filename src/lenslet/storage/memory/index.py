@@ -4,7 +4,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 import logging
 import os
-import time
 
 from ..image_media import ImageMime
 
@@ -72,46 +71,6 @@ class MemoryBrowseIndex:
 
 
 BuiltMemoryItem = tuple[int, MemoryBrowseItem, tuple[int, int] | None]
-
-
-@dataclass
-class IndexBuildState:
-    items: list[MemoryBrowseItem | None]
-    show_progress: bool
-    total: int
-    done: int = 0
-    last_print: float = 0.0
-
-    @classmethod
-    def create(cls, total: int, *, show_progress: bool) -> "IndexBuildState":
-        return cls(
-            items=[None] * total,
-            show_progress=show_progress,
-            total=total,
-        )
-
-    def consume(
-        self,
-        result: BuiltMemoryItem,
-        *,
-        dimensions: dict[str, tuple[int, int]],
-        progress: Callable[[int, int, str], None],
-    ) -> None:
-        idx, item, dims = result
-        self.items[idx] = item
-        if dims:
-            dimensions[item.path] = dims
-        self.done += 1
-        if not self.show_progress:
-            return
-        now = time.monotonic()
-        if now - self.last_print <= 0.1 and self.done != self.total:
-            return
-        progress(self.done, self.total, "local")
-        self.last_print = now
-
-    def completed_items(self) -> list[MemoryBrowseItem]:
-        return [item for item in self.items if item is not None]
 
 
 def root_entry_signature(entry: os.DirEntry[str]) -> str | None:

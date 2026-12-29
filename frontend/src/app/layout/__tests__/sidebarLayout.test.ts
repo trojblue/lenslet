@@ -25,66 +25,20 @@ describe('sidebarLayout helpers', () => {
     expect(toggleLeftPanelContent(false)).toBe(true)
   })
 
-  it('toggles only the left content panel for Ctrl+B', () => {
-    expect(resolveSidebarHotkeyToggle({
-      leftContentOpen: true,
-      rightOpen: true,
-      altKey: false,
-    })).toEqual({
-      leftContentOpen: false,
-      rightOpen: true,
-    })
+  it.each([
+    { shortcut: 'Ctrl+B', altKey: false, expected: { leftContentOpen: false, rightOpen: true } },
+    { shortcut: 'Ctrl+Alt+B', altKey: true, expected: { leftContentOpen: true, rightOpen: false } },
+  ])('toggles only the requested panel for $shortcut', ({ altKey, expected }) => {
+    expect(resolveSidebarHotkeyToggle({ leftContentOpen: true, rightOpen: true, altKey })).toEqual(expected)
   })
 
-  it('toggles only the right panel for Ctrl+Alt+B', () => {
-    expect(resolveSidebarHotkeyToggle({
-      leftContentOpen: true,
-      rightOpen: true,
-      altKey: true,
-    })).toEqual({
-      leftContentOpen: true,
-      rightOpen: false,
-    })
-  })
-
-  it('collapses and expands content when clicking the active tab', () => {
-    expect(resolveLeftToolToggle({
-      activeTool: 'folders',
-      contentOpen: true,
-      clickedTool: 'folders',
-    })).toEqual({
-      nextTool: 'folders',
-      contentOpen: false,
-    })
-
-    expect(resolveLeftToolToggle({
-      activeTool: 'metrics',
-      contentOpen: false,
-      clickedTool: 'metrics',
-    })).toEqual({
-      nextTool: 'metrics',
-      contentOpen: true,
-    })
-  })
-
-  it('switches tools and ensures content is visible for inactive-tab clicks', () => {
-    expect(resolveLeftToolToggle({
-      activeTool: 'folders',
-      contentOpen: false,
-      clickedTool: 'metrics',
-    })).toEqual({
-      nextTool: 'metrics',
-      contentOpen: true,
-    })
-
-    expect(resolveLeftToolToggle({
-      activeTool: 'metrics',
-      contentOpen: true,
-      clickedTool: 'derived',
-    })).toEqual({
-      nextTool: 'derived',
-      contentOpen: true,
-    })
+  it.each([
+    { activeTool: 'folders', contentOpen: true, clickedTool: 'folders', open: false },
+    { activeTool: 'metrics', contentOpen: false, clickedTool: 'metrics', open: true },
+    { activeTool: 'folders', contentOpen: false, clickedTool: 'metrics', open: true },
+    { activeTool: 'metrics', contentOpen: true, clickedTool: 'derived', open: true },
+  ] as const)('clicks $clickedTool with $activeTool active and open=$contentOpen', ({ open, ...input }) => {
+    expect(resolveLeftToolToggle(input)).toEqual({ nextTool: input.clickedTool, contentOpen: open })
   })
 
   it('keeps the rail width constant aligned with the responsive policy', () => {

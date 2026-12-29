@@ -1,5 +1,20 @@
 import type { FilterAST, FilterClause, MetricBounds, MetricDisplayNames } from '../../lib/types'
 import { getMetricDisplayName, roundedMetricValue } from '../../lib/metricDisplay'
+import {
+  setCategoricalInFilter,
+  setDateRangeFilter,
+  setHeightCompareFilter,
+  setMetricRangeFilter,
+  setNameContainsFilter,
+  setNameNotContainsFilter,
+  setNotesContainsFilter,
+  setNotesNotContainsFilter,
+  setStarsInFilter,
+  setStarsNotInFilter,
+  setUrlContainsFilter,
+  setUrlNotContainsFilter,
+  setWidthCompareFilter,
+} from '../../features/browse/model/filters'
 import { formatInputValue } from '../../features/metrics/model/histogram'
 import { formatDateRange, formatStarValues } from '../utils/appShellHelpers'
 
@@ -15,183 +30,109 @@ export type FilterChip = {
   onRemove: () => void
 }
 
-export type FilterChipActions = {
-  clearStarsIn: () => void
-  clearStarsNotIn: () => void
-  clearNameContains: () => void
-  clearNameNotContains: () => void
-  clearNotesContains: () => void
-  clearNotesNotContains: () => void
-  clearUrlContains: () => void
-  clearUrlNotContains: () => void
-  clearDateRange: () => void
-  clearWidthCompare: () => void
-  clearHeightCompare: () => void
-  clearMetricRange: (key: string) => void
-  clearCategoricalIn: (key: string) => void
+// Always remove from the latest view. Two quick removals can happen before
+// the replacement chips appear.
+export function createFilterChipActions(update: (change: (filters: FilterAST) => FilterAST) => void) {
+  return {
+    clearStarsIn: () => update(filters => setStarsInFilter(filters, [])),
+    clearStarsNotIn: () => update(filters => setStarsNotInFilter(filters, [])),
+    clearNameContains: () => update(filters => setNameContainsFilter(filters, '')),
+    clearNameNotContains: () => update(filters => setNameNotContainsFilter(filters, '')),
+    clearNotesContains: () => update(filters => setNotesContainsFilter(filters, '')),
+    clearNotesNotContains: () => update(filters => setNotesNotContainsFilter(filters, '')),
+    clearUrlContains: () => update(filters => setUrlContainsFilter(filters, '')),
+    clearUrlNotContains: () => update(filters => setUrlNotContainsFilter(filters, '')),
+    clearDateRange: () => update(filters => setDateRangeFilter(filters, null)),
+    clearWidthCompare: () => update(filters => setWidthCompareFilter(filters, null)),
+    clearHeightCompare: () => update(filters => setHeightCompareFilter(filters, null)),
+    clearMetricRange: (key: string) => update(filters => setMetricRangeFilter(filters, key, null)),
+    clearCategoricalIn: (key: string) => update(filters => setCategoricalInFilter(filters, key, null)),
+  }
 }
+
+export type FilterChipActions = ReturnType<typeof createFilterChipActions>
 
 export type FilterChipOptions = {
   unavailableMetricKeys?: readonly string[]
   metricDisplayNames?: MetricDisplayNames | null
 }
 
-type FilterChipTemplate = Omit<FilterChip, 'onRemove'>
-
-function textChip(id: string, field: string, input: string): FilterChipTemplate | null {
+function textChip(id: string, field: string, input: string, onRemove: () => void): FilterChip | null {
   const term = input?.trim()
-  return term ? { id, label: `${field} “${term}”`, summary: { field, term } } : null
+  return term ? { id, label: `${field} “${term}”`, summary: { field, term }, onRemove } : null
 }
 
-type FilterClauseKey =
-  | 'starsIn'
-  | 'starsNotIn'
-  | 'nameContains'
-  | 'nameNotContains'
-  | 'notesContains'
-  | 'notesNotContains'
-  | 'urlContains'
-  | 'urlNotContains'
-  | 'dateRange'
-  | 'widthCompare'
-  | 'heightCompare'
-  | 'metricRange'
-  | 'metricMissing'
-  | 'categoricalIn'
-
-type FilterClauseByKey<K extends FilterClauseKey> = Extract<FilterClause, Record<K, unknown>>
-
-type FilterChipRegistryEntry<K extends FilterClauseKey> = {
-  read: (clause: FilterClauseByKey<K>, options: FilterChipOptions) => FilterChipTemplate | null
-  clear: (clause: FilterClauseByKey<K>, actions: FilterChipActions) => void
-}
-
-const FILTER_CHIP_REGISTRY: { [K in FilterClauseKey]: FilterChipRegistryEntry<K> } = {
-  starsIn: {
-    read: (clause) => {
-      const stars = clause.starsIn.values || []
-      if (!stars.length) return null
-      return {
-        id: 'stars-in',
-        label: formatStarValues(stars),
-      }
-    },
-    clear: (_clause, actions) => actions.clearStarsIn(),
-  },
-  starsNotIn: {
-    read: (clause) => {
-      const stars = clause.starsNotIn.values || []
-      if (!stars.length) return null
-      return {
-        id: 'stars-not-in',
-        label: `Exclude ${formatStarValues(stars).toLowerCase()}`,
-      }
-    },
-    clear: (_clause, actions) => actions.clearStarsNotIn(),
-  },
-  nameContains: {
-    read: (clause) => textChip('name-contains', 'Filename contains', clause.nameContains.value),
-    clear: (_clause, actions) => actions.clearNameContains(),
-  },
-  nameNotContains: {
-    read: (clause) => textChip('name-not-contains', 'Filename excludes', clause.nameNotContains.value),
-    clear: (_clause, actions) => actions.clearNameNotContains(),
-  },
-  notesContains: {
-    read: (clause) => textChip('notes-contains', 'Notes contain', clause.notesContains.value),
-    clear: (_clause, actions) => actions.clearNotesContains(),
-  },
-  notesNotContains: {
-    read: (clause) => textChip('notes-not-contains', 'Notes exclude', clause.notesNotContains.value),
-    clear: (_clause, actions) => actions.clearNotesNotContains(),
-  },
-  urlContains: {
-    read: (clause) => textChip('url-contains', 'URL contains', clause.urlContains.value),
-    clear: (_clause, actions) => actions.clearUrlContains(),
-  },
-  urlNotContains: {
-    read: (clause) => textChip('url-not-contains', 'URL excludes', clause.urlNotContains.value),
-    clear: (_clause, actions) => actions.clearUrlNotContains(),
-  },
-  dateRange: {
-    read: (clause) => {
-      const { from, to } = clause.dateRange
-      if (!from && !to) return null
-      return {
-        id: 'date-range',
-        label: `Date ${formatDateRange(from, to)}`,
-      }
-    },
-    clear: (_clause, actions) => actions.clearDateRange(),
-  },
-  widthCompare: {
-    read: (clause) => ({
-      id: 'width-compare',
-      label: `Width ${clause.widthCompare.op} ${clause.widthCompare.value}`,
-    }),
-    clear: (_clause, actions) => actions.clearWidthCompare(),
-  },
-  heightCompare: {
-    read: (clause) => ({
-      id: 'height-compare',
-      label: `Height ${clause.heightCompare.op} ${clause.heightCompare.value}`,
-    }),
-    clear: (_clause, actions) => actions.clearHeightCompare(),
-  },
-  metricRange: {
-    read: ({ metricRange }, options) => {
-      const { key } = metricRange
-      const name = getMetricDisplayName(key, options.metricDisplayNames)
-      const unavailable = options.unavailableMetricKeys?.includes(key) ?? false
-      const { label, ...summary } = summarizeRange(metricRange)
-      return {
-        id: `metric:${key}`,
-        label: `${name} ${label}${unavailable ? ' (unavailable)' : ''}`,
-        summary: { field: name, unavailable, ...summary },
-      }
-    },
-    clear: (clause, actions) => actions.clearMetricRange(clause.metricRange.key),
-  },
-  metricMissing: {
-    read: ({ metricMissing: { key } }, options) => {
-      const name = getMetricDisplayName(key, options.metricDisplayNames)
-      const unavailable = options.unavailableMetricKeys?.includes(key)
-      return { id: `missing:${key}`, label: `${name} missing${unavailable ? ' (unavailable)' : ''}` }
-    },
-    clear: (clause, actions) => actions.clearMetricRange(clause.metricMissing.key),
-  },
-  categoricalIn: {
-    read: ({ categoricalIn: { key, values } }) => {
-      if (!values?.length) return null
-      const options = categoryLabels(values.slice(0, 2))
-      return {
-        id: `categorical:${key}`,
-        label: `${key} is ${values.join(', ')}`,
-        summary: { field: key, options, more: values.length - options.length },
-      }
-    },
-    clear: (clause, actions) => actions.clearCategoricalIn(clause.categoricalIn.key),
-  },
-}
-
-function visitFilterClause(
-  clause: FilterClause,
-  visit: <K extends FilterClauseKey>(key: K, typedClause: FilterClauseByKey<K>) => void
-): void {
-  if ('starsIn' in clause) return visit('starsIn', clause)
-  if ('starsNotIn' in clause) return visit('starsNotIn', clause)
-  if ('nameContains' in clause) return visit('nameContains', clause)
-  if ('nameNotContains' in clause) return visit('nameNotContains', clause)
-  if ('notesContains' in clause) return visit('notesContains', clause)
-  if ('notesNotContains' in clause) return visit('notesNotContains', clause)
-  if ('urlContains' in clause) return visit('urlContains', clause)
-  if ('urlNotContains' in clause) return visit('urlNotContains', clause)
-  if ('dateRange' in clause) return visit('dateRange', clause)
-  if ('widthCompare' in clause) return visit('widthCompare', clause)
-  if ('heightCompare' in clause) return visit('heightCompare', clause)
-  if ('metricRange' in clause) return visit('metricRange', clause)
-  if ('metricMissing' in clause) return visit('metricMissing', clause)
-  if ('categoricalIn' in clause) return visit('categoricalIn', clause)
+function filterChip(clause: FilterClause, actions: FilterChipActions, options: FilterChipOptions): FilterChip | null {
+  if ('starsIn' in clause || 'starsNotIn' in clause) {
+    const include = 'starsIn' in clause
+    const stars = include ? clause.starsIn.values : clause.starsNotIn.values
+    if (!stars?.length) return null
+    const rating = formatStarValues(stars)
+    return include
+      ? { id: 'stars-in', label: rating, onRemove: actions.clearStarsIn }
+      : { id: 'stars-not-in', label: `Exclude ${rating.toLowerCase()}`, onRemove: actions.clearStarsNotIn }
+  }
+  if ('nameContains' in clause) {
+    return textChip('name-contains', 'Filename contains', clause.nameContains.value, actions.clearNameContains)
+  }
+  if ('nameNotContains' in clause) {
+    return textChip('name-not-contains', 'Filename excludes', clause.nameNotContains.value, actions.clearNameNotContains)
+  }
+  if ('notesContains' in clause) {
+    return textChip('notes-contains', 'Notes contain', clause.notesContains.value, actions.clearNotesContains)
+  }
+  if ('notesNotContains' in clause) {
+    return textChip('notes-not-contains', 'Notes exclude', clause.notesNotContains.value, actions.clearNotesNotContains)
+  }
+  if ('urlContains' in clause) {
+    return textChip('url-contains', 'URL contains', clause.urlContains.value, actions.clearUrlContains)
+  }
+  if ('urlNotContains' in clause) {
+    return textChip('url-not-contains', 'URL excludes', clause.urlNotContains.value, actions.clearUrlNotContains)
+  }
+  if ('dateRange' in clause) {
+    const { from, to } = clause.dateRange
+    if (!from && !to) return null
+    return { id: 'date-range', label: `Date ${formatDateRange(from, to)}`, onRemove: actions.clearDateRange }
+  }
+  if ('widthCompare' in clause) {
+    const { op, value } = clause.widthCompare
+    return { id: 'width-compare', label: `Width ${op} ${value}`, onRemove: actions.clearWidthCompare }
+  }
+  if ('heightCompare' in clause) {
+    const { op, value } = clause.heightCompare
+    return { id: 'height-compare', label: `Height ${op} ${value}`, onRemove: actions.clearHeightCompare }
+  }
+  if ('metricRange' in clause || 'metricMissing' in clause) {
+    const key = 'metricRange' in clause ? clause.metricRange.key : clause.metricMissing.key
+    const name = getMetricDisplayName(key, options.metricDisplayNames)
+    const unavailable = options.unavailableMetricKeys?.includes(key) ?? false
+    const suffix = unavailable ? ' (unavailable)' : ''
+    const onRemove = () => actions.clearMetricRange(key)
+    if ('metricMissing' in clause) {
+      return { id: `missing:${key}`, label: `${name} missing${suffix}`, onRemove }
+    }
+    const { label, ...summary } = summarizeRange(clause.metricRange)
+    return {
+      id: `metric:${key}`,
+      label: `${name} ${label}${suffix}`,
+      summary: { field: name, unavailable, ...summary },
+      onRemove,
+    }
+  }
+  if ('categoricalIn' in clause) {
+    const { key, values } = clause.categoricalIn
+    if (!values?.length) return null
+    const labels = categoryLabels(values.slice(0, 2))
+    return {
+      id: `categorical:${key}`,
+      label: `${key} is ${values.join(', ')}`,
+      summary: { field: key, options: labels, more: values.length - labels.length },
+      onRemove: () => actions.clearCategoricalIn(key),
+    }
+  }
+  clause satisfies never
+  return null
 }
 
 export function buildFilterChips(
@@ -201,15 +142,8 @@ export function buildFilterChips(
 ): FilterChip[] {
   const chips: FilterChip[] = []
   for (const clause of filters.and) {
-    visitFilterClause(clause, (key, typedClause) => {
-      const entry = FILTER_CHIP_REGISTRY[key]
-      const template = entry.read(typedClause, options)
-      if (!template) return
-      chips.push({
-        ...template,
-        onRemove: () => entry.clear(typedClause, actions),
-      })
-    })
+    const chip = filterChip(clause, actions, options)
+    if (chip) chips.push(chip)
   }
   return chips
 }

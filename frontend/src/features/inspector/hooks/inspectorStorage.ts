@@ -30,7 +30,7 @@ export function readInspectorStoredValue<T>(
   }
 }
 
-export function writeInspectorStoredValue(key: string, value: string): void {
+function writeInspectorStoredValue(key: string, value: string): void {
   const storage = getInspectorStorage()
   if (!storage) return
   try {

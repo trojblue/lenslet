@@ -11,7 +11,7 @@ from typing import Any, BinaryIO, Generic
 from ...media_errors import MediaDecodeError, MediaReadError
 from ..sidecar_state import SidecarStateMixin, copy_sidecar_state, default_sidecar_state
 from ..progress_state import StorageProgressMixin
-from ..search_text import build_search_haystack
+from ..search_text import build_search_haystack, normalize_search_path, path_in_scope
 from .catalog import SourceCatalog
 from .media import HeaderDimensionReader, MediaReadService, RemoteImage, RemoteMediaStream
 from .state import ItemT, SourceBackedIndexState, SourceRowIndexState
@@ -141,9 +141,6 @@ class SourceBackedStorageBase(ConfiguredThumbnails, SidecarStateMixin, StoragePr
 
     def guess_mime(self, name: str) -> ImageMime:
         return guess_mime(name)
-
-    def _guess_mime(self, name: str) -> ImageMime:
-        return self.guess_mime(name)
 
     def _effective_remote_workers(self, total: int) -> int:
         return effective_remote_workers(
@@ -365,9 +362,10 @@ class SourceBackedStorageBase(ConfiguredThumbnails, SidecarStateMixin, StoragePr
 
     def _default_sidecar(self, norm: str) -> SidecarState:
         width, height = self._dimensions.get(norm, (0, 0))
-        item = self._lookup_item(norm)
-        if item is not None and (width == 0 or height == 0):
-            width, height = item.width, item.height
+        if width == 0 or height == 0:
+            item = self._lookup_item(norm)
+            if item is not None:
+                width, height = item.width, item.height
         return default_sidecar_state(width=width, height=height)
 
     def get_source_path(self, logical_path: str) -> str:
@@ -460,25 +458,13 @@ class SourceBackedStorageBase(ConfiguredThumbnails, SidecarStateMixin, StoragePr
             return copy_sidecar_state(sidecar)
         return self._default_sidecar(norm)
 
-    def ensure_sidecar(self, path: str) -> SidecarState:
-        norm = self._normalize_source_item_path(path)
-        key = self._canonical_source_sidecar_key(norm)
-        sidecar = self._sidecars.get(key)
-        if sidecar is None:
-            sidecar = self.get_sidecar_readonly(path)
-            self._sidecars[key] = sidecar
-        return sidecar
-
-    def set_sidecar(self, path: str, sidecar: SidecarState) -> None:
-        norm = self._normalize_source_item_path(path)
-        key = self._canonical_source_sidecar_key(norm)
-        self._sidecars[key] = copy_sidecar_state(sidecar)
-
     def search(self, query: str = "", path: str = "/", limit: int = 100) -> list[ItemT]:
         needle = (query or "").lower()
+        scope_norm = normalize_search_path(path)
         results: list[ItemT] = []
-
-        for item in self._source_catalog.items_in_scope(path):
+        for item in self._items.values():
+            if scope_norm and not path_in_scope(logical_path=item.path, scope_norm=scope_norm):
+                continue
             sidecar_state = self.get_sidecar_readonly(item.path)
             source = None
             if self._include_source_in_search:

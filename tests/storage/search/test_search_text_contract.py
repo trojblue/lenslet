@@ -1,123 +1,64 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Callable
 
 import pytest
-from PIL import Image
 
+from lenslet.storage.base import BrowseItem
 from lenslet.storage.dataset import DatasetStorage
 from lenslet.storage.memory import MemoryIndexBuildError, MemoryStorage
 from lenslet.storage.search_text import (
     build_search_haystack,
-    sidecar_source_fields,
     normalize_search_path,
     path_in_scope,
+    sidecar_source_fields,
 )
-from lenslet.storage.table import TableStorage, TableStorageOptions, load_parquet_table
+from lenslet.storage.table import TableStorage, load_parquet_table
+from tests.helpers import make_image
+from tests.storage.table.fixtures import table_storage
+
+SearchGallery = tuple[MemoryStorage | TableStorage | DatasetStorage, str]
 
 
-def _make_image(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (12, 8), color=(44, 88, 132)).save(path, format="JPEG")
-
-
-def _set_search_sidecar(storage: object, path: str) -> None:
-    sidecar_state = storage.ensure_sidecar(path)
-    sidecar_state["tags"] = ["feline", "portrait"]
-    sidecar_state["notes"] = "night scout"
-    storage.set_sidecar(path, sidecar_state)
-
-
-def _result_paths(items: list[object]) -> set[str]:
+def _result_paths(items: Iterable[BrowseItem]) -> set[str]:
     return {item.path.lstrip("/") for item in items}
 
 
-def _table_storage(table, **options) -> TableStorage:
-    return TableStorage(table, options=TableStorageOptions(**options))
+@pytest.fixture(params=["memory", "table-parquet", "table", "dataset"])
+def search_gallery(request: pytest.FixtureRequest, tmp_path: Path) -> SearchGallery:
+    sources = [tmp_path / "source-token" / name for name in ("cat.jpg", "dog.jpg")]
+    for path in sources:
+        make_image(path, (12, 8), (44, 88, 132))
+    files = [str(path) for path in sources]
+    paths = ["gallery/cat.jpg", "gallery/dog.jpg"]
+    cat_path = paths[0]
+    if request.param == "memory":
+        storage = MemoryStorage(str(tmp_path))
+        storage.load_index("/source-token")
+        cat_path = "source-token/cat.jpg"
+    elif request.param == "dataset":
+        storage = DatasetStorage({"gallery": files})
+        cat_path = "/gallery/cat.jpg"
+    elif request.param == "table-parquet":
+        pa = pytest.importorskip("pyarrow")
+        pq = pytest.importorskip("pyarrow.parquet")
+        source = tmp_path / "items.parquet"
+        table = pa.table({"image_id": [1, 2], "path": paths, "source": files})
+        pq.write_table(table, source)
+        storage = table_storage(load_parquet_table(str(source)))
+    else:
+        rows = [{"path": path, "source": file} for path, file in zip(paths, files, strict=True)]
+        storage = table_storage(rows)
 
-
-def _build_memory_storage(root: Path) -> tuple[MemoryStorage, str]:
-    local_cat = root / "source-token" / "cat.jpg"
-    local_dog = root / "source-token" / "dog.jpg"
-    _make_image(local_cat)
-    _make_image(local_dog)
-
-    storage = MemoryStorage(str(root))
-    storage.load_index("/source-token")
-
-    cat_path = "source-token/cat.jpg"
-    _set_search_sidecar(storage, cat_path)
+    sidecar = storage.ensure_sidecar(cat_path)
+    sidecar.update(tags=["feline", "portrait"], notes="night scout")
+    storage.set_sidecar(cat_path, sidecar)
     return storage, cat_path
 
 
-def _build_table_storage_from_parquet(root: Path) -> tuple[TableStorage, str]:
-    pa = pytest.importorskip("pyarrow")
-    pq = pytest.importorskip("pyarrow.parquet")
-
-    local_cat = root / "source-token" / "cat.jpg"
-    local_dog = root / "source-token" / "dog.jpg"
-    _make_image(local_cat)
-    _make_image(local_dog)
-
-    table = pa.table(
-        {
-            "image_id": [1, 2],
-            "path": ["gallery/cat.jpg", "gallery/dog.jpg"],
-            "source": [str(local_cat), str(local_dog)],
-        }
-    )
-    pq.write_table(table, root / "items.parquet")
-
-    table_loaded = load_parquet_table(str(root / "items.parquet"))
-    storage = _table_storage(table_loaded, root=None, skip_dimension_probe=True)
-    cat_path = "gallery/cat.jpg"
-    _set_search_sidecar(storage, cat_path)
-    return storage, cat_path
-
-
-def _build_table_storage(root: Path) -> tuple[TableStorage, str]:
-    local_cat = root / "source-token" / "cat.jpg"
-    local_dog = root / "source-token" / "dog.jpg"
-    _make_image(local_cat)
-    _make_image(local_dog)
-
-    rows = [
-        {"path": "gallery/cat.jpg", "source": str(local_cat)},
-        {"path": "gallery/dog.jpg", "source": str(local_dog)},
-    ]
-    storage = _table_storage(rows, root=None, skip_dimension_probe=True)
-    cat_path = "gallery/cat.jpg"
-    _set_search_sidecar(storage, cat_path)
-    return storage, cat_path
-
-
-def _build_dataset_storage(root: Path) -> tuple[DatasetStorage, str]:
-    local_cat = root / "source-token" / "cat.jpg"
-    local_dog = root / "source-token" / "dog.jpg"
-    _make_image(local_cat)
-    _make_image(local_dog)
-
-    storage = DatasetStorage({"gallery": [str(local_cat), str(local_dog)]})
-    cat_path = "/gallery/cat.jpg"
-    _set_search_sidecar(storage, cat_path)
-    return storage, cat_path
-
-
-StorageFactory = Callable[[Path], tuple[object, str]]
-
-
-@pytest.mark.parametrize(
-    "factory",
-    [
-        pytest.param(_build_memory_storage, id="memory"),
-        pytest.param(_build_table_storage_from_parquet, id="table-parquet"),
-        pytest.param(_build_table_storage, id="table"),
-        pytest.param(_build_dataset_storage, id="dataset"),
-    ],
-)
-def test_search_contract_name_path_tags_notes(factory: StorageFactory, tmp_path: Path) -> None:
-    storage, expected_cat_path = factory(tmp_path)
+def test_search_contract_name_path_tags_notes(search_gallery: SearchGallery) -> None:
+    storage, expected_cat_path = search_gallery
     expected = expected_cat_path.lstrip("/")
     scope_path = "/" + expected.split("/", 1)[0]
 
@@ -130,9 +71,9 @@ def test_search_contract_name_path_tags_notes(factory: StorageFactory, tmp_path:
 
 
 def test_memory_search_partial_path_tokens_respect_scope(tmp_path: Path) -> None:
-    _make_image(tmp_path / "animals" / "cats" / "tabby.jpg")
-    _make_image(tmp_path / "animals" / "dogs" / "beagle.jpg")
-    _make_image(tmp_path / "outside" / "cats" / "street.jpg")
+    make_image(tmp_path / "animals" / "cats" / "tabby.jpg", (12, 8), (44, 88, 132))
+    make_image(tmp_path / "animals" / "dogs" / "beagle.jpg", (12, 8), (44, 88, 132))
+    make_image(tmp_path / "outside" / "cats" / "street.jpg", (12, 8), (44, 88, 132))
 
     storage = MemoryStorage(str(tmp_path))
     storage.load_index("/animals/cats")
@@ -152,7 +93,7 @@ def test_memory_search_partial_path_tokens_respect_scope(tmp_path: Path) -> None
 
 def test_memory_search_optional_source_like_sidecar_fields(tmp_path: Path) -> None:
     image_path = tmp_path / "gallery" / "local.jpg"
-    _make_image(image_path)
+    make_image(image_path, (12, 8), (44, 88, 132))
 
     storage = MemoryStorage(str(tmp_path))
     storage.load_index("/gallery")
@@ -170,8 +111,8 @@ def test_memory_search_raises_when_root_index_build_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _make_image(tmp_path / "cat.jpg")
-    _make_image(tmp_path / "dog.jpg")
+    make_image(tmp_path / "cat.jpg", (12, 8), (44, 88, 132))
+    make_image(tmp_path / "dog.jpg", (12, 8), (44, 88, 132))
 
     storage = MemoryStorage(str(tmp_path))
     original_resolve_path = storage.local.resolve_path
@@ -187,16 +128,25 @@ def test_memory_search_raises_when_root_index_build_fails(
         storage.search(query="cat")
 
 
-def test_table_search_source_and_url_fields_respect_toggle(tmp_path: Path) -> None:
+@pytest.mark.parametrize("backend", ["table", "dataset"])
+def test_search_source_and_url_fields_respect_toggle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str,
+) -> None:
     local_source = tmp_path / "source-token" / "local.jpg"
-    _make_image(local_source)
-    rows = [
-        {"path": "gallery/local.jpg", "source": str(local_source)},
-        {"path": "gallery/remote.jpg", "source": "https://cdn.example.com/media/remote.jpg"},
-    ]
-
-    enabled = _table_storage(rows, root=None, include_source_in_search=True, skip_dimension_probe=True)
-    disabled = _table_storage(rows, root=None, include_source_in_search=False, skip_dimension_probe=True)
+    make_image(local_source, (12, 8), (44, 88, 132))
+    remote_source = "https://cdn.example.com/media/remote.jpg"
+    if backend == "dataset":
+        monkeypatch.setattr(DatasetStorage, "_probe_remote_dimensions", lambda self, tasks: None)
+        datasets = {"gallery": [str(local_source), remote_source]}
+        enabled = DatasetStorage(datasets, include_source_in_search=True)
+        disabled = DatasetStorage(datasets, include_source_in_search=False)
+    else:
+        rows = [
+            {"path": "gallery/local.jpg", "source": str(local_source)},
+            {"path": "gallery/remote.jpg", "source": remote_source},
+        ]
+        enabled = table_storage(rows, include_source_in_search=True)
+        disabled = table_storage(rows, include_source_in_search=False)
 
     assert "gallery/local.jpg" in _result_paths(enabled.search(query="source-token"))
     assert "gallery/remote.jpg" in _result_paths(enabled.search(query="cdn.example.com"))
@@ -215,13 +165,7 @@ def test_table_search_name_cache_preserves_hits_without_materializing_misses() -
         for idx in range(50)
     ]
 
-    storage = _table_storage(
-        rows,
-        root=None,
-        include_source_in_search=False,
-        skip_dimension_probe=True,
-        allow_local=False,
-    )
+    storage = table_storage(rows, include_source_in_search=False, allow_local=False)
     row_store = storage._row_store
     assert row_store is not None
     assert row_store.materialized_item_count == 0
@@ -253,12 +197,7 @@ def test_table_search_treats_auto_http_path_as_source_alias() -> None:
         }
     )
 
-    storage = _table_storage(
-        table,
-        source_column="s3key",
-        skip_dimension_probe=True,
-        include_source_in_search=True,
-    )
+    storage = table_storage(table, source_column="s3key", include_source_in_search=True)
 
     assert storage._path_column_aliases_source
     assert storage._source_search_covered_by_path()
@@ -267,42 +206,8 @@ def test_table_search_treats_auto_http_path_as_source_alias() -> None:
     assert "img.metanomaly.co/r2/two" in _result_paths(storage.search(query="img.metanomaly.co/r2/two"))
 
 
-def test_dataset_search_source_and_url_fields_respect_toggle(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    local_source = tmp_path / "source-token" / "local.jpg"
-    _make_image(local_source)
-    datasets = {
-        "gallery": [
-            str(local_source),
-            "https://cdn.example.com/media/remote.jpg",
-        ]
-    }
-
-    monkeypatch.setattr(DatasetStorage, "_probe_remote_dimensions", lambda self, tasks: None)
-
-    enabled = DatasetStorage(datasets, include_source_in_search=True)
-    disabled = DatasetStorage(datasets, include_source_in_search=False)
-
-    assert "gallery/local.jpg" in _result_paths(enabled.search(query="source-token"))
-    assert "gallery/remote.jpg" in _result_paths(enabled.search(query="cdn.example.com"))
-    assert "gallery/local.jpg" not in _result_paths(disabled.search(query="source-token"))
-    assert "gallery/remote.jpg" not in _result_paths(disabled.search(query="cdn.example.com"))
-
-
-@pytest.mark.parametrize(
-    "factory",
-    [
-        pytest.param(_build_memory_storage, id="memory"),
-        pytest.param(_build_table_storage_from_parquet, id="table-parquet"),
-        pytest.param(_build_table_storage, id="table"),
-        pytest.param(_build_dataset_storage, id="dataset"),
-    ],
-)
-def test_search_miss_does_not_grow_sidecar_state(factory: StorageFactory, tmp_path: Path) -> None:
-    storage, _ = factory(tmp_path)
-
+def test_search_miss_does_not_grow_sidecar_state(search_gallery: SearchGallery) -> None:
+    storage, _ = search_gallery
     before = dict(storage.sidecar_items())
 
     assert storage.search(query="definitely-not-present") == []

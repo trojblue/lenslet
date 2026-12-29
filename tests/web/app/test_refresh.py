@@ -1,203 +1,145 @@
 import threading
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 
+import httpx
+import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from PIL import Image
 
 import lenslet.web.app.local as local_app
 import lenslet.web.routes.index as server_routes_index
 from lenslet.server import LocalAppOptions, create_app, create_app_from_datasets
-from lenslet.web.context import get_app_context
 from lenslet.storage.memory import MemoryStorage
 from lenslet.storage.table import TableStorage, TableStorageOptions
+from lenslet.web.context import get_app_context
 from lenslet.workspace import Workspace
-
-LOCAL_ORIGIN = "http://localhost:7070"
-
-
-def _trusted_client(app) -> TestClient:
-    return TestClient(app, base_url=LOCAL_ORIGIN, headers={"Origin": LOCAL_ORIGIN})
+from tests.helpers import LOCAL_ORIGIN, local_client
+from tests.web.folders import get_folder, make_photo
 
 
-def _trusted_app(root: Path, **options: object):
-    return create_app(
-        str(root),
-        options=LocalAppOptions(trusted_write_origins=(LOCAL_ORIGIN,), **options),
-    )
+def _trusted_app(root: Path, *, og_preview: bool = False) -> FastAPI:
+    options = LocalAppOptions(trusted_write_origins=(LOCAL_ORIGIN,), og_preview=og_preview)
+    return create_app(str(root), options=options)
 
 
-def _make_image(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (4, 4), color=(32, 64, 128)).save(path, format="JPEG")
+def _prime_cache(storage: MemoryStorage, **annotations: object) -> None:
+    path = "/a/one.jpg"
+    storage.get_or_build_thumbnail(path)
+    storage.load_dimensions(path)
+    sidecar = storage.ensure_sidecar(path)
+    sidecar.update(annotations)
+    storage.set_sidecar(path, sidecar)
 
 
-def _make_colored_image(path: Path, color: tuple[int, int, int]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (4, 4), color=color).save(path, format="JPEG")
-
-
-def test_invalidate_subtree_drops_cache_and_rebuilds(tmp_path: Path):
-    root = tmp_path
-    folder_a = root / "a"
-    folder_b = root / "b"
-    img_a1 = folder_a / "one.jpg"
-    img_b1 = folder_b / "side.jpg"
-
-    _make_image(img_a1)
-    _make_image(img_b1)
-
-    storage = MemoryStorage(str(root))
-
-    # Prime caches
-    idx_a = storage.load_index("/a")
-    idx_b = storage.load_index("/b")
-    assert len(idx_a.items) == 1
-    assert len(idx_b.items) == 1
-
-    storage.get_or_build_thumbnail("/a/one.jpg")
-    storage.load_dimensions("/a/one.jpg")
-    sidecar_state = storage.ensure_sidecar("/a/one.jpg")
-    sidecar_state["notes"] = "stale"
-    storage.set_sidecar("/a/one.jpg", sidecar_state)
+def test_invalidate_subtree_drops_cache_and_rebuilds(tmp_path: Path) -> None:
+    make_photo(tmp_path / "a/one.jpg")
+    make_photo(tmp_path / "b/side.jpg")
+    storage = MemoryStorage(str(tmp_path))
+    assert len(storage.load_index("/a").items) == 1
+    assert len(storage.load_index("/b").items) == 1
+    _prime_cache(storage, notes="stale")
     assert storage.get_cached_thumbnail("/a/one.jpg") is not None
     assert "/a/one.jpg" in dict(storage.sidecar_items())
 
-    # Mutate filesystem under /a
-    img_a2 = folder_a / "two.jpg"
-    _make_image(img_a2)
-
-    # Cached index should remain stale until refresh
+    make_photo(tmp_path / "a/two.jpg")
     assert len(storage.load_index("/a").items) == 1
-
     storage.invalidate_subtree("/a")
 
-    refreshed = storage.load_index("/a")
-    assert len(refreshed.items) == 2
-
-    # Cache entries under /a were purged, /b untouched
+    assert len(storage.load_index("/a").items) == 2
     assert storage.get_cached_thumbnail("/a/one.jpg") is None
     assert "/a/one.jpg" not in dict(storage.sidecar_items())
     assert len(storage.load_index("/b").items) == 1
 
 
-def test_invalidate_subtree_can_preserve_sidecar_state(tmp_path: Path):
-    root = tmp_path
-    folder = root / "a"
-    img = folder / "one.jpg"
-    _make_image(img)
-
-    storage = MemoryStorage(str(root))
+def test_invalidate_subtree_can_preserve_sidecar_state(tmp_path: Path) -> None:
+    make_photo(tmp_path / "a/one.jpg")
+    storage = MemoryStorage(str(tmp_path))
     storage.load_index("/a")
-    storage.get_or_build_thumbnail("/a/one.jpg")
-    storage.load_dimensions("/a/one.jpg")
-
-    sidecar_state = storage.ensure_sidecar("/a/one.jpg")
-    sidecar_state["notes"] = "keep me"
-    sidecar_state["tags"] = ["tagged"]
-    sidecar_state["star"] = 4
-    storage.set_sidecar("/a/one.jpg", sidecar_state)
+    _prime_cache(storage, notes="keep me", tags=["tagged"], star=4)
 
     storage.invalidate_subtree("/a", clear_sidecars=False)
 
     assert storage.get_cached_thumbnail("/a/one.jpg") is None
-
     preserved = storage.ensure_sidecar("/a/one.jpg")
     assert preserved["notes"] == "keep me"
     assert preserved["tags"] == ["tagged"]
     assert preserved["star"] == 4
 
 
-def test_refresh_endpoint_reindexes_folder(tmp_path: Path):
-    root = tmp_path
-    shots = root / "shots"
-    img1 = shots / "first.jpg"
-    img2 = shots / "second.jpg"
-    _make_image(img1)
+@pytest.fixture
+async def shots_client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
+    make_photo(tmp_path / "shots/first.jpg")
+    async with local_client(_trusted_app(tmp_path), lifespan=False) as client:
+        yield client
 
-    app = _trusted_app(root)
-    client = _trusted_client(app)
 
-    first = client.get("/folders", params={"path": "/shots"})
-    assert first.status_code == 200
-    assert len(first.json()["items"]) == 1
+async def _refresh(client: httpx.AsyncClient, path: str = "/shots") -> None:
+    response = await client.post("/refresh", params={"path": path})
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
 
-    _make_image(img2)
 
-    # Still cached before refresh
-    stale = client.get("/folders", params={"path": "/shots"})
-    assert len(stale.json()["items"]) == 1
+@pytest.mark.anyio
+async def test_refresh_endpoint_reindexes_folder(
+    tmp_path: Path, shots_client: httpx.AsyncClient,
+) -> None:
+    first = await get_folder(shots_client, "/shots")
+    assert len(first["items"]) == 1
+    make_photo(tmp_path / "shots/second.jpg")
+    stale = await get_folder(shots_client, "/shots")
+    assert len(stale["items"]) == 1
 
-    refresh = client.post("/refresh", params={"path": "/shots"})
-    assert refresh.status_code == 200
-    assert refresh.json()["ok"] is True
-
-    updated = client.get("/folders", params={"path": "/shots"})
-    assert len(updated.json()["items"]) == 2
+    await _refresh(shots_client)
+    updated = await get_folder(shots_client, "/shots")
+    assert len(updated["items"]) == 2
 
 
 def test_health_and_refresh_publish_modeled_openapi_contracts(tmp_path: Path) -> None:
-    _make_image(tmp_path / "sample.jpg")
-    schema = create_app(str(tmp_path)).openapi()
+    make_photo(tmp_path / "sample.jpg")
+    paths = create_app(str(tmp_path)).openapi()["paths"]
+    for route, method, model in (
+        ("/health", "get", "HealthResponse"),
+        ("/refresh", "post", "RefreshResponse"),
+    ):
+        response = paths[route][method]["responses"]["200"]
+        assert response["content"]["application/json"]["schema"]["$ref"].endswith(f"/{model}")
 
-    health_schema = schema["paths"]["/health"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
-    refresh_schema = schema["paths"]["/refresh"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
 
-    assert health_schema["$ref"].endswith("/HealthResponse")
-    assert refresh_schema["$ref"].endswith("/RefreshResponse")
+@pytest.mark.anyio
+async def test_refresh_updates_indexing_generation_contract(
+    tmp_path: Path, shots_client: httpx.AsyncClient,
+) -> None:
+    health = (await shots_client.get("/health")).json()
+    assert health["refresh"]["enabled"] is True
+    before = health["indexing"]["generation"]
 
-
-def test_refresh_updates_indexing_generation_contract(tmp_path: Path):
-    root = tmp_path
-    shots = root / "shots"
-    _make_image(shots / "first.jpg")
-
-    app = _trusted_app(root)
-    client = _trusted_client(app)
-
-    health_before = client.get("/health").json()
-    assert health_before["refresh"]["enabled"] is True
-    before = health_before["indexing"]["generation"]
-
-    _make_image(shots / "second.jpg")
-    refresh = client.post("/refresh", params={"path": "/shots"})
-    assert refresh.status_code == 200
-    assert refresh.json()["ok"] is True
-
-    after = client.get("/health").json()["indexing"]["generation"]
+    make_photo(tmp_path / "shots/second.jpg")
+    await _refresh(shots_client)
+    after = (await shots_client.get("/health")).json()["indexing"]["generation"]
     assert isinstance(before, str) and before
     assert isinstance(after, str) and after
     assert after != before
 
 
-def test_refresh_endpoint_preserves_sidecar_annotations(tmp_path: Path):
-    root = tmp_path
-    shots = root / "shots"
-    img1 = shots / "first.jpg"
-    img2 = shots / "second.jpg"
-    _make_image(img1)
-
-    app = _trusted_app(root)
-    client = _trusted_client(app)
-
-    put = client.put(
-        "/item",
-        params={"path": "/shots/first.jpg"},
-        json={"tags": ["keep"], "notes": "persist", "star": 5},
+@pytest.mark.anyio
+async def test_refresh_endpoint_preserves_sidecar_annotations(
+    tmp_path: Path, shots_client: httpx.AsyncClient,
+) -> None:
+    params = {"path": "/shots/first.jpg"}
+    put = await shots_client.put(
+        "/item", params=params, json={"tags": ["keep"], "notes": "persist", "star": 5},
     )
     assert put.status_code == 200
     assert put.json()["notes"] == "persist"
 
-    _make_image(img2)
-    refresh = client.post("/refresh", params={"path": "/shots"})
-    assert refresh.status_code == 200
-    assert refresh.json()["ok"] is True
+    make_photo(tmp_path / "shots/second.jpg")
+    await _refresh(shots_client)
+    updated = await get_folder(shots_client, "/shots")
+    assert len(updated["items"]) == 2
 
-    updated = client.get("/folders", params={"path": "/shots"})
-    assert updated.status_code == 200
-    assert len(updated.json()["items"]) == 2
-
-    sidecar = client.get("/item", params={"path": "/shots/first.jpg"})
+    sidecar = await shots_client.get("/item", params=params)
     assert sidecar.status_code == 200
     payload = sidecar.json()
     assert payload["notes"] == "persist"
@@ -205,7 +147,7 @@ def test_refresh_endpoint_preserves_sidecar_annotations(tmp_path: Path):
     assert payload["star"] == 5
 
 
-def test_refresh_endpoint_dataset_mode_is_noop():
+def test_refresh_endpoint_dataset_mode_is_noop() -> None:
     app = create_app_from_datasets({"demo": []})
     client = TestClient(app)
 
@@ -229,8 +171,8 @@ def test_refresh_swaps_health_index_og_and_views_from_current_context(
     root = tmp_path / "gallery-root"
     first_image = root / "shots" / "first.jpg"
     second_image = root / "shots" / "second.jpg"
-    _make_colored_image(first_image, (255, 32, 32))
-    _make_colored_image(second_image, (32, 200, 64))
+    make_photo(first_image, (255, 32, 32))
+    make_photo(second_image, (32, 200, 64))
 
     workspace_a = Workspace(root=tmp_path / "alpha" / ".lenslet", can_write=True)
     workspace_b = Workspace(root=tmp_path / "beta" / ".lenslet", can_write=True)
@@ -269,7 +211,7 @@ def test_refresh_swaps_health_index_og_and_views_from_current_context(
     monkeypatch.setattr(local_app, "ensure_preindex_storage", _fake_ensure_preindex_storage)
 
     app = _trusted_app(root, og_preview=True)
-    with _trusted_client(app) as client:
+    with TestClient(app, base_url=LOCAL_ORIGIN, headers={"Origin": LOCAL_ORIGIN}) as client:
         health_before = client.get("/health")
         assert health_before.status_code == 200
         health_before_payload = health_before.json()
@@ -394,7 +336,7 @@ def test_refresh_swaps_health_index_og_and_views_from_current_context(
 
 
 def test_index_shell_is_cached_once_per_process(tmp_path: Path, monkeypatch) -> None:
-    _make_image(tmp_path / "gallery" / "sample.jpg")
+    make_photo(tmp_path / "gallery" / "sample.jpg")
     server_routes_index._load_frontend_shell.cache_clear()
     app = create_app(str(tmp_path), options=LocalAppOptions(og_preview=True))
 
@@ -418,53 +360,38 @@ def test_index_shell_is_cached_once_per_process(tmp_path: Path, monkeypatch) -> 
     assert calls["count"] == 1
 
 
-def test_folders_recursive_includes_descendants(tmp_path: Path):
-    root = tmp_path
-    parent = root / "parent"
-    _make_image(parent / "top.jpg")
-    _make_image(parent / "child" / "nested.jpg")
-    _make_image(parent / "child" / "grand" / "deep.jpg")
+@pytest.mark.anyio
+async def test_folders_recursive_includes_descendants(tmp_path: Path) -> None:
+    parent = tmp_path / "parent"
+    make_photo(parent / "top.jpg")
+    make_photo(parent / "child/nested.jpg")
+    make_photo(parent / "child/grand/deep.jpg")
 
-    app = _trusted_app(root)
-    client = _trusted_client(app)
+    async with local_client(_trusted_app(tmp_path), lifespan=False) as client:
+        direct = await get_folder(client, "/parent")
+        assert len(direct["items"]) == 1
+        assert {entry["name"] for entry in direct["folders"]} == {"child"}
 
-    direct = client.get("/folders", params={"path": "/parent"})
-    assert direct.status_code == 200
-    direct_payload = direct.json()
-    assert len(direct_payload["items"]) == 1
-    assert {entry["name"] for entry in direct_payload["folders"]} == {"child"}
-
-    recursive = client.get("/folders", params={"path": "/parent", "recursive": "1"})
-    assert recursive.status_code == 200
-    recursive_payload = recursive.json()
-    assert len(recursive_payload["items"]) == 3
-    assert {item["path"] for item in recursive_payload["items"]} == {
-        "/parent/top.jpg",
-        "/parent/child/nested.jpg",
-        "/parent/child/grand/deep.jpg",
-    }
-    assert {entry["name"] for entry in recursive_payload["folders"]} == {"child"}
+        recursive = await get_folder(client, "/parent", recursive="1")
+        assert len(recursive["items"]) == 3
+        assert {item["path"] for item in recursive["items"]} == {
+            "/parent/top.jpg",
+            "/parent/child/nested.jpg",
+            "/parent/child/grand/deep.jpg",
+        }
+        assert {entry["name"] for entry in recursive["folders"]} == {"child"}
 
 
-def test_refresh_invalidates_recursive_cache_for_ancestor_scope(
-    tmp_path: Path,
-):
-    root = tmp_path
-    _make_image(root / "gallery" / "child" / "a.jpg")
-    _make_image(root / "gallery" / "child" / "b.jpg")
+@pytest.mark.anyio
+async def test_refresh_invalidates_recursive_cache_for_ancestor_scope(tmp_path: Path) -> None:
+    folder = tmp_path / "gallery/child"
+    make_photo(folder / "a.jpg")
+    make_photo(folder / "b.jpg")
+    async with local_client(_trusted_app(tmp_path), lifespan=False) as client:
+        first = await get_folder(client, "/gallery", recursive="1")
+        assert len(first["items"]) == 2
 
-    app = _trusted_app(root)
-    client = _trusted_client(app)
-
-    first = client.get("/folders", params={"path": "/gallery", "recursive": "1"})
-    assert first.status_code == 200
-    assert len(first.json()["items"]) == 2
-
-    _make_image(root / "gallery" / "child" / "c.jpg")
-    refresh = client.post("/refresh", params={"path": "/gallery/child"})
-    assert refresh.status_code == 200
-    assert refresh.json()["ok"] is True
-
-    second = client.get("/folders", params={"path": "/gallery", "recursive": "1"})
-    assert second.status_code == 200
-    assert len(second.json()["items"]) == 3
+        make_photo(folder / "c.jpg")
+        await _refresh(client, "/gallery/child")
+        second = await get_folder(client, "/gallery", recursive="1")
+        assert len(second["items"]) == 3

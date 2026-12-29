@@ -2,8 +2,8 @@ import { createFieldRecord } from '../../lib/metrics'
 import { addedPaths } from '../../lib/paths'
 import type { BrowseItemPayload, BrowseWindowProjection, StarRating } from '../../lib/types'
 
-export const BROWSE_ENTITY_MAX_UNREFERENCED = 2_000
-export const BROWSE_ENTITY_UNREFERENCED_TTL_MS = 5 * 60_000
+const BROWSE_ENTITY_MAX_UNREFERENCED = 2_000
+const BROWSE_ENTITY_UNREFERENCED_TTL_MS = 5 * 60_000
 
 /** Merge the projections in order. Later groups own overlapping paths. */
 export function indexBrowseItems(...groups: (readonly BrowseItemPayload[])[]): ReadonlyMap<string, BrowseItemPayload> {

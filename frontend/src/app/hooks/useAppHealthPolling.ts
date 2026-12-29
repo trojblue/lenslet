@@ -1,13 +1,12 @@
 import { useEffect, useState } from 'react'
 import { api, subscribeHealthRefresh } from '../../api/client'
 import { labelPersistenceTracker } from '../../api/labelPersistence'
-import type { HealthMode, HealthResponse, LaunchSessionPayload, TableLaunchStatusPayload } from '../../lib/types'
+import type { HealthResponse } from '../../lib/types'
 import {
   indexingEquals,
   nextIndexingPollDelayMs,
   normalizeHealthIndexing,
   shouldContinueIndexingPoll,
-  type HealthIndexing,
 } from './healthIndexing'
 
 const HEALTH_POLL_RUNNING_MS = 1_200
@@ -23,27 +22,17 @@ export function createLatestHealthRequestGuard() {
   }
 }
 
-export type AppHealthPollingState = {
-  persistenceEnabled: boolean
-  healthMode: HealthMode | null
-  refreshEnabled: boolean
-  indexing: HealthIndexing | null
-  tableLaunchStatus: TableLaunchStatusPayload | null
-  launchSession: LaunchSessionPayload | null
-}
-
-function readHealth(health: HealthResponse): AppHealthPollingState {
+function readHealth(health: HealthResponse) {
   return {
-    persistenceEnabled: health?.can_write ?? health?.labels?.enabled ?? false,
-    healthMode: health?.mode ?? null,
+    persistenceEnabled: health.can_write ?? health.labels?.enabled ?? false,
     refreshEnabled: health.refresh?.enabled === true,
-    indexing: normalizeHealthIndexing(health?.indexing),
-    tableLaunchStatus: health?.table_launch_status ?? null,
-    launchSession: health?.launch_session ?? null,
+    indexing: normalizeHealthIndexing(health.indexing),
+    tableLaunchStatus: health.table_launch_status ?? null,
+    launchSession: health.launch_session ?? null,
   }
 }
 
-export function useAppHealthPolling(initialHealth: HealthResponse): AppHealthPollingState {
+export function useAppHealthPolling(initialHealth: HealthResponse) {
   const [state, setState] = useState(() => readHealth(initialHealth))
 
   useEffect(() => {
@@ -64,11 +53,10 @@ export function useAppHealthPolling(initialHealth: HealthResponse): AppHealthPol
       }, ms)
     }
 
-    function observe(next: HealthResponse) {
+    function observe(next: HealthResponse, indexing = normalizeHealthIndexing(next.indexing)) {
       if (next.labels?.persistence) {
         labelPersistenceTracker.observeStatus(next.labels.persistence, 'health')
       }
-      const indexing = normalizeHealthIndexing(next.indexing)
       if (shouldContinueIndexingPoll(indexing)) {
         schedulePoll(nextIndexingPollDelayMs(indexing, HEALTH_POLL_RUNNING_MS, HEALTH_POLL_RETRY_MS))
       }
@@ -84,7 +72,7 @@ export function useAppHealthPolling(initialHealth: HealthResponse): AppHealthPol
           ...nextState,
           indexing: indexingEquals(previous.indexing, nextState.indexing) ? previous.indexing : nextState.indexing,
         }))
-        observe(next)
+        observe(next, nextState.indexing)
       } catch {
         if (cancelled || !requestGuard.isCurrent(request)) return
         schedulePoll(HEALTH_POLL_RETRY_MS)

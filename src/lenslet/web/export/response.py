@@ -24,6 +24,7 @@ from .rendering import (
 from ..media import media_failure_to_http_error
 from ..models import ExportComparisonRequest
 from ..paths import canonical_path
+from ..responses import error_response
 
 MAX_EXPORT_SOURCE_PIXELS = 64_000_000
 MAX_EXPORT_STITCHED_PIXELS = 120_000_000
@@ -52,32 +53,28 @@ def _default_runtime() -> ComparisonExportRuntime:
     )
 
 
-def _error_response(status: int, error: str, message: str) -> JSONResponse:
-    return JSONResponse(status_code=status, content={"error": error, "message": message})
-
-
 def _path_validation_error_response(exc: HTTPException) -> JSONResponse:
     message = str(exc.detail)
     if exc.status_code == 404:
-        return _error_response(404, "file_not_found", message)
-    return _error_response(400, "invalid_path", message)
+        return error_response(404, "file_not_found", message)
+    return error_response(400, "invalid_path", message)
 
 
 def _comparison_export_error_response(exc: HTTPException) -> JSONResponse:
     detail = str(exc.detail)
     if exc.status_code == 404:
-        return _error_response(404, "file_not_found", detail)
+        return error_response(404, "file_not_found", detail)
     if exc.status_code in {415, 422}:
-        return _error_response(exc.status_code, "unsupported_source_format", detail)
+        return error_response(exc.status_code, "unsupported_source_format", detail)
     if exc.status_code != 400:
-        return _error_response(exc.status_code, "export_failed", detail)
+        return error_response(exc.status_code, "export_failed", detail)
     if "pixel limit" in detail or "size limit" in detail:
-        return _error_response(400, "export_too_large", detail)
+        return error_response(400, "export_too_large", detail)
     if "embedded metadata exceeds configured limit" in detail:
-        return _error_response(400, "metadata_too_large", detail)
+        return error_response(400, "metadata_too_large", detail)
     if "labels" in detail:
-        return _error_response(400, "invalid_labels", detail)
-    return _error_response(400, "invalid_request", detail)
+        return error_response(400, "invalid_labels", detail)
+    return error_response(400, "invalid_request", detail)
 
 
 def _sanitize_label(raw: str, *, max_label_chars: int) -> str:
@@ -180,7 +177,7 @@ def export_comparison_response(storage: BrowseStorage, body: ExportComparisonReq
             max_label_chars=runtime.max_label_chars,
         )
     except ValueError as exc:
-        return _error_response(400, "invalid_labels", str(exc))
+        return error_response(400, "invalid_labels", str(exc))
     ordered_paths, ordered_labels = _resolve_paths_and_labels(
         canonical_paths,
         normalized_labels,

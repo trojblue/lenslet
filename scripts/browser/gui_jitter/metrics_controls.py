@@ -6,6 +6,29 @@ from typing import Any
 from urllib.parse import urlsplit
 
 
+_TOOL_LABELS = {"folders": "Folders", "metrics": "Metrics and Filters", "derived": "Derived Score"}
+
+
+def switch_left_tool(page: Any, tool: str, timeout_ms: float) -> None:
+    page.get_by_role("button", name=_TOOL_LABELS[tool], exact=True).click()
+    wait_for_left_tool(page, tool, timeout_ms)
+
+
+def wait_for_left_tool(page: Any, tool: str, timeout_ms: float) -> None:
+    page.wait_for_function(
+        """expected => {
+          const button = document.querySelector(`button[aria-label="${expected.label}"]`);
+          const panel = document.querySelector(`[data-left-tool-panel="${expected.tool}"]`);
+          return button?.getAttribute('aria-pressed') === 'true'
+            && panel instanceof HTMLElement
+            && !panel.hidden
+            && !panel.closest('[hidden]');
+        }""",
+        arg={"tool": tool, "label": _TOOL_LABELS[tool]},
+        timeout=timeout_ms,
+    )
+
+
 def collapse_left_panel_with_focus_check(page: Any, timeout_ms: float) -> dict[str, Any]:
     page.locator("[data-metric-show-all]").focus()
     page.keyboard.press("Control+b")

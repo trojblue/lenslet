@@ -108,9 +108,8 @@ function DerivedScoreCardEditor({
   const scoreChart = useRef<HTMLDivElement>(null)
   const categoricalValuesByKey = useMemo(() => {
     if (!active) return new Map<string, string[]>()
-    const values = populationItemsComplete
-      ? collectCategoricalValuesByKey(items, categoricalKeys)
-      : new Map<string, string[]>()
+    const localKeys = populationItemsComplete ? categoricalKeys.filter(key => !facets?.categoricals[key]) : []
+    const values = localKeys.length ? collectCategoricalValuesByKey(items, localKeys) : new Map<string, string[]>()
     categoricalKeys.forEach((key) => {
       const facet = facets?.categoricals[key]
       if (facet) values.set(key, facet.values.map((entry) => entry.value).filter((value) => value.trim()))
@@ -216,24 +215,19 @@ function DerivedScoreCardEditor({
       histogram: computeHistogramFromValues(getMetricValues(valuesByKey, evaluation.key), 32),
     }
   }, [active, applied, draftRankState.evaluation, items, distribution])
-  const categoricalTermStates = useMemo(() => new Map(categoricalTermKeys.map((key) => {
-    const values = categoricalValuesByKey.get(key) ?? []
-    return [key, resolveCategoricalTermState({
-      key,
-      values,
-      facets,
-      facetsState,
-      facetFieldStates: categoricalKeys.includes(key) ? facetFieldStates : undefined,
-      populationItemsComplete,
+  const categoricalTermStates = useMemo(() => new Map(categoricalTermKeys.map(key => {
+    const remote = Object.prototype.hasOwnProperty.call(facets?.categoricals ?? {}, key)
+    const state = categoricalValuesByKey.get(key)?.length ? 'ready' : 'empty'
+    // A field absent from the current schema has no per-field request.
+    const query = categoricalKeys.includes(key) ? facetFieldStates : undefined
+    return [key, resolveFacetFieldState({
+      facetDataState: remote ? state : 'absent',
+      localDataState: populationItemsComplete && !remote ? state : 'absent',
+      queryState: facetFieldQueryState(query, 'categoricals', key, facetsState),
     })]
   })), [
-    categoricalTermKeys,
-    categoricalKeys,
-    categoricalValuesByKey,
-    facetFieldStates,
-    facets,
-    facetsState,
-    populationItemsComplete,
+    categoricalTermKeys, categoricalKeys, categoricalValuesByKey,
+    facetFieldStates, facets, facetsState, populationItemsComplete,
   ])
   const distributionFailed = !!applied?.key && facetFieldStates?.metrics[applied.key] === 'error'
   const scorePreviewState = resolveScorePreviewState({
@@ -381,97 +375,55 @@ function DerivedScoreCardEditor({
           </label>
         </div>
 
-        <div ref={numeric.group}>
-          <div className="flex items-center justify-between gap-2">
-            <div className="ui-subsection-title">Numeric terms</div>
-            <button
-              type="button"
-              className="btn btn-xs btn-ghost"
-              aria-disabled={retained || undefined}
-              onClick={retained ? undefined : () => {
-                numeric.focusAfterEdit(draft.numericTerms.length)
-                addNumericTerm()
-              }}
-              disabled={!sourceMetricKeys.length}
-              aria-label="Add numeric term"
-              title="Add numeric term"
-            >
-              <Plus size={12} aria-hidden="true" />
-              <span>Add</span>
-            </button>
-          </div>
-          {preview.draft.numericTerms.length ? (
-            <div className="space-y-1">
-              {preview.draft.numericTerms.map((term, index) => (
-                <DerivedNumericTermRow
-                  key={term.rowId}
-                  errors={preview.errors}
-                  unavailable={!!preview.unavailableReason && !preview.numericMetricOptions.some(({ value }) => value === term.key)}
-                  index={index}
-                  term={term}
-                  candidate={term.key.trim()
-                    ? preview.histogramsByMetric.get(term.key.trim()) ?? {
-                        histogram: null,
-                        state: 'pending',
-                      }
-                    : { histogram: null, state: 'empty' }}
-                  metricOptions={preview.numericMetricOptions}
-                  metricDisplayNames={preview.metricDisplayNames}
-                  requestedKey={draft.numericTerms[index]?.key.trim()}
-                  retained={retained}
-                  onChange={(patch) => updateNumericTerm(index, patch)}
-                  onRemove={() => removeNumericTerm(index)}
-                />
-              ))}
-            </div>
-          ) : null}
-        </div>
+        <TermGroup
+          kind="numeric" focus={numeric} onAdd={addNumericTerm}
+          disabled={!sourceMetricKeys.length} retained={retained}
+        >
+          {preview.draft.numericTerms.map((term, index) => (
+            <DerivedTermRow
+              key={term.rowId}
+              kind="numeric"
+              errors={preview.errors}
+              checkAvailability={!!preview.unavailableReason}
+              index={index}
+              term={term}
+              candidate={term.key.trim()
+                ? preview.histogramsByMetric.get(term.key.trim()) ?? { histogram: null, state: 'pending' }
+                : { histogram: null, state: 'empty' }}
+              options={preview.numericMetricOptions}
+              metricDisplayNames={preview.metricDisplayNames}
+              requestedKey={draft.numericTerms[index]?.key.trim()}
+              retained={retained}
+              onChange={patch => updateNumericTerm(index, patch)}
+              onRemove={() => removeNumericTerm(index)}
+            />
+          ))}
+        </TermGroup>
 
-        <div ref={categorical.group}>
-          <div className="flex items-center justify-between gap-2">
-            <div className="ui-subsection-title">Categorical bonuses</div>
-            <button
-              type="button"
-              className="btn btn-xs btn-ghost"
-              aria-disabled={retained || undefined}
-              onClick={retained ? undefined : () => {
-                categorical.focusAfterEdit(draft.categoricalTerms.length)
-                addCategoricalTerm()
+        <TermGroup
+          kind="categorical" focus={categorical} onAdd={addCategoricalTerm}
+          disabled={!categoricalKeys.length} retained={retained}
+        >
+          {preview.draft.categoricalTerms.map((term, index) => (
+            <DerivedTermRow
+              key={term.rowId}
+              kind="categorical"
+              errors={preview.errors}
+              checkAvailability={!!preview.unavailableReason}
+              index={index}
+              term={term}
+              candidate={{
+                values: preview.categoricalValuesByKey.get(term.key) ?? [],
+                state: term.key ? preview.categoricalTermStates.get(term.key) ?? 'pending' : 'empty',
               }}
-              disabled={!categoricalKeys.length}
-              aria-label="Add categorical bonus"
-              title="Add categorical bonus"
-            >
-              <Plus size={12} aria-hidden="true" />
-              <span>Add</span>
-            </button>
-          </div>
-          {preview.draft.categoricalTerms.length ? (
-            <div className="space-y-1">
-              {preview.draft.categoricalTerms.map((term, index) => (
-                <DerivedCategoricalTermRow
-                  key={term.rowId}
-                  errors={preview.errors}
-                  unavailable={!!preview.unavailableReason && !preview.categoricalKeyOptions.some(({ value }) => value === term.key)}
-                  index={index}
-                  term={term}
-                  candidate={{
-                    values: preview.categoricalValuesByKey.get(term.key) ?? [],
-                    state: term.key
-                      ? preview.categoricalTermStates.get(term.key) ?? 'pending'
-                      : 'empty',
-                  }}
-                  fieldOptions={preview.categoricalKeyOptions}
-                  requestedKey={draft.categoricalTerms[index]?.key.trim()}
-                  retained={retained}
-                  onFieldChange={(key) => updateCategoricalTerm(index, { key })}
-                  onChange={(patch) => updateCategoricalTerm(index, patch)}
-                  onRemove={() => removeCategoricalTerm(index)}
-                />
-              ))}
-            </div>
-          ) : null}
-        </div>
+              options={preview.categoricalKeyOptions}
+              requestedKey={draft.categoricalTerms[index]?.key.trim()}
+              retained={retained}
+              onChange={patch => updateCategoricalTerm(index, patch)}
+              onRemove={() => removeCategoricalTerm(index)}
+            />
+          ))}
+        </TermGroup>
 
         <div className="space-y-1" ref={results}>
           <ScoreFormula
@@ -594,10 +546,46 @@ function fieldValidation(errors: Record<string, string>, field: string, unavaila
   return errors[field] ? { 'aria-invalid': true, 'aria-describedby': `derived-${field}-error` } : undefined
 }
 
+type TermKind = 'numeric' | 'categorical'
+
+function TermGroup({ kind, focus, onAdd, disabled, retained, children }: {
+  kind: TermKind
+  focus: ReturnType<typeof useTermFocus>
+  onAdd: () => void
+  disabled: boolean
+  retained: boolean
+  children: React.ReactElement[]
+}) {
+  const addLabel = kind === 'numeric' ? 'Add numeric term' : 'Add categorical bonus'
+  return (
+    <div ref={focus.group}>
+      <div className="flex items-center justify-between gap-2">
+        <div className="ui-subsection-title">{kind === 'numeric' ? 'Numeric terms' : 'Categorical bonuses'}</div>
+        <button
+          type="button"
+          className="btn btn-xs btn-ghost"
+          aria-disabled={retained || undefined}
+          onClick={retained ? undefined : () => {
+            focus.focusAfterEdit(children.length)
+            onAdd()
+          }}
+          disabled={disabled}
+          aria-label={addLabel}
+          title={addLabel}
+        >
+          <Plus size={12} aria-hidden="true" />
+          <span>Add</span>
+        </button>
+      </div>
+      {children.length > 0 && <div className="space-y-1">{children}</div>}
+    </div>
+  )
+}
+
 function DerivedTermSlot({
   kind, index, requestedKey, presentedKey, retained, children,
 }: {
-  kind: 'numeric' | 'categorical'
+  kind: TermKind
   index: number
   requestedKey?: string
   presentedKey: string
@@ -659,38 +647,6 @@ type DerivedHistogram = {
   emptyLabel?: string
 }
 
-function resolveCategoricalTermState({
-  key,
-  values,
-  facets,
-  facetsState,
-  facetFieldStates,
-  populationItemsComplete,
-}: {
-  key: string
-  values: readonly string[]
-  facets: BrowseFacetsPayload | null
-  facetsState: FacetQueryState
-  facetFieldStates?: FacetFieldQueryStates
-  populationItemsComplete: boolean
-}): FacetFieldState {
-  const hasFacet = Object.prototype.hasOwnProperty.call(facets?.categoricals ?? {}, key)
-  return resolveFacetFieldState({
-    facetDataState: !hasFacet ? 'absent' : values.length > 0 ? 'ready' : 'empty',
-    localDataState: hasFacet || !populationItemsComplete
-      ? 'absent'
-      : values.length > 0
-        ? 'ready'
-        : 'empty',
-    queryState: facetFieldQueryState(
-      facetFieldStates,
-      'categoricals',
-      key,
-      facetsState,
-    ),
-  })
-}
-
 export function resolveScorePreviewState({
   histogram,
   populationItemsComplete,
@@ -711,34 +667,39 @@ export function resolveScorePreviewState({
   return histogram ? 'ready' : 'empty'
 }
 
-function DerivedCategoricalTermRow({
-  index,
-  errors,
-  unavailable,
-  term,
-  candidate,
-  fieldOptions,
-  requestedKey,
-  retained,
-  onFieldChange,
-  onChange,
-  onRemove,
-}: {
+interface TermRow {
   index: number
   errors: Record<string, string>
-  unavailable: boolean
-  term: DerivedMetricCategoricalDraftTerm
-  candidate: { values: string[]; state: FacetFieldState }
-  fieldOptions: DropdownOption[]
+  checkAvailability: boolean
+  options: DropdownOption[]
   requestedKey?: string
   retained: boolean
-  onFieldChange: (key: string) => void
-  onChange: (patch: Partial<DerivedMetricCategoricalDraftTerm>) => void
   onRemove: () => void
-}): JSX.Element {
-  const presentedKey = term.key.trim() || 'Unselected field'
+}
+
+interface CategoricalTerm extends TermRow {
+  kind: 'categorical'
+  term: DerivedMetricCategoricalDraftTerm
+  candidate: { values: string[]; state: FacetFieldState }
+  onChange: (patch: Partial<DerivedMetricCategoricalDraftTerm>) => void
+}
+
+interface NumericTerm extends TermRow {
+  kind: 'numeric'
+  term: DerivedMetricNumericDraftTerm
+  candidate: DerivedHistogram
+  metricDisplayNames?: MetricDisplayNames | null
+  onChange: (patch: Partial<DerivedMetricNumericDraftTerm>) => void
+}
+
+function CategoricalValue({ row, presentedKey, unavailable, weight }: {
+  row: CategoricalTerm
+  presentedKey: string
+  unavailable: boolean
+  weight: React.RefObject<HTMLInputElement>
+}) {
+  const { index, errors, term, candidate, requestedKey, onChange } = row
   const valueHost = useRef<HTMLDivElement>(null)
-  const weight = useRef<HTMLInputElement>(null)
   const hintId = React.useId()
   const suggestion = candidate.state === 'ready' && !unavailable
     ? suggestCategoricalCase(term.value, candidate.values)
@@ -751,8 +712,125 @@ function DerivedCategoricalTermRow({
   }
   usePrepaintEffect(showPathEnd, [term.value])
   return (
+    <div>
+      <span className="ui-label bonus-value-label" aria-live="polite">
+        Value
+        {suggestion && (
+          <button
+            type="button"
+            id={hintId}
+            className="bonus-case-suggestion truncate"
+            title={`Values are case-sensitive. Use “${suggestion}”`}
+            onClick={() => {
+              onChange({ value: suggestion })
+              weight.current?.focus({ preventScroll: true })
+            }}
+          >
+            Use “{suggestion}”<span className="sr-only"> for case-sensitive bonus {index + 1}</span>
+          </button>
+        )}
+      </span>
+      <div
+        ref={valueHost}
+        onBlur={showPathEnd}
+        data-derived-categorical-value={index}
+        data-facet-state={candidate.state}
+        data-facet-requested-field={requestedKey}
+        data-facet-presented-field={presentedKey}
+      >
+        <Dropdown
+          value={term.value}
+          onChange={(nextValue) => onChange({ value: nextValue })}
+          options={candidate.values.map((value) => ({
+            value,
+            label: value,
+            keywords: [value],
+          }))}
+          aria-describedby={suggestion ? hintId : undefined}
+          {...fieldValidation(errors, `categorical-${index}-value`)}
+          aria-label={`Categorical value ${index + 1}`}
+          title={candidate.state === 'pending'
+            ? 'Loading known values…'
+            : term.value || 'Value'}
+          placeholder={valueControlPlaceholder(candidate.state)}
+          triggerClassName="w-full min-w-0"
+          panelClassName="min-w-[12rem]"
+          width="trigger"
+          editable
+          emptyMessage={candidate.state === 'error'
+            ? 'Couldn’t load values. Enter a value.'
+            : 'Enter a value.'}
+        />
+      </div>
+    </div>
+  )
+}
+
+function NumericOptions({ row, remove }: {
+  row: NumericTerm
+  remove: React.ReactElement
+}) {
+  const { index, errors, term, onChange } = row
+  return (
+    <>
+      <div data-derived-numeric-missing={index}>
+        <Dropdown
+          value={term.missing}
+          onChange={(nextValue) => onChange({
+            missing: nextValue === 'zero' ? 'zero' : 'invalid',
+          })}
+          options={MISSING_VALUE_OPTIONS}
+          {...fieldValidation(errors, `numeric-${index}-missing`)}
+          aria-label={`Missing values for term ${index + 1}`}
+          title={term.missing === 'zero'
+            ? 'This term adds zero when the value is missing.'
+            : 'Images without this value receive no score.'}
+          triggerClassName="w-full justify-between"
+          width="trigger"
+        />
+      </div>
+      <div className="term-actions">
+        <button
+          type="button"
+          className={`btn btn-xs h-8 px-2 ${term.zNormalize ? 'btn-active' : 'btn-ghost'}`}
+          aria-label={`Z-normalize numeric term ${index + 1}`}
+          aria-pressed={term.zNormalize}
+          title="Z-normalize this metric"
+          data-derived-numeric-znormalize={index}
+          onClick={() => onChange({ zNormalize: !term.zNormalize })}
+        >
+          <Sigma size={12} aria-hidden="true" />
+          <span>Z</span>
+        </button>
+        {remove}
+      </div>
+    </>
+  )
+}
+
+function DerivedTermRow(props: NumericTerm | CategoricalTerm) {
+  const { kind, term, index, errors, options, requestedKey, retained, onChange, onRemove } = props
+  const numeric = kind === 'numeric'
+  const presentedKey = term.key.trim() || (numeric ? 'Unselected metric' : 'Unselected field')
+  const unavailable = props.checkAvailability && !options.some(({ value }) => value === term.key)
+  const weight = useRef<HTMLInputElement>(null)
+  const fieldLabel = numeric ? 'Metric' : 'Field'
+  const removeLabel = numeric ? 'Remove numeric term' : 'Remove categorical bonus'
+  const remove = (
+    <button
+      type="button"
+      className="btn btn-xs btn-ghost h-8 w-8 px-0"
+      aria-label={`${removeLabel} ${index + 1}`}
+      title={removeLabel}
+      onClick={onRemove}
+    >
+      <Trash2 size={12} aria-hidden="true" />
+    </button>
+  )
+
+  return (
     <DerivedTermSlot
-      kind="categorical"
+      kind={kind}
       index={index}
       requestedKey={requestedKey}
       presentedKey={presentedKey}
@@ -760,228 +838,64 @@ function DerivedCategoricalTermRow({
     >
       <div className="derived-term-fields">
         <div>
-          <span className="ui-label">Field</span>
-          <div data-derived-categorical-key={index}>
+          <span className="ui-label">{fieldLabel}</span>
+          <div
+            data-derived-numeric-key={numeric ? index : undefined}
+            data-derived-categorical-key={numeric ? undefined : index}
+          >
             <Dropdown
               value={term.key}
-              onChange={onFieldChange}
-              options={fieldOptions}
-              {...fieldValidation(errors, `categorical-${index}-key`, unavailable)}
-              aria-label={`Categorical field ${index + 1}`}
-              title={term.key || 'Field'}
+              onChange={key => onChange({ key })}
+              options={options}
+              {...fieldValidation(errors, `${kind}-${index}-key`, unavailable)}
+              aria-label={`${numeric ? 'Numeric metric' : 'Categorical field'} ${index + 1}`}
+              title={numeric && term.key ? getMetricDisplayName(term.key, props.metricDisplayNames) : term.key || fieldLabel}
               triggerClassName="w-full min-w-0 justify-between"
               width="trigger"
               searchable="auto"
-              searchPlaceholder="Search fields..."
-              emptyMessage="No matching fields"
+              searchPlaceholder={numeric ? 'Search metrics...' : 'Search fields...'}
+              emptyMessage={numeric ? 'No matching metrics' : 'No matching fields'}
             />
           </div>
         </div>
-        <div>
-          <span className="ui-label bonus-value-label" aria-live="polite">
-            Value
-            {suggestion && (
-              <button
-                type="button"
-                id={hintId}
-                className="bonus-case-suggestion truncate"
-                title={`Values are case-sensitive. Use “${suggestion}”`}
-                onClick={() => {
-                  onChange({ value: suggestion })
-                  weight.current?.focus({ preventScroll: true })
-                }}
-              >
-                Use “{suggestion}”<span className="sr-only"> for case-sensitive bonus {index + 1}</span>
-              </button>
-            )}
-          </span>
-          <div
-            ref={valueHost}
-            onBlur={showPathEnd}
-            data-derived-categorical-value={index}
-            data-facet-state={candidate.state}
-            data-facet-requested-field={requestedKey}
-            data-facet-presented-field={presentedKey}
-          >
-            <Dropdown
-              value={term.value}
-              onChange={(nextValue) => onChange({ value: nextValue })}
-              options={candidate.values.map((value) => ({
-                value,
-                label: value,
-                keywords: [value],
-              }))}
-              aria-describedby={suggestion ? hintId : undefined}
-              {...fieldValidation(errors, `categorical-${index}-value`)}
-              aria-label={`Categorical value ${index + 1}`}
-              title={candidate.state === 'pending'
-                ? 'Loading known values…'
-                : term.value || 'Value'}
-              placeholder={valueControlPlaceholder(candidate.state)}
-              triggerClassName="w-full min-w-0"
-              panelClassName="min-w-[12rem]"
-              width="trigger"
-              editable
-              emptyMessage={candidate.state === 'error'
-                ? 'Couldn’t load values. Enter a value.'
-                : 'Enter a value.'}
-            />
-          </div>
-        </div>
+        {!numeric && (
+          <CategoricalValue row={props} presentedKey={presentedKey} unavailable={unavailable} weight={weight} />
+        )}
         <label>
-          <span className="ui-label">Bonus</span>
+          <span className="ui-label">{numeric ? 'Weight' : 'Bonus'}</span>
           <input
             ref={weight}
             className="ui-input ui-number w-full"
             value={term.weight}
-            {...fieldValidation(errors, `categorical-${index}-weight`)}
-            aria-label={`Categorical weight ${index + 1}`}
-            data-derived-categorical-weight={index}
+            {...fieldValidation(errors, `${kind}-${index}-weight`)}
+            aria-label={`${numeric ? 'Numeric' : 'Categorical'} weight ${index + 1}`}
+            data-derived-numeric-weight={numeric ? index : undefined}
+            data-derived-categorical-weight={numeric ? undefined : index}
             type="text"
             inputMode="decimal"
             autoComplete="off"
             spellCheck={false}
-            onChange={(event) => onChange({ weight: event.currentTarget.value })}
+            onChange={event => onChange({ weight: event.currentTarget.value })}
           />
         </label>
-        <button
-          type="button"
-          className="btn btn-xs btn-ghost h-8 w-8 px-0"
-          aria-label={`Remove categorical bonus ${index + 1}`}
-          title="Remove categorical bonus"
-          onClick={onRemove}
+        {numeric ? <NumericOptions row={props} remove={remove} /> : remove}
+      </div>
+      {numeric && (
+        <div
+          className="mt-1"
+          data-derived-numeric-histogram-slot={index}
+          data-facet-requested-field={requestedKey}
+          data-facet-presented-field={presentedKey}
+          aria-busy={retained || undefined}
         >
-          <Trash2 size={12} aria-hidden="true" />
-        </button>
-      </div>
-    </DerivedTermSlot>
-  )
-}
-
-function DerivedNumericTermRow({
-  index,
-  errors,
-  unavailable,
-  term,
-  candidate,
-  metricOptions,
-  metricDisplayNames,
-  requestedKey,
-  retained,
-  onChange,
-  onRemove,
-}: {
-  index: number
-  errors: Record<string, string>
-  unavailable: boolean
-  term: DerivedMetricNumericDraftTerm
-  candidate: DerivedHistogram
-  metricOptions: DropdownOption[]
-  metricDisplayNames?: MetricDisplayNames | null
-  requestedKey?: string
-  retained: boolean
-  onChange: (patch: Partial<DerivedMetricNumericDraftTerm>) => void
-  onRemove: () => void
-}): JSX.Element {
-  const presentedKey = term.key.trim() || 'Unselected metric'
-  return (
-    <DerivedTermSlot
-      kind="numeric"
-      index={index}
-      requestedKey={requestedKey}
-      presentedKey={presentedKey}
-      retained={retained}
-    >
-      <div className="derived-term-fields">
-        <div>
-          <span className="ui-label">Metric</span>
-          <div data-derived-numeric-key={index}>
-            <Dropdown
-              value={term.key}
-              onChange={(nextKey) => onChange({ key: nextKey })}
-              options={metricOptions}
-              {...fieldValidation(errors, `numeric-${index}-key`, unavailable)}
-              aria-label={`Numeric metric ${index + 1}`}
-              title={term.key
-                ? getMetricDisplayName(term.key, metricDisplayNames)
-                : 'Metric'}
-              triggerClassName="w-full min-w-0 justify-between"
-              width="trigger"
-              searchable="auto"
-              searchPlaceholder="Search metrics..."
-              emptyMessage="No matching metrics"
-            />
-          </div>
-        </div>
-        <label>
-          <span className="ui-label">Weight</span>
-          <input
-            className="ui-input ui-number w-full"
-            value={term.weight}
-            {...fieldValidation(errors, `numeric-${index}-weight`)}
-            aria-label={`Numeric weight ${index + 1}`}
-            data-derived-numeric-weight={index}
-            type="text"
-            inputMode="decimal"
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) => onChange({ weight: event.currentTarget.value })}
-          />
-        </label>
-        <div data-derived-numeric-missing={index}>
-          <Dropdown
-            value={term.missing}
-            onChange={(nextValue) => onChange({
-              missing: nextValue === 'zero' ? 'zero' : 'invalid',
-            })}
-            options={MISSING_VALUE_OPTIONS}
-            {...fieldValidation(errors, `numeric-${index}-missing`)}
-            aria-label={`Missing values for term ${index + 1}`}
-            title={term.missing === 'zero'
-              ? 'This term adds zero when the value is missing.'
-              : 'Images without this value receive no score.'}
-            triggerClassName="w-full justify-between"
-            width="trigger"
+          <DerivedMetricMiniHistogram
+            metricKey={presentedKey}
+            histogram={props.candidate.histogram}
+            state={props.candidate.state}
+            emptyLabel={props.candidate.emptyLabel}
           />
         </div>
-        <div className="term-actions">
-          <button
-            type="button"
-            className={`btn btn-xs h-8 px-2 ${term.zNormalize ? 'btn-active' : 'btn-ghost'}`}
-            aria-label={`Z-normalize numeric term ${index + 1}`}
-            aria-pressed={term.zNormalize}
-            title="Z-normalize this metric"
-            data-derived-numeric-znormalize={index}
-            onClick={() => onChange({ zNormalize: !term.zNormalize })}
-          >
-            <Sigma size={12} aria-hidden="true" />
-            <span>Z</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-xs btn-ghost h-8 w-8 px-0"
-            aria-label={`Remove numeric term ${index + 1}`}
-            title="Remove numeric term"
-            onClick={onRemove}
-          >
-            <Trash2 size={12} aria-hidden="true" />
-          </button>
-        </div>
-      </div>
-      <div
-        className="mt-1"
-        data-derived-numeric-histogram-slot={index}
-        data-facet-requested-field={requestedKey}
-        data-facet-presented-field={presentedKey}
-        aria-busy={retained || undefined}
-      >
-        <DerivedMetricMiniHistogram
-          metricKey={presentedKey}
-          histogram={candidate.histogram}
-          state={candidate.state}
-          emptyLabel={candidate.emptyLabel}
-        />
-      </div>
+      )}
     </DerivedTermSlot>
   )
 }
@@ -1006,15 +920,18 @@ function buildNumericTermHistograms({
   const histograms = new Map<string, DerivedHistogram>()
   if (!metricKeys.length) return histograms
 
-  const localValues = populationItemsComplete
-    ? collectMetricValuesByKey(items, metricKeys)
+  const localKeys = populationItemsComplete
+    ? metricKeys.filter(key => !Object.prototype.hasOwnProperty.call(facets?.metrics ?? {}, key))
+    : []
+  const localValues = localKeys.length
+    ? collectMetricValuesByKey(items, localKeys)
     : new Map<string, number[]>()
   const noMatches = facets ? facets.total_items === 0 : populationItemsComplete && !items.length
   for (const key of metricKeys) {
     const available = availableMetricKeys.includes(key)
     const hasFacet = Object.prototype.hasOwnProperty.call(facets?.metrics ?? {}, key)
     const facetHistogram = metricHistogramFromFacet(facets?.metrics[key]?.histogram)
-    const localHistogram = populationItemsComplete
+    const localHistogram = !hasFacet && populationItemsComplete
       ? computeHistogramFromValues(getMetricValues(localValues, key), 32)
       : null
     const state = resolveFacetFieldState({

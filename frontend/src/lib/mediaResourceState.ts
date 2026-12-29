@@ -2,7 +2,7 @@ import { FetchError, RETRY_LATER_MESSAGE } from './fetcher'
 
 export type MediaResourceSource = 'direct' | 'blob' | 'proxy' | 'thumbnail' | 'hover'
 
-export type MediaErrorCategory =
+type MediaErrorCategory =
   | 'aborted'
   | 'local_not_found'
   | 'remote_not_found'

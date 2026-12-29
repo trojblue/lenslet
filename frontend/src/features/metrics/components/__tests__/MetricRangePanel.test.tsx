@@ -1,50 +1,36 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import type { BrowseItemPayload } from '../../../../lib/types'
+import type { ComponentProps } from 'react'
+import { makeItem } from '../../../../lib/__tests__/fixtures'
 import MetricRangePanel from '../MetricRangePanel'
 
-const SINGLE_METRIC_DEMAND = { showAll: false, schemaRevision: 0, startIndex: 0, visibleKeys: [] }
-
-function makeItem(
-  path: string,
-  metrics?: BrowseItemPayload['metrics'],
-  metricLabels?: BrowseItemPayload['metric_labels'],
-): BrowseItemPayload {
-  return {
-    path,
-    name: path.split('/').pop() ?? path,
-    mime: 'image/jpeg',
-    width: 100,
-    height: 100,
-    size: 1,
-    has_thumbnail: true,
-    has_metadata: true,
-    metrics,
-    metric_labels: metricLabels,
-  }
+function renderPanel({
+  selectedMetric = 'quality_score',
+  ...props
+}: Partial<ComponentProps<typeof MetricRangePanel>>) {
+  return renderToStaticMarkup(
+    <MetricRangePanel
+      items={[]}
+      filteredItems={[]}
+      metricKeys={[selectedMetric]}
+      selectedMetric={selectedMetric}
+      demand={{ showAll: false, schemaRevision: 0, startIndex: 0, visibleKeys: [] }}
+      onSelectMetric={() => {}}
+      onDemandAction={() => {}}
+      filters={{ and: [] }}
+      onChangeRange={() => {}}
+      {...props}
+    />,
+  )
 }
 
 describe('MetricRangePanel', () => {
   it('renders provided metric keys in the metric selector', () => {
-    const html = renderToStaticMarkup(
-      <MetricRangePanel
-        items={[
-          makeItem('/a.jpg', { quality_score: 0.9 }),
-          makeItem('/b.jpg', { quality_score: 0.2 }),
-        ]}
-        filteredItems={[
-          makeItem('/a.jpg', { quality_score: 0.9 }),
-          makeItem('/b.jpg', { quality_score: 0.2 }),
-        ]}
-        metricKeys={['quality_score']}
-        selectedMetric="quality_score"
-        demand={SINGLE_METRIC_DEMAND}
-        onSelectMetric={() => {}}
-        onDemandAction={() => {}}
-        filters={{ and: [] }}
-        onChangeRange={() => {}}
-      />,
-    )
+    const items = [
+      makeItem('/a.jpg', { metrics: { quality_score: 0.9 } }),
+      makeItem('/b.jpg', { metrics: { quality_score: 0.2 } }),
+    ]
+    const html = renderPanel({ items, filteredItems: structuredClone(items) })
 
     expect(html).toContain('data-metric-selector')
     expect(html).toContain('data-metric-card-host="quality_score"')
@@ -54,24 +40,16 @@ describe('MetricRangePanel', () => {
   })
 
   it('renders classification metric labels as category choices', () => {
-    const html = renderToStaticMarkup(
-      <MetricRangePanel
-        items={[
-          makeItem('/a.jpg', { l0p_style_family: 0 }, { l0p_style_family: 'anime' }),
-          makeItem('/b.jpg', { l0p_style_family: 1 }, { l0p_style_family: 'photographic' }),
-        ]}
-        filteredItems={[
-          makeItem('/a.jpg', { l0p_style_family: 0 }, { l0p_style_family: 'anime' }),
-        ]}
-        metricKeys={['l0p_style_family']}
-        selectedMetric="l0p_style_family"
-        demand={SINGLE_METRIC_DEMAND}
-        onSelectMetric={() => {}}
-        onDemandAction={() => {}}
-        filters={{ and: [] }}
-        onChangeRange={() => {}}
-      />,
-    )
+    const key = 'l0p_style_family'
+    const items = [
+      makeItem('/a.jpg', { metrics: { [key]: 0 }, metric_labels: { [key]: 'anime' } }),
+      makeItem('/b.jpg', { metrics: { [key]: 1 }, metric_labels: { [key]: 'photographic' } }),
+    ]
+    const html = renderPanel({
+      selectedMetric: key,
+      items,
+      filteredItems: [structuredClone(items[0])],
+    })
 
     expect(html).toContain('anime')
     expect(html).toContain('photographic')
@@ -80,47 +58,37 @@ describe('MetricRangePanel', () => {
   })
 
   it('keeps the population histogram domain while a metric range is selected', () => {
-    const html = renderToStaticMarkup(
-      <MetricRangePanel
-        items={[]}
-        filteredItems={[]}
-        metricKeys={['quality_score']}
-        facets={{
-          version: 1,
-          path: '/',
-          generated_at: 'test',
-          total_items: 100,
+    const html = renderPanel({
+      facets: {
+        version: 1,
+        path: '/',
+        generated_at: 'test',
+        total_items: 100,
+        metric_keys: ['quality_score'],
+        categorical_keys: [],
+        metrics: {
+          quality_score: {
+            histogram: {
+              bins: Array.from({ length: 40 }, (_, index) => index === 0 ? 100 : 0),
+              min: 0,
+              max: 100,
+              count: 100,
+            },
+            categories: [],
+          },
+        },
+        categoricals: {},
+        dependency_manifest: {
+          fields: [],
           metric_keys: ['quality_score'],
           categorical_keys: [],
-          metrics: {
-            quality_score: {
-              histogram: {
-                bins: Array.from({ length: 40 }, (_, index) => index === 0 ? 100 : 0),
-                min: 0,
-                max: 100,
-                count: 100,
-              },
-              categories: [],
-            },
-          },
-          categoricals: {},
-          dependency_manifest: {
-            fields: [],
-            metric_keys: ['quality_score'],
-            categorical_keys: [],
-            unknown: false,
-          },
-        }}
-        populationItemsComplete={false}
-        filteredItemsComplete={false}
-        selectedMetric="quality_score"
-        demand={SINGLE_METRIC_DEMAND}
-        onSelectMetric={() => {}}
-        onDemandAction={() => {}}
-        filters={{ and: [{ metricRange: { key: 'quality_score', min: 40, max: 60 } }] }}
-        onChangeRange={() => {}}
-      />,
-    )
+          unknown: false,
+        },
+      },
+      populationItemsComplete: false,
+      filteredItemsComplete: false,
+      filters: { and: [{ metricRange: { key: 'quality_score', min: 40, max: 60 } }] },
+    })
 
     expect(html).toContain('Filtered: — of 100')
     expect(html.replace(/<[^>]+>/g, '')).toContain('Population: 100')
@@ -132,26 +100,18 @@ describe('MetricRangePanel', () => {
   })
 
   it('does not substitute a complete filtered slice for a pending population', () => {
-    const filteredItems = [
-      makeItem('/a.jpg', { quality_score: 0.4 }),
-      makeItem('/b.jpg', { quality_score: 0.6 }),
+    const items = [
+      makeItem('/a.jpg', { metrics: { quality_score: 0.4 } }),
+      makeItem('/b.jpg', { metrics: { quality_score: 0.6 } }),
     ]
-    const html = renderToStaticMarkup(
-      <MetricRangePanel
-        items={filteredItems}
-        filteredItems={filteredItems}
-        metricKeys={['quality_score']}
-        populationItemsComplete={false}
-        filteredItemsComplete
-        facetsState="pending"
-        selectedMetric="quality_score"
-        demand={SINGLE_METRIC_DEMAND}
-        onSelectMetric={() => {}}
-        onDemandAction={() => {}}
-        filters={{ and: [{ metricRange: { key: 'quality_score', min: 0.4, max: 0.6 } }] }}
-        onChangeRange={() => {}}
-      />,
-    )
+    const html = renderPanel({
+      items,
+      filteredItems: items,
+      populationItemsComplete: false,
+      filteredItemsComplete: true,
+      facetsState: 'pending',
+      filters: { and: [{ metricRange: { key: 'quality_score', min: 0.4, max: 0.6 } }] },
+    })
 
     expect(html).toContain('data-facet-state="pending"')
     expect(html).toContain('Loading values for this metric…')

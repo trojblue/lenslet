@@ -20,11 +20,8 @@
   min-width: 0;
 }
 
-[data-metrics-panel] .ui-card,
-.derived-panel .ui-card {
+:is([data-metrics-panel], .derived-panel) .ui-card {
   border: 0;
-  border-radius: 0;
-  padding: 0;
   background: transparent;
 }
 
@@ -64,7 +61,7 @@
 }
 
 :is([data-metrics-panel], .derived-panel) .ui-input { min-width: 0; }
-:is([data-metrics-panel], .derived-panel) .ui-label { margin-bottom: 4px; line-height: 16px; }
+:is([data-metrics-panel], .derived-panel) .ui-label { line-height: 16px; }
 :is([data-metrics-panel], .derived-panel) :is(.btn-xs, .facet-selector .btn, .facet-summary .btn) {
   height: 24px;
   padding-inline: 4px;
@@ -228,18 +225,30 @@
   scrollbar-gutter: stable;
 }
 
-.facet-option {
+.facet-option,
+.facet-missing {
   display: flex;
-  width: 100%;
   align-items: center;
-  gap: 6px;
-  min-height: 34px;
   border-radius: var(--radius);
   color: var(--text-secondary);
-  padding: 0 4px;
+  cursor: pointer;
+  padding-inline: 4px;
+}
+
+.facet-option {
+  width: 100%;
+  gap: 6px;
+  min-height: 34px;
   text-align: left;
   font-size: 13px;
-  cursor: pointer;
+}
+
+.facet-missing {
+  flex: none;
+  gap: 4px;
+  margin-inline-start: auto;
+  height: 24px;
+  font-size: 12px;
 }
 
 :is(.facet-option, .facet-missing) > svg {
@@ -343,20 +352,6 @@
 [data-histogram-footer] > div { min-width: 0; }
 [data-histogram-cursor] { overflow: hidden; text-overflow: ellipsis; }
 
-.facet-missing {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 4px;
-  margin-inline-start: auto;
-  padding-inline: 4px;
-  height: 24px;
-  border-radius: var(--radius);
-  color: var(--text-secondary);
-  font-size: 12px;
-  cursor: pointer;
-}
-
 @container (width < 230px) {
   .facet-missing { padding-inline: 2px; gap: 3px; font-size: 11px; letter-spacing: -0.02em; }
 }
@@ -445,7 +440,6 @@
 }
 
 .derived-panel .facet-heading { margin-bottom: 6px; }
-.derived-panel .ui-label { font-size: 12px; }
 .derived-panel .dropdown-trigger { width: 100%; }
 .derived-panel :is(.btn,.dropdown-trigger) { flex-shrink: 0; }
 .derived-panel button[aria-disabled="true"]:not(:disabled) { opacity: 1; cursor: progress; }

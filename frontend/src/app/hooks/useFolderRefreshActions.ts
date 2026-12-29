@@ -16,18 +16,6 @@ type UseFolderRefreshActionsParams = {
   onActionError?: (action: string, error: unknown) => void
 }
 
-type UseFolderRefreshActionsResult = {
-  headerRefreshBusy: boolean
-  refreshFolderPath: (path: string) => Promise<void>
-  handlePullRefreshFolders: () => Promise<void>
-  handleHeaderRefresh: () => Promise<void>
-}
-
-function normalizeRefreshPath(path: string): string {
-  const safe = sanitizePath(path || '/')
-  return safe === '' ? '/' : safe
-}
-
 function containsFolder(parent: string, path: string): boolean {
   return parent === '/' || path === parent || path.startsWith(`${parent}/`)
 }
@@ -55,13 +43,13 @@ export function useFolderRefreshActions({
   resetScope,
   onActionStart,
   onActionError,
-}: UseFolderRefreshActionsParams): UseFolderRefreshActionsResult {
+}: UseFolderRefreshActionsParams) {
   const [headerRefreshBusy, setHeaderRefreshBusy] = useState(false)
   const currentRef = useLatestRef(current)
 
   const refreshFolderPath = useCallback(async (path: string) => {
     if (!refreshEnabled) return
-    const target = normalizeRefreshPath(path)
+    const target = sanitizePath(path)
     await api.refreshFolder(target)
     invalidateFolderSessionSubtree(target, currentRef.current)
     thumbCache.evictPrefix(target)

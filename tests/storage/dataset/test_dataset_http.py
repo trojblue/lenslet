@@ -2,125 +2,82 @@ from pathlib import Path
 
 import httpx
 import pytest
-from PIL import Image
 
 from lenslet.media_errors import RemoteMediaNotFoundError, RemoteMediaReadError
 from lenslet.storage.dataset import DatasetStorage
+from tests.helpers import make_image
+
+IMAGE_URL = "https://example.com/path/cat.jpg"
 
 
 @pytest.fixture
-def http_image_url() -> str:
-    return "https://example.com/path/cat.jpg"
+def dataset() -> DatasetStorage:
+    return DatasetStorage({"web": [IMAGE_URL]}, probe_remote_dimensions=False)
 
 
-def _make_image(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (12, 8), color=(44, 88, 132)).save(path, format="JPEG")
-
-
-def test_http_url_index_and_read(http_image_url: str) -> None:
-    """HTTP/HTTPS URLs should be indexed and readable like local/S3 entries."""
-
-    # Prepare storage with a single HTTP image
-    ds = DatasetStorage({"web": [http_image_url]}, probe_remote_dimensions=False)
-
-    # The logical path should be present in the index
+def test_http_url_index_and_read(dataset: DatasetStorage) -> None:
     logical_path = "/web/cat.jpg"
-    assert ds.exists(logical_path)
-    idx = ds.load_index("/web")
-    assert len(idx.items) == 1
-    assert idx.items[0].path == logical_path
-    assert idx.items[0].url == http_image_url
-
-    # Mock network fetch when reading bytes
+    assert dataset.exists(logical_path)
+    index = dataset.load_index("/web")
+    assert index is not None
+    assert len(index.items) == 1
+    assert index.items[0].path == logical_path
+    assert index.items[0].url == IMAGE_URL
     payload = b"fake-image-data"
 
     def respond(request: httpx.Request) -> httpx.Response:
-        assert str(request.url) == http_image_url
+        assert str(request.url) == IMAGE_URL
         return httpx.Response(200, stream=httpx.ByteStream(payload))
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        ds._media_reads._clients.http = client
-        assert ds.read_bytes(logical_path) == payload
-
-
-def test_http_read_404_maps_to_remote_not_found(http_image_url: str) -> None:
-    ds = DatasetStorage({"web": [http_image_url]}, probe_remote_dimensions=False)
-
-    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(404))) as client:
-        ds._media_reads._clients.http = client
-        with pytest.raises(RemoteMediaNotFoundError):
-            ds.read_bytes("/web/cat.jpg")
-
-
-def test_http_read_403_preserves_permission_category(http_image_url: str) -> None:
-    ds = DatasetStorage({"web": [http_image_url]}, probe_remote_dimensions=False)
-
-    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(403))) as client:
-        ds._media_reads._clients.http = client
-        with pytest.raises(RemoteMediaReadError) as exc_info:
-            ds.read_bytes("/web/cat.jpg")
-    assert exc_info.value.category == "permission"
+        dataset._media_reads._clients.http = client
+        assert dataset.read_bytes(logical_path) == payload
 
 
 @pytest.mark.parametrize(
-    ("sources", "expected_items", "expected_dirs"),
-    [
-        pytest.param(
-            "local",
-            ["/demo/a.jpg", "/demo/sub/c.jpg"],
-            ["sub"],
-            id="local",
-        ),
-        pytest.param(
-            [
-                "https://example.com/gallery/a.jpg",
-                "https://example.com/gallery/sub/c.jpg",
-            ],
-            ["/demo/a.jpg", "/demo/sub/c.jpg"],
-            ["sub"],
-            id="http",
-        ),
-        pytest.param(
-            [
-                "s3://bucket/gallery/a.jpg",
-                "s3://bucket/gallery/sub/c.jpg",
-            ],
-            ["/demo/a.jpg", "/demo/sub/c.jpg"],
-            ["sub"],
-            id="s3",
-        ),
-    ],
+    ("status", "error"), [(404, RemoteMediaNotFoundError), (403, RemoteMediaReadError)],
 )
-def test_dataset_storage_keeps_nested_folder_indexes(
-    tmp_path: Path,
-    sources,
-    expected_items: list[str],
-    expected_dirs: list[str],
+def test_http_read_preserves_remote_error(
+    dataset: DatasetStorage,
+    status: int,
+    error: type[RemoteMediaNotFoundError | RemoteMediaReadError],
 ) -> None:
-    if sources == "local":
-        local_a = tmp_path / "gallery" / "a.jpg"
-        local_c = tmp_path / "gallery" / "sub" / "c.jpg"
-        _make_image(local_a)
-        _make_image(local_c)
-        source_values = [str(local_a), str(local_c)]
-    else:
-        source_values = sources
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(status))) as client:
+        dataset._media_reads._clients.http = client
+        with pytest.raises(error) as failure:
+            dataset.read_bytes("/web/cat.jpg")
+    assert failure.value.path == "/web/cat.jpg"
+    assert failure.value.source == IMAGE_URL
+    if isinstance(failure.value, RemoteMediaReadError):
+        assert failure.value.category == "permission"
 
-    storage = DatasetStorage({"demo": source_values}, probe_remote_dimensions=False)
+
+@pytest.mark.parametrize(
+    "prefix",
+    [None, "https://example.com/gallery", "s3://bucket/gallery"],
+    ids=["local", "http", "s3"],
+)
+def test_dataset_storage_keeps_nested_folder_indexes(tmp_path: Path, prefix: str | None) -> None:
+    names = ("a.jpg", "sub/c.jpg")
+    if prefix is None:
+        prefix = str(tmp_path / "gallery")
+        for name in names:
+            make_image(tmp_path / "gallery" / name, (12, 8), (44, 88, 132))
+    sources = [f"{prefix}/{name}" for name in names]
+    storage = DatasetStorage({"demo": sources}, probe_remote_dimensions=False)
 
     demo_index = storage.load_index("/demo")
-    assert [item.path for item in demo_index.items] == [expected_items[0]]
-    assert demo_index.dirs == expected_dirs
+    assert [item.path for item in demo_index.items] == ["/demo/a.jpg"]
+    assert demo_index.dirs == ["sub"]
 
     sub_index = storage.load_index("/demo/sub")
-    assert [item.path for item in sub_index.items] == [expected_items[1]]
+    assert [item.path for item in sub_index.items] == ["/demo/sub/c.jpg"]
     assert sub_index.dirs == []
 
 
 def test_dataset_storage_dedupes_colliding_paths(tmp_path: Path) -> None:
     local_cat = tmp_path / "local" / "cat.jpg"
-    _make_image(local_cat)
+    make_image(local_cat, (12, 8), (44, 88, 132))
 
     storage = DatasetStorage(
         {

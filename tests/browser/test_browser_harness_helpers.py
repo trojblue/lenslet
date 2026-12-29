@@ -3,111 +3,49 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
-
-SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
-REPO_ROOT = SCRIPTS_DIR.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.browser.large_tree import smoke as large_tree
 from scripts.browser.responsive_geometry import evidence as responsive_evidence
 from scripts.browser.responsive_geometry import harness as responsive
+from tests.browser.responsive_fixtures import toolbar_control, viewer_samples, visible_image
 
 
-class _FakeResponsivePage:
-    def __init__(self, responses: list[object]) -> None:
-        self.responses = list(responses)
-        self.calls: list[tuple[str, object | None]] = []
-
-    def evaluate(self, script: str, arg: object | None = None) -> object:
-        self.calls.append((script, arg))
-        if not self.responses:
-            raise AssertionError("unexpected extra page.evaluate call")
-        return self.responses.pop(0)
-
-
-class _FakeResponsiveBrowserContext:
-    def __init__(self) -> None:
-        self.page = _FakeScenarioPage()
-        self.closed = False
-
-    def new_page(self) -> "_FakeScenarioPage":
-        return self.page
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class _FakeResponsiveBrowser:
-    def __init__(self) -> None:
-        self.contexts: list[_FakeResponsiveBrowserContext] = []
-        self.new_context_calls: list[dict[str, object]] = []
-
-    def new_context(self, **kwargs: object) -> _FakeResponsiveBrowserContext:
-        self.new_context_calls.append(kwargs)
-        context = _FakeResponsiveBrowserContext()
-        self.contexts.append(context)
-        return context
-
-
-class _FakeScenarioPage:
-    def __init__(self) -> None:
-        self.timeout_ms: float | None = None
-
-    def set_default_timeout(self, timeout_ms: float) -> None:
-        self.timeout_ms = timeout_ms
-
-
-def _baseline_payload(dataset_dir: str = "data/large") -> dict:
-    return {
-        "profiles": {
-            "test": {
-                "gate_tier": "unit",
-                "dataset_dir": dataset_dir,
-                "total_images": "40",
-                "total_folders": 8,
-                "image_width": 20,
-                "image_height": "30",
-                "jpeg_quality": 75,
-                "first_grid_threshold_seconds": "2.5",
-                "first_grid_hotpath_threshold_ms": 120,
-                "first_thumbnail_threshold_ms": 90,
-                "interaction_seconds": 1.25,
-                "max_frame_gap_ms": "32",
-                "write_mode": True,
-                "expectations": "unit baseline",
-            }
-        }
+def _write_baseline(root: Path, **overrides: object) -> Path:
+    profile = {
+        "gate_tier": "unit",
+        "dataset_dir": "data/large",
+        "total_images": "40",
+        "total_folders": 8,
+        "image_width": 20,
+        "image_height": "30",
+        "jpeg_quality": 75,
+        "first_grid_threshold_seconds": "2.5",
+        "first_grid_hotpath_threshold_ms": 120,
+        "first_thumbnail_threshold_ms": 90,
+        "interaction_seconds": 1.25,
+        "max_frame_gap_ms": "32",
+        "write_mode": True,
+        "expectations": "unit baseline",
+        **overrides,
     }
+    path = root / "baselines.json"
+    path.write_text(json.dumps({"profiles": {"test": profile}}), encoding="utf-8")
+    return path
 
 
-def _write_baseline(path: Path, payload: dict | None = None) -> None:
-    path.write_text(json.dumps(payload or _baseline_payload()), encoding="utf-8")
-
-
-def _base_args(baseline_file: Path) -> argparse.Namespace:
-    return argparse.Namespace(
-        baseline_file=baseline_file,
-        baseline_profile="test",
-        dataset_dir=None,
-        total_images=None,
-        total_folders=99,
-        image_width=None,
-        image_height=None,
-        jpeg_quality=None,
-        first_grid_threshold_seconds=None,
-        first_grid_hotpath_threshold_ms=150.0,
-        first_thumbnail_threshold_ms=None,
-        interaction_seconds=None,
-        max_frame_gap_ms=None,
-        write_mode=False,
-        metric_key="score",
-        forbid_metric_key="internal",
-    )
+def _parse_args(monkeypatch: pytest.MonkeyPatch, baseline_file: Path) -> argparse.Namespace:
+    monkeypatch.setattr(sys, "argv", [
+        "smoke", "--baseline-file", str(baseline_file), "--baseline-profile", "test",
+        "--total-folders", "99", "--first-grid-hotpath-threshold-ms", "150",
+        "--metric-key", "score", "--forbid-metric-key", "internal",
+    ])
+    return large_tree.parse_args()
 
 
 def test_responsive_collect_snapshot_merges_focused_collectors() -> None:
@@ -128,13 +66,14 @@ def test_responsive_collect_snapshot_merges_focused_collectors() -> None:
         "themeMenu": {"labels": []},
         "storage": {"leftOpen": "1"},
     }
-    page = _FakeResponsivePage([
+    page = Mock(spec=["evaluate"])
+    page.evaluate.side_effect = [
         shell_snapshot,
         {"viewer": None},
         focus_selection_storage,
         {"leftPanel": None, "inspector": None},
         [{"name": "drawer-theme", "visible": True}],
-    ])
+    ]
 
     snapshot = responsive.collect_snapshot(page, "phone", {"width": 390})
 
@@ -143,36 +82,28 @@ def test_responsive_collect_snapshot_merges_focused_collectors() -> None:
     assert snapshot["focus"] == {"activeElement": None}
     assert snapshot["leftPanel"] is None
     assert snapshot["toolbarControls"] == [{"name": "drawer-theme", "visible": True}]
-    assert len(page.calls) == 5
-    assert page.calls[0][1] == {"name": "phone", "state": {"width": 390}}
+    assert page.evaluate.call_count == 5
+    assert page.evaluate.call_args_list[0].args[1] == {"name": "phone", "state": {"width": 390}}
 
 
 def test_responsive_collect_snapshot_stops_when_shell_missing() -> None:
-    page = _FakeResponsivePage([{"name": "missing", "missingShell": True}])
+    page = Mock(spec=["evaluate"])
+    page.evaluate.side_effect = [{"name": "missing", "missingShell": True}]
 
     with pytest.raises(responsive.ResponsiveGeometryFailure, match="App shell"):
         responsive.collect_snapshot(page, "missing")
 
-    assert len(page.calls) == 1
+    assert page.evaluate.call_count == 1
 
 
 def test_responsive_scenario_runner_uses_run_context(tmp_path: Path) -> None:
-    browser = _FakeResponsiveBrowser()
+    browser = Mock(spec=["new_context"])
+    context = browser.new_context.return_value
+    page = context.new_page.return_value
+    runner = Mock(return_value={"name": "phone"})
     evidence: dict[str, object] = {"scenarios": [], "failures": []}
-    seen: dict[str, object] = {}
-
-    def _runner(page: object, base_url: str, timeout_ms: float) -> dict[str, object]:
-        seen["page"] = page
-        seen["base_url"] = base_url
-        seen["timeout_ms"] = timeout_ms
-        return {"name": "phone"}
-
     scenario = responsive.BrowserScenario(
-        name="phone",
-        width=390,
-        height=720,
-        has_touch=True,
-        runner=_runner,
+        name="phone", width=390, height=720, has_touch=True, runner=runner,
     )
     run = responsive.BrowserScenarioRun(
         browser=browser,
@@ -185,61 +116,14 @@ def test_responsive_scenario_runner_uses_run_context(tmp_path: Path) -> None:
 
     responsive.run_browser_scenarios(run)
 
-    assert browser.new_context_calls == [
-        {"viewport": {"width": 390, "height": 720}, "has_touch": True, "is_mobile": True}
-    ]
-    assert browser.contexts[0].closed is True
-    assert browser.contexts[0].page.timeout_ms == 1234.0
-    assert seen == {
-        "page": browser.contexts[0].page,
-        "base_url": "http://127.0.0.1:7070",
-        "timeout_ms": 1234.0,
-    }
+    browser.new_context.assert_called_once_with(
+        viewport={"width": 390, "height": 720}, has_touch=True, is_mobile=True,
+    )
+    context.new_page.assert_called_once_with()
+    page.set_default_timeout.assert_called_once_with(1234.0)
+    runner.assert_called_once_with(page, "http://127.0.0.1:7070", 1234.0)
+    context.close.assert_called_once_with()
     assert evidence["scenarios"] == [{"name": "phone"}]
-
-
-def _toolbar_control(
-    name: str,
-    *,
-    left: float = 0,
-    top: float = 0,
-    width: float = 40,
-    height: float = 32,
-    visible: bool = True,
-    aria_hidden: str | None = None,
-    hit_target_ok: bool = True,
-    keyboard_focusable: bool = True,
-    focus_disabled: bool = False,
-) -> dict:
-    return {
-        "name": name,
-        "visible": visible,
-        "ariaHidden": aria_hidden,
-        "hitTargetOk": hit_target_ok,
-        "keyboardFocusable": keyboard_focusable,
-        "focusDisabled": focus_disabled,
-        "rect": {
-            "left": left,
-            "right": left + width,
-            "top": top,
-            "bottom": top + height,
-            "width": width,
-            "height": height,
-        },
-    }
-
-
-def _responsive_visible_image(path: str = "/gallery/a.jpg", *, opacity: float = 1.0) -> dict:
-    return {
-        "complete": True,
-        "naturalWidth": 320,
-        "naturalHeight": 200,
-        "opacity": opacity,
-        "display": "block",
-        "visibility": "visible",
-        "currentPath": path,
-        "rect": {"left": 0, "top": 0, "right": 320, "bottom": 200, "width": 320, "height": 200},
-    }
 
 
 def test_responsive_geometry_basic_predicates_accept_clean_snapshots() -> None:
@@ -247,9 +131,12 @@ def test_responsive_geometry_basic_predicates_accept_clean_snapshots() -> None:
         "name": "desktop",
         "scroll": {"scrollWidth": 900, "clientWidth": 900},
         "toolbarControls": [
-            _toolbar_control("layout", left=0),
-            _toolbar_control("sort", left=56),
-            _toolbar_control("hidden", visible=False, aria_hidden="true", hit_target_ok=False, keyboard_focusable=False),
+            toolbar_control("layout", left=0),
+            toolbar_control("sort", left=56),
+            toolbar_control(
+                "hidden", visible=False, aria_hidden="true",
+                hit_target_ok=False, keyboard_focusable=False,
+            ),
         ],
     }
 
@@ -271,8 +158,8 @@ def test_responsive_geometry_basic_predicates_accept_clean_snapshots() -> None:
             {
                 "name": "overlap",
                 "toolbarControls": [
-                    _toolbar_control("layout", left=0),
-                    _toolbar_control("sort", left=20),
+                    toolbar_control("layout", left=0),
+                    toolbar_control("sort", left=20),
                 ],
             },
             "overlap",
@@ -281,15 +168,15 @@ def test_responsive_geometry_basic_predicates_accept_clean_snapshots() -> None:
             responsive_evidence.assert_hidden_toolbar_controls_not_interactable,
             {
                 "name": "hidden",
-                "toolbarControls": [
-                    _toolbar_control("drawer", visible=False, hit_target_ok=True, keyboard_focusable=True),
-                ],
+                "toolbarControls": [toolbar_control("drawer", visible=False)],
             },
             "still reachable",
         ),
     ],
 )
-def test_responsive_geometry_basic_predicates_reject_bad_snapshots(check, snapshot: dict, message: str) -> None:
+def test_responsive_geometry_basic_predicates_reject_bad_snapshots(
+    check: Callable[[dict], None], snapshot: dict, message: str,
+) -> None:
     with pytest.raises(responsive_evidence.ResponsiveGeometryFailure, match=message):
         check(snapshot)
 
@@ -304,7 +191,7 @@ def _mobile_drawer_snapshot(
     if missing is not None:
         required.remove(missing)
     controls = [
-        _toolbar_control(
+        toolbar_control(
             name,
             hit_target_ok=name != blocked,
             keyboard_focusable=name != blocked,
@@ -330,7 +217,7 @@ def test_responsive_mobile_search_drawer_and_theme_assertions() -> None:
             "gridShell": {"top": 92},
             "topRail": {"top": 92, "height": 45},
         },
-        "toolbarControls": [_toolbar_control("search-mobile")],
+        "toolbarControls": [toolbar_control("search-mobile")],
     }
     theme_snapshot = {
         "name": "theme",
@@ -344,7 +231,7 @@ def test_responsive_mobile_search_drawer_and_theme_assertions() -> None:
         "name": "narrow-search",
         "viewport": {"width": 640},
         "cssVars": {"toolbarHeight": "48px"},
-        "toolbarControls": [_toolbar_control("search-desktop")],
+        "toolbarControls": [toolbar_control("search-desktop")],
     }
     responsive_evidence.assert_mobile_search_reserved(narrow)
     with pytest.raises(responsive_evidence.ResponsiveGeometryFailure):
@@ -353,7 +240,7 @@ def test_responsive_mobile_search_drawer_and_theme_assertions() -> None:
     refresh = {**_mobile_drawer_snapshot(), "refreshEnabled": True}
     with pytest.raises(responsive_evidence.ResponsiveGeometryFailure, match="drawer-refresh"):
         responsive_evidence.assert_mobile_drawer_reachable(refresh)
-    refresh["toolbarControls"].append(_toolbar_control("drawer-refresh"))
+    refresh["toolbarControls"].append(toolbar_control("drawer-refresh"))
     responsive_evidence.assert_mobile_drawer_reachable(refresh)
     with pytest.raises(responsive_evidence.ResponsiveGeometryFailure, match="Refresh unavailable"):
         responsive_evidence.assert_mobile_drawer_reachable({**refresh, "refreshEnabled": False})
@@ -361,10 +248,12 @@ def test_responsive_mobile_search_drawer_and_theme_assertions() -> None:
 
     with pytest.raises(responsive_evidence.ResponsiveGeometryFailure, match="missing"):
         responsive_evidence.assert_mobile_drawer_reachable(_mobile_drawer_snapshot(missing="drawer-sort"))
-    with pytest.raises(responsive_evidence.ResponsiveGeometryFailure, match="not pointer/keyboard reachable"):
-        responsive_evidence.assert_mobile_drawer_reachable(_mobile_drawer_snapshot(blocked="drawer-sort"))
-    with pytest.raises(responsive_evidence.ResponsiveGeometryFailure, match="not pointer/keyboard reachable"):
-        responsive_evidence.assert_mobile_drawer_reachable(_mobile_drawer_snapshot(blocked="drawer-theme"))
+    for blocked in ("drawer-sort", "drawer-theme"):
+        snapshot = _mobile_drawer_snapshot(blocked=blocked)
+        with pytest.raises(
+            responsive_evidence.ResponsiveGeometryFailure, match="not pointer/keyboard reachable",
+        ):
+            responsive_evidence.assert_mobile_drawer_reachable(snapshot)
 
 
 def _overlay_snapshot(*, active_in_browse_shell: bool = False) -> dict:
@@ -386,32 +275,15 @@ def _overlay_snapshot(*, active_in_browse_shell: bool = False) -> dict:
 
 def test_responsive_overlay_and_image_stability_assertions() -> None:
     responsive_evidence.assert_overlay_isolated(_overlay_snapshot(), "viewer")
-    responsive_evidence.assert_overlay_image_stable(
-        {
-            "name": "viewer",
-            "samples": [
-                {"frame": 0, "images": {"viewer": _responsive_visible_image()}},
-                {"frame": 1, "images": {"viewer": _responsive_visible_image()}},
-            ],
-        },
-        ("viewer",),
-        {"viewer": "/gallery/a.jpg"},
-    )
+    samples = viewer_samples(visible_image(height=200), visible_image(height=200))
+    expected = {"viewer": "/gallery/a.jpg"}
+    responsive_evidence.assert_overlay_image_stable(samples, ("viewer",), expected)
 
     with pytest.raises(responsive_evidence.ResponsiveGeometryFailure, match="Focus reached browse shell"):
         responsive_evidence.assert_overlay_isolated(_overlay_snapshot(active_in_browse_shell=True), "viewer")
+    samples["samples"][1]["images"]["viewer"]["opacity"] = 0.0
     with pytest.raises(responsive_evidence.ResponsiveGeometryFailure, match="became invisible"):
-        responsive_evidence.assert_overlay_image_stable(
-            {
-                "name": "viewer",
-                "samples": [
-                    {"frame": 0, "images": {"viewer": _responsive_visible_image()}},
-                    {"frame": 1, "images": {"viewer": _responsive_visible_image(opacity=0.0)}},
-                ],
-            },
-            ("viewer",),
-            {"viewer": "/gallery/a.jpg"},
-        )
+        responsive_evidence.assert_overlay_image_stable(samples, ("viewer",), expected)
 
 
 def test_responsive_inspector_and_metrics_panel_assertions() -> None:
@@ -444,9 +316,10 @@ def test_responsive_inspector_and_metrics_panel_assertions() -> None:
         )
 
 
-def test_large_tree_baseline_loading_and_argument_defaults(tmp_path: Path) -> None:
-    baseline_file = tmp_path / "baselines.json"
-    _write_baseline(baseline_file, _baseline_payload("fixtures/tree"))
+def test_large_tree_baseline_loading_and_argument_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    baseline_file = _write_baseline(tmp_path, dataset_dir="fixtures/tree")
 
     profile = large_tree.load_baseline_profile(baseline_file, "test")
 
@@ -455,7 +328,7 @@ def test_large_tree_baseline_loading_and_argument_defaults(tmp_path: Path) -> No
     assert profile.first_grid_threshold_seconds == 2.5
     assert profile.write_mode is True
 
-    args = large_tree.resolve_args_with_baseline(_base_args(baseline_file))
+    args = _parse_args(monkeypatch, baseline_file)
 
     assert args.dataset_dir == Path("fixtures/tree")
     assert args.total_images == 40
@@ -467,10 +340,7 @@ def test_large_tree_baseline_loading_and_argument_defaults(tmp_path: Path) -> No
 
 
 def test_large_tree_baseline_validation_rejects_bool_numbers(tmp_path: Path) -> None:
-    baseline_file = tmp_path / "baselines.json"
-    payload = _baseline_payload()
-    payload["profiles"]["test"]["total_images"] = True
-    _write_baseline(baseline_file, payload)
+    baseline_file = _write_baseline(tmp_path, total_images=True)
 
     with pytest.raises(large_tree.SmokeFailure, match="total_images"):
         large_tree.load_baseline_profile(baseline_file, "test")
@@ -502,27 +372,18 @@ def test_large_tree_scope_url_and_toolbar_count_parsing() -> None:
 
 
 def test_large_tree_request_budget_compliance() -> None:
-    limits, peaks = large_tree.assert_request_budget_compliance(
-        {
-            "requestBudget": {
-                "limits": {"folders": "2", "thumb": 8, "file": 1},
-                "peakInflight": {"folders": 2, "thumb": "7", "file": 0},
-            }
-        }
-    )
-
+    budget = {
+        "limits": {"folders": "2", "thumb": 8, "file": 1},
+        "peakInflight": {"folders": 2, "thumb": "7", "file": 0},
+    }
+    limits, peaks = large_tree.assert_request_budget_compliance({"requestBudget": budget})
     assert limits == {"folders": 2, "thumb": 8, "file": 1}
     assert peaks == {"folders": 2, "thumb": 7, "file": 0}
 
+    budget["limits"]["folders"] = 1
+    budget["peakInflight"]["thumb"] = 1
     with pytest.raises(large_tree.SmokeFailure, match="overflow"):
-        large_tree.assert_request_budget_compliance(
-            {
-                "requestBudget": {
-                    "limits": {"folders": 1, "thumb": 8, "file": 1},
-                    "peakInflight": {"folders": 2, "thumb": 1, "file": 0},
-                }
-            }
-        )
+        large_tree.assert_request_budget_compliance({"requestBudget": budget})
 
 
 def test_large_tree_responsiveness_thresholds() -> None:
@@ -533,37 +394,26 @@ def test_large_tree_responsiveness_thresholds() -> None:
         max_frame_gap_ms=16,
     )
 
-    large_tree.assert_responsiveness_thresholds(
-        thresholds=thresholds,
-        first_grid_visible_seconds=0.2,
-        first_grid_hotpath_latency_ms=80,
-        max_frame_gap_ms=12,
-        first_thumbnail_latency_ms=70,
-    )
+    def check(*, latency: int | None = 80, gap: int = 12) -> None:
+        large_tree.assert_responsiveness_thresholds(
+            thresholds=thresholds,
+            first_grid_visible_seconds=0.2,
+            first_grid_hotpath_latency_ms=latency,
+            max_frame_gap_ms=gap,
+            first_thumbnail_latency_ms=70,
+        )
 
+    check()
     with pytest.raises(large_tree.SmokeFailure, match="first-grid telemetry"):
-        large_tree.assert_responsiveness_thresholds(
-            thresholds=thresholds,
-            first_grid_visible_seconds=0.2,
-            first_grid_hotpath_latency_ms=None,
-            max_frame_gap_ms=12,
-            first_thumbnail_latency_ms=70,
-        )
-
+        check(latency=None)
     with pytest.raises(large_tree.SmokeFailure, match="UI freeze"):
-        large_tree.assert_responsiveness_thresholds(
-            thresholds=thresholds,
-            first_grid_visible_seconds=0.2,
-            first_grid_hotpath_latency_ms=80,
-            max_frame_gap_ms=20,
-            first_thumbnail_latency_ms=70,
-        )
+        check(gap=20)
 
 
-def test_large_tree_smoke_result_assembly(tmp_path: Path) -> None:
-    baseline_file = tmp_path / "baselines.json"
-    _write_baseline(baseline_file)
-    args = large_tree.resolve_args_with_baseline(_base_args(baseline_file))
+def test_large_tree_smoke_result_assembly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    args = _parse_args(monkeypatch, _write_baseline(tmp_path))
     outcome = large_tree.PlaywrightProbeOutcome(
         first_grid_visible_seconds=0.42,
         probe_result={"maxGapMs": 12.5, "avgGapMs": 4.25, "frames": 120},
@@ -578,25 +428,10 @@ def test_large_tree_smoke_result_assembly(tmp_path: Path) -> None:
             "metric_filter_max": "0.97",
         },
     )
-    metadata = large_tree.SmokeRunMetadata(
-        baseline_file=args.baseline_file,
-        baseline_profile=args.baseline_profile,
-        gate_tier=args.baseline_gate_tier,
-        write_mode=bool(args.write_mode),
-        dataset_dir=tmp_path / "dataset",
-        source_path=tmp_path / "dataset",
-        total_images=args.total_images,
-        total_folders=args.total_folders,
-        scope_path=None,
-        metric_key=args.metric_key,
-        forbidden_metric_key=args.forbid_metric_key,
+    metadata = large_tree.smoke_run_metadata_from_args(
+        args, dataset_dir=tmp_path / "dataset", source_path=tmp_path / "dataset", scope_path="/",
     )
-    thresholds = large_tree.SmokeThresholds(
-        first_grid_seconds=args.first_grid_threshold_seconds,
-        first_grid_hotpath_ms=args.first_grid_hotpath_threshold_ms,
-        first_thumbnail_ms=args.first_thumbnail_threshold_ms,
-        max_frame_gap_ms=args.max_frame_gap_ms,
-    )
+    thresholds = large_tree.smoke_thresholds_from_args(args)
 
     result = large_tree._build_smoke_result(
         metadata=metadata,

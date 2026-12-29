@@ -130,7 +130,7 @@ export function parseNumberInput(raw: string): { value: number | null; valid: bo
   return { value: parsed, valid: true }
 }
 
-export type BoundDraft = { value: string; badInput: boolean }
+type BoundDraft = { value: string; badInput: boolean }
 export type RangeDraft = Partial<Record<keyof Range, BoundDraft>>
 
 export function resolveRangeDraft(

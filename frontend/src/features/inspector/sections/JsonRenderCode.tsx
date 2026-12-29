@@ -4,11 +4,17 @@ import { SelectableCopy } from './SelectableCopy'
 
 const JSON_INDENT = 2
 
-const jsonStringStyle: React.CSSProperties = { color: 'var(--json-string)' }
-const jsonNumberStyle: React.CSSProperties = { color: 'var(--json-number)' }
-const jsonLiteralStyle: React.CSSProperties = { color: 'var(--json-literal)' }
-const jsonFallbackStyle: React.CSSProperties = { color: 'var(--json-fallback)' }
-const jsonKeyStyle: React.CSSProperties = { color: 'var(--json-key)' }
+const literal = { color: 'var(--json-literal)' }
+const fallback = { color: 'var(--json-fallback)' }
+const jsonKeyStyle = { color: 'var(--json-key)' }
+const valueStyles = {
+  string: { color: 'var(--json-string)' },
+  number: { color: 'var(--json-number)' },
+  null: literal,
+  boolean: literal,
+  undefined: fallback,
+  fallback,
+}
 
 function renderEntry(
   { key, path, value }: JsonRenderObjectEntry,
@@ -45,52 +51,30 @@ function renderJsonNode(
   indent: number,
   onPathClick?: (path: MetadataPathSegment[]) => void,
 ): React.ReactNode {
-  switch (node.kind) {
-    case 'null':
-    case 'boolean':
-      return <span style={jsonLiteralStyle}>{node.text}</span>
-    case 'undefined':
-    case 'fallback':
-      return <span style={jsonFallbackStyle}>{node.text}</span>
-    case 'string':
-      return <span style={jsonStringStyle}>{node.text}</span>
-    case 'number':
-      return <span style={jsonNumberStyle}>{node.text}</span>
-    case 'array':
-      if (node.items.length === 0) return '[]'
-      return (
-        <>
-          {'[\n'}
-          {node.items.map((item, idx) => (
-            <React.Fragment key={idx}>
-              {' '.repeat(indent + JSON_INDENT)}
-              {renderJsonNode(item, indent + JSON_INDENT, onPathClick)}
-              {idx < node.items.length - 1 ? ',' : ''}
-              {'\n'}
-            </React.Fragment>
-          ))}
-          {' '.repeat(indent)}
-          {']'}
-        </>
-      )
-    case 'object':
-      if (node.entries.length === 0) return '{}'
-      return (
-        <>
-          {'{\n'}
-          {node.entries.map((entry, idx) => (
-            <React.Fragment key={JSON.stringify(entry.path)}>
-              {' '.repeat(indent + JSON_INDENT)}
-              {renderEntry(entry, indent + JSON_INDENT, onPathClick)}
-              {idx < node.entries.length - 1 ? ',' : ''}
-              {'\n'}
-            </React.Fragment>
-          ))}
-          {' '.repeat(indent)}
-          {'}'}
-        </>
-      )
-  }
+  if ('text' in node) return <span style={valueStyles[node.kind]}>{node.text}</span>
+  const array = node.kind === 'array'
+  const entries = array ? node.items : node.entries
+  if (!entries.length) return array ? '[]' : '{}'
+  const next = indent + JSON_INDENT
+  const padding = ' '.repeat(next)
+  return (
+    <>
+      {array ? '[\n' : '{\n'}
+      {entries.map((entry, index) => {
+        const field = 'path' in entry
+        return (
+          <React.Fragment key={field ? JSON.stringify(entry.path) : index}>
+            {padding}
+            {field ? renderEntry(entry, next, onPathClick) : renderJsonNode(entry, next, onPathClick)}
+            {index + 1 < entries.length ? ',' : ''}
+            {'\n'}
+          </React.Fragment>
+        )
+      })}
+      {' '.repeat(indent)}
+      {array ? ']' : '}'}
+    </>
+  )
 }
 
 interface JsonRenderCodeProps {

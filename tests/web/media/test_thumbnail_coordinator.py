@@ -8,7 +8,6 @@ from pathlib import Path
 from unittest.mock import patch
 from weakref import finalize
 
-import httpx
 import pytest
 from fastapi import HTTPException
 from PIL import Image
@@ -27,12 +26,8 @@ from lenslet.web.thumbs import (
     ThumbnailBusy,
     ThumbnailScheduler,
 )
-
-
-class _ConnectedRequest:
-    @staticmethod
-    async def is_disconnected() -> bool:
-        return False
+from tests.helpers import app_client
+from tests.web.thumbnail_helpers import ThumbnailRequest
 
 
 def _webp_bytes(path: Path) -> bytes:
@@ -40,27 +35,23 @@ def _webp_bytes(path: Path) -> bytes:
     return path.read_bytes()
 
 
-def test_thumbnail_focus_header_changes_only_scheduling(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_thumbnail_focus_header_changes_only_scheduling(tmp_path: Path) -> None:
     _webp_bytes(tmp_path / "photo.webp")
     app = create_app_from_storage(MemoryStorage(str(tmp_path)))
     queue = get_app_runtime(app).thumb_queue
 
-    async def check() -> None:
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test",
-        ) as client:
-            with patch.object(queue, "submit", wraps=queue.submit) as submit:
-                responses = [
-                    await client.get("/thumb", params={"path": "/photo.webp"}, headers=headers)
-                    for headers in ({}, {"X-Lenslet-Focus": "1"}, {"X-Lenslet-Focus": "0"})
-                ]
-            assert [call.kwargs.get("focused") for call in submit.call_args_list] == [False, True, False]
-            assert len({call.args[0] for call in submit.call_args_list}) == 1
-            assert all(response.status_code == 200 for response in responses)
-            assert len({response.content for response in responses}) == 1
-            assert len({response.headers["etag"] for response in responses}) == 1
-
-    asyncio.run(check())
+    async with app_client(app) as client:
+        with patch.object(queue, "submit", wraps=queue.submit) as submit:
+            responses = [
+                await client.get("/thumb", params={"path": "/photo.webp"}, headers=headers)
+                for headers in ({}, {"X-Lenslet-Focus": "1"}, {"X-Lenslet-Focus": "0"})
+            ]
+        assert [call.kwargs.get("focused") for call in submit.call_args_list] == [False, True, False]
+        assert len({call.args[0] for call in submit.call_args_list}) == 1
+        assert all(response.status_code == 200 for response in responses)
+        assert len({response.content for response in responses}) == 1
+        assert len({response.headers["etag"] for response in responses}) == 1
 
 
 def test_partial_scheduler_start_preserves_failure_and_joins_started_workers() -> None:
@@ -318,7 +309,9 @@ def test_foreground_thumbnail_displaces_optional_queued_persistence() -> None:
 
 
 @pytest.mark.parametrize(("workers", "extra"), [(2, 0), (4, 2)])
-def test_background_persistence_leaves_workers_available_for_foreground(workers: int, extra: int) -> None:
+def test_background_persistence_leaves_workers_available_for_foreground(
+    workers: int, extra: int,
+) -> None:
     scheduler: ThumbnailScheduler[bytes] = ThumbnailScheduler(max_workers=workers, extra_jpeg_workers=extra)
     background_started = threading.Event()
     release_background = threading.Event()
@@ -341,7 +334,8 @@ def test_background_persistence_leaves_workers_available_for_foreground(workers:
         scheduler.close()
 
 
-def test_thumbnail_admission_failure_returns_explicit_503() -> None:
+@pytest.mark.anyio
+async def test_thumbnail_admission_failure_returns_explicit_503() -> None:
     scheduler: ThumbnailScheduler[bytes] = ThumbnailScheduler(max_workers=1, max_queue_size=1)
     started = threading.Event()
     release = threading.Event()
@@ -357,14 +351,8 @@ def test_thumbnail_admission_failure_returns_explicit_503() -> None:
                 return b"unreachable"
 
         with pytest.raises(HTTPException) as exc_info:
-            asyncio.run(
-                thumb_response_async(
-                    Storage(),
-                    "/busy.jpg",
-                    _ConnectedRequest(),
-                    scheduler,
-                    hotpath_metrics=metrics,
-                )
+            await thumb_response_async(
+                Storage(), "/busy.jpg", ThumbnailRequest(), scheduler, hotpath_metrics=metrics,
             )
         assert exc_info.value.status_code == 503
         assert exc_info.value.detail == "thumbnail_busy"
@@ -377,7 +365,8 @@ def test_thumbnail_admission_failure_returns_explicit_503() -> None:
         scheduler.close()
 
 
-def test_generated_thumbnail_returns_before_best_effort_persistence() -> None:
+@pytest.mark.anyio
+async def test_generated_thumbnail_returns_before_best_effort_persistence() -> None:
     scheduler = ThumbnailScheduler(max_workers=1)
     persist_started = threading.Event()
     release_persist = threading.Event()
@@ -407,14 +396,8 @@ def test_generated_thumbnail_returns_before_best_effort_persistence() -> None:
             return b"generated"
 
     try:
-        response = asyncio.run(
-            thumb_response_async(
-                Storage(),
-                "/generated.jpg",
-                _ConnectedRequest(),
-                scheduler,
-                Cache(),
-            )
+        response = await thumb_response_async(
+            Storage(), "/generated.jpg", ThumbnailRequest(), scheduler, Cache(),
         )
         assert response.status_code == 200
         assert response.body == b"generated"
@@ -425,7 +408,8 @@ def test_generated_thumbnail_returns_before_best_effort_persistence() -> None:
         scheduler.close()
 
 
-def test_corrupt_cache_and_failed_write_do_not_fail_generated_response(
+@pytest.mark.anyio
+async def test_corrupt_cache_and_failed_write_do_not_fail_generated_response(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -453,14 +437,8 @@ def test_corrupt_cache_and_failed_write_do_not_fail_generated_response(
 
     try:
         with caplog.at_level(logging.WARNING):
-            response = asyncio.run(
-                thumb_response_async(
-                    Storage(),
-                    "/corrupt.jpg",
-                    _ConnectedRequest(),
-                    scheduler,
-                    cache,
-                )
+            response = await thumb_response_async(
+                Storage(), "/corrupt.jpg", ThumbnailRequest(), scheduler, cache,
             )
         assert response.status_code == 200
         assert response.body == generated
@@ -468,7 +446,7 @@ def test_corrupt_cache_and_failed_write_do_not_fail_generated_response(
         assert "invalid WebP payload" in caplog.text
         deadline = time.monotonic() + 1
         while scheduler.stats()["inflight"] and time.monotonic() < deadline:
-            time.sleep(0.01)
+            await asyncio.sleep(0.01)
         assert cache.get(cache_key) == ReducedImage(generated)
     finally:
         scheduler.close()
@@ -487,18 +465,12 @@ def test_corrupt_cache_and_failed_write_do_not_fail_generated_response(
     try:
         caplog.clear()
         with caplog.at_level(logging.WARNING):
-            response = asyncio.run(
-                thumb_response_async(
-                    Storage(),
-                    "/failed-write.jpg",
-                    _ConnectedRequest(),
-                    failed_scheduler,
-                    FailedCache(),
-                )
+            response = await thumb_response_async(
+                Storage(), "/failed-write.jpg", ThumbnailRequest(), failed_scheduler, FailedCache(),
             )
             deadline = time.monotonic() + 1
             while failed_scheduler.stats()["inflight"] and time.monotonic() < deadline:
-                time.sleep(0.01)
+                await asyncio.sleep(0.01)
         assert response.status_code == 200
         assert response.body == generated
         assert "thumbnail cache persistence failed" in caplog.text

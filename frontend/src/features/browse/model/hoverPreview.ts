@@ -7,10 +7,10 @@ import {
 } from '../../../lib/menuPosition'
 import { isAbortMediaError, mediaErrorFromUnknown, type MediaResourceError } from '../../../lib/mediaResourceState'
 
-export const HOVER_PREVIEW_VIEWPORT_WIDTH_RATIO = 0.8
-export const HOVER_PREVIEW_VIEWPORT_HEIGHT_RATIO = 0.8
-export const HOVER_PREVIEW_MIN_WIDTH_PX = LAYOUT_BREAKPOINTS.phoneMax
-export const HOVER_PREVIEW_MIN_HEIGHT_PX = 90
+const HOVER_PREVIEW_VIEWPORT_WIDTH_RATIO = 0.8
+const HOVER_PREVIEW_VIEWPORT_HEIGHT_RATIO = 0.8
+const HOVER_PREVIEW_MIN_WIDTH_PX = LAYOUT_BREAKPOINTS.phoneMax
+const HOVER_PREVIEW_MIN_HEIGHT_PX = 90
 export const HOVER_PREVIEW_CAPTION_HEIGHT_PX = 24
 
 export type HoverPreviewFetcher = (path: string) => HoverPreviewRequest

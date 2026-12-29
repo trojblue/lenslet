@@ -5,7 +5,11 @@ import re
 import shlex
 import subprocess
 import sys
+import tomllib
+from collections.abc import Iterator
 from pathlib import Path
+
+from packaging.requirements import Requirement
 
 from lenslet.web.models import EmbeddingSearchRequest
 
@@ -16,10 +20,6 @@ TREE_ENTRY_RE = re.compile(r"^(?P<prefix>(?:│   |\s{4})*)(?:├──|└─�
 AGENTS_BROWSER_SMOKE_MODULES = (
     "scripts.browser.gui_smoke.acceptance",
     "scripts.browser.large_tree.smoke",
-)
-LEGACY_AGENTS_BROWSER_SMOKE_COMMANDS = (
-    "python scripts/browser/gui_smoke/acceptance.py",
-    "python scripts/browser/large_tree/smoke.py",
 )
 
 
@@ -32,29 +32,15 @@ def _active_docs() -> list[Path]:
     ]
 
 
-def _documented_acceptance_paths() -> list[str]:
-    paths: list[str] = []
-    for path in _active_docs():
-        for documented_path in _acceptance_paths_from_doc(path):
-            if documented_path not in paths:
-                paths.append(documented_path)
-    return paths
-
-
-def _acceptance_paths_from_doc(path: Path) -> list[str]:
-    paths: list[str] = []
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not (line.startswith("pytest ") or line.startswith("npm run test ")):
+def _documented_test_files(path: Path) -> Iterator[str]:
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.lstrip().startswith(("pytest ", "npm run test ")):
             continue
         for token in shlex.split(line):
             if token.startswith("tests/") and token.endswith(".py"):
-                paths.append(token)
-            elif token.startswith("frontend/") and token.endswith((".ts", ".tsx")):
-                paths.append(token)
-            elif token.startswith("src/") and token.endswith((".ts", ".tsx")):
-                paths.append(f"frontend/{token}")
-    return paths
+                yield token
+            elif token.startswith(("frontend/", "src/")) and token.endswith((".ts", ".tsx")):
+                yield token if token.startswith("frontend/") else f"frontend/{token}"
 
 
 def _development_project_tree_paths() -> list[tuple[str, Path, bool]]:
@@ -81,16 +67,15 @@ def _development_project_tree_paths() -> list[tuple[str, Path, bool]]:
 
 
 def test_active_docs_acceptance_matrix_references_existing_test_files() -> None:
-    missing = [path for path in _documented_acceptance_paths() if not (REPO_ROOT / path).is_file()]
-    assert not missing
+    paths = {path for doc in _active_docs() for path in _documented_test_files(doc)}
+    assert paths
+    assert not [path for path in sorted(paths) if not (REPO_ROOT / path).is_file()]
 
 
 def test_agents_browser_smoke_commands_use_module_entrypoints() -> None:
     agents = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
-
-    assert [command for command in LEGACY_AGENTS_BROWSER_SMOKE_COMMANDS if command in agents] == []
-
     for module in AGENTS_BROWSER_SMOKE_MODULES:
+        assert f"python {module.replace('.', '/')}.py" not in agents
         assert f"python -m {module}" in agents
         completed = subprocess.run(
             [sys.executable, "-m", module, "--help"],
@@ -115,64 +100,38 @@ def test_development_project_tree_references_existing_paths() -> None:
 def test_root_docs_do_not_reference_removed_backend_modules() -> None:
     docs = "\n".join(path.read_text(encoding="utf-8") for path in _active_docs())
 
-    removed_references = [
-        "legacy_recursive",
-        "legacyRecursive",
-        "page_size",
-        "src/lenslet/cli.py",
-        "src/lenslet/cli_browse.py",
-        "src/lenslet/cli_rank.py",
-        "src/lenslet/preindex.py",
-        "src/lenslet/storage/dataset.py",
-        "src/lenslet/storage/local.py",
-        "src/lenslet/storage/memory.py",
-        "src/lenslet/storage/preindex.py",
-        "src/lenslet/storage/source_backed.py",
-        "src/lenslet/storage/source_catalog.py",
-        "src/lenslet/storage/source_media.py",
-        "src/lenslet/storage/source_paths.py",
-        "src/lenslet/storage/source_state.py",
-        "src/lenslet/storage/table.py",
-        "src/lenslet/storage/table_index.py",
-        "src/lenslet/storage/table_launch.py",
-        "src/lenslet/storage/table_probe.py",
-        "src/lenslet/storage/table_schema.py",
-        "src/lenslet/web/og.py",
-        "src/lenslet/web/sync_events.py",
-        "src/lenslet/web/sync_labels.py",
-        "src/lenslet/web/sync_presence.py",
-        "server_runtime.py",
-        "server_sync.py",
-        "table_facade.py",
-        "table_paths.py",
-        "table_media.py",
-        "table_index_assembly.py",
-        "src/lenslet/web/sync.py",
-        "_file_response",
-        "_thumb_response_async",
-    ]
-
-    assert [reference for reference in removed_references if reference in docs] == []
+    modules = set(re.findall(r"\bsrc/lenslet/[\w/.-]+\.py\b", docs))
+    assert modules
+    assert not [name for name in sorted(modules) if not (REPO_ROOT / name).is_file()]
+    retired = (
+        "legacy_recursive", "legacyRecursive", "page_size", "_file_response", "_thumb_response_async",
+        "server_runtime.py", "server_sync.py", "table_facade.py", "table_paths.py",
+        "table_media.py", "table_index_assembly.py",
+    )
+    assert not [name for name in retired if name in docs]
 
 
 def test_documented_optional_extras_match_runtime_install_messages() -> None:
-    pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    with (REPO_ROOT / "pyproject.toml").open("rb") as stream:
+        extras = tomllib.load(stream)["project"]["optional-dependencies"]
     guide = CLI_GUIDE.read_text(encoding="utf-8")
     quickstart = (REPO_ROOT / "QUICKSTART_API.md").read_text(encoding="utf-8")
-    cli_browse = (REPO_ROOT / "src" / "lenslet" / "cli" / "browse.py").read_text(encoding="utf-8")
+    hf_table = (REPO_ROOT / "src" / "lenslet" / "cli" / "hf_table.py").read_text(encoding="utf-8")
     embedder = (REPO_ROOT / "src" / "lenslet" / "embeddings" / "embedder.py").read_text(
         encoding="utf-8"
     )
 
-    assert "remote = [" in pyproject
-    assert '"unibox>=0.12"' in pyproject
-    assert "embed = [" in pyproject
-    assert '"torch>=2"' in pyproject
-    assert '"torchvision>=0.17"' in pyproject
+    def packages(extra: str) -> set[str]:
+        return {Requirement(spec).name for spec in extras[extra]}
+
+    assert packages("s3") == {"boto3"}
+    assert packages("remote") == {"boto3", "huggingface-hub"}
+    assert set(extras["s3"]) <= set(extras["remote"])
+    assert {"torch", "torchvision"} <= packages("embed")
 
     assert 'pip install "lenslet[remote]"' in guide
     assert 'pip install "lenslet[remote]"' in quickstart
-    assert 'pip install "lenslet[remote]"' in cli_browse
+    assert 'pip install "lenslet[remote]"' in hf_table
     assert 'pip install "lenslet[embed]"' in guide
     assert 'pip install "lenslet[embed]"' in embedder
 

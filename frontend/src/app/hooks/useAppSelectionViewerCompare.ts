@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { Dispatch, SetStateAction } from 'react'
+import type { SetStateAction } from 'react'
 import { skipToken, useQuery } from '@tanstack/react-query'
 import type { CompareOrderMode, BrowseItemPayload, BrowseOrderEdit, ViewerPosition, ViewState } from '../../lib/types'
 import { api } from '../../api/client'
@@ -8,7 +8,7 @@ import { subscribeAnnotationSnapshots } from '../../api/items'
 import { BACKEND_BROWSE_PAGE_SIZE } from '../../lib/constants'
 import { retryImageRead } from '../../lib/fetcher'
 import { isRatingClause, matchesRating } from '../../features/browse/model/filters'
-import { getViewerFilePrefetchPaths } from '../../features/browse/model/prefetchPolicy'
+import { getCompareFilePrefetchPaths, getViewerFilePrefetchPaths } from '../../features/browse/model/prefetchPolicy'
 import type { GridOrder } from '../../features/browse/model/gridMediaWindow'
 import type { GridRange } from '../../features/browse/model/gridSelection'
 import {
@@ -17,7 +17,7 @@ import {
 import { readCompareEntry, writeCompareEntry } from '../routing/compareHistory'
 import { createMediaHistory } from '../routing/mediaHistory'
 import { browseEntityStore, indexBrowseItems } from '../model/browseEntityStore'
-import { overlayLiveBrowseEntity, usePresentedValue } from './useGridPresentation'
+import { overlayLiveBrowseEntity, usePresentedValue, type PresentedBrowseSnapshot } from './useGridPresentation'
 import { useBrowseEntityVersion } from './useBrowseEntities'
 import type { PageFailure } from './useAppDataScope'
 import type { FocusGridCell } from './useGalleryFocus'
@@ -103,19 +103,15 @@ type UseAppSelectionViewerCompareParams = {
   retainGallery: boolean
   multiSelectMode: boolean
   current: string
-  order: GridOrder
+  presentation: PresentedBrowseSnapshot & { order: GridOrder }
   windowRevision: number
   orderToken?: string | null
   browseQueryOptions: BrowseQueryOptions
   viewState: ViewState
-  items: BrowseItemPayload[]
-  selectionPool: BrowseItemPayload[]
   compareOrderMode: CompareOrderMode
   membershipSettled: boolean
   offPageItems: BrowseItemPayload[]
   offPagePositions: ReadonlyMap<string, number>
-  windowOffset: number
-  filteredCount: number | null
   hasMore: boolean
   pageFailure: PageFailure | null
   pagingBlocked: boolean
@@ -123,47 +119,6 @@ type UseAppSelectionViewerCompareParams = {
   loadPrevious: (() => void) | undefined
   focusGridCell: FocusGridCell
   captureGalleryReturn: () => () => void
-}
-
-type UseAppSelectionViewerCompareResult = {
-  selectedPaths: string[]
-  range?: GridRange
-  setSelectedPaths: Dispatch<SetStateAction<string[]>>
-  viewer: string | null
-  viewerPosition: ViewerPosition
-  viewerJump: ViewerJump | null
-  viewerOrderFrozen: boolean
-  requestViewerOrder: (view: ViewState) => void
-  overlayItems: ReadonlyMap<string, BrowseItemPayload> | null
-  viewerNeighbors: string[]
-  nextViewerPath?: string
-  compareOpen: boolean
-  restoreGridToSelectionToken: number
-  bumpRestoreGridToSelectionToken: () => void
-  selectedItems: BrowseItemPayload[]
-  compareItems: BrowseItemPayload[]
-  comparePaths: string[]
-  compareIndexClamped: number
-  compareA: BrowseItemPayload | null
-  compareB: BrowseItemPayload | null
-  canComparePrev: boolean
-  canCompareNext: boolean
-  compareEnabled: boolean
-  viewerPaging: 'pending' | 'earlierError' | 'laterError' | 'changed' | null
-  canPrevImage: boolean
-  canNextImage: boolean
-  overlayActive: boolean
-  rememberFocusedPath: (path: string) => void
-  openViewer: (path: string, updates?: string[]) => void
-  closeViewer: () => void
-  openCompare: () => void
-  closeCompare: () => void
-  handleCompareNavigate: (delta: number) => void
-  handleNavigate: (delta: number, deferRead?: boolean) => string | undefined
-  returnFromViewer: () => void
-  resetViewerState: () => void
-  resetForScopeBoundary: (explicitViewerPath?: string | null, resume?: boolean) => void
-  syncHistorySelection: (imageTarget: string | null, changedSearch: boolean) => void
 }
 
 export function resolveSelectionOrderedItems(
@@ -369,19 +324,15 @@ export function useAppSelectionViewerCompare({
   retainGallery,
   multiSelectMode,
   current,
-  order: { paths: itemPaths, pathToIndex },
+  presentation,
   windowRevision,
   orderToken,
   browseQueryOptions,
   viewState,
-  items,
-  selectionPool,
   compareOrderMode,
   membershipSettled,
   offPageItems,
   offPagePositions,
-  windowOffset,
-  filteredCount,
   hasMore,
   pageFailure,
   pagingBlocked,
@@ -389,8 +340,10 @@ export function useAppSelectionViewerCompare({
   loadPrevious,
   focusGridCell,
   captureGalleryReturn,
-}: UseAppSelectionViewerCompareParams): UseAppSelectionViewerCompareResult {
+}: UseAppSelectionViewerCompareParams) {
   const { viewer, setViewer, compareIndex, setCompareIndex, setSelectedPaths } = selection
+  const { items, ratingItems: selectionPool, windowOffset, filteredCount } = presentation
+  const { paths: itemPaths, pathToIndex } = presentation.order
   const compareOpen = compareIndex !== null
   const [navigation, setNavigation] = useState<ViewerNavigation>(() => window.history.state?.updates ?? { paths: [] })
   const [direction, setDirection] = useState(1)
@@ -488,6 +441,10 @@ export function useAppSelectionViewerCompare({
   const comparePaths = useMemo(() => compareItems.map((it) => it.path), [compareItems])
   const compareMaxIndex = Math.max(0, compareItems.length - 2)
   const compareIndexClamped = Math.min(compareIndex ?? 0, compareMaxIndex)
+  const compareNeighbors = useMemo(
+    () => compareOpen ? getCompareFilePrefetchPaths(comparePaths, compareIndexClamped) : [],
+    [compareIndexClamped, compareOpen, comparePaths],
+  )
   const compareA = compareItems[compareIndexClamped] ?? null
   const compareB = compareItems[compareIndexClamped + 1] ?? null
   const canComparePrev = compareIndexClamped > 0
@@ -845,6 +802,9 @@ export function useAppSelectionViewerCompare({
   }, [compareOpen, compareEnabled, compareItems.length, compareIndex, compareIndexClamped,
     mediaHistory, membershipSettled, selectedPaths, closeCompare])
 
+  const viewerPosition: ViewerPosition = ordinal && visitRange && ordinal <= visitRange.total && visitRange.total > 1
+    ? { current: ordinal, total: visitRange.total, previousOrder: membership.frozen }
+    : membership.outside ? 'outside' : null
   return {
     selectedPaths,
     range,
@@ -853,9 +813,7 @@ export function useAppSelectionViewerCompare({
     viewerJump,
     viewerOrderFrozen: membership.frozen,
     requestViewerOrder,
-    viewerPosition: ordinal && visitRange && ordinal <= visitRange.total && visitRange.total > 1
-      ? { current: ordinal, total: visitRange.total, previousOrder: membership.frozen }
-      : membership.outside ? 'outside' : null,
+    viewerPosition,
     overlayItems,
     viewerNeighbors,
     nextViewerPath: viewer && navIdx >= 0 ? activeViewerNavPaths[navIdx + direction] : undefined,
@@ -863,8 +821,8 @@ export function useAppSelectionViewerCompare({
     restoreGridToSelectionToken,
     bumpRestoreGridToSelectionToken,
     selectedItems,
-    compareItems,
     comparePaths,
+    compareNeighbors,
     compareIndexClamped,
     compareA,
     compareB,
@@ -887,5 +845,5 @@ export function useAppSelectionViewerCompare({
     resetViewerState,
     resetForScopeBoundary,
     syncHistorySelection,
-  }
+  } as const
 }

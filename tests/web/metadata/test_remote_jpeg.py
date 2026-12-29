@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import random
 from concurrent.futures import Future, ThreadPoolExecutor
 from io import BytesIO
-import random
 from threading import Event
 
 import httpx
@@ -20,6 +20,7 @@ from lenslet.storage.table import TableStorage, TableStorageOptions
 from lenslet.web.browse import build_image_metadata
 from lenslet.web.context import get_app_context
 from lenslet.web.metadata import read_jpeg_info
+from tests.helpers import app_client
 
 _URL = "https://fixtures.test/picture.jpg?version=1"
 _LIMIT = 16 * 1024
@@ -51,7 +52,8 @@ def _partial(data: bytes, **headers: str) -> httpx.Response:
 
 
 @pytest.mark.parametrize("source", [_URL, "s3://fixtures/picture.jpg"])
-def test_inspector_uses_fresh_jpeg_headers_only_and_renders_always_receive_pixels(
+@pytest.mark.anyio
+async def test_inspector_uses_fresh_jpeg_headers_only_and_renders_always_receive_pixels(
     monkeypatch: pytest.MonkeyPatch, source: str,
 ) -> None:
     clock = [10.0]
@@ -73,10 +75,9 @@ def test_inspector_uses_fresh_jpeg_headers_only_and_renders_always_receive_pixel
         policy = next(policies)
         return _partial(_photo(policy), **{"Cache-Control": policy})
 
-    async def check() -> None:
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test",
-        ) as client:
+    with httpx.Client(transport=httpx.MockTransport(fetch)) as remote:
+        storage._media_reads._clients.http = remote
+        async with app_client(app) as client:
             for i, label in enumerate(["public, max-age=2"] * 2 + ["private", "no-store", "no-cache", "public"]):
                 clock[0] = 10.0 + i
                 path = "/a.jpg" if i % 2 else "/alias.jpg"
@@ -88,10 +89,6 @@ def test_inspector_uses_fresh_jpeg_headers_only_and_renders_always_receive_pixel
             assert response.status_code == 200
             assert reads == [_RANGE] * 5 + [None]
             assert build_image_metadata(storage, "/a.jpg").meta["exif"]["ImageDescription"] == "display"
-
-    with httpx.Client(transport=httpx.MockTransport(fetch)) as client:
-        storage._media_reads._clients.http = client
-        asyncio.run(check())
 
 
 @pytest.mark.parametrize("case", [

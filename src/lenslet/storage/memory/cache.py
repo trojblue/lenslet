@@ -1,24 +1,17 @@
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any
-
+from ..base import SidecarState
+from ..progress import LeafBatchTracker
 from ..thumbnail_cache import ThumbnailMemoryCache
+from .index import MemoryBrowseIndex
 
 
 class MemoryCacheInvalidationMixin:
-    _bump_browse_generation: Callable[[], None]
-    _cache_item_key: Callable[[str], str]
-    _canonical_sidecar_key: Callable[[str], str]
     _dimensions: dict[str, tuple[int, int]]
-    _drop_folder_indexes_for_subtree: Callable[[str], None]
-    _drop_item_caches_for_subtree: Callable[..., None]
-    _indexes: dict[str, Any]
-    _item_key_in_subtree: Callable[[str, str], bool]
-    _leaf_batch: Any
-    _sidecars: dict[str, dict[str, Any]]
-    _normalize_path: Callable[[str], str]
-    _recursive_indexes: dict[str, Any]
+    _indexes: dict[str, MemoryBrowseIndex]
+    _recursive_indexes: dict[str, MemoryBrowseIndex]
+    _leaf_batch: LeafBatchTracker
+    _sidecars: dict[str, SidecarState]
     _thumbnails: ThumbnailMemoryCache
 
     def _bump_browse_generation(self) -> None:
@@ -61,7 +54,7 @@ class MemoryCacheInvalidationMixin:
 
         prefix = f"{norm}/"
         for cache in (self._indexes, self._recursive_indexes):
-            for key in list(cache.keys()):
+            for key in list(cache):
                 if key == norm or key.startswith(prefix):
                     cache.pop(key, None)
 
@@ -79,7 +72,7 @@ class MemoryCacheInvalidationMixin:
             if self._item_key_in_subtree(key, canonical):
                 self._dimensions.pop(key, None)
         if clear_sidecars:
-            for key in list(self._sidecars.keys()):
+            for key in list(self._sidecars):
                 if self._item_key_in_subtree(key, canonical):
                     self._sidecars.pop(key, None)
 

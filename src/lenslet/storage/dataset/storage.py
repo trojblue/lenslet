@@ -10,7 +10,6 @@ from datetime import datetime, timezone
 
 from ..base import join_storage_path
 from .paths import (
-    DatasetSourcePrefixes,
     clean_dataset_sources,
     dataset_folder_norm,
     dataset_logical_relative_path,
@@ -66,116 +65,6 @@ class DatasetBrowseIndex:
     dirs: list[str] = field(default_factory=list)
 
 
-@dataclass(frozen=True)
-class _LocalSourceInfo:
-    size: int
-    mtime: float
-
-
-@dataclass(frozen=True)
-class _DatasetSourceRow:
-    row: ScannedRow
-    remote_task: RemoteDimensionTask | None = None
-
-
-def _local_source_info(storage: "DatasetStorage", source: str) -> _LocalSourceInfo | None:
-    resolved = storage._resolve_local_source(source)
-    if not os.path.exists(resolved):
-        print(f"[lenslet] Warning: File not found: {resolved}")
-        return None
-    size = 0
-    mtime = time.time()
-    try:
-        size = os.path.getsize(resolved)
-    except OSError:
-        size = 0
-    try:
-        mtime = os.path.getmtime(resolved)
-    except OSError:
-        mtime = time.time()
-    return _LocalSourceInfo(size=size, mtime=mtime)
-
-
-def _source_row(
-    storage: "DatasetStorage",
-    dataset_name: str,
-    source: str,
-    prefixes: DatasetSourcePrefixes,
-    seen_paths: set[str],
-    row_idx: int,
-) -> _DatasetSourceRow | None:
-    name = storage._extract_name(source)
-    if not storage._is_supported_image(name):
-        return None
-
-    relative_path = dataset_relative_path(source, prefixes)
-    logical_relative = dataset_logical_relative_path(dataset_name, relative_path)
-    if not logical_relative:
-        return None
-
-    logical_relative = dedupe_path(logical_relative, seen_paths)
-    seen_paths.add(logical_relative)
-    logical_path = storage._normalize_item_path(logical_relative)
-
-    is_s3 = storage._is_s3_uri(source)
-    is_http = storage._is_http_url(source)
-    url = source if is_http else None
-    source_info = _LocalSourceInfo(size=0, mtime=time.time())
-    if not is_s3 and not is_http:
-        local_info = _local_source_info(storage, source)
-        if local_info is None:
-            return None
-        source_info = local_info
-
-    item = DatasetBrowseItem(
-        path=logical_path,
-        name=name,
-        mime=storage._guess_mime(name),
-        width=0,
-        height=0,
-        size=source_info.size,
-        mtime=source_info.mtime,
-        url=url,
-        source=source,
-    )
-    row = ScannedRow(
-        row_idx=row_idx,
-        logical_path=logical_path,
-        source=source,
-        folder_norm=dataset_folder_norm(logical_path),
-        item=item,
-        discovered_dims=None,
-    )
-    remote_task = None
-    if storage._probe_remote_headers and (is_s3 or is_http):
-        remote_task = RemoteDimensionTask(logical_path, source, name)
-    return _DatasetSourceRow(row=row, remote_task=remote_task)
-
-
-def _scan_dataset_sources(
-    storage: "DatasetStorage",
-    dataset_name: str,
-    raw_paths: list[str],
-    row_idx: int,
-) -> tuple[list[ScannedRow], list[RemoteDimensionTask], int]:
-    sources = clean_dataset_sources(raw_paths)
-    prefixes = dataset_source_prefixes(sources)
-    seen_paths: set[str] = set()
-    rows: list[ScannedRow] = []
-    remote_tasks: list[RemoteDimensionTask] = []
-
-    for source in sources:
-        scanned = _source_row(storage, dataset_name, source, prefixes, seen_paths, row_idx)
-        if scanned is None:
-            continue
-        rows.append(scanned.row)
-        if scanned.remote_task is not None:
-            remote_tasks.append(scanned.remote_task)
-        row_idx += 1
-
-    return rows, remote_tasks, row_idx
-
-
 class DatasetStorage(SourceBackedStorageBase[DatasetBrowseItem]):
     """
     In-memory storage for programmatic datasets.
@@ -186,12 +75,6 @@ class DatasetStorage(SourceBackedStorageBase[DatasetBrowseItem]):
     REMOTE_HEADER_BYTES = 65536
     REMOTE_DIM_WORKERS = 16
     REMOTE_DIM_WORKERS_MAX = 16
-    _is_s3_uri = staticmethod(is_s3_uri)
-    _is_http_url = staticmethod(is_http_url)
-    _extract_name = staticmethod(extract_name)
-    _normalize_path = staticmethod(normalize_path)
-    _canonical_sidecar_key = staticmethod(canonical_sidecar_key)
-    _read_dimensions_from_bytes = staticmethod(read_dimensions_from_bytes)
 
     def __init__(
         self,
@@ -202,7 +85,7 @@ class DatasetStorage(SourceBackedStorageBase[DatasetBrowseItem]):
         *,
         show_source: bool = True,
         probe_remote_dimensions: bool = True,
-    ):
+    ) -> None:
         self.datasets = datasets
         self.show_source = show_source
         self._probe_remote_headers = probe_remote_dimensions
@@ -227,8 +110,6 @@ class DatasetStorage(SourceBackedStorageBase[DatasetBrowseItem]):
         )
         self._progress_bar = ProgressBar()
 
-        self._indexes: dict[str, DatasetBrowseIndex] = {}
-
         self._build_all_indexes()
         self._browse_signature = self._compute_browse_signature()
 
@@ -242,18 +123,14 @@ class DatasetStorage(SourceBackedStorageBase[DatasetBrowseItem]):
 
     def _compute_browse_signature(self) -> str:
         digest = hashlib.sha256()
-        for dataset in sorted(self.datasets.keys()):
+        for dataset in sorted(self.datasets):
             digest.update(dataset.encode("utf-8"))
             for source in sorted(self.datasets[dataset]):
                 digest.update(source.encode("utf-8"))
         return digest.hexdigest()
 
-    def _is_supported_image(self, name: str) -> bool:
-        return is_supported_image(name, self.IMAGE_EXTS)
-
     def _normalize_item_path(self, path: str) -> str:
-        normalized = normalize_item_path(path)
-        return f"/{normalized}" if normalized else "/"
+        return "/" + normalize_item_path(path)
 
     def _resolve_local_source(self, source: str) -> str:
         if not source:
@@ -263,30 +140,69 @@ class DatasetStorage(SourceBackedStorageBase[DatasetBrowseItem]):
     def s3_client_creations(self) -> int:
         return self._media_reads.s3_client_creations
 
-    def _build_all_indexes(self) -> None:
-        generated_at = datetime.now(timezone.utc).isoformat()
-
+    def _scan_sources(self) -> tuple[list[ScannedRow], list[RemoteDimensionTask]]:
         rows: list[ScannedRow] = []
         remote_tasks: list[RemoteDimensionTask] = []
-        row_idx = 0
+        for dataset, raw_paths in self.datasets.items():
+            sources = clean_dataset_sources(raw_paths)
+            prefixes = dataset_source_prefixes(sources)
+            seen: set[str] = set()
+            next_suffix: dict[str, int] = {}
+            for source in sources:
+                name = extract_name(source)
+                if not is_supported_image(name, self.IMAGE_EXTS):
+                    continue
+                relative = dataset_logical_relative_path(dataset, dataset_relative_path(source, prefixes))
+                if not relative:
+                    continue
+                # Reserve the path even if a local file is currently unavailable.
+                relative = dedupe_path(relative, seen, next_suffix=next_suffix)
+                seen.add(relative)
+                path = self._normalize_item_path(relative)
+                url = source if is_http_url(source) else None
+                if url or is_s3_uri(source):
+                    size, mtime = 0, time.time()
+                    if self._probe_remote_headers:
+                        remote_tasks.append(RemoteDimensionTask(path, source, name))
+                else:
+                    resolved = self._resolve_local_source(source)
+                    try:
+                        stat = os.stat(resolved)
+                    except (OSError, ValueError):
+                        print(f"[lenslet] Warning: File not found: {resolved}")
+                        continue
+                    size, mtime = stat.st_size, stat.st_mtime
 
-        for dataset_name, raw_paths in self.datasets.items():
-            dataset_rows, dataset_remote_tasks, row_idx = _scan_dataset_sources(
-                self,
-                dataset_name,
-                raw_paths,
-                row_idx,
-            )
-            rows.extend(dataset_rows)
-            remote_tasks.extend(dataset_remote_tasks)
+                item = DatasetBrowseItem(
+                    path=path,
+                    name=name,
+                    mime=self.guess_mime(name),
+                    width=0,
+                    height=0,
+                    size=size,
+                    mtime=mtime,
+                    url=url,
+                    source=source,
+                )
+                rows.append(ScannedRow(
+                    row_idx=len(rows),
+                    logical_path=path,
+                    source=source,
+                    folder_norm=dataset_folder_norm(path),
+                    item=item,
+                ))
+        return rows, remote_tasks
 
+    def _build_all_indexes(self) -> None:
+        generated_at = datetime.now(timezone.utc).isoformat()
+        rows, remote_tasks = self._scan_sources()
         index_result = assemble_indexes(
             rows,
             generated_at=generated_at,
-            row_count=row_idx,
+            row_count=len(rows),
             index_factory=DatasetBrowseIndex,
         )
-        self._indexes = index_result.indexes
+        self._indexes: dict[str, DatasetBrowseIndex] = index_result.indexes
         self._bind_source_state(
             SourceBackedIndexState(
                 items=index_result.items,
@@ -302,38 +218,29 @@ class DatasetStorage(SourceBackedStorageBase[DatasetBrowseItem]):
             )
         )
 
-        root_index = self._indexes.setdefault(
-            "",
-            DatasetBrowseIndex(path="/", generated_at=generated_at, items=[], dirs=[]),
-        )
+        # Empty datasets still appear at the root.
+        root_index = self._indexes[""]
         root_dirs = set(root_index.dirs)
-        for dataset_name in self.datasets:
-            dataset_norm = normalize_path(dataset_name)
-            self._indexes.setdefault(
-                dataset_norm,
-                DatasetBrowseIndex(
-                    path=self._normalize_item_path(dataset_norm),
-                    generated_at=generated_at,
-                    items=[],
-                    dirs=[],
-                ),
-            )
-            if dataset_norm:
-                root_dirs.add(dataset_norm)
+        for dataset in self.datasets:
+            norm = normalize_path(dataset)
+            if norm:
+                root_dirs.add(norm)
+                if norm not in self._indexes:
+                    self._indexes[norm] = DatasetBrowseIndex(
+                        path=self._normalize_item_path(norm),
+                        generated_at=generated_at,
+                    )
         root_index.dirs = sorted(root_dirs)
 
         if remote_tasks:
             self._probe_remote_dimensions(remote_tasks)
 
     def is_known_leaf_folder(self, path: str) -> bool:
-        index = self._indexes.get(self._normalize_path(path))
+        index = self._indexes.get(normalize_path(path))
         return index is not None and not index.dirs
 
     def load_index(self, path: str) -> DatasetBrowseIndex | None:
-        norm = self._normalize_path(path)
-        if norm in self._indexes:
-            return self._indexes[norm]
-        return None
+        return self._indexes.get(normalize_path(path))
 
     def validate_image_path(self, path: str) -> None:
         norm = self._normalize_item_path(path)

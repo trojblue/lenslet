@@ -9,7 +9,7 @@ import SettingsDetails from './SettingsDetails'
 import GalleryShortcuts from './GalleryShortcuts'
 import { THEME_PRESETS, resolveThemePresetId, type ThemePresetId } from '../../theme/runtime'
 import type {
-  CompareOrderMode,
+  GalleryPreferences,
   LaunchSessionPayload,
   TableLaunchStatusPayload,
   TableSourceColumnOption,
@@ -35,24 +35,16 @@ type SourceColumnLoad = {
   retry: () => void
 }
 
+type PreferenceControls = Required<GalleryPreferences> & {
+  canPreload: boolean
+  update: (patch: Partial<GalleryPreferences>) => void
+}
+
 export type GallerySettings = {
   value: ThemePresetId
   canWrite?: boolean
   onChange: (themeId: ThemePresetId) => void
-  compactCaptions?: boolean
-  onCompactCaptionsChange?: (enabled: boolean) => void
-  showMagnifier?: boolean
-  onShowMagnifierChange?: (enabled: boolean) => void
-  compressedPreviews?: boolean
-  onCompressedPreviewsChange?: (enabled: boolean) => void
-  preloadThumbnails?: boolean
-  onPreloadThumbnailsChange?: (enabled: boolean) => void
-  autoloadImageMetadata?: boolean
-  onAutoloadImageMetadataChange?: (enabled: boolean) => void
-  compareOrderMode?: CompareOrderMode
-  onCompareOrderModeChange?: (mode: CompareOrderMode) => void
-  proxyHttpOriginals?: boolean
-  onProxyHttpOriginalsChange?: (enabled: boolean) => void
+  preferences?: PreferenceControls
   sourceColumns?: TableSourceColumnsPayload | null
   sourceColumnLoad?: SourceColumnLoad
   tableLaunchStatus?: TableLaunchStatusPayload | null
@@ -141,6 +133,32 @@ function SettingSwitch({ label, checked, onChange }: {
       {label}
       <span aria-hidden />
     </button>
+  )
+}
+
+function GallerySwitches({ options, allowProxy }: { options: PreferenceControls; allowProxy: boolean }) {
+  const { update } = options
+  return (
+    <>
+      <SettingSwitch label="Single-line captions" checked={options.compactCaptions}
+        onChange={compactCaptions => update({ compactCaptions })} />
+      <SettingSwitch label="Show magnifier" checked={options.showMagnifier}
+        onChange={showMagnifier => update({ showMagnifier })} />
+      {options.canPreload && (
+        <SettingSwitch label="Preload local thumbnails" checked={options.preloadThumbnails}
+          onChange={preloadThumbnails => update({ preloadThumbnails })} />
+      )}
+      <SettingSwitch label="Use compressed previews" checked={options.viewerQuality === 'preview'}
+        onChange={enabled => update({ viewerQuality: enabled ? 'preview' : 'original' })} />
+      <SettingSwitch label="Load metadata automatically" checked={options.autoloadImageMetadata}
+        onChange={autoloadImageMetadata => update({ autoloadImageMetadata })} />
+      <SettingSwitch label="Compare in selection order" checked={options.compareOrderMode === 'selection'}
+        onChange={enabled => update({ compareOrderMode: enabled ? 'selection' : 'gallery' })} />
+      {allowProxy && (
+        <SettingSwitch label="View web originals via Lenslet" checked={options.proxyHttpOriginals}
+          onChange={proxyHttpOriginals => update({ proxyHttpOriginals })} />
+      )}
+    </>
   )
 }
 
@@ -240,20 +258,7 @@ export default function ThemeSettingsMenu({
   canWrite = false,
   onChange,
   placement,
-  compactCaptions = false,
-  onCompactCaptionsChange,
-  showMagnifier = true,
-  onShowMagnifierChange,
-  compressedPreviews = true,
-  onCompressedPreviewsChange,
-  preloadThumbnails = false,
-  onPreloadThumbnailsChange,
-  autoloadImageMetadata = true,
-  onAutoloadImageMetadataChange,
-  compareOrderMode = 'selection',
-  onCompareOrderModeChange,
-  proxyHttpOriginals = false,
-  onProxyHttpOriginalsChange,
+  preferences,
   sourceColumns = null,
   sourceColumnLoad,
   tableLaunchStatus = null,
@@ -379,31 +384,7 @@ export default function ThemeSettingsMenu({
           ))}
         </div>
       </fieldset>
-      {onCompactCaptionsChange && (
-        <SettingSwitch label="Single-line captions" checked={compactCaptions} onChange={onCompactCaptionsChange} />
-      )}
-      {onShowMagnifierChange && (
-        <SettingSwitch label="Show magnifier" checked={showMagnifier} onChange={onShowMagnifierChange} />
-      )}
-      {onPreloadThumbnailsChange && (
-        <SettingSwitch label="Preload local thumbnails" checked={preloadThumbnails} onChange={onPreloadThumbnailsChange} />
-      )}
-      {onCompressedPreviewsChange && (
-        <SettingSwitch label="Use compressed previews" checked={compressedPreviews} onChange={onCompressedPreviewsChange} />
-      )}
-      {onAutoloadImageMetadataChange && (
-        <SettingSwitch label="Load metadata automatically" checked={autoloadImageMetadata} onChange={onAutoloadImageMetadataChange} />
-      )}
-      {onCompareOrderModeChange && (
-        <SettingSwitch
-          label="Compare in selection order"
-          checked={compareOrderMode === 'selection'}
-          onChange={(enabled) => onCompareOrderModeChange(enabled ? 'selection' : 'gallery')}
-        />
-      )}
-      {allowProxy && onProxyHttpOriginalsChange && (
-        <SettingSwitch label="View web originals via Lenslet" checked={proxyHttpOriginals} onChange={onProxyHttpOriginalsChange} />
-      )}
+      {preferences && <GallerySwitches options={preferences} allowProxy={allowProxy} />}
       {(sourceColumnState.enabled || sourceColumnLoad) && onSourceColumnChange && (
         <ImageColumnSetting
           value={selectedSourceColumn}

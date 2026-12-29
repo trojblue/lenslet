@@ -3,8 +3,6 @@ from __future__ import annotations
 import asyncio
 import gzip
 import os
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
 from threading import Event
@@ -12,7 +10,6 @@ from typing import BinaryIO
 
 import httpx
 import pytest
-from fastapi import FastAPI
 from PIL import Image, ImageChops, ImageCms, features
 from PIL.PngImagePlugin import PngInfo
 
@@ -22,14 +19,7 @@ from lenslet.storage.image_media import ImageMime, _resize_preview, make_preview
 from lenslet.storage.memory import MemoryStorage
 from lenslet.storage.source.media import MediaReadService
 from lenslet.web.context import get_app_context
-
-
-@asynccontextmanager
-async def _client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
-    async with app.router.lifespan_context(app), httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test",
-    ) as client:
-        yield client
+from tests.helpers import app_client
 
 
 def _hold_first_preview(monkeypatch: pytest.MonkeyPatch) -> tuple[Event, Event, list[int]]:
@@ -49,7 +39,10 @@ def _hold_first_preview(monkeypatch: pytest.MonkeyPatch) -> tuple[Event, Event, 
     return started, release, renders
 
 
-def test_preview_resizes_and_orients_without_source_metadata_or_download_changes(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_preview_resizes_and_orients_without_source_metadata_or_download_changes(
+    tmp_path: Path,
+) -> None:
     photo = Image.new("RGB", (3072, 1536), "red")
     photo.paste("blue", (1536, 0, 3072, 1536))
     tags = Image.Exif()
@@ -61,61 +54,56 @@ def test_preview_resizes_and_orients_without_source_metadata_or_download_changes
     original = source.read_bytes()
     app = create_app_from_storage(MemoryStorage(str(tmp_path)))
 
-    async def check() -> None:
-        async with _client(app) as client:
-            params = {"path": "/photo.jpg"}
-            result = await client.get("/preview", params=params)
-            validator = {"If-None-Match": result.headers["etag"]}
-            explicit = await client.get(
-                "/preview", params={**params, "edge": 2048}, headers=validator,
-            )
-            assert explicit.status_code == 304
-            small_params = {**params, "edge": 1280}
-            small = await client.get("/preview", params=small_params, headers=validator)
-            for edge, image in ((2048, result), (1280, small)):
-                assert image.status_code == 200
-                assert image.headers["content-type"] == "image/jpeg"
-                assert image.headers["X-Lenslet-Image-Dimensions"] == "1536x3072"
-                assert b"private-camera" not in image.content
-                with Image.open(BytesIO(image.content)) as decoded:
-                    assert decoded.size == (edge // 2, edge)
-                    x = edge // 4
-                    assert decoded.getpixel((x, x)) == pytest.approx((255, 0, 0), abs=3)
-                    assert decoded.getpixel((x, 3 * x)) == pytest.approx((0, 0, 255), abs=3)
-            assert len(small.content) < len(result.content) < len(original)
-            assert small.headers["etag"] != result.headers["etag"]
-            small_validator = {"If-None-Match": small.headers["etag"]}
-            cached = await client.get("/preview", params=small_params, headers=small_validator)
-            assert cached.status_code == 304
-            standard = await client.get("/preview", params=params, headers=small_validator)
-            assert standard.content == result.content
-            download = await client.get("/file", params=params)
-            assert download.content == original
-            part = await client.get("/file", params=params, headers={"Range": "bytes=0-8191"})
-            assert part.status_code == 206 and part.content == original[:8192]
-            thumbnail = await client.get("/thumb", params=params)
-            assert thumbnail.headers["content-type"] == "image/webp"
-            for media in (result, small, download, part, thumbnail):
-                assert media.headers["content-encoding"] == "identity"
-                assert int(media.headers["content-length"]) == len(media.content)
-            assert (await client.get("/preview", params={"path": "../outside.jpg"})).status_code == 400
-            assert (await client.get("/preview", params={"path": "/missing.jpg"})).status_code == 404
-            assert (await client.get("/preview", params={"path": "/folder.jpg"})).status_code == 404
-
-    asyncio.run(check())
+    async with app_client(app) as client:
+        params = {"path": "/photo.jpg"}
+        result = await client.get("/preview", params=params)
+        validator = {"If-None-Match": result.headers["etag"]}
+        explicit = await client.get(
+            "/preview", params={**params, "edge": 2048}, headers=validator,
+        )
+        assert explicit.status_code == 304
+        small_params = {**params, "edge": 1280}
+        small = await client.get("/preview", params=small_params, headers=validator)
+        for edge, image in ((2048, result), (1280, small)):
+            assert image.status_code == 200
+            assert image.headers["content-type"] == "image/jpeg"
+            assert image.headers["X-Lenslet-Image-Dimensions"] == "1536x3072"
+            assert b"private-camera" not in image.content
+            with Image.open(BytesIO(image.content)) as decoded:
+                assert decoded.size == (edge // 2, edge)
+                x = edge // 4
+                assert decoded.getpixel((x, x)) == pytest.approx((255, 0, 0), abs=3)
+                assert decoded.getpixel((x, 3 * x)) == pytest.approx((0, 0, 255), abs=3)
+        assert len(small.content) < len(result.content) < len(original)
+        assert small.headers["etag"] != result.headers["etag"]
+        small_validator = {"If-None-Match": small.headers["etag"]}
+        cached = await client.get("/preview", params=small_params, headers=small_validator)
+        assert cached.status_code == 304
+        standard = await client.get("/preview", params=params, headers=small_validator)
+        assert standard.content == result.content
+        download = await client.get("/file", params=params)
+        assert download.content == original
+        part = await client.get("/file", params=params, headers={"Range": "bytes=0-8191"})
+        assert part.status_code == 206 and part.content == original[:8192]
+        thumbnail = await client.get("/thumb", params=params)
+        assert thumbnail.headers["content-type"] == "image/webp"
+        for media in (result, small, download, part, thumbnail):
+            assert media.headers["content-encoding"] == "identity"
+            assert int(media.headers["content-length"]) == len(media.content)
+        assert (await client.get("/preview", params={"path": "../outside.jpg"})).status_code == 400
+        assert (await client.get("/preview", params={"path": "/missing.jpg"})).status_code == 404
+        assert (await client.get("/preview", params={"path": "/folder.jpg"})).status_code == 404
     assert source.read_bytes() == original
 
 
-def test_preview_rejects_unsupported_or_ambiguous_edges_before_reading(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_preview_rejects_unsupported_or_ambiguous_edges_before_reading(tmp_path: Path) -> None:
     app = create_app_from_storage(MemoryStorage(str(tmp_path)))
 
-    async def check() -> None:
-        async with _client(app) as client:
-            for edge in ("", "0", "1280.0", "01280", "1536", "4096", "1280&edge=2048"):
-                result = await client.get(f"/preview?path=/missing.jpg&edge={edge}")
-                assert result.status_code == 422
-
-    asyncio.run(check())
+    async with app_client(app) as client:
+        for edge in ("", "0", "1280.0", "01280", "1536", "4096", "1280&edge=2048"):
+            result = await client.get(f"/preview?path=/missing.jpg&edge={edge}")
+            assert result.status_code == 422
 
 
 @pytest.mark.parametrize(
@@ -126,7 +114,8 @@ def test_preview_rejects_unsupported_or_ambiguous_edges_before_reading(tmp_path:
         ("no-store", 4, "no-store"),
     ],
 )
-def test_remote_previews_respect_cache_policy_and_never_forward_source_urls(
+@pytest.mark.anyio
+async def test_remote_previews_respect_cache_policy_and_never_forward_source_urls(
     monkeypatch: pytest.MonkeyPatch, policy: str, origin_reads: int, browser_policy: str,
 ) -> None:
     source = "https://example.test/photo.png?signature=private-token"
@@ -147,7 +136,9 @@ def test_remote_previews_respect_cache_policy_and_never_forward_source_urls(
         }
         return httpx.Response(200, stream=httpx.ByteStream(compressed), headers=headers)
 
-    async def check() -> None:
+    with httpx.Client(transport=httpx.MockTransport(fetch)) as upstream:
+        monkeypatch.setattr(MediaReadService, "_ensure_http_client", lambda self: upstream)
+        monkeypatch.setattr(MediaReadService, "get_presigned_url", lambda self, uri: source)
         uri = "s3://private-token/photo.png" if policy == "no-store" else source
         app = create_app_from_table(
             [
@@ -159,7 +150,7 @@ def test_remote_previews_respect_cache_policy_and_never_forward_source_urls(
                 source_column="source", path_column="path", show_source=False, skip_dimension_probe=True,
             ),
         )
-        async with _client(app) as client:
+        async with app_client(app) as client:
             params = {"path": "/a.jpg"}
             first = asyncio.create_task(client.get("/preview", params={**params, "edge": 1280}))
             try:
@@ -191,11 +182,6 @@ def test_remote_previews_respect_cache_policy_and_never_forward_source_urls(
             denied = await client.get("/preview", params={"path": "/b.jpg"})
             assert denied.status_code == 403
             assert denied.json() == {"detail": "remote source access denied"}
-
-    with httpx.Client(transport=httpx.MockTransport(fetch)) as upstream:
-        monkeypatch.setattr(MediaReadService, "_ensure_http_client", lambda self: upstream)
-        monkeypatch.setattr(MediaReadService, "get_presigned_url", lambda self, uri: source)
-        asyncio.run(check())
 
 
 def test_preview_preserves_transparency_and_color_without_upscaling() -> None:
@@ -252,7 +238,9 @@ def test_small_preview_keeps_the_standard_png_lossless_threshold() -> None:
         assert decoded.tobytes() == chart.resize(decoded.size, Image.Resampling.LANCZOS).tobytes()
 
 
-def test_parallel_resize_matches_lanczos_across_odd_sized_bands(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_parallel_resize_matches_lanczos_across_odd_sized_bands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(os, "cpu_count", lambda: 6)
     rows = Image.frombytes("L", (1, 3001), bytes((y * 53) % 256 for y in range(3001)))
     photo = rows.resize((3003, 3001), Image.Resampling.NEAREST).convert("RGB")
@@ -264,36 +252,35 @@ def test_parallel_resize_matches_lanczos_across_odd_sized_bands(monkeypatch: pyt
     assert all(maximum <= 1 for _, maximum in extrema)
 
 
-def test_corrupt_source_can_recover_and_replacement_invalidates_preview(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_corrupt_source_can_recover_and_replacement_invalidates_preview(tmp_path: Path) -> None:
     source = tmp_path / "photo.png"
     source.write_bytes(b"private source contents")
     app = create_app_from_storage(MemoryStorage(str(tmp_path)))
 
-    async def check() -> None:
-        async with _client(app) as client:
-            params = {"path": "/photo.png"}
-            broken = await client.get("/preview", params=params)
-            assert broken.status_code == 422
-            assert broken.json() == {"detail": "failed to decode source image"}
-            Image.new("RGB", (50, 20), "red").save(source, compress_level=0)
-            os.utime(source, (1_700_000_000, 1_700_000_000))
-            red = await client.get("/preview", params=params)
-            headers = {"If-None-Match": red.headers["etag"]}
-            replacement = tmp_path / "new.png"
-            Image.new("RGB", (50, 20), "blue").save(replacement, compress_level=0)
-            os.utime(replacement, (1_700_000_000, 1_700_000_000))
-            assert replacement.stat().st_size == source.stat().st_size
-            replacement.replace(source)
-            blue = await client.get("/preview", params=params, headers=headers)
-            assert blue.status_code == 200 and blue.content != red.content
-            with Image.open(BytesIO(blue.content)) as decoded:
-                assert decoded.getpixel((5, 5))[2] > 240
-
-    asyncio.run(check())
+    async with app_client(app) as client:
+        params = {"path": "/photo.png"}
+        broken = await client.get("/preview", params=params)
+        assert broken.status_code == 422
+        assert broken.json() == {"detail": "failed to decode source image"}
+        Image.new("RGB", (50, 20), "red").save(source, compress_level=0)
+        os.utime(source, (1_700_000_000, 1_700_000_000))
+        red = await client.get("/preview", params=params)
+        headers = {"If-None-Match": red.headers["etag"]}
+        replacement = tmp_path / "new.png"
+        Image.new("RGB", (50, 20), "blue").save(replacement, compress_level=0)
+        os.utime(replacement, (1_700_000_000, 1_700_000_000))
+        assert replacement.stat().st_size == source.stat().st_size
+        replacement.replace(source)
+        blue = await client.get("/preview", params=params, headers=headers)
+        assert blue.status_code == 200 and blue.content != red.content
+        with Image.open(BytesIO(blue.content)) as decoded:
+            assert decoded.getpixel((5, 5))[2] > 240
 
 
 @pytest.mark.parametrize("edge", [1280, 2048])
-def test_delayed_preview_cannot_replace_a_new_table_column(
+@pytest.mark.anyio
+async def test_delayed_preview_cannot_replace_a_new_table_column(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edge: int,
 ) -> None:
     Image.new("RGB", (60, 30), "red").save(tmp_path / "secret-red.png")
@@ -308,24 +295,21 @@ def test_delayed_preview_cannot_replace_a_new_table_column(
     )
     started, release, renders = _hold_first_preview(monkeypatch)
 
-    async def check() -> None:
-        async with _client(app) as client:
-            client.headers["Origin"] = "http://test"
-            params = {"path": "/row.jpg", "edge": edge}
-            first = asyncio.create_task(client.get("/preview", params=params))
-            try:
-                assert await asyncio.to_thread(started.wait, 3)
-                switch = await client.post("/table/source-column", json={"source_column": "alternate"})
-                switch.raise_for_status()
-                current = await asyncio.wait_for(client.get("/preview", params=params), timeout=3)
-            finally:
-                release.set()
-                previous = await first
-            assert previous.headers["X-Lenslet-Image-Dimensions"] == "60x30"
-            assert current.headers["X-Lenslet-Image-Dimensions"] == "40x80"
-            assert "secret" not in str(current.headers)
-            assert get_app_context(app).storage.get_dimensions("/row.jpg") == (40, 80)
-            assert (await client.get("/preview", params=params)).content == current.content
-            assert renders == [edge, edge]
-
-    asyncio.run(check())
+    async with app_client(app) as client:
+        client.headers["Origin"] = "http://test"
+        params = {"path": "/row.jpg", "edge": edge}
+        first = asyncio.create_task(client.get("/preview", params=params))
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            switch = await client.post("/table/source-column", json={"source_column": "alternate"})
+            switch.raise_for_status()
+            current = await asyncio.wait_for(client.get("/preview", params=params), timeout=3)
+        finally:
+            release.set()
+            previous = await first
+        assert previous.headers["X-Lenslet-Image-Dimensions"] == "60x30"
+        assert current.headers["X-Lenslet-Image-Dimensions"] == "40x80"
+        assert "secret" not in str(current.headers)
+        assert get_app_context(app).storage.get_dimensions("/row.jpg") == (40, 80)
+        assert (await client.get("/preview", params=params)).content == current.content
+        assert renders == [edge, edge]

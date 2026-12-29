@@ -7,17 +7,10 @@
 }
 
 .theme-settings-menu-panel {
-  z-index: var(--z-menu);
   position: fixed;
   max-height: calc(100dvh - 16px);
   padding: 0 8px 8px;
-  overflow: auto;
-  overscroll-behavior: contain;
   overflow-wrap: anywhere;
-  border-radius: 10px;
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  box-shadow: var(--shadow-lg);
   font-size: 14px;
   color: var(--text);
   scroll-padding-block: 56px 8px;

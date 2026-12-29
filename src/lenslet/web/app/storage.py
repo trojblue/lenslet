@@ -4,42 +4,31 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
-from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from ...indexing_status import IndexingLifecycle
 from ...storage.base import BrowseAppStorage
 from ...storage.dataset.storage import DatasetStorage
 from ...storage.memory.storage import MemoryStorage
 from ...storage.table.storage import TableStorage
 from ...workspace import Workspace
 from ..browse import build_browse_item
-from ..context import get_app_context, get_request_context
-from ..models import ErrorResponse, HealthResponse, LaunchSessionPayload, RefreshResponse
+from ..context import AppContext, get_request_context
+from ..models import ErrorResponse, HealthResponse, RefreshResponse
 from ..permissions import deny_if_mutation_forbidden
 from ..paths import canonical_path
-from .base import browse_workspace_id, create_api_app
-from .builder import BrowseAppAdapters, BrowseAppAssembly, BrowseAppContextInputs, finalize_browse_app
-from .health import (
-    REFRESH_NOTE_DATASET_STATIC,
-    REFRESH_NOTE_TABLE_STATIC,
-    _base_health_payload,
-    _indexing_health_payload,
-)
+from .builder import BrowseAppContextInputs, finalize_browse_app
+from .health import REFRESH_NOTE_DATASET_STATIC, REFRESH_NOTE_TABLE_STATIC, build_health_payload
 from .options import StorageAppOptions, StorageMode, StorageRefreshMode
 from .shared import (
     build_embedding_manager,
-    build_record_update,
-    embedding_cache_from_workspace,
-    initialize_runtime,
+    create_browse_app,
     mutation_policy_for_workspace,
+    ready_indexing,
+    refresh_subtree,
     register_static_refresh_route,
-    resolve_embedding_detection,
 )
-from ..auth import set_mutation_policy
-from ..record_update import RecordUpdateFn
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,75 +51,51 @@ def create_storage_app(
         if not show_source:
             storage = storage.with_hidden_sources()
         show_source = storage.show_source
-    browse_options = options.browse
-    embedding_options = options.embedding
-    workspace = options.workspace
-    if workspace is None:
-        workspace = Workspace.for_dataset(None, can_write=False)
-    app = create_api_app(
+    workspace = options.workspace or Workspace.for_dataset(None, can_write=False)
+    app, runtime = create_browse_app(
+        storage,
+        workspace,
+        options.browse,
         description="Lightweight image gallery server (browse mode)",
-        workspace_id=browse_workspace_id(storage, workspace),
-    )
-    set_mutation_policy(
-        app,
-        mutation_policy_for_workspace(
+        mutation_policy=mutation_policy_for_workspace(
             workspace,
             trusted_write_origins=options.trusted_write_origins,
             allow_remote_writes=options.allow_remote_writes,
         ),
     )
-    runtime = initialize_runtime(
-        app,
-        storage=storage,
-        workspace=workspace,
-        thumb_cache_mib=browse_options.thumb_cache_mib,
-        presence_view_ttl=browse_options.presence_view_ttl,
-        presence_edit_ttl=browse_options.presence_edit_ttl,
-        presence_prune_interval=browse_options.presence_prune_interval,
-    )
-    indexing = IndexingLifecycle.ready(scope="/")
-    if browse_options.indexing_listener is not None:
-        indexing.subscribe(browse_options.indexing_listener, emit_current=True)
+    indexing = ready_indexing(options.browse)
     identity = resolve_storage_app_identity(storage, options)
-    embedding_manager = None
-    if options.embedding_table_path and isinstance(storage, TableStorage):
-        detection = resolve_embedding_detection(options.embedding_table_path, embedding_options.config)
-        embed_cache = embedding_cache_from_workspace(
-            workspace,
-            enabled=embedding_options.cache,
-            cache_dir=embedding_options.cache_dir,
+
+    def health_payload(request: Request, context: AppContext) -> HealthResponse:
+        return build_health_payload(
+            request,
+            context,
+            total_images=context.storage.total_items(),
+            launch_session=options.launch_session,
+            refresh_mode=identity.refresh,
+            static_refresh_note=identity.static_refresh_note,
         )
-        embedding_manager = build_embedding_manager(
-            options.embedding_table_path,
-            storage,
-            detection,
-            cache=embed_cache,
-            preload=embedding_options.preload,
-        )
-    adapters = build_storage_browse_adapters(
-        app,
-        show_source=show_source,
-        launch_session=options.launch_session,
-        record_update=build_record_update(app),
-        register_refresh_routes=storage_refresh_registrar(identity),
-        refresh_mode=identity.refresh,
-        static_refresh_note=identity.static_refresh_note,
-    )
 
     return finalize_browse_app(
         app,
-        BrowseAppAssembly(
-            context=BrowseAppContextInputs(
-                storage=storage,
-                workspace=workspace,
-                runtime=runtime,
-                indexing=indexing,
-                storage_mode=identity.mode,
-                storage_origin=identity.origin,
-                og_preview=options.og_preview,
-            ),
-            adapters=adapters,
-            embedding_manager=embedding_manager,
+        BrowseAppContextInputs(
+            storage=storage,
+            workspace=workspace,
+            runtime=runtime,
+            indexing=indexing,
+            storage_mode=identity.mode,
+            storage_origin=identity.origin,
+            og_preview=options.og_preview,
+        ),
+        to_item=partial(build_browse_item, show_source=show_source),
+        health_payload=health_payload,
+        register_refresh=(
+            register_subtree_refresh_route
+            if identity.refresh == "subtree"
+            else partial(register_static_refresh_route, note=identity.static_refresh_note)
+        ),
+        embedding_manager=build_embedding_manager(
+            options.embedding_table_path, storage, workspace, options.embedding,
         ),
     )
 
@@ -193,64 +158,4 @@ def register_subtree_refresh_route(app: FastAPI) -> None:
         context = get_request_context(request)
         if denied := deny_if_mutation_forbidden(request, writes_enabled=context.workspace.can_write):
             return denied
-        refresh_subtree = getattr(context.storage, "refresh_subtree", None)
-        if not callable(refresh_subtree):
-            raise HTTPException(500, "storage does not support subtree refresh")
-
-        path = canonical_path(path)
-        try:
-            refresh_subtree(path, preserve_sidecars=True)
-        except ValueError as exc:
-            raise HTTPException(400, "invalid path") from exc
-        except FileNotFoundError as exc:
-            raise HTTPException(404, "folder not found") from exc
-        if context.recursive_browse_cache is not None:
-            context.recursive_browse_cache.invalidate_path(path)
-        return RefreshResponse(ok=True)
-
-
-def storage_refresh_registrar(identity: StorageAppIdentity):
-    if identity.refresh == "subtree":
-        return register_subtree_refresh_route
-    note = identity.static_refresh_note or "storage mode is static"
-    return lambda target_app: register_static_refresh_route(target_app, note=note)
-
-
-def build_storage_browse_adapters(
-    app: FastAPI,
-    *,
-    show_source: bool,
-    launch_session: LaunchSessionPayload | None,
-    record_update: RecordUpdateFn,
-    register_refresh_routes,
-    refresh_mode: StorageRefreshMode | Literal["default"] = "default",
-    static_refresh_note: str | None = None,
-) -> BrowseAppAdapters:
-    def _health_payload(request: Request) -> HealthResponse:
-        context = get_app_context(app)
-        return _base_health_payload(
-            request=request,
-            mode=context.storage_mode,
-            workspace_id=app.state.workspace_id,
-            storage_origin=context.storage_origin,
-            storage=context.storage,
-            workspace=context.workspace,
-            runtime=context.runtime,
-            recursive_browse_cache=context.recursive_browse_cache,
-            launch_session=launch_session,
-            refresh_mode=refresh_mode,
-            static_refresh_note=static_refresh_note,
-        ).model_copy(
-            update={
-                "total_images": context.storage.total_items(),
-                "indexing": _indexing_health_payload(context.indexing, context.storage),
-            }
-        )
-
-    return BrowseAppAdapters(
-        include_index_routes=True,
-        to_item=partial(build_browse_item, show_source=show_source),
-        record_update=record_update,
-        health_payload=_health_payload,
-        register_refresh_routes=register_refresh_routes,
-    )
+        return refresh_subtree(context, canonical_path(path))

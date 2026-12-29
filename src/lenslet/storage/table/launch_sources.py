@@ -7,11 +7,9 @@ from .pyarrow_runtime import pyarrow_exception_types, require_pyarrow_parquet
 from .source_detection import (
     SourceColumnScore,
     best_source_column_name,
-    better_source_column,
     is_remote_source,
     normalized_source_text,
     score_source_column_values,
-    source_loadability_score as _source_loadability_score,
 )
 
 _SOURCE_MATCH_THRESHOLD = 0.7
@@ -53,16 +51,6 @@ def is_safe_auto_root(root: str) -> bool:
     return len(segments) >= 2
 
 
-def first_batch(parquet_file, sample_size: int):
-    for candidate in parquet_file.iter_batches(batch_size=sample_size):
-        return candidate
-    return None
-
-
-def source_loadability_score(values: list[object], base_dir: str | None) -> tuple[int, int]:
-    return _source_loadability_score(values, lambda value: is_loadable_value(value, base_dir))
-
-
 def source_column_score(name: str, batch, base_dir: str | None) -> SourceColumnScore | None:
     values = batch.column(name).to_pylist()
     return score_source_column_values(
@@ -73,30 +61,23 @@ def source_column_score(name: str, batch, base_dir: str | None) -> SourceColumnS
     )
 
 
-def best_source_column(columns: list[str], batch, base_dir: str | None) -> str | None:
-    return best_source_column_name(
-        columns,
-        lambda name: batch.column(name).to_pylist(),
-        is_loadable_value=lambda value: is_loadable_value(value, base_dir),
-        loadable_threshold=_SOURCE_MATCH_THRESHOLD,
-    )
-
-
 def detect_source_column(parquet_path: str, base_dir: str | None, sample_size: int = 50) -> str | None:
     parquet = require_pyarrow_parquet()
-    parquet_file = parquet.ParquetFile(parquet_path)
-    if parquet_file.metadata is not None and parquet_file.metadata.num_rows == 0:
-        return None
-
-    columns = parquet_file.schema_arrow.names
-    if not columns:
-        return None
-
-    batch = first_batch(parquet_file, sample_size)
-    if batch is None or batch.num_rows == 0:
-        return None
-
-    return best_source_column(columns, batch, base_dir)
+    with parquet.ParquetFile(parquet_path) as source:
+        if source.metadata is not None and source.metadata.num_rows == 0:
+            return None
+        columns = source.schema_arrow.names
+        if not columns:
+            return None
+        batch = next(source.iter_batches(batch_size=sample_size), None)
+        if batch is None or batch.num_rows == 0:
+            return None
+        return best_source_column_name(
+            columns,
+            lambda name: batch.column(name).to_pylist(),
+            is_loadable_value=lambda value: is_loadable_value(value, base_dir),
+            loadable_threshold=_SOURCE_MATCH_THRESHOLD,
+        )
 
 
 def is_loadable_value(value: str, base_dir: str | None) -> bool:

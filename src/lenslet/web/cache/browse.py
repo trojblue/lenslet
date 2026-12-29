@@ -7,13 +7,13 @@ import hashlib
 import json
 import os
 import threading
-import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Iterable, Literal
 
 from ...atomic_write import atomic_write_gzip_json
-from ..paths import canonical_path as _canonical_scope
+from ..paths import canonical_path
 from .browse_snapshot import (
     RecursiveCachedItemSnapshot,
     RecursiveSnapshotWindow,
@@ -32,13 +32,10 @@ CACHE_PERSIST_SKIPPED: RecursiveCachePersistStatus = "skipped"
 
 
 def _scopes_overlap(scope: str, changed: str) -> bool:
-    if changed == "/" or scope == "/":
-        return True
-    if scope == changed:
-        return True
-    if scope.startswith(changed + "/"):
-        return True
-    return changed.startswith(scope + "/")
+    return (
+        changed == "/" or scope == "/" or scope == changed
+        or scope.startswith(changed + "/") or changed.startswith(scope + "/")
+    )
 
 
 class RecursiveBrowseCache(BestEffortCacheMixin):
@@ -54,8 +51,7 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
         self._cache_name = "browse"
         self._last_failure = None
         self._lock = threading.Lock()
-        self._memory: dict[tuple[str, str, str], RecursiveSnapshotWindow] = {}
-        self._memory_access: dict[tuple[str, str, str], float] = {}
+        self._memory: OrderedDict[tuple[str, str, str], RecursiveSnapshotWindow] = OrderedDict()
         self._max_memory_entries = max(1, int(max_memory_entries))
         self._max_disk_bytes = max(0, int(max_disk_bytes))
         self._cache_dir = Path(cache_dir) if cache_dir is not None else None
@@ -95,7 +91,7 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
         with self._lock:
             cached = self._memory.get(key)
             if cached is not None:
-                self._memory_access[key] = time.monotonic()
+                self._memory.move_to_end(key)
                 return cached, "memory"
 
         if not self._persistence_enabled:
@@ -118,43 +114,32 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
         *,
         defer_persist: bool = False,
     ) -> tuple[RecursiveSnapshotWindow, RecursiveCachePersistStatus]:
-        scope = _canonical_scope(scope_path)
-        snapshots = tuple(items)
-        window = RecursiveSnapshotWindow(
-            scope_path=scope,
-            sort_mode=sort_mode,
-            generation=generation,
-            items=snapshots,
-        )
         key = self._cache_key(scope_path, sort_mode, generation)
+        window = RecursiveSnapshotWindow(
+            scope_path=key[0], sort_mode=sort_mode, generation=generation, items=tuple(items),
+        )
         with self._lock:
             self._insert_memory_locked(key, window)
         if defer_persist and self._persistence_enabled:
-            status = CACHE_PERSIST_QUEUED if self._schedule_persist_write(key, window) else CACHE_PERSIST_SKIPPED
+            queued = self._schedule_job(
+                "persist", key, lambda cancel: self._save_disk_window(window, cancel_event=cancel),
+            )
+            status = CACHE_PERSIST_QUEUED if queued else CACHE_PERSIST_SKIPPED
         else:
             status = CACHE_PERSIST_WRITTEN if self._save_disk_window(window) else CACHE_PERSIST_SKIPPED
         return window, status
 
     def invalidate_path(self, path: str | None = None) -> None:
-        if path is None:
-            with self._lock:
-                self._cancel_pending_warms_locked(None)
-                self._cancel_pending_persists_locked(None)
-                self._memory.clear()
-                self._memory_access.clear()
-            self._clear_disk()
-            return
-
-        canonical = _canonical_scope(path)
+        scope = canonical_path(path) if path is not None else None
         with self._lock:
-            for key in list(self._memory.keys()):
-                scope, _sort_mode, _generation = key
-                if _scopes_overlap(scope, canonical):
-                    self._memory.pop(key, None)
-                    self._memory_access.pop(key, None)
-            self._cancel_pending_warms_locked(canonical)
-            self._cancel_pending_persists_locked(canonical)
-        self._clear_disk_path(canonical)
+            for key in list(self._memory):
+                if scope is None or _scopes_overlap(key[0], scope):
+                    del self._memory[key]
+            for jobs in (self._warm_jobs, self._persist_jobs):
+                for key in list(jobs):
+                    if scope is None or _scopes_overlap(key[0], scope):
+                        jobs.pop(key).set()
+        self._clear_disk(scope)
 
     def clear(self) -> None:
         self.invalidate_path(None)
@@ -170,13 +155,8 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
         on_saved: Callable[[RecursiveCachePersistStatus], None] | None = None,
     ) -> bool:
         key = self._cache_key(scope_path, sort_mode, generation)
-        with self._lock:
-            if key in self._memory or key in self._warm_jobs:
-                return False
-            cancel_event = threading.Event()
-            self._warm_jobs[key] = cancel_event
 
-        def _run() -> None:
+        def _run(cancel_event: threading.Event) -> None:
             persist_status = CACHE_PERSIST_SKIPPED
             try:
                 if delay_seconds > 0 and cancel_event.wait(timeout=delay_seconds):
@@ -194,17 +174,8 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
                         on_saved(persist_status)
                     except (RuntimeError, TypeError, ValueError) as exc:
                         self._record_failure("warm-callback", target=self._cache_dir, exc=exc)
-                with self._lock:
-                    self._warm_jobs.pop(key, None)
 
-        try:
-            self._warm_executor.submit(_run)
-            return True
-        except RuntimeError as exc:
-            self._record_failure("warm-submit", target=self._cache_dir, exc=exc)
-            with self._lock:
-                self._warm_jobs.pop(key, None)
-            return False
+        return self._schedule_job("warm", key, _run)
 
     def disk_usage_bytes(self) -> int:
         if not self._persistence_enabled:
@@ -218,7 +189,7 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
         return total
 
     def _cache_key(self, scope_path: str, sort_mode: str, generation: str) -> tuple[str, str, str]:
-        return (_canonical_scope(scope_path), sort_mode, generation)
+        return (canonical_path(scope_path), sort_mode, generation)
 
     def _insert_memory_locked(
         self,
@@ -226,63 +197,41 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
         window: RecursiveSnapshotWindow,
     ) -> None:
         self._memory[key] = window
-        self._memory_access[key] = time.monotonic()
+        self._memory.move_to_end(key)
         while len(self._memory) > self._max_memory_entries:
-            oldest_key = min(self._memory_access, key=self._memory_access.get)
-            self._memory.pop(oldest_key, None)
-            self._memory_access.pop(oldest_key, None)
+            self._memory.popitem(last=False)
 
-    def _cancel_pending_warms_locked(self, path: str | None) -> None:
-        if path is None:
-            keys = list(self._warm_jobs.keys())
-        else:
-            canonical = _canonical_scope(path)
-            keys = [key for key in self._warm_jobs.keys() if _scopes_overlap(key[0], canonical)]
-        for key in keys:
-            event = self._warm_jobs.pop(key, None)
-            if event is not None:
-                event.set()
-
-    def _cancel_pending_persists_locked(self, path: str | None) -> None:
-        if path is None:
-            keys = list(self._persist_jobs.keys())
-        else:
-            canonical = _canonical_scope(path)
-            keys = [key for key in self._persist_jobs.keys() if _scopes_overlap(key[0], canonical)]
-        for key in keys:
-            event = self._persist_jobs.pop(key, None)
-            if event is not None:
-                event.set()
-
-    def _schedule_persist_write(
+    def _schedule_job(
         self,
+        kind: Literal["warm", "persist"],
         key: tuple[str, str, str],
-        window: RecursiveSnapshotWindow,
+        operation: Callable[[threading.Event], object],
     ) -> bool:
+        jobs = self._warm_jobs if kind == "warm" else self._persist_jobs
         with self._lock:
-            if key in self._persist_jobs:
+            if key in jobs or (kind == "warm" and key in self._memory):
                 return False
             cancel_event = threading.Event()
-            self._persist_jobs[key] = cancel_event
+            jobs[key] = cancel_event
+
+        def _release() -> None:
+            with self._lock:
+                # Invalidation can replace this job before its worker returns.
+                if jobs.get(key) is cancel_event:
+                    del jobs[key]
 
         def _run() -> None:
             try:
-                self._save_disk_window(window, cancel_event=cancel_event)
+                operation(cancel_event)
             finally:
-                with self._lock:
-                    current = self._persist_jobs.get(key)
-                    if current is cancel_event:
-                        self._persist_jobs.pop(key, None)
+                _release()
 
         try:
             self._warm_executor.submit(_run)
             return True
         except RuntimeError as exc:
-            self._record_failure("persist-submit", target=self._cache_dir, exc=exc)
-            with self._lock:
-                current = self._persist_jobs.get(key)
-                if current is cancel_event:
-                    self._persist_jobs.pop(key, None)
+            self._record_failure(f"{kind}-submit", target=self._cache_dir, exc=exc)
+            _release()
             return False
 
     def _enable_persistence(self) -> bool:
@@ -301,7 +250,7 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
     def _disk_path_for(self, scope_path: str, sort_mode: str, generation: str) -> Path:
         payload = json.dumps(
             {
-                "scope": _canonical_scope(scope_path),
+                "scope": canonical_path(scope_path),
                 "sort": sort_mode,
                 "generation": generation,
                 "schema": CACHE_SCHEMA_VERSION,
@@ -335,7 +284,7 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
         payload = self._load_disk_payload(path)
         if payload is None:
             return None
-        if _canonical_scope(str(payload.get("scope_path", ""))) != _canonical_scope(scope_path):
+        if canonical_path(str(payload.get("scope_path", ""))) != canonical_path(scope_path):
             self._safe_unlink(path)
             return None
         if str(payload.get("sort_mode", "")) != sort_mode:
@@ -363,7 +312,7 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
             self._record_failure("touch", target=path, exc=exc)
 
         return RecursiveSnapshotWindow(
-            scope_path=_canonical_scope(scope_path),
+            scope_path=canonical_path(scope_path),
             sort_mode=sort_mode,
             generation=generation,
             items=tuple(snapshots),
@@ -435,23 +384,15 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
             return []
         return [path for path in self._cache_dir.rglob("*.json.gz") if path.is_file()]
 
-    def _clear_disk(self) -> None:
+    def _clear_disk(self, scope: str | None) -> None:
         if not self._persistence_enabled:
             return
         for path in self._iter_cache_files():
+            if scope is not None:
+                disk_scope = self._read_disk_scope(path)
+                if disk_scope is None or not _scopes_overlap(disk_scope, scope):
+                    continue
             self._safe_unlink(path)
-        self._cleanup_empty_dirs()
-
-    def _clear_disk_path(self, scope_path: str) -> None:
-        if not self._persistence_enabled:
-            return
-        canonical = _canonical_scope(scope_path)
-        for path in self._iter_cache_files():
-            disk_scope = self._read_disk_scope(path)
-            if disk_scope is None:
-                continue
-            if _scopes_overlap(disk_scope, canonical):
-                self._safe_unlink(path)
         self._cleanup_empty_dirs()
 
     def _load_disk_payload(self, path: Path) -> dict[str, Any] | None:
@@ -480,7 +421,7 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
         if not isinstance(raw_scope, str):
             self._safe_unlink(path)
             return None
-        return _canonical_scope(raw_scope)
+        return canonical_path(raw_scope)
 
     def _safe_unlink(self, path: Path) -> None:
         try:

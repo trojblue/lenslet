@@ -1,16 +1,11 @@
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
 from scripts.perf import table_query_latency
-from scripts.perf.table_query_fixture import build_synthetic_table_fixture
+from scripts.perf.table_query_fixture import SyntheticTableFixture, build_synthetic_table_fixture
 
 
 def test_percentile_uses_linear_interpolation() -> None:
@@ -22,24 +17,22 @@ def test_percentile_uses_linear_interpolation() -> None:
     assert table_query_latency.percentile(values, 1.0) == 4.0
 
 
-def test_probe_emits_stable_schema_and_preserves_input(tmp_path: Path) -> None:
-    fixture = build_synthetic_table_fixture(
-        tmp_path,
-        row_count=40,
-        metric_count=4,
-        rated_count=5,
-    )
-
-    result = table_query_latency.run_probe(
+def _run_probe(fixture: SyntheticTableFixture, *, warmups: int, repetitions: int) -> dict:
+    return table_query_latency.run_probe(
         fixture.parquet_path,
         fixture_name=fixture.name,
         source_column="image_path",
         path_column="path",
-        base_dir=tmp_path,
+        base_dir=fixture.parquet_path.parent,
         rated_count=fixture.rated_count,
-        warmups=1,
-        repetitions=2,
+        warmups=warmups,
+        repetitions=repetitions,
     )
+
+
+def test_probe_emits_stable_schema_and_preserves_input(tmp_path: Path) -> None:
+    fixture = build_synthetic_table_fixture(tmp_path, row_count=40, metric_count=4, rated_count=5)
+    result = _run_probe(fixture, warmups=1, repetitions=2)
 
     assert result["schema_version"] == 1
     assert result["fixture"] == "synthetic-40x4"
@@ -70,25 +63,11 @@ def test_probe_rejects_detected_input_mutation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fixture = build_synthetic_table_fixture(
-        tmp_path,
-        row_count=12,
-        metric_count=3,
-        rated_count=2,
-    )
+    fixture = build_synthetic_table_fixture(tmp_path, row_count=12, metric_count=3, rated_count=2)
     states = iter(({"input": "before"}, {"input": "after"}))
     monkeypatch.setattr(table_query_latency, "_input_state", lambda _paths: next(states))
 
     with pytest.raises(
         table_query_latency.InputMutationError, match="files changed during read-only probe"
     ):
-        table_query_latency.run_probe(
-            fixture.parquet_path,
-            fixture_name=fixture.name,
-            source_column="image_path",
-            path_column="path",
-            base_dir=tmp_path,
-            rated_count=fixture.rated_count,
-            warmups=0,
-            repetitions=1,
-        )
+        _run_probe(fixture, warmups=0, repetitions=1)

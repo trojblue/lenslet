@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from contextlib import ExitStack
 from io import BytesIO
 import os
@@ -10,7 +9,6 @@ import sys
 from threading import Event
 import time
 
-import httpx
 from PIL import Image
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -24,11 +22,11 @@ from lenslet.storage.table.storage import TableStorage
 from lenslet.storage.thumbnail_cache import ReadThumbnail, ReducedImage, ThumbnailResult
 from lenslet.web.cache.thumbs import ThumbCache
 from lenslet.workspace import Workspace
+from tests.helpers import app_client, make_image, query_headers
 
 
 def _photo(path: Path, color: str = "blue") -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (240, 320), color).save(path)
+    make_image(path, (240, 320), color)
 
 
 def _table(path: Path, sources: list[str], column: str = "photo") -> None:
@@ -42,9 +40,23 @@ def _table(path: Path, sources: list[str], column: str = "photo") -> None:
 _COLUMNS = ["--source-column", "photo", "--path-column", "review"]
 
 
+def _assert_exit(argv: list[str], code: int) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(argv)
+    assert exc.value.code == code, argv
+
+
+@pytest.fixture
+def remote_jpeg() -> bytes:
+    data = BytesIO()
+    Image.new("RGB", (40, 80)).save(data, format="JPEG")
+    return data.getvalue()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("kind", ["directory", "parquet", "items"])
 @pytest.mark.parametrize("no_write", [False, True])
-def test_offline_window_matches_the_reopened_gallery(
+async def test_offline_window_matches_the_reopened_gallery(
     kind: str, no_write: bool, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -85,29 +97,25 @@ def test_offline_window_matches_the_reopened_gallery(
     args = browse._parse_browse_args_or_exit([*argv, "--port", "7070"])
     app = browse._create_browse_app_or_exit(browse._plan_browse_launch_or_exit(args))
 
-    async def check() -> None:
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:7070",
-            headers={"X-Lenslet-Client-Session": "prepared", "X-Lenslet-Query-Revision": "1"},
-        ) as client:
-            for origin, writable in [("https://viewer.test", False), ("http://127.0.0.1:7070", True)]:
-                client.headers["Origin"] = origin
-                health = (await client.get("/health")).raise_for_status().json()
-                assert health["can_write"] is writable
-                response = await client.post("/folders/query", json={
-                    "path": "/Run 3", "recursive": True, "offset": 1, "limit": 2,
-                })
-                items = response.raise_for_status().json()["items"]
-                assert len(items) == 2
-                for item in items:
-                    thumb = (await client.get("/thumb", params={"path": item["path"]})).raise_for_status()
-                    with Image.open(BytesIO(thumb.content)) as image:
-                        assert image.size == (96, 128)
-            counters = (await client.get("/health")).json()["hotpath"]["counters"]
-            assert counters["thumbnail_disk_total"] == 2
-            assert counters.get("thumbnail_generated_total", 0) == 0
-
-    asyncio.run(check())
+    async with app_client(
+        app, base_url="http://127.0.0.1:7070", headers=query_headers("prepared"),
+    ) as client:
+        for origin, writable in [("https://viewer.test", False), ("http://127.0.0.1:7070", True)]:
+            client.headers["Origin"] = origin
+            health = (await client.get("/health")).raise_for_status().json()
+            assert health["can_write"] is writable
+            response = await client.post("/folders/query", json={
+                "path": "/Run 3", "recursive": True, "offset": 1, "limit": 2,
+            })
+            items = response.raise_for_status().json()["items"]
+            assert len(items) == 2
+            for item in items:
+                thumb = (await client.get("/thumb", params={"path": item["path"]})).raise_for_status()
+                with Image.open(BytesIO(thumb.content)) as image:
+                    assert image.size == (96, 128)
+        counters = (await client.get("/health")).json()["hotpath"]["counters"]
+        assert counters["thumbnail_disk_total"] == 2
+        assert counters.get("thumbnail_generated_total", 0) == 0
 
 
 def test_aliases_repair_and_profile_changes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -116,9 +124,7 @@ def test_aliases_repair_and_profile_changes(tmp_path: Path, capsys: pytest.Captu
     table = tmp_path / "photos.parquet"
     _table(table, ["a.jpg", "a.jpg", "b.jpg", "a.jpg"])
     argv = [str(table), *_COLUMNS, "--prepare-thumbnails", "4"]
-    with pytest.raises(SystemExit) as exc:
-        main(argv)
-    assert exc.value.code == 1
+    _assert_exit(argv, 1)
     report = capsys.readouterr().out
     assert "wrote 1, reused 2" in report
     assert "--offset 2 " in report
@@ -174,9 +180,7 @@ def test_interrupt_and_full_cache_keep_an_ordered_prefix(
 
     with monkeypatch.context() as patch:
         patch.setattr(ThumbCache, "set", interrupt)
-        with pytest.raises(SystemExit) as exc:
-            main(argv)
-    assert exc.value.code == 130
+        _assert_exit(argv, 130)
     report = capsys.readouterr().out
     assert "Stopping." in report and "--offset 1 " in report
     first, = tmp_path.rglob("*.thumb")
@@ -184,9 +188,7 @@ def test_interrupt_and_full_cache_keep_an_ordered_prefix(
     # Fill the remaining budget with a previous render.
     old = first.with_name("older.webp")
     old.write_bytes(bytes(2**20 - first.stat().st_size))
-    with pytest.raises(SystemExit) as exc:
-        main([*argv, "--thumb-cache-mib", "1"])
-    assert exc.value.code == 1
+    _assert_exit([*argv, "--thumb-cache-mib", "1"], 1)
     report = capsys.readouterr()
     assert "--offset 1 " in report.out and "--thumb-cache-mib" in report.err
     assert old.exists() and first.stat().st_mtime_ns == modified
@@ -263,7 +265,8 @@ def test_later_alias_winning_the_decode_still_commits_the_first_row_first(
 
 @pytest.mark.parametrize("column", ["photo", "s3key"])
 def test_remote_downloads_require_a_limit_and_obey_cache_policy(
-    column: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    column: str, tmp_path: Path, remote_jpeg: bytes,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     table = tmp_path / "photos.parquet"
     suffix = "" if column == "s3key" else ".jpg"
@@ -273,15 +276,13 @@ def test_remote_downloads_require_a_limit_and_obey_cache_policy(
         f"https://example.test/three{suffix}",
     ]
     _table(table, sources, column)
-    data = BytesIO()
-    Image.new("RGB", (40, 80)).save(data, format="JPEG")
     requests: list[str] = []
 
     def remote(
         _self: MediaReadService, _path: str, source: str, *, lifetime: ExitStack | None = None,
     ) -> RemoteImage:
         requests.append(source)
-        return RemoteImage(data.getvalue(), cacheable=source == sources[1])
+        return RemoteImage(remote_jpeg, cacheable=source == sources[1])
 
     monkeypatch.setattr(MediaReadService, "read_remote_image", remote)
     monkeypatch.setattr(
@@ -294,9 +295,7 @@ def test_remote_downloads_require_a_limit_and_obey_cache_policy(
     main(argv)
     assert not requests
     assert "remote rows skipped 3" in capsys.readouterr().out
-    with pytest.raises(SystemExit) as exc:
-        main([*argv, "--remote-limit", "2"])
-    assert exc.value.code == 1
+    _assert_exit([*argv, "--remote-limit", "2"], 1)
     assert sorted(requests) == sorted(sources[:2])
     assert len(list(tmp_path.rglob("*.thumb"))) == 1
     report = capsys.readouterr()
@@ -305,20 +304,16 @@ def test_remote_downloads_require_a_limit_and_obey_cache_policy(
 
 
 def test_expiring_remote_aliases_are_never_reported_as_prepared(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, remote_jpeg: bytes, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     table = tmp_path / "photos.parquet"
     _table(table, ["https://example.test/photo.jpg"] * 5)
-    data = BytesIO()
-    Image.new("RGB", (40, 80)).save(data, format="JPEG")
 
     def remote(*args: object, **kwargs: object) -> RemoteImage:
-        return RemoteImage(data.getvalue(), cacheable=True, expires_at=time.monotonic() + 60)
+        return RemoteImage(remote_jpeg, cacheable=True, expires_at=time.monotonic() + 60)
 
     monkeypatch.setattr(MediaReadService, "read_remote_image", remote)
-    with pytest.raises(SystemExit) as exc:
-        main([str(table), *_COLUMNS, "--prepare-thumbnails", "5", "--remote-limit", "5"])
-    assert exc.value.code == 1
+    _assert_exit([str(table), *_COLUMNS, "--prepare-thumbnails", "5", "--remote-limit", "5"], 1)
     report = capsys.readouterr()
     assert "wrote 0, reused 0, rows excluded by cache policy 5" in report.out
     assert "permissions" not in report.err
@@ -340,9 +335,7 @@ def test_ambiguous_remote_sample_cannot_shift_an_offline_window(
     monkeypatch.setattr(TableStorage, "_source_header_is_image", probe)
     argv = [str(table), *_COLUMNS, "--prepare-thumbnails", "1", "--offset", "1"]
     for limit in ("0", "1"):
-        with pytest.raises(SystemExit) as exc:
-            main([*argv, "--remote-limit", limit])
-        assert exc.value.code == 1
+        _assert_exit([*argv, "--remote-limit", limit], 1)
         report = capsys.readouterr()
         assert "header check" in report.err and "signature" not in report.err
     assert not samples and not list(tmp_path.rglob("*.thumb"))

@@ -1,31 +1,26 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
 import { QueryClient } from '@tanstack/react-query'
 import { Check } from 'lucide-react'
+import { mockAbortableFetch } from '../../../api/__tests__/browser'
 import { api } from '../../../api/client'
 import { itemDetailQueryKey } from '../../../api/items'
 import { getBrowseRequestBudgetSnapshot } from '../../../api/requestBudget'
 import { thumbnailObjectUrlCache } from '../../../features/browse/model/thumbnailObjectUrlCache'
 import { BACKEND_BROWSE_PAGE_SIZE } from '../../../lib/constants'
 import * as downloads from '../../../lib/download'
-import type { BrowseItemPayload, StarRating } from '../../../lib/types'
+import { makeItem } from '../../../lib/__tests__/fixtures'
+import type { StarRating } from '../../../lib/types'
 import { buildMenuItems, isDeviceOnlyLink } from '../AppContextMenuItems'
 import { exportFolderMetadata, exportSelectionMetadata, metadataScope, resolveMenuSelection } from '../menuExports'
 
-function browseItem(path: string, star: StarRating = null): BrowseItemPayload {
-  return {
-    path,
-    name: path.split('/').pop() || 'image.jpg',
-    mime: 'image/jpeg',
-    width: 10,
-    height: 8,
-    size: 123,
-    has_thumbnail: true,
-    has_metadata: true,
-    star,
-    notes: null,
-  }
+function browseItem(path: string, star: StarRating = null) {
+  return makeItem(path, { width: 10, height: 8, size: 123, star, notes: null })
 }
 
+let download: MockInstance<typeof downloads.downloadBlob>
+beforeEach(() => {
+  download = vi.spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
+})
 afterEach(() => vi.restoreAllMocks())
 
 describe('gallery link reachability', () => {
@@ -225,7 +220,6 @@ describe('selection metadata', () => {
   const paths = [a.path, b.path]
 
   it('uses the visible order and the full path, retaining only intended fields', async () => {
-    const download = vi.spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
     const selection = resolveMenuSelection(paths, [a, b], [b.path, a.path])
     expect(selection).toEqual([b, a])
     expect(exportSelectionMetadata(selection!, 'json')).toBeUndefined()
@@ -241,7 +235,6 @@ describe('selection metadata', () => {
   })
 
   it('preserves quotes, line breaks, multi-word tags and zeros in CSV', async () => {
-    const download = vi.spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
     exportSelectionMetadata([a, b], 'csv')
     const csv = await download.mock.calls[0][0].text()
     expect(csv).toContain('"0","image/jpeg","0","10","8","golden hour, été","A ""quiet"",\nnight"')
@@ -250,7 +243,6 @@ describe('selection metadata', () => {
   })
 
   it('leaves unmeasured dimensions blank in CSV and null in JSON without fetching originals', async () => {
-    const download = vi.spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
     const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected read'))
     const items = [
       { ...browseItem('/prediction_95.jpg', 0), width: 0, height: 0, size: 49784 },
@@ -270,7 +262,6 @@ describe('selection metadata', () => {
   })
 
   it('uses only missing measurements from the current Inspector without replacing live annotations', async () => {
-    const download = vi.spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
     const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected read'))
     const client = new QueryClient()
     const scope = 'alternate-2'
@@ -298,7 +289,6 @@ describe('selection metadata', () => {
   })
 
   it('corrects rotated photo dimensions without replacing unrelated or conflicting values', async () => {
-    const download = vi.spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
     const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected read'))
     vi.spyOn(thumbnailObjectUrlCache, 'peekDimensions').mockReturnValue({ width: 1000, height: 820 })
     const rotated = { ...a, path: '/rotated.jpg', width: 820, height: 1000 }
@@ -315,7 +305,6 @@ describe('selection metadata', () => {
   })
 
   it('exports escaped logical filenames instead of physical source names in both formats', async () => {
-    const download = vi.spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
     const name = 'Étude "山, 海" № 2.jpg'
     const item = { ...a, path: `/港/${name}` }
     exportSelectionMetadata([item], 'csv')
@@ -354,7 +343,6 @@ describe('recursive folder metadata', () => {
 
   it.each(['csv', 'json'] as const)('writes a single complete %s across bounded pages', async (format) => {
     const controller = new AbortController()
-    const download = vi.spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
     const queryFolder = vi.spyOn(api, 'queryFolder').mockResolvedValueOnce(first).mockResolvedValueOnce(last)
     await exportFolderMetadata('/', order, format, controller.signal)
     expect(queryFolder.mock.calls).toEqual([0, limit].map((offset) => [
@@ -380,14 +368,12 @@ describe('recursive folder metadata', () => {
   })
 
   it('exports a valid empty folder', async () => {
-    const download = vi.spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
     vi.spyOn(api, 'queryFolder').mockResolvedValue({ ...first, scope_total: 0, filtered_total: 0, items: [] })
     await exportFolderMetadata('/', order, 'json', new AbortController().signal)
     expect(JSON.parse(await download.mock.calls[0][0].text())).toEqual([])
   })
 
   it('never saves a partial file after a folder change or cancellation', async () => {
-    const download = vi.spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
     const queryFolder = vi.spyOn(api, 'queryFolder').mockResolvedValueOnce(first)
       .mockResolvedValueOnce({ ...last, generated_at: 'v2' })
     await expect(exportFolderMetadata('/', order, 'csv', new AbortController().signal)).rejects.toThrow('folder changed')
@@ -402,7 +388,6 @@ describe('recursive folder metadata', () => {
   })
 
   it('keeps the random seed while excluding view filters and selection anchors', async () => {
-    vi.spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
     const query = vi.spyOn(api, 'queryFolder').mockResolvedValue({ ...first, scope_total: 0, filtered_total: 0, items: [] })
     const view = {
       sort: { kind: 'builtin', key: 'random', dir: 'desc' } as const, randomSeed: 17,
@@ -415,7 +400,6 @@ describe('recursive folder metadata', () => {
   })
 
   it('does not combine two orders when ratings change between pages', async () => {
-    const download = vi.spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
     vi.spyOn(api, 'queryFolder').mockResolvedValueOnce(first)
       .mockResolvedValueOnce({ ...last, generation_token: 'generation-2' })
     const ratings = { sort: { kind: 'builtin', key: 'rating', dir: 'desc' } } as const
@@ -424,13 +408,7 @@ describe('recursive folder metadata', () => {
   })
 
   it('releases active and queued folder requests when dismissed', async () => {
-    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
-      const signal = init?.signal
-      if (!signal) throw new Error('Expected an abortable request')
-      return new Promise<Response>((_resolve, reject) => {
-        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
-      })
-    })
+    const fetch = mockAbortableFetch()
     const jobs = [new AbortController(), new AbortController(), new AbortController()]
     const exports = jobs.map((job) => exportFolderMetadata('/', order, 'json', job.signal))
     const completed = Promise.allSettled(exports)

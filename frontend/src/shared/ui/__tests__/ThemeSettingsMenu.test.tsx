@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
+import type { ComponentProps } from 'react'
+import { makeViewport } from '../../../lib/__tests__/fixtures'
 import type { TableLaunchStatusPayload } from '../../../lib/types'
 import ThemeSettingsMenu, {
   getThemeMenuPanelMaxHeight,
@@ -102,12 +104,23 @@ describe('Image column feedback', () => {
     name, selected: name === 'original', sample_total: 1, sample_loadable: 1, sample_usable: 1,
   }))
 
-  it.each([1, 2])('describes the shared impact only for a switchable picker (%s options)', (count) => {
+  function renderColumn(props: Partial<ComponentProps<typeof ImageColumnSetting>>) {
     const html = renderToStaticMarkup(
-      <ImageColumnSetting columns={columns.slice(0, count)} value="original"
-        switching={false} error={null} onChange={vi.fn()} />,
+      <ImageColumnSetting
+        columns={columns}
+        value="original"
+        switching={false}
+        error={null}
+        onChange={vi.fn()}
+        {...props}
+      />,
     )
     const trigger = html.match(/<button[^>]*aria-label="Image column original"[^>]*>/)?.[0]
+    return { html, trigger }
+  }
+
+  it.each([1, 2])('describes the shared impact only for a switchable picker (%s options)', (count) => {
+    const { html, trigger } = renderColumn({ columns: columns.slice(0, count) })
     const id = html.match(/id="([^"]+)">Resets everyone’s view<\/span>/)?.[1]
     expect(Boolean(id)).toBe(count > 1)
     if (id) expect(trigger).toContain(`aria-describedby="${id}"`)
@@ -115,17 +128,11 @@ describe('Image column feedback', () => {
   })
 
   it.each([true, false])('keeps the known source when options are unavailable (pending=%s)', (pending) => {
-    const html = renderToStaticMarkup(
-      <ImageColumnSetting
-        columns={[]}
-        value=""
-        load={{ value: 'original', pending, retry: vi.fn() }}
-        switching={false}
-        error={null}
-        onChange={vi.fn()}
-      />,
-    )
-    const trigger = html.match(/<button[^>]*aria-label="Image column original"[^>]*>/)?.[0]
+    const { html, trigger } = renderColumn({
+      columns: [],
+      value: '',
+      load: { value: 'original', pending, retry: vi.fn() },
+    })
     expect(trigger).toContain('disabled')
     expect(trigger?.includes('aria-busy="true"')).toBe(pending)
     expect(html).toContain(pending ? 'Loading image columns' : 'Couldn’t load image columns')
@@ -137,16 +144,7 @@ describe('Image column feedback', () => {
     { state: 'failed', switching: false, error: 'Permission denied.' },
     { state: 'settled', switching: false, error: null },
   ])('retains the selected column and associates the current status when $state', ({ switching, error }) => {
-    const html = renderToStaticMarkup(
-      <ImageColumnSetting
-        columns={columns}
-        value="original"
-        onChange={() => {}}
-        switching={switching}
-        error={error}
-      />,
-    )
-    const trigger = html.match(/<button[^>]*aria-label="Image column original"[^>]*>/)?.[0]
+    const { html, trigger } = renderColumn({ switching, error })
     const id = html.match(/id="([^"]+)" role="status"/)?.[1]
     expect(html).toContain('>original</span>')
     expect(trigger?.includes('disabled')).toBe(switching)
@@ -159,44 +157,39 @@ describe('Image column feedback', () => {
 })
 
 describe('ThemeSettingsMenu panel positioning', () => {
-  it('aligns the mobile panel with a trigger away from the viewport edge', () => {
-    const pos = getThemeMenuPanelPosition({
+  it.each([
+    {
       placement: 'mobile',
       anchorRect: { left: 22, right: 120, top: 790, bottom: 830 },
-      viewport: { left: 0, top: 0, width: 390, height: 844, right: 390, bottom: 844 },
-    })
-
-    expect(pos.left).toBe(22)
-    expect(pos.bottomEdge).toBe(782)
-  })
-
-  it('positions sidebar panel to the right with vertical clamp', () => {
-    const pos = getThemeMenuPanelPosition({
+      viewport: makeViewport(390, 844),
+      left: 22,
+      bottomEdge: 782,
+    },
+    {
       placement: 'sidebar',
       anchorRect: { left: 12, right: 50, top: 730, bottom: 760 },
-      viewport: { left: 0, top: 0, width: 510, height: 800, right: 510, bottom: 800 },
-    })
-
-    expect(pos.left).toBe(60)
-    expect(pos.bottomEdge).toBe(760)
-  })
-
-  it('keeps the panel inside an offset visual viewport', () => {
-    const pos = getThemeMenuPanelPosition({
+      viewport: makeViewport(510, 800),
+      left: 60,
+      bottomEdge: 760,
+    },
+    {
       placement: 'sidebar',
       anchorRect: { left: 8, right: 42, top: 318, bottom: 348 },
-      viewport: { left: 32, top: 96, width: 300, height: 260, right: 332, bottom: 356 },
-    })
-
-    expect(pos.left).toBe(40)
-    expect(pos.bottomEdge).toBe(348)
+      viewport: makeViewport(300, 260, { left: 32, top: 96 }),
+      left: 40,
+      bottomEdge: 348,
+    },
+  ] as const)('aligns the $placement panel inside $viewport', ({ left, bottomEdge, ...layout }) => {
+    const position = getThemeMenuPanelPosition(layout)
+    expect(position.left).toBe(left)
+    expect(position.bottomEdge).toBe(bottomEdge)
   })
 
   it('keeps the entire panel inside the viewport and above its trigger', () => {
     const pos = getThemeMenuPanelPosition({
       placement: 'mobile',
       anchorRect: { left: 380, right: 420, top: 790, bottom: 830 },
-      viewport: { left: 0, top: 0, width: 390, height: 844, right: 390, bottom: 844 },
+      viewport: makeViewport(390, 844),
     })
 
     expect(pos).toEqual({ left: 72, bottomEdge: 782, width: 310, maxHeight: 774 })
@@ -206,12 +199,12 @@ describe('ThemeSettingsMenu panel positioning', () => {
     expect(getThemeMenuPanelMaxHeight(
       'mobile',
       { left: 324, right: 480, top: 151, bottom: 195 },
-      { left: 0, top: 0, width: 740, height: 360, right: 740, bottom: 360 },
+      makeViewport(740, 360),
     )).toBe(344)
   })
 
   it('caps async growth at the trigger-anchored bottom edge', () => {
-    const viewport = { left: 0, top: 0, width: 1440, height: 920, right: 1440, bottom: 920 }
+    const viewport = makeViewport(1440, 920)
 
     expect(getThemeMenuPanelMaxHeight(
       'sidebar',

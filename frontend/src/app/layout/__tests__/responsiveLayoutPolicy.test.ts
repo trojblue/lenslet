@@ -22,14 +22,13 @@ function model(overrides: Partial<Parameters<typeof buildResponsiveLayoutModel>[
 }
 
 describe('responsiveLayoutPolicy', () => {
-  it('classifies the four layout modes at their boundaries', () => {
-    expect(resolveLayoutMode(320)).toBe('phone')
-    expect(resolveLayoutMode(480)).toBe('phone')
-    expect(resolveLayoutMode(481)).toBe('narrow')
-    expect(resolveLayoutMode(900)).toBe('narrow')
-    expect(resolveLayoutMode(901)).toBe('tablet')
-    expect(resolveLayoutMode(1180)).toBe('tablet')
-    expect(resolveLayoutMode(1181)).toBe('desktop')
+  it.each([
+    [320, 'phone'], [480, 'phone'],
+    [481, 'narrow'], [900, 'narrow'],
+    [901, 'tablet'], [1180, 'tablet'],
+    [1181, 'desktop'],
+  ] as const)('classifies %ipx as %s at the responsive boundary', (width, mode) => {
+    expect(resolveLayoutMode(width)).toBe(mode)
   })
 
   it('keeps ordinary desktop preferences effective without mutating them', () => {
@@ -122,9 +121,8 @@ describe('responsiveLayoutPolicy', () => {
     expect(desktop.effectiveRightOpen).toBe(true)
   })
 
-  it('suppresses sidebars during short-height states', () => {
-    const short = model({ viewportWidth: 1024, viewportHeight: 430 })
-
+  it.each(['none', 'viewer'] as const)('suppresses sidebars during short-height states (%s)', overlay => {
+    const short = model({ viewportWidth: 1024, viewportHeight: 430, overlay })
     expect(short.shortHeight).toBe(true)
     expect(short.leftSuppressionReason).toBe('short-height')
     expect(short.rightSuppressionReason).toBe('short-height')
@@ -149,18 +147,9 @@ describe('responsiveLayoutPolicy', () => {
   })
 
   it('covers both panels in Compare without resizing the gallery underneath', () => {
-    const normal = model({
-      overlay: 'none',
-      viewportWidth: 900,
-      leftPreferredWidth: 760,
-      rightPreferredWidth: 900,
-    })
-    const compare = model({
-      overlay: 'compare',
-      viewportWidth: 900,
-      leftPreferredWidth: 760,
-      rightPreferredWidth: 900,
-    })
+    const oversized = { viewportWidth: 900, leftPreferredWidth: 760, rightPreferredWidth: 900 }
+    const normal = model(oversized)
+    const compare = model({ ...oversized, overlay: 'compare' })
 
     expect(normal.effectiveLeftOpen).toBe(true)
     expect(normal.effectiveRightOpen).toBe(true)
@@ -174,36 +163,24 @@ describe('responsiveLayoutPolicy', () => {
 
   it('does not force overlay sidebars onto layouts where normal policy suppresses them', () => {
     const phone = model({ viewportWidth: 390, viewportHeight: 700, overlay: 'viewer' })
-    const short = model({ viewportWidth: 1024, viewportHeight: 430, overlay: 'viewer' })
 
     expect(phone.mode).toBe('phone')
     expect(phone.effectiveLeftOpen).toBe(false)
     expect(phone.effectiveRightOpen).toBe(false)
     expect(phone.overlayInsets).toEqual({ left: 0, right: 0 })
     expect(phone.shellReserves.mobileDrawerHeightPx).toBe(0)
-    expect(short.shortHeight).toBe(true)
-    expect(short.leftSuppressionReason).toBe('short-height')
-    expect(short.rightSuppressionReason).toBe('short-height')
-    expect(short.overlayInsets).toEqual({ left: 0, right: 0 })
   })
 
-  it('declares shell reserves from policy constants', () => {
-    expect(model({ viewportWidth: 390, mobileSearchOpen: false }).shellReserves).toEqual({
-      toolbarHeightPx: 48,
-      mobileDrawerHeightPx: 165,
-    })
-    expect(model({ viewportWidth: 390, mobileSearchOpen: true }).shellReserves).toEqual({
-      toolbarHeightPx: 96,
-      mobileDrawerHeightPx: 165,
-    })
-    expect(model({ viewportWidth: 390, mobileDrawerOpen: false }).shellReserves).toEqual({
-      toolbarHeightPx: 48,
-      mobileDrawerHeightPx: 0,
-    })
-    expect(model({ viewportWidth: 1440, mobileSearchOpen: true }).shellReserves).toEqual({
-      toolbarHeightPx: 44,
-      mobileDrawerHeightPx: 0,
-    })
+  it.each([
+    [{ viewportWidth: 390, mobileSearchOpen: false }, { toolbarHeightPx: 48, mobileDrawerHeightPx: 165 }],
+    [{ viewportWidth: 390, mobileSearchOpen: true }, { toolbarHeightPx: 96, mobileDrawerHeightPx: 165 }],
+    [{ viewportWidth: 390, mobileDrawerOpen: false }, { toolbarHeightPx: 48, mobileDrawerHeightPx: 0 }],
+    [{ viewportWidth: 1440, mobileSearchOpen: true }, { toolbarHeightPx: 44, mobileDrawerHeightPx: 0 }],
+  ] as const)('reserves toolbar and drawer space for %o', (screen, expected) => {
+    expect(model(screen).shellReserves).toEqual(expected)
+  })
+
+  it('changes the toolbar height at the narrow layout boundary', () => {
     expect(model({ viewportWidth: 900 }).shellReserves.toolbarHeightPx).toBe(48)
     expect(model({ viewportWidth: 901 }).shellReserves.toolbarHeightPx).toBe(44)
   })
@@ -236,33 +213,22 @@ describe('responsiveLayoutPolicy', () => {
     expect(model({ ...fixed, viewportWidth: 480, viewportHeight: 320 }).shellReserves.mobileDrawerHeightPx).toBe(61)
   })
 
-  it('uses the same policy for drag constraints', () => {
-    expect(resolveSidebarDragConstraint({
-      viewportWidth: 1440,
-      activeSide: 'right',
-      userLeftOpen: true,
-      userRightOpen: true,
-      leftPreferredWidth: 240,
-      rightPreferredWidth: 900,
-    })).toEqual({
-      minWidth: 280,
-      maxWidth: 660,
-      disabled: false,
-      suppressionReason: undefined,
-    })
-
-    expect(resolveSidebarDragConstraint({
-      viewportWidth: 320,
-      activeSide: 'left',
-      userLeftOpen: true,
-      userRightOpen: false,
-      leftPreferredWidth: 760,
-      rightPreferredWidth: 300,
-    })).toEqual({
-      minWidth: 260,
-      maxWidth: 0,
-      disabled: true,
-      suppressionReason: 'viewport-too-narrow',
-    })
+  it.each([
+    {
+      input: {
+        viewportWidth: 1440, activeSide: 'right', userLeftOpen: true, userRightOpen: true,
+        leftPreferredWidth: 240, rightPreferredWidth: 900,
+      },
+      expected: { minWidth: 280, maxWidth: 660, disabled: false, suppressionReason: undefined },
+    },
+    {
+      input: {
+        viewportWidth: 320, activeSide: 'left', userLeftOpen: true, userRightOpen: false,
+        leftPreferredWidth: 760, rightPreferredWidth: 300,
+      },
+      expected: { minWidth: 260, maxWidth: 0, disabled: true, suppressionReason: 'viewport-too-narrow' },
+    },
+  ] as const)('applies drag constraints to the $input.activeSide panel', ({ input, expected }) => {
+    expect(resolveSidebarDragConstraint(input)).toEqual(expected)
   })
 })

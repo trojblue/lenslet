@@ -1,49 +1,46 @@
 import asyncio
-from contextlib import asynccontextmanager
-from dataclasses import replace
 import json
-from pathlib import Path
 import threading
-from typing import AsyncIterator
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
-from httpx import ASGITransport, AsyncClient
-from PIL import Image
 import pytest
+from fastapi import FastAPI
+from httpx import AsyncClient
 
 from lenslet.server import BrowseAppOptions, LocalAppOptions, create_app, create_app_from_datasets
-from lenslet.web.context import get_app_context, get_app_runtime, replace_app_runtime
 from lenslet.web.auth import (
-    MutationPolicy,
     READ_ONLY_MUTATION_POLICY,
+    MutationPolicy,
     mutation_denial_payload,
     trusted_local_mutation_policy,
     trusted_write_origins_for_host,
 )
+from lenslet.web.context import get_app_runtime, replace_app_runtime
 from lenslet.web.presence_runtime import run_presence_prune_cycle
+from lenslet.web.runtime import AppRuntime
 from lenslet.web.sync.events import EventBroker
-from lenslet.web.sync.presence import PresenceCount, PresenceLeaseError, PresenceMetrics, PresenceScopeError, PresenceTracker
-
-LOCAL_ORIGIN = "http://localhost:7070"
+from lenslet.web.sync.presence import (
+    PresenceCount,
+    PresenceLeaseError,
+    PresenceMetrics,
+    PresenceScopeError,
+    PresenceTracker,
+)
+from tests.helpers import LOCAL_ORIGIN, app_client, local_client, make_image
 
 
 def _trusted_policy() -> MutationPolicy:
     return trusted_local_mutation_policy(trusted_write_origins_for_host("127.0.0.1", 7070))
 
 
-def _make_image(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (8, 6), color=(20, 40, 60)).save(path, format="JPEG")
-
-
 def _latest_presence_for_gallery(records: list[dict], gallery_id: str) -> dict | None:
-    latest = None
-    for record in records:
-        if record.get("event") != "presence":
-            continue
+    for record in reversed(records):
         data = record.get("data") or {}
-        if data.get("gallery_id") == gallery_id:
-            latest = data
-    return latest
+        if record.get("event") == "presence" and data.get("gallery_id") == gallery_id:
+            return data
+    return None
 
 
 class _FakeClock:
@@ -57,16 +54,20 @@ class _FakeClock:
         self.current += delta
 
 
-@asynccontextmanager
-async def _test_client(app) -> AsyncIterator[AsyncClient]:
-    async with app.router.lifespan_context(app):
-        transport = ASGITransport(app=app)
-        async with AsyncClient(
-            transport=transport,
-            base_url=LOCAL_ORIGIN,
-            headers={"Origin": LOCAL_ORIGIN},
-        ) as client:
-            yield client
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _FakeClock:
+    # Control lease expiry without freezing asyncio's own monotonic clock.
+    clock = _FakeClock()
+    monkeypatch.setattr("lenslet.web.sync.presence.time", clock)
+    return clock
+
+
+async def _presence(
+    client: AsyncClient, action: str, *, status: int = 200, **body: str,
+) -> dict[str, Any]:
+    response = await client.post(f"/presence/{action}", json=body)
+    assert response.status_code == status, response.text
+    return response.json()
 
 
 def _build_test_app(
@@ -75,8 +76,8 @@ def _build_test_app(
     presence_view_ttl: float = 1.0,
     presence_edit_ttl: float = 1.0,
     presence_prune_interval: float = 0.2,
-):
-    _make_image(root / "sample.jpg")
+) -> FastAPI:
+    make_image(root / "sample.jpg")
     return create_app(
         str(root),
         options=LocalAppOptions(
@@ -126,33 +127,28 @@ def test_presence_tracker_invariants_and_idempotence() -> None:
         tracker.move("/wrong", "/cats", "client-b", lease_2)
 
 
-def test_presence_routes_use_current_runtime_after_context_swap(tmp_path: Path) -> None:
-    app = _build_test_app(tmp_path, presence_view_ttl=30.0, presence_edit_ttl=30.0)
-    context = get_app_context(app)
-    old_broker = context.runtime.broker
-    new_broker = EventBroker(buffer_size=8)
-    new_runtime = replace(
-        context.runtime,
-        broker=new_broker,
-        presence=PresenceTracker(view_ttl=30.0, edit_ttl=30.0),
+def _fresh_runtime(app: FastAPI, ttl: float) -> AppRuntime:
+    return replace(
+        get_app_runtime(app),
+        broker=EventBroker(buffer_size=8),
+        presence=PresenceTracker(view_ttl=ttl, edit_ttl=ttl),
         presence_metrics=PresenceMetrics(),
     )
+
+
+@pytest.mark.anyio
+async def test_presence_routes_use_current_runtime_after_context_swap(tmp_path: Path) -> None:
+    app = _build_test_app(tmp_path, presence_view_ttl=30.0, presence_edit_ttl=30.0)
+    old_broker = get_app_runtime(app).broker
+    new_runtime = _fresh_runtime(app, ttl=30)
     replace_app_runtime(app, new_runtime)
 
-    async def _run() -> None:
-        transport = ASGITransport(app=app)
-        async with AsyncClient(
-            transport=transport,
-            base_url=LOCAL_ORIGIN,
-            headers={"Origin": LOCAL_ORIGIN},
-        ) as client:
-            response = await client.post("/presence/join", json={"gallery_id": "/sample.jpg"})
-            assert response.status_code == 200
-
-    asyncio.run(_run())
+    async with local_client(app, lifespan=False) as client:
+        response = await client.post("/presence/join", json={"gallery_id": "/sample.jpg"})
+        assert response.status_code == 200
 
     assert old_broker.replay(0) == []
-    records = new_broker.replay(0)
+    records = new_runtime.broker.replay(0)
     assert _latest_presence_for_gallery(records, "/sample.jpg") == {
         "gallery_id": "/sample.jpg",
         "viewing": 1,
@@ -160,62 +156,49 @@ def test_presence_routes_use_current_runtime_after_context_swap(tmp_path: Path) 
     }
 
 
-def test_presence_prune_loop_uses_current_runtime_after_context_swap(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.anyio
+async def test_presence_prune_loop_uses_current_runtime_after_context_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: _FakeClock,
 ) -> None:
-    # Control lease expiry without freezing asyncio's own monotonic clock.
-    clock = _FakeClock()
-    monkeypatch.setattr("lenslet.web.sync.presence.time", clock)
     app = _build_test_app(
         tmp_path,
         presence_view_ttl=0.08,
         presence_edit_ttl=0.08,
         presence_prune_interval=0.01,
     )
-    context = get_app_context(app)
-    old_broker = context.runtime.broker
-    new_broker = EventBroker(buffer_size=8)
-    new_runtime = replace(
-        context.runtime,
-        broker=new_broker,
-        presence=PresenceTracker(view_ttl=0.08, edit_ttl=0.08),
-        presence_metrics=PresenceMetrics(),
-    )
+    old_broker = get_app_runtime(app).broker
+    new_runtime = _fresh_runtime(app, ttl=0.08)
+    seen = asyncio.Event()
+    expired = asyncio.Event()
+    snapshot = new_runtime.presence.snapshot_counts
 
-    async def _run() -> None:
-        seen = asyncio.Event()
-        expired = asyncio.Event()
-        snapshot = new_runtime.presence.snapshot_counts
+    def observe_counts() -> dict[str, PresenceCount]:
+        counts = snapshot()
+        if "/after-swap" in counts:
+            seen.set()
+        elif seen.is_set():
+            expired.set()
+        return counts
 
-        def observe_counts() -> dict[str, PresenceCount]:
-            counts = snapshot()
-            if "/after-swap" in counts:
-                seen.set()
-            elif seen.is_set():
-                expired.set()
-            return counts
+    monkeypatch.setattr(new_runtime.presence, "snapshot_counts", observe_counts)
+    async with local_client(app) as client:
+        replace_app_runtime(app, new_runtime)
 
-        monkeypatch.setattr(new_runtime.presence, "snapshot_counts", observe_counts)
-        async with _test_client(app) as client:
-            replace_app_runtime(app, new_runtime)
+        response = await client.post("/presence/join", json={"gallery_id": "/after-swap"})
+        assert response.status_code == 200
 
-            response = await client.post("/presence/join", json={"gallery_id": "/after-swap"})
-            assert response.status_code == 200
+        await asyncio.wait_for(seen.wait(), timeout=1)
+        assert _latest_presence_for_gallery(new_runtime.broker.replay(0), "/after-swap") == {
+            "gallery_id": "/after-swap",
+            "viewing": 1,
+            "editing": 0,
+        }
 
-            await asyncio.wait_for(seen.wait(), timeout=1)
-            assert _latest_presence_for_gallery(new_broker.replay(0), "/after-swap") == {
-                "gallery_id": "/after-swap",
-                "viewing": 1,
-                "editing": 0,
-            }
-
-            clock.advance(0.1)
-            await asyncio.wait_for(expired.wait(), timeout=1)
-
-    asyncio.run(_run())
+        clock.advance(0.1)
+        await asyncio.wait_for(expired.wait(), timeout=1)
 
     assert old_broker.replay(0) == []
-    assert _latest_presence_for_gallery(new_broker.replay(0), "/after-swap") == {
+    assert _latest_presence_for_gallery(new_runtime.broker.replay(0), "/after-swap") == {
         "gallery_id": "/after-swap",
         "viewing": 0,
         "editing": 0,
@@ -239,117 +222,79 @@ def test_event_broker_replay_latest_event_returns_empty_without_replay_miss() ->
     assert replay[0].get("id") == second_id
 
 
-async def _run_presence_lifecycle_api(app) -> None:
-    async with _test_client(app) as client:
-        join = await client.post("/presence/join", json={"gallery_id": "/animals"})
-        assert join.status_code == 200
-        join_body = join.json()
-        lease_id = join_body["lease_id"]
-        client_id = join_body["client_id"]
-        assert join_body["gallery_id"] == "/animals"
-        assert join_body["viewing"] == 1
-        assert join_body["editing"] == 0
+@pytest.mark.anyio
+async def test_presence_lifecycle_routes(tmp_path: Path) -> None:
+    async with local_client(_build_test_app(tmp_path)) as client:
+        join = await _presence(client, "join", gallery_id="/animals")
+        lease = join["lease_id"]
+        assert join["gallery_id"] == "/animals"
+        assert join["viewing"] == 1
+        assert join["editing"] == 0
 
-        join_retry = await client.post(
-            "/presence/join",
-            json={"gallery_id": "/animals", "lease_id": lease_id},
+        retry = await _presence(client, "join", gallery_id="/animals", lease_id=lease)
+        assert retry["lease_id"] == lease
+        assert retry["client_id"] == join["client_id"]
+        assert retry["viewing"] == 1
+
+        moved = await _presence(
+            client, "move", from_gallery_id="/animals", to_gallery_id="/animals/cats", lease_id=lease,
         )
-        assert join_retry.status_code == 200
-        assert join_retry.json()["lease_id"] == lease_id
-        assert join_retry.json()["client_id"] == client_id
-        assert join_retry.json()["viewing"] == 1
+        assert moved["from_scope"]["gallery_id"] == "/animals"
+        assert moved["from_scope"]["viewing"] == 0
+        assert moved["to_scope"]["gallery_id"] == "/animals/cats"
+        assert moved["to_scope"]["viewing"] == 1
 
-        moved = await client.post(
-            "/presence/move",
-            json={
-                "from_gallery_id": "/animals",
-                "to_gallery_id": "/animals/cats",
-                "lease_id": lease_id,
-            },
+        bad_move = await _presence(
+            client, "move", status=409, from_gallery_id="/animals/cats",
+            to_gallery_id="/animals/dogs", lease_id="bad-lease",
         )
-        assert moved.status_code == 200
-        moved_body = moved.json()
-        assert moved_body["from_scope"]["gallery_id"] == "/animals"
-        assert moved_body["from_scope"]["viewing"] == 0
-        assert moved_body["to_scope"]["gallery_id"] == "/animals/cats"
-        assert moved_body["to_scope"]["viewing"] == 1
-
-        bad_move = await client.post(
-            "/presence/move",
-            json={
-                "from_gallery_id": "/animals/cats",
-                "to_gallery_id": "/animals/dogs",
-                "lease_id": "bad-lease",
-            },
+        assert bad_move["error"] == "invalid_lease"
+        bad_leave = await _presence(
+            client, "leave", status=409, gallery_id="/animals/cats", lease_id="bad-lease",
         )
-        assert bad_move.status_code == 409
-        assert bad_move.json()["error"] == "invalid_lease"
+        assert bad_leave["error"] == "invalid_lease"
 
-        bad_leave = await client.post(
-            "/presence/leave",
-            json={"gallery_id": "/animals/cats", "lease_id": "bad-lease"},
-        )
-        assert bad_leave.status_code == 409
-        assert bad_leave.json()["error"] == "invalid_lease"
-
-        leave = await client.post(
-            "/presence/leave",
-            json={"gallery_id": "/animals/cats", "lease_id": lease_id},
-        )
-        assert leave.status_code == 200
-        assert leave.json()["removed"] is True
-        assert leave.json()["viewing"] == 0
-
-        leave_again = await client.post(
-            "/presence/leave",
-            json={"gallery_id": "/animals/cats", "lease_id": lease_id},
-        )
-        assert leave_again.status_code == 200
-        assert leave_again.json()["removed"] is False
+        leave = await _presence(client, "leave", gallery_id="/animals/cats", lease_id=lease)
+        assert leave["removed"] is True
+        assert leave["viewing"] == 0
+        again = await _presence(client, "leave", gallery_id="/animals/cats", lease_id=lease)
+        assert again["removed"] is False
 
 
-def test_presence_lifecycle_routes(tmp_path: Path) -> None:
-    app = _build_test_app(tmp_path)
-    asyncio.run(_run_presence_lifecycle_api(app))
-
-
-def test_tabs_share_one_viewer_per_folder_but_move_and_leave_independently(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_tabs_share_one_viewer_per_folder_but_move_and_leave_independently(
+    tmp_path: Path,
+) -> None:
     app = _build_test_app(tmp_path, presence_view_ttl=30)
 
-    async def exercise() -> None:
-        async with _test_client(app) as client:
-            first = (await client.post("/presence/join", json={"gallery_id": "/one"})).json()
-            second = (await client.post("/presence/join", json={"gallery_id": "/one"})).json()
-            assert first["client_id"] == second["client_id"]
-            assert first["lease_id"] != second["lease_id"]
-            assert first["viewing"] == second["viewing"] == 1
+    async with local_client(app) as client:
+        first = await _presence(client, "join", gallery_id="/one")
+        second = await _presence(client, "join", gallery_id="/one")
+        assert first["client_id"] == second["client_id"]
+        assert first["lease_id"] != second["lease_id"]
+        assert first["viewing"] == second["viewing"] == 1
 
-            moved = await client.post("/presence/move", json={
-                "from_gallery_id": "/one", "to_gallery_id": "/two", "lease_id": second["lease_id"],
-            })
-            assert moved.json()["from_scope"]["viewing"] == moved.json()["to_scope"]["viewing"] == 1
-            for gallery, tab in (("/one", first), ("/two", second)):
-                payload = {"gallery_id": gallery, "lease_id": tab["lease_id"]}
-                renewed = (await client.post("/presence/join", json=payload)).json()
-                assert renewed["lease_id"] == tab["lease_id"]
-                assert renewed["viewing"] == 1
+        moved = await _presence(
+            client, "move", from_gallery_id="/one", to_gallery_id="/two", lease_id=second["lease_id"],
+        )
+        assert moved["from_scope"]["viewing"] == moved["to_scope"]["viewing"] == 1
+        for gallery, tab in (("/one", first), ("/two", second)):
+            renewed = await _presence(client, "join", gallery_id=gallery, lease_id=tab["lease_id"])
+            assert renewed["lease_id"] == tab["lease_id"]
+            assert renewed["viewing"] == 1
 
-            runtime = get_app_runtime(app)
-            assert runtime.presence.diagnostics()["active_clients"] == 1
-            assert runtime.presence.diagnostics()["active_scopes"] == 2
-            for gallery, tab in (("/two", second), ("/one", first)):
-                response = await client.post("/presence/leave", json={"gallery_id": gallery, "lease_id": tab["lease_id"]})
-                assert response.json()["viewing"] == 0
-                assert _latest_presence_for_gallery(runtime.broker.replay(0), gallery)["viewing"] == 0
-            assert runtime.presence.snapshot_counts() == {}
-            assert runtime.presence_metrics.snapshot()["invalid_lease_total"] == 0
-
-    asyncio.run(exercise())
+        runtime = get_app_runtime(app)
+        assert runtime.presence.diagnostics()["active_clients"] == 1
+        assert runtime.presence.diagnostics()["active_scopes"] == 2
+        for gallery, tab in (("/two", second), ("/one", first)):
+            leave = await _presence(client, "leave", gallery_id=gallery, lease_id=tab["lease_id"])
+            assert leave["viewing"] == 0
+            assert _latest_presence_for_gallery(runtime.broker.replay(0), gallery)["viewing"] == 0
+        assert runtime.presence.snapshot_counts() == {}
+        assert runtime.presence_metrics.snapshot()["invalid_lease_total"] == 0
 
 
-def test_expired_or_foreign_leases_cannot_remove_another_tab(monkeypatch: pytest.MonkeyPatch) -> None:
-    clock = _FakeClock()
-    monkeypatch.setattr("lenslet.web.sync.presence.time.monotonic", clock.monotonic)
+def test_expired_or_foreign_leases_cannot_remove_another_tab(clock: _FakeClock) -> None:
     tracker = PresenceTracker(view_ttl=10, edit_ttl=5)
     stale, _ = tracker.join("/one", "a")
     active, _ = tracker.join("/one", "a")
@@ -376,32 +321,27 @@ def test_expired_or_foreign_leases_cannot_remove_another_tab(monkeypatch: pytest
 
 
 @pytest.mark.parametrize("moved", [False, True])
-def test_page_exit_during_gallery_move(tmp_path: Path, moved: bool) -> None:
+@pytest.mark.anyio
+async def test_page_exit_during_gallery_move(tmp_path: Path, moved: bool) -> None:
     app = _build_test_app(tmp_path)
 
-    async def exercise() -> None:
-        async with _test_client(app) as client:
-            join = await client.post("/presence/join", json={"gallery_id": "/one"})
-            lease = join.json()["lease_id"]
-            move = {"from_gallery_id": "/one", "to_gallery_id": "/two", "lease_id": lease}
-            if moved:
-                assert (await client.post("/presence/move", json=move)).status_code == 200
+    async with local_client(app) as client:
+        join = await _presence(client, "join", gallery_id="/one")
+        lease = join["lease_id"]
+        move = {"from_gallery_id": "/one", "to_gallery_id": "/two", "lease_id": lease}
+        if moved:
+            await _presence(client, "move", **move)
 
-            leave = {"gallery_id": "/one", "pending_gallery_id": "/two", "lease_id": lease}
-            unrelated = {**leave, "gallery_id": "/other", "pending_gallery_id": "/third"}
-            rejected = await client.post("/presence/leave", json=unrelated)
-            assert rejected.status_code == 409
-            assert rejected.json()["error"] == "scope_mismatch"
-            response = await client.post("/presence/leave", json=leave)
-            assert response.status_code == 200
-            assert response.json()["removed"] is True
-            if not moved:
-                late = await client.post("/presence/move", json=move)
-                assert late.status_code == 409
-                assert late.json()["error"] == "invalid_lease"
-            assert get_app_runtime(app).presence.snapshot_counts() == {}
-
-    asyncio.run(exercise())
+        leave = {"gallery_id": "/one", "pending_gallery_id": "/two", "lease_id": lease}
+        unrelated = {**leave, "gallery_id": "/other", "pending_gallery_id": "/third"}
+        rejected = await _presence(client, "leave", status=409, **unrelated)
+        assert rejected["error"] == "scope_mismatch"
+        response = await _presence(client, "leave", **leave)
+        assert response["removed"] is True
+        if not moved:
+            late = await _presence(client, "move", status=409, **move)
+            assert late["error"] == "invalid_lease"
+        assert get_app_runtime(app).presence.snapshot_counts() == {}
 
 
 def _json_response_schema_ref(operation: dict, status_code: str) -> str:
@@ -409,103 +349,78 @@ def _json_response_schema_ref(operation: dict, status_code: str) -> str:
 
 
 def test_presence_routes_publish_modeled_openapi_contracts(tmp_path: Path) -> None:
-    schema = _build_test_app(tmp_path).openapi()
-    paths = schema["paths"]
-
-    join = paths["/presence/join"]["post"]
-    move = paths["/presence/move"]["post"]
-    leave = paths["/presence/leave"]["post"]
-
-    assert _json_response_schema_ref(join, "200") == "#/components/schemas/PresenceSessionResponse"
-    assert _json_response_schema_ref(move, "200") == "#/components/schemas/PresenceMoveResponse"
-    assert _json_response_schema_ref(leave, "200") == "#/components/schemas/PresenceLeaveResponse"
-    for operation in (join, move, leave):
+    paths = _build_test_app(tmp_path).openapi()["paths"]
+    for action, model in (
+        ("join", "PresenceSessionResponse"),
+        ("move", "PresenceMoveResponse"),
+        ("leave", "PresenceLeaveResponse"),
+    ):
+        operation = paths[f"/presence/{action}"]["post"]
+        assert _json_response_schema_ref(operation, "200") == f"#/components/schemas/{model}"
         assert _json_response_schema_ref(operation, "403") == "#/components/schemas/ErrorResponse"
-    assert "PresenceInvalidLeaseResponse" in json.dumps(join["responses"]["409"])
-    assert "PresenceInvalidLeaseResponse" in json.dumps(move["responses"]["409"])
-    assert "PresenceScopeMismatchResponse" in json.dumps(move["responses"]["409"])
-    assert "PresenceInvalidLeaseResponse" in json.dumps(leave["responses"]["409"])
-    assert "PresenceScopeMismatchResponse" in json.dumps(leave["responses"]["409"])
+        conflicts = json.dumps(operation["responses"]["409"])
+        assert "PresenceInvalidLeaseResponse" in conflicts
+        if action != "join":
+            assert "PresenceScopeMismatchResponse" in conflicts
 
 
-async def _run_read_only_presence_mutation_rejection(app) -> None:
-    async with _test_client(app) as client:
-        join = await client.post("/presence/join", json={"gallery_id": "/animals"})
-        assert join.status_code == 403
-        assert join.json() == mutation_denial_payload(READ_ONLY_MUTATION_POLICY)
-
-        move = await client.post(
-            "/presence/move",
-            json={
-                "from_gallery_id": "/animals",
-                "to_gallery_id": "/animals/cats",
-                "lease_id": "lease",
-            },
-        )
-        assert move.status_code == 403
-        assert move.json() == mutation_denial_payload(READ_ONLY_MUTATION_POLICY)
-
-        leave = await client.post(
-            "/presence/leave",
-            json={"gallery_id": "/animals", "lease_id": "lease"},
-        )
-        assert leave.status_code == 403
-        assert leave.json() == mutation_denial_payload(READ_ONLY_MUTATION_POLICY)
-
-
-def test_presence_mutations_follow_read_only_workspace_policy(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_presence_mutations_follow_read_only_workspace_policy(tmp_path: Path) -> None:
     app = create_app_from_datasets({"demo": [str(tmp_path / "sample.jpg")]})
-    asyncio.run(_run_read_only_presence_mutation_rejection(app))
+    async with local_client(app) as client:
+        for action, body in (
+            ("join", {"gallery_id": "/animals"}),
+            ("move", {
+                "from_gallery_id": "/animals", "to_gallery_id": "/animals/cats", "lease_id": "lease",
+            }),
+            ("leave", {"gallery_id": "/animals", "lease_id": "lease"}),
+        ):
+            denial = await _presence(client, action, status=403, **body)
+            assert denial == mutation_denial_payload(READ_ONLY_MUTATION_POLICY)
 
 
-async def _run_non_local_presence_mutation_rejection(app) -> None:
-    async with app.router.lifespan_context(app):
-        transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="https://public.trycloudflare.com") as client:
-            join = await client.post(
-                "/presence/join",
-                headers={"Host": "localhost:7070"},
-                json={"gallery_id": "/animals"},
-            )
+@pytest.mark.anyio
+async def test_presence_mutations_follow_origin_policy(tmp_path: Path) -> None:
+    app = _build_test_app(tmp_path)
+    async with app_client(app, base_url="https://public.trycloudflare.com") as client:
+        join = await client.post(
+            "/presence/join",
+            headers={"Host": "localhost:7070"},
+            json={"gallery_id": "/animals"},
+        )
 
     assert join.status_code == 403
     assert join.json() == mutation_denial_payload(_trusted_policy())
 
 
-def test_presence_mutations_follow_origin_policy(tmp_path: Path) -> None:
-    app = _build_test_app(tmp_path)
-    asyncio.run(_run_non_local_presence_mutation_rejection(app))
+@pytest.fixture
+def short_lease_app(tmp_path: Path) -> FastAPI:
+    return _build_test_app(
+        tmp_path, presence_view_ttl=0.2, presence_edit_ttl=0.2, presence_prune_interval=0.1,
+    )
 
 
-async def _run_idle_prune(app, *, clock: _FakeClock) -> None:
-    async with _test_client(app) as client:
-        join = await client.post("/presence/join", json={"gallery_id": "/idle"})
-        assert join.status_code == 200
-        lease_id = join.json()["lease_id"]
+def _prune_after(app: FastAPI, clock: _FakeClock, seconds: float) -> list[dict]:
+    runtime = get_app_runtime(app)
+    previous = runtime.presence.snapshot_counts()
+    clock.advance(seconds)
+    run_presence_prune_cycle(runtime.presence, runtime.broker, previous)
+    return runtime.broker.replay(0)
 
-        runtime = get_app_runtime(app)
-        previous = runtime.presence.snapshot_counts()
-        clock.advance(0.45)
-        run_presence_prune_cycle(runtime.presence, runtime.broker, previous)
-        broker = runtime.broker
-        replay = broker.replay(0)
-        idle_presence = _latest_presence_for_gallery(replay, "/idle")
-        assert idle_presence is not None
-        assert idle_presence["viewing"] == 0
-        assert idle_presence["editing"] == 0
 
-        leave = await client.post(
-            "/presence/leave",
-            json={"gallery_id": "/idle", "lease_id": lease_id},
-        )
-        assert leave.status_code == 200
-        assert leave.json()["removed"] is False
-
-def test_presence_prune_loop_cleans_idle_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    clock = _FakeClock()
-    monkeypatch.setattr("lenslet.web.sync.presence.time.monotonic", clock.monotonic)
-    app = _build_test_app(tmp_path, presence_view_ttl=0.2, presence_edit_ttl=0.2, presence_prune_interval=0.1)
-    asyncio.run(_run_idle_prune(app, clock=clock))
+@pytest.mark.anyio
+async def test_presence_prune_loop_cleans_idle_sessions(
+    short_lease_app: FastAPI, clock: _FakeClock,
+) -> None:
+    async with local_client(short_lease_app) as client:
+        join = await _presence(client, "join", gallery_id="/idle")
+        replay = _prune_after(short_lease_app, clock, 0.45)
+        idle = _latest_presence_for_gallery(replay, "/idle")
+        assert idle is not None
+        assert idle["viewing"] == 0
+        assert idle["editing"] == 0
+        leave = await _presence(client, "leave", gallery_id="/idle", lease_id=join["lease_id"])
+        assert leave["removed"] is False
 
 
 def test_presence_tracker_race_move_leave_touch_is_consistent() -> None:
@@ -595,22 +510,16 @@ def test_presence_tracker_race_move_leave_touch_is_consistent() -> None:
     assert not tracker.snapshot_counts()
 
 
-async def _run_presence_diagnostics_counters(app) -> None:
-    async with _test_client(app) as client:
-        join = await client.post("/presence/join", json={"gallery_id": "/diag"})
-        assert join.status_code == 200
-        lease_id = join.json()["lease_id"]
-
-        bad_move = await client.post(
-            "/presence/move",
-            json={
-                "from_gallery_id": "/diag",
-                "to_gallery_id": "/diag/sub",
-                "lease_id": "bad-lease",
-            },
+@pytest.mark.anyio
+async def test_presence_diagnostics_counters(tmp_path: Path) -> None:
+    app = _build_test_app(tmp_path)
+    async with local_client(app) as client:
+        join = await _presence(client, "join", gallery_id="/diag")
+        bad_move = await _presence(
+            client, "move", status=409, from_gallery_id="/diag",
+            to_gallery_id="/diag/sub", lease_id="bad-lease",
         )
-        assert bad_move.status_code == 409
-        assert bad_move.json()["error"] == "invalid_lease"
+        assert bad_move["error"] == "invalid_lease"
 
         broker = get_app_runtime(app).broker
         for i in range(620):
@@ -633,96 +542,47 @@ async def _run_presence_diagnostics_counters(app) -> None:
         assert health_presence.get("replay_miss_total", 0) >= 1
         assert "lifecycle_v2_enabled" not in health_presence
 
-        leave = await client.post(
-            "/presence/leave",
-            json={"gallery_id": "/diag", "lease_id": lease_id},
-        )
-        assert leave.status_code == 200
+        await _presence(client, "leave", gallery_id="/diag", lease_id=join["lease_id"])
 
 
-def test_presence_diagnostics_counters(tmp_path: Path) -> None:
-    app = _build_test_app(tmp_path)
-    asyncio.run(_run_presence_diagnostics_counters(app))
-
-
-async def _run_presence_multi_client_convergence(app, *, clock: _FakeClock) -> None:
-    async with _test_client(app) as client:
-        transport = ASGITransport(app=app)
-        async with AsyncClient(
-            transport=transport,
-            base_url=LOCAL_ORIGIN,
-            headers={"Origin": LOCAL_ORIGIN},
-        ) as other_client:
-            join_a = await client.post("/presence/join", json={"gallery_id": "/room"})
-            assert join_a.status_code == 200
-            lease_a_1 = join_a.json()["lease_id"]
-            client_a_id = join_a.json()["client_id"]
-
-            join_b = await other_client.post("/presence/join", json={"gallery_id": "/room"})
-            assert join_b.status_code == 200
-            lease_b = join_b.json()["lease_id"]
-            assert join_b.json()["client_id"] != client_a_id
-            assert join_b.json()["viewing"] == 2
-
-            refresh_a = await client.post("/presence/join", json={"gallery_id": "/room"})
-            assert refresh_a.status_code == 200
-            lease_a_2 = refresh_a.json()["lease_id"]
-            assert refresh_a.json()["client_id"] == client_a_id
-            assert lease_a_2 != lease_a_1
-            assert refresh_a.json()["viewing"] == 2
-
-            move_b = await other_client.post(
-                "/presence/move",
-                json={
-                    "from_gallery_id": "/room",
-                    "to_gallery_id": "/room/sub",
-                    "lease_id": lease_b,
-                },
-            )
-            assert move_b.status_code == 200
-            move_payload = move_b.json()
-            assert move_payload["from_scope"]["viewing"] == 1
-            assert move_payload["to_scope"]["viewing"] == 1
-
-            reconnect_touch = await other_client.post(
-                "/presence/join",
-                json={"gallery_id": "/room/sub", "lease_id": lease_b},
-            )
-            assert reconnect_touch.status_code == 200
-            assert reconnect_touch.json()["viewing"] == 1
-
-            leave_b = await other_client.post(
-                "/presence/leave",
-                json={"gallery_id": "/room/sub", "lease_id": lease_b},
-            )
-            assert leave_b.status_code == 200
-            assert leave_b.json()["removed"] is True
-            assert leave_b.json()["viewing"] == 0
-
-            runtime = get_app_runtime(app)
-            previous = runtime.presence.snapshot_counts()
-            clock.advance(0.55)
-            run_presence_prune_cycle(runtime.presence, runtime.broker, previous)
-            broker = runtime.broker
-            replay = broker.replay(0)
-            room_presence = _latest_presence_for_gallery(replay, "/room")
-            sub_presence = _latest_presence_for_gallery(replay, "/room/sub")
-            assert room_presence is not None
-            assert room_presence["viewing"] == 0
-            assert sub_presence is not None
-            assert sub_presence["viewing"] == 0
-
-            diagnostics = await client.get("/presence/diagnostics")
-            assert diagnostics.status_code == 200
-            diag_payload = diagnostics.json()
-            assert diag_payload["active_clients"] == 0
-            assert diag_payload["stale_pruned_total"] >= 1
-
-def test_presence_multi_client_refresh_move_reconnect_convergence(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.anyio
+async def test_presence_multi_client_refresh_move_reconnect_convergence(
+    short_lease_app: FastAPI, clock: _FakeClock,
 ) -> None:
-    clock = _FakeClock()
-    monkeypatch.setattr("lenslet.web.sync.presence.time.monotonic", clock.monotonic)
-    app = _build_test_app(tmp_path, presence_view_ttl=0.2, presence_edit_ttl=0.2, presence_prune_interval=0.1)
-    asyncio.run(_run_presence_multi_client_convergence(app, clock=clock))
+    async with (
+        local_client(short_lease_app) as client,
+        local_client(short_lease_app, lifespan=False) as peer,
+    ):
+        first = await _presence(client, "join", gallery_id="/room")
+        second = await _presence(peer, "join", gallery_id="/room")
+        assert second["client_id"] != first["client_id"]
+        assert second["viewing"] == 2
+
+        refresh = await _presence(client, "join", gallery_id="/room")
+        assert refresh["client_id"] == first["client_id"]
+        assert refresh["lease_id"] != first["lease_id"]
+        assert refresh["viewing"] == 2
+
+        lease = second["lease_id"]
+        move = await _presence(
+            peer, "move", from_gallery_id="/room", to_gallery_id="/room/sub", lease_id=lease,
+        )
+        assert move["from_scope"]["viewing"] == 1
+        assert move["to_scope"]["viewing"] == 1
+
+        reconnect = await _presence(peer, "join", gallery_id="/room/sub", lease_id=lease)
+        assert reconnect["viewing"] == 1
+        leave = await _presence(peer, "leave", gallery_id="/room/sub", lease_id=lease)
+        assert leave["removed"] is True
+        assert leave["viewing"] == 0
+
+        replay = _prune_after(short_lease_app, clock, 0.55)
+        for gallery in ("/room", "/room/sub"):
+            presence = _latest_presence_for_gallery(replay, gallery)
+            assert presence is not None
+            assert presence["viewing"] == 0
+
+        diagnostics = await client.get("/presence/diagnostics")
+        assert diagnostics.status_code == 200
+        assert diagnostics.json()["active_clients"] == 0
+        assert diagnostics.json()["stale_pruned_total"] >= 1

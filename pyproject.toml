@@ -1,9 +1,9 @@
 [project]
 name = "lenslet"
-version = "0.5.0"
+version = "0.5.1"
 description = "Browse image folders and Parquet datasets, compare model outputs and share annotations"
 readme = "README.md"
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.14"
 license = {text = "MIT"}
 authors = [
     {name = "yada", email = "trojblue@gmail.com"}
@@ -19,7 +19,6 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -27,28 +26,30 @@ classifiers = [
 ]
 
 dependencies = [
-    "fastapi>=0.135,<0.136",
-    "pydantic>=2.12,<2.13",
-    "uvicorn[standard]>=0.41,<0.42",
-    "pillow>=12.1,<13",
-    "pyarrow>=23.0,<24",
-    "tqdm>=4.67,<5",
-    "httpx>=0.27,<1",
+    "fastapi>=0.168.1,<0.169",
+    "pydantic>=2.14.4,<2.15",
+    "uvicorn[standard]>=0.57,<0.58",
+    "pillow>=13,<14",
+    # Recheck first reads on wide Linux tables before lifting this cap.
+    "pyarrow>=24,<25",
+    "tqdm>=4.70.2,<5",
+    "httpx>=0.29,<0.30",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "build>=1.2",
-    "pytest>=8.0",
-    "ruff>=0.6.9",
-    "playwright>=1.48.0",
+    "build>=1.6.1,<2",
+    "httpx2>=2.18.1,<2.19",  # Starlette TestClient
+    "pytest>=9.2,<10",
+    "ruff>=0.17.7,<0.18",
+    "playwright>=1.66,<1.67",
 ]
 s3 = [
-    "boto3>=1.34",
+    "boto3>=1.45.1,<2",
 ]
 remote = [
-    "unibox>=0.12",
-    "huggingface-hub>=0.25",
+    "boto3>=1.45.1,<2",
+    "huggingface-hub>=2.7,<3",
 ]
 embeddings = [
     "numpy>=1.26",
@@ -59,8 +60,8 @@ embeddings-faiss = [
 ]
 embed = [
     "numpy>=1.26",
-    "torch>=2",
-    "torchvision>=0.17",
+    "torch>=2.15,<3",
+    "torchvision>=0.29.2,<1",
 ]
 
 [project.scripts]
@@ -73,7 +74,7 @@ Documentation = "https://github.com/trojblue/lenslet/blob/main/docs/README.md"
 Releases = "https://github.com/trojblue/lenslet/releases"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
@@ -98,7 +99,7 @@ only-include = [
 artifacts = ["src/lenslet/frontend/**"]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 100
 src = ["src", "tests", "scripts"]
 extend-exclude = [
@@ -106,4 +107,4 @@ extend-exclude = [
 ]
 
 [tool.ruff.lint]
-select = ["E9", "F63", "F7", "F82"]
+select = ["E9", "F401", "F63", "F7", "F82", "F841"]

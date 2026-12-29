@@ -9,6 +9,7 @@ from ...storage.base import BrowseGenerationStorage, BrowseStorage, IndexingProg
 from ...workspace import Workspace
 from ..auth import TRUSTED_LOCAL_MUTATION_DENIAL_MESSAGE, request_can_mutate, request_can_switch_table_source
 from ..cache.browse import RecursiveBrowseCache
+from ..context import AppContext
 from .launch_session import workspace_detail_label
 from .options import StorageMode, StorageRefreshMode
 from ..generation import build_browse_generation_token
@@ -18,7 +19,6 @@ from ..models import (
     BrowseCacheHealthPayload,
     CompareExportHealthPayload,
     HealthResponse,
-    HotpathHealthPayload,
     IndexingHealthPayload,
     LabelsHealthPayload,
     PresenceHealthPayload,
@@ -37,25 +37,12 @@ REFRESH_NOTE_TABLE_STATIC = "table mode is static"
 REFRESH_NOTE_PREINDEX_NO_WRITE = "preindex refresh disabled (no-write workspace)"
 
 
-def _presence_health_payload(runtime: AppRuntime) -> PresenceHealthPayload:
-    return PresenceHealthPayload.model_validate(
-        presence_runtime_payload(
-            presence=runtime.presence,
-            broker=runtime.broker,
-            metrics=runtime.presence_metrics,
-            prune_interval_seconds=runtime.presence_prune_interval,
-        )
-    )
-
-
 def _labels_health_payload(
     workspace: Workspace,
     runtime: AppRuntime,
     *,
-    writes_enabled: bool | None = None,
+    writes_enabled: bool,
 ) -> LabelsHealthPayload:
-    if writes_enabled is None:
-        writes_enabled = workspace.can_write
     if not writes_enabled:
         return LabelsHealthPayload(enabled=False)
     return LabelsHealthPayload(
@@ -66,36 +53,33 @@ def _labels_health_payload(
     )
 
 
-def _base_health_payload(
-    *,
+def build_health_payload(
     request: Request,
-    mode: StorageMode,
-    workspace_id: str,
-    storage_origin: str | None,
-    storage: BrowseStorage,
-    workspace: Workspace,
-    runtime: AppRuntime,
-    recursive_browse_cache: RecursiveBrowseCache | None,
+    context: AppContext,
+    *,
+    root: str | None = None,
+    datasets: list[str] | None = None,
+    total_images: int | None = None,
     launch_session: LaunchSessionPayload | None = None,
     refresh_mode: StorageRefreshMode | Literal["default"] = "default",
     static_refresh_note: str | None = None,
 ) -> HealthResponse:
+    workspace = context.workspace
+    storage = context.storage
+    runtime = context.runtime
     writes_enabled = request_can_mutate(request, writes_enabled=workspace.can_write)
     hotpath = runtime.hotpath_metrics.snapshot(storage)
-    hotpath = hotpath.model_copy(update={
-        "counters": {
-            **hotpath.counters,
-            **runtime.query_coordinator.diagnostics(),
-            **runtime.thumb_queue.diagnostics(),
-            "thumbnail_disk_budget_bytes": runtime.thumb_cache.max_disk_bytes if runtime.thumb_cache else 0,
-        },
-    })
+    hotpath.counters.update(runtime.query_coordinator.diagnostics())
+    hotpath.counters.update(runtime.thumb_queue.diagnostics())
+    hotpath.counters["thumbnail_disk_budget_bytes"] = (
+        runtime.thumb_cache.max_disk_bytes if runtime.thumb_cache else 0
+    )
     table_launch_status = _table_launch_status_payload(request, storage, workspace)
     if launch_session is not None and workspace.can_write and not writes_enabled:
         launch_session = launch_session.model_copy(update={"detail_label": workspace_detail_label("read-only")})
     refresh = _refresh_health_payload(
-        mode=mode,
-        storage_origin=storage_origin,
+        mode=context.storage_mode,
+        storage_origin=context.storage_origin,
         writes_enabled=writes_enabled,
         refresh_mode=refresh_mode,
         static_refresh_note=static_refresh_note,
@@ -108,15 +92,19 @@ def _base_health_payload(
         )
     return HealthResponse(
         ok=True,
-        mode=mode,
+        mode=context.storage_mode,
         can_write=writes_enabled,
-        workspace_id=workspace_id,
-        storage_origin=storage_origin,
+        workspace_id=request.app.state.workspace_id,
+        storage_origin=context.storage_origin,
+        root=root,
+        datasets=datasets,
+        total_images=total_images,
         refresh=refresh,
-        browse_cache=_browse_cache_health_payload(recursive_browse_cache),
+        browse_cache=_browse_cache_health_payload(context.recursive_browse_cache),
         compare_export=_compare_export_health_payload(),
         labels=_labels_health_payload(workspace, runtime, writes_enabled=writes_enabled),
-        presence=_presence_health_payload(runtime),
+        indexing=_indexing_health_payload(context.indexing, storage),
+        presence=PresenceHealthPayload.model_validate(presence_runtime_payload(runtime)),
         hotpath=hotpath,
         table_launch_status=table_launch_status,
         launch_session=launch_session,
@@ -135,12 +123,6 @@ def _workspace_mode(workspace: Workspace) -> str:
     return "memory"
 
 
-def _redacted_table_base_dir(base_dir: str | None) -> str | None:
-    if not base_dir:
-        return None
-    return "[local path]"
-
-
 def _table_launch_status_payload(
     request: Request,
     storage: BrowseStorage,
@@ -150,8 +132,6 @@ def _table_launch_status_payload(
     if not callable(status_fn):
         return None
     status = status_fn(workspace_mode=_workspace_mode(workspace))
-    skipped = status.skipped_rows
-    coverage = status.dimension_coverage
     return TableLaunchStatusPayload(
         source_column=status.source_column,
         source_column_id=status.source_column_id,
@@ -160,34 +140,21 @@ def _table_launch_status_payload(
         path_column=status.path_column,
         path_mode=status.path_mode,
         root_policy=status.root_policy,
-        base_dir=_redacted_table_base_dir(status.base_dir),
+        base_dir="[local path]" if status.base_dir else None,
         workspace_mode=status.workspace_mode,
         source_table_rows=status.source_table_rows,
         gallery_rows=status.gallery_rows,
-        skipped_rows=TableSkippedRowsPayload(
-            total=skipped.total,
-            local_disabled=skipped.local_disabled,
-            local_outside_root=skipped.local_outside_root,
-            local_resolved_outside_root=skipped.local_resolved_outside_root,
-            local_missing=skipped.local_missing,
-            other=skipped.other,
-        ),
+        skipped_rows=TableSkippedRowsPayload.model_validate(status.skipped_rows, from_attributes=True),
         media_source_kind=status.media_source_kind,
-        dimension_coverage=TableDimensionCoveragePayload(
-            known=coverage.known,
-            missing=coverage.missing,
-            total=coverage.total,
+        dimension_coverage=TableDimensionCoveragePayload.model_validate(
+            status.dimension_coverage, from_attributes=True,
         ),
         dimension_cache_policy=status.dimension_cache_policy,
         dimension_write_policy=status.dimension_write_policy,
         original_media_policy=status.original_media_policy.to_payload(),
         warnings=list(status.warnings),
         source_refresh=(
-            TableSourceRefreshPayload(
-                state=status.source_refresh.state,
-                generation=status.source_refresh.generation,
-                message=status.source_refresh.message,
-            )
+            TableSourceRefreshPayload.model_validate(status.source_refresh, from_attributes=True)
             if status.source_refresh is not None
             else None
         ),

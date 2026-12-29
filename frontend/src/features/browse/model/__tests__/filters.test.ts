@@ -19,17 +19,13 @@ import {
   setUrlContainsFilter,
   setWidthCompareFilter,
 } from '../filters'
+import { makeItem } from '../../../../lib/__tests__/fixtures'
 import type { BrowseItemPayload } from '../../../../lib/types'
 
-const baseItem = (overrides: Partial<BrowseItemPayload>): BrowseItemPayload => ({
-  path: 'a',
-  name: 'a',
-  mime: 'image/jpeg',
+const baseItem = (overrides: Partial<BrowseItemPayload>) => makeItem('a', {
   width: 0,
   height: 0,
   size: 0,
-  has_thumbnail: true,
-  has_metadata: true,
   notes: null,
   url: null,
   ...overrides,

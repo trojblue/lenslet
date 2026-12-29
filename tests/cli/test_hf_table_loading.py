@@ -6,8 +6,10 @@ from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from lenslet.cli.hf_table import (
+    RemoteTableLoadResult,
     load_hf_parquet_table,
     parse_hf_table_uri,
     select_hf_parquet_files,
@@ -17,6 +19,34 @@ from lenslet.cli.hf_table import (
 def _write_parquet(path: Path, data: dict[str, list[object]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.table(data), path)
+
+
+def _load_shards(
+    monkeypatch: pytest.MonkeyPatch,
+    uri: str,
+    revision: str,
+    shards: dict[str, Path],
+    *,
+    extra_files: tuple[str, ...] = (),
+) -> RemoteTableLoadResult:
+    calls: list[tuple[str, str, str, str]] = []
+
+    class Hub:
+        def list_repo_files(self, repo_id: str, *, repo_type: str, revision: str) -> list[str]:
+            calls.append(("list", repo_id, repo_type, revision))
+            return [*extra_files, *shards]
+
+    def download(repo_id: str, filename: str, *, repo_type: str, revision: str) -> str:
+        calls.append((filename, repo_id, repo_type, revision))
+        return str(shards[filename])
+
+    hub = SimpleNamespace(HfApi=Hub, hf_hub_download=download)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    result = load_hf_parquet_table(uri)
+    assert calls == [("list", "owner/repo", "dataset", revision)] + [
+        (filename, "owner/repo", "dataset", revision) for filename in shards
+    ]
+    return result
 
 
 def test_parse_hf_table_uri_supports_dataset_prefix_path_and_revision() -> None:
@@ -35,19 +65,13 @@ def test_select_hf_parquet_files_defaults_to_all_parquet_files() -> None:
         "notes/example.json",
     ]
 
-    assert select_hf_parquet_files(files, "") == (
-        "data/train-00000.parquet",
-        "data/train-00001.parquet",
-    )
-    assert select_hf_parquet_files(files, "data") == (
-        "data/train-00000.parquet",
-        "data/train-00001.parquet",
-    )
+    expected = ("data/train-00000.parquet", "data/train-00001.parquet")
+    assert select_hf_parquet_files(files, "") == expected
+    assert select_hf_parquet_files(files, "data") == expected
 
 
 def test_load_hf_parquet_table_reads_shards_without_datasets_cast(
-    monkeypatch,
-    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     shard_a = tmp_path / "s3key=train" / "train-00000.parquet"
     shard_b = tmp_path / "s3key=train" / "train-00001.parquet"
@@ -69,48 +93,24 @@ def test_load_hf_parquet_table_reads_shards_without_datasets_cast(
             "extra_label": ["kept"],
         },
     )
-    calls: list[tuple[str, str | None, str | None, str | None]] = []
 
-    class _FakeHfApi:
-        def list_repo_files(self, repo_id, *, repo_type=None, revision=None):
-            calls.append(("list", repo_id, repo_type, revision))
-            return [
-                "README.md",
-                "data/train-00000.parquet",
-                "data/train-00001.parquet",
-            ]
-
-    def _fake_download(repo_id, filename, *, repo_type=None, revision=None):
-        calls.append((filename, repo_id, repo_type, revision))
-        return {
-            "data/train-00000.parquet": str(shard_a),
-            "data/train-00001.parquet": str(shard_b),
-        }[filename]
-
-    monkeypatch.setitem(
-        sys.modules,
-        "huggingface_hub",
-        SimpleNamespace(HfApi=_FakeHfApi, hf_hub_download=_fake_download),
+    result = _load_shards(
+        monkeypatch,
+        "hf://owner/repo@rev1",
+        "rev1",
+        {"data/train-00000.parquet": shard_a, "data/train-00001.parquet": shard_b},
+        extra_files=("README.md",),
     )
-
-    result = load_hf_parquet_table("hf://owner/repo@rev1")
-
     assert result.source_column == "s3key"
     assert result.table.num_rows == 2
     assert "score" in result.table.schema.names
     assert "extra_label" in result.table.schema.names
     assert result.table["score"].to_pylist() == [0.5, None]
     assert result.table["extra_label"].to_pylist() == [None, "kept"]
-    assert calls == [
-        ("list", "owner/repo", "dataset", "rev1"),
-        ("data/train-00000.parquet", "owner/repo", "dataset", "rev1"),
-        ("data/train-00001.parquet", "owner/repo", "dataset", "rev1"),
-    ]
 
 
 def test_load_hf_parquet_table_prefers_image_url_over_page_source_url(
-    monkeypatch,
-    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     shard = tmp_path / "train-00000.parquet"
     _write_parquet(
@@ -129,28 +129,7 @@ def test_load_hf_parquet_table_prefers_image_url_over_page_source_url(
         },
     )
 
-    class _FakeHfApi:
-        def list_repo_files(self, repo_id, *, repo_type=None, revision=None):
-            assert repo_id == "owner/repo"
-            assert repo_type == "dataset"
-            assert revision == "main"
-            return ["data/train-00000.parquet"]
-
-    def _fake_download(repo_id, filename, *, repo_type=None, revision=None):
-        assert (repo_id, filename, repo_type, revision) == (
-            "owner/repo",
-            "data/train-00000.parquet",
-            "dataset",
-            "main",
-        )
-        return str(shard)
-
-    monkeypatch.setitem(
-        sys.modules,
-        "huggingface_hub",
-        SimpleNamespace(HfApi=_FakeHfApi, hf_hub_download=_fake_download),
+    result = _load_shards(
+        monkeypatch, "hf://owner/repo", "main", {"data/train-00000.parquet": shard},
     )
-
-    result = load_hf_parquet_table("hf://owner/repo")
-
     assert result.source_column == "image_url"

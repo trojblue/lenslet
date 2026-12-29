@@ -36,12 +36,15 @@
 .inspector-filename-row,
 .inspector-copy-row {
   --row-action: 24px;
+  --disclosure-width: 0px;
   position: relative;
 }
 
+.inspector-copy-row[data-clipped],
+.inspector-filename-row[data-clipped] { --disclosure-width: var(--row-action); }
+
 .inspector-filename-row {
   --row-height: 36px;
-  --disclosure-width: 0px;
 }
 
 .inspector-filename-copy {
@@ -56,7 +59,10 @@
   border-radius: 4px;
 }
 
-.inspector-filename-row:not([data-expanded]) .inspector-filename-copy:is(:hover, :focus-visible) .inspector-filename {
+.inspector-filename-row:not([data-expanded]) .inspector-filename-copy:is(:hover, :focus-visible) .inspector-filename,
+.inspector-copy-row:not([data-expanded]) .inspector-copy-value:is(:hover, :focus-visible):not(:disabled) .ui-kv-value,
+.inspector-scroll-value:hover,
+.ui-json-key:hover {
   text-decoration: underline dotted;
   text-underline-offset: 2px;
 }
@@ -141,12 +147,6 @@
 }
 
 .inspector-panel details[open] > summary::before { transform: translateY(-2px) rotate(45deg); }
-
-.selection-summary {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
 
 /* A gallery preview sits above the filename, or alongside it in a short window. */
 .inspector-preview-shell:not([hidden]) {
@@ -411,7 +411,11 @@
 }
 
 .inspector-panel .ui-code-block {
+  background: var(--surface-inset);
+  color: var(--muted);
   border: none;
+  border-radius: var(--radius);
+  font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.45;
   padding: 8px 10px;
@@ -419,6 +423,7 @@
 }
 
 .inspector-panel .ui-code-block-resizable {
+  resize: vertical;
   min-height: 42px;
   max-height: 70vh;
 }
@@ -430,6 +435,8 @@
   cursor: copy;
 }
 
+.ui-json-key:hover { color: var(--text); }
+
 .metadata-message {
   display: grid;
   align-items: safe center;
@@ -440,6 +447,7 @@
 
 .inspector-panel .metadata-feedback,
 .inspector-panel .ui-json-key-toast {
+  position: absolute;
   z-index: 11;
   font-size: 12px;
   color: var(--text);
@@ -453,11 +461,15 @@
   pointer-events: none;
 }
 
-.metadata-feedback,
 .inspector-panel .ui-json-key-toast {
-  position: absolute;
   inset: 4px 8px auto auto;
+  border: 1px solid var(--border);
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.12);
 }
+
+.metadata-table-feedback { inset: 0 12px auto auto; }
+.metadata-feedback:empty,
+.inspector-panel .ui-json-key-toast:empty { opacity: 0; }
 
 /* Keep a removed editor's keyboard focus clear of the remaining controls. */
 .inspector-edit-notice {
@@ -521,15 +533,6 @@
   padding: 0;
 }
 
-.metadata-feedback:empty,
-.inspector-panel .ui-json-key-toast:empty { opacity: 0; }
-
-.metadata-table-feedback {
-  inset: 0 12px auto auto;
-  padding: 0 0 0 4px;
-  background: var(--panel);
-}
-
 .metadata-summary {
   display: flex;
   flex-wrap: wrap;
@@ -585,6 +588,13 @@
   font-variant-numeric: tabular-nums;
 }
 
+.ui-kv-row { justify-content: space-between; }
+.ui-kv-label { color: var(--muted); }
+.ui-kv-value {
+  font-family: var(--font-sans);
+  color: var(--text);
+}
+
 .inspector-copy-row[data-highlighted] :is(.ui-kv-label, .ui-kv-value) { color: var(--accent-hover); }
 
 .inspector-panel .ui-kv-row > * {
@@ -594,10 +604,7 @@
 
 .inspector-copy-row {
   --row-height: 26px;
-  --disclosure-width: 0px;
 }
-.inspector-copy-row[data-clipped],
-.inspector-filename-row[data-clipped] { --disclosure-width: var(--row-action); }
 
 .inspector-static-value,
 .inspector-panel .inspector-copy-value {
@@ -626,10 +633,6 @@
 .inspector-field-list :is(.inspector-copy-value, .inspector-static-value) { padding-block: 3px; }
 .inspector-copy-value:disabled { cursor: default; opacity: 1; }
 .inspector-copy-value:is(:hover, :focus-visible):not(:disabled) { background: var(--surface); }
-.inspector-copy-row:not([data-expanded]) .inspector-copy-value:is(:hover, :focus-visible):not(:disabled) .ui-kv-value {
-  text-decoration: underline dotted;
-  text-underline-offset: 2px;
-}
 .inspector-copied {
   position: absolute;
   top: calc((var(--row-height) - 14px) / 2);
@@ -656,22 +659,21 @@
   overflow: auto;
   scrollbar-width: thin;
 }
-.inspector-copy-row[data-expanded] .ui-kv-label {
-  display: block;
-  grid-column: 1 / -1;
-  margin-inline-end: calc(18px + var(--row-action));
-  min-height: calc(var(--row-height) - 8px);
-  align-content: center;
-  overflow: visible;
-  white-space: normal;
-}
-
+.inspector-copy-row[data-expanded] .ui-kv-label,
 .inspector-panel .inspector-copy-row[data-expanded] .ui-kv-value {
   display: block;
   grid-column: 1 / -1;
   margin-inline-end: calc(18px + var(--row-action));
-  max-height: none;
   overflow: visible;
+}
+.inspector-copy-row[data-expanded] .ui-kv-label {
+  min-height: calc(var(--row-height) - 8px);
+  align-content: center;
+  white-space: normal;
+}
+
+.inspector-panel .inspector-copy-row[data-expanded] .ui-kv-value {
+  max-height: none;
   white-space: pre-wrap;
   user-select: text;
 }
@@ -733,8 +735,6 @@
 .inspector-scroll-value:hover {
   background: var(--surface-hover);
   color: var(--text);
-  text-decoration: underline dotted;
-  text-underline-offset: 2px;
 }
 
 .inspector-panel .ui-kv-value,
@@ -909,7 +909,8 @@
   scroll-margin-block-end: 6px;
 }
 .notes-conflict:has(.notes-context) { --review-heading: 26px; }
-.notes-review-scope {
+.notes-review-scope,
+.notes-review-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -923,9 +924,6 @@
   top: 0;
   z-index: 1;
   height: var(--review-heading);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   color: var(--danger);
 }
 
@@ -947,6 +945,8 @@
 }
 
 .selection-summary {
+  display: flex;
+  align-items: center;
   color: var(--muted);
   font-size: 12px;
   gap: 12px;

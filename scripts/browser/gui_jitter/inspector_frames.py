@@ -17,17 +17,14 @@ from scripts.browser.gui_jitter.painted_frames import (
 from scripts.browser.gui_jitter.shared import require_dict_snapshot, wait_for_grid, wait_for_selectable_cell
 from scripts.smoke_harness import SmokeFailure
 
+_STAR_ACTIONS = ("1 star", "2 stars", "3 stars", "4 stars", "5 stars")
 _COMMON_ACTIONS = (
     "Reorder Metadata",
     "Metadata",
     "Reorder Basics",
     "Basics",
     "Find similar",
-    "1 star",
-    "2 stars",
-    "3 stars",
-    "4 stars",
-    "5 stars",
+    *_STAR_ACTIONS,
     "Reorder Notes & Tags",
     "Notes & Tags",
 )
@@ -499,12 +496,7 @@ def summarize_inspector_hard_reset_trace(
         if expected_prompt not in str(_surface(surfaces, "quick_view").get("text") or ""):
             violations.append(f"frame {frame_index}: Quick View lost {expected_prompt!r}")
         image = preview.get("image")
-        if not isinstance(image, dict) or not (
-            image.get("complete") is True
-            and int(image.get("naturalWidth") or 0) > 0
-            and int(image.get("naturalHeight") or 0) > 0
-            and _rgb_matches(image.get("rgb"), expected_rgb)
-        ):
+        if not isinstance(image, dict) or not _decoded(image) or not _rgb_matches(image.get("rgb"), expected_rgb):
             violations.append(f"frame {frame_index}: hard-reset target preview was not decoded")
         elif image.get("token") not in staged_image_tokens:
             violations.append(
@@ -630,7 +622,7 @@ def summarize_empty_metadata_trace(
         if not section.get("visible") or not header.get("visible"):
             violations.append("metadata section disappeared during manual load")
             continue
-        actions = {a["label"] for a in panel.get("inspectorActions", []) if a["visible"]}
+        actions = _visible_actions(panel)
         if _data_attribute(panel, "data-inspector-metadata-state") != "loaded":
             pending += 1
             if empty or "Load metadata" not in actions or "No embedded metadata" in section["text"]:
@@ -646,6 +638,94 @@ def summarize_empty_metadata_trace(
     if not pending or not empty or pending + empty != summary.get("decoded_pixel_frames"):
         violations.append("missing pending or settled empty-metadata frames with decoded pixels")
     return {**summary, "pending_frames": pending, "empty_frames": empty}
+
+
+def _visible_actions(panel: dict[str, Any]) -> set[str]:
+    return {
+        action.get("label") for action in panel.get("inspectorActions") or []
+        if isinstance(action, dict) and action.get("visible") is True
+    }
+
+
+def _row_violations(panel: dict[str, Any], expected: dict[str, str]) -> list[str]:
+    metadata_error = _data_attribute(panel, "data-inspector-metadata-state") == "error"
+    item_error = _data_attribute(panel, "data-inspector-item-state") == "error"
+    rows = {
+        row["id"]: str(row.get("text") or "")
+        for row in panel.get("inspectorRows") or []
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+    }
+    violations = []
+    for key, value in expected.items():
+        if item_error and key.startswith(("basic:", "metric:")):
+            continue
+        actual = rows.get(key)
+        if metadata_error and key.startswith("quick:"):
+            if actual is None:
+                violations.append(f"terminal metadata row {key!r} was missing")
+            elif "—" not in actual:
+                violations.append(f"terminal metadata row {key!r} did not expose an unavailable value")
+        elif actual is None:
+            violations.append(f"required row {key!r} was missing")
+        elif str(value) not in actual:
+            violations.append(f"row {key!r} did not contain {value!r}")
+    return violations
+
+
+def _input_violations(
+    panel: dict[str, Any], expected: dict[str, str], sidecar_error: bool,
+) -> list[str]:
+    inputs = {
+        field["label"]: field for field in panel.get("inspectorInputs") or []
+        if isinstance(field, dict) and isinstance(field.get("label"), str)
+    }
+    violations = []
+    for label in ("Notes", "Tags"):
+        field = inputs.get(label)
+        if field is None:
+            violations.append(f"required {label} control was missing")
+        elif sidecar_error:
+            if field.get("disabled") is not True or field.get("terminalError") is not True:
+                violations.append(f"{label} did not expose its terminal error state")
+        else:
+            value = expected.get(label)
+            actual = str(field.get("value") or "")
+            if value is not None and actual != value:
+                violations.append(f"{label} value {actual!r} did not match {value!r}")
+            elif value is None and not actual.strip():
+                violations.append(f"{label} painted blank")
+    return violations
+
+
+def _decoded(image: dict[str, Any]) -> bool:
+    return (
+        image.get("complete") is True
+        and int(image.get("naturalWidth") or 0) > 0
+        and int(image.get("naturalHeight") or 0) > 0
+    )
+
+
+def _check_preview(
+    preview: dict[str, Any], path: str, rgb: tuple[int, int, int] | None, violations: list[str],
+) -> bool:
+    """Count matching pixel samples separately from path, readiness and opacity failures."""
+    state = _data_attribute(preview, "data-preview-state")
+    if state != "ready":
+        if state != "error":
+            violations.append(f"settled presentation exposed preview state {state!r}")
+        return False
+    image = preview.get("image")
+    if not isinstance(image, dict):
+        violations.append("ready preview had no image element")
+        return False
+    if image.get("path") != path:
+        violations.append("preview path did not match presented path")
+    if not _decoded(image) or str(image.get("opacity")) != "1":
+        violations.append("preview image was visible before decoded readiness")
+    if rgb and not _rgb_matches(image.get("rgb"), rgb):
+        violations.append("preview pixels did not match presented path")
+        return False
+    return True
 
 
 def summarize_inspector_identity_trace(
@@ -671,8 +751,6 @@ def summarize_inspector_identity_trace(
             continue
         surfaces = frame.get("surfaces")
         panel = _surface(surfaces, "panel")
-        preview = _surface(surfaces, "preview_card")
-        filename = _surface(surfaces, "filename")
         expected_path = marker.get("expectedPath")
         if not isinstance(expected_path, str):
             continue
@@ -692,147 +770,55 @@ def summarize_inspector_identity_trace(
                 f"presented path {presented_path!r} was neither retained {previous_path!r} "
                 f"nor target {expected_path!r}"
             )
-        elif presented_path == previous_path and previous_path != expected_path:
-            coherent_a_frames += 1
         elif presented_path == expected_path:
             coherent_b_frames += 1
+        else:
+            coherent_a_frames += 1
 
         panel_text = str(panel.get("text") or "")
-        filename_text = str(filename.get("text") or "")
         if presented_path:
-            expected_filename = presented_path.rsplit("/", 1)[-1]
-            if expected_filename not in filename_text:
+            filename = _surface(surfaces, "filename")
+            if presented_path.rsplit("/", 1)[-1] not in str(filename.get("text") or ""):
                 frame_violations.append("filename did not match the presented path")
-            stale_values = (
-                sentinel
-                for sentinel_path, sentinels in sentinels_by_path.items()
-                if sentinel_path != presented_path
+            if any(
+                sentinel and sentinel in panel_text
+                for path, sentinels in sentinels_by_path.items() if path != presented_path
                 for sentinel in sentinels
-            )
-            if any(value and value in panel_text for value in stale_values):
+            ):
                 frame_violations.append("panel mixed content from another Inspector identity")
 
-        metadata_error = _data_attribute(panel, "data-inspector-metadata-state") == "error"
-        item_error = _data_attribute(panel, "data-inspector-item-state") == "error"
-        sidecar_error = _data_attribute(panel, "data-inspector-sidecar-state") == "error"
-        expected_content = (expected_content_by_path or {}).get(presented_path)
-        if expected_content_by_path is not None and expected_content is None:
+        expected = (expected_content_by_path or {}).get(presented_path)
+        if expected_content_by_path is not None and expected is None:
             frame_violations.append("presented path had no expected-content specification")
-
-        rows = panel.get("inspectorRows")
-        if isinstance(rows, list) and any(
-            isinstance(row, dict) and row.get("placeholder") is True for row in rows
-        ):
+        content = expected or {}
+        sidecar_error = _data_attribute(panel, "data-inspector-sidecar-state") == "error"
+        rows = panel.get("inspectorRows") or []
+        if any(isinstance(row, dict) and row.get("placeholder") is True for row in rows):
             placeholder_frames += 1
             frame_violations.append("placeholder row replaced a settled Inspector row")
-        rows_by_id = {
-            row.get("id"): str(row.get("text") or "")
-            for row in rows or []
-            if isinstance(row, dict) and isinstance(row.get("id"), str)
-        }
-        if expected_content:
-            for row_id, expected_value in expected_content.get("rows", {}).items():
-                if metadata_error and row_id.startswith("quick:"):
-                    terminal_value = rows_by_id.get(row_id)
-                    if terminal_value is None:
-                        frame_violations.append(f"terminal metadata row {row_id!r} was missing")
-                    elif "—" not in terminal_value:
-                        frame_violations.append(
-                            f"terminal metadata row {row_id!r} did not expose an unavailable value"
-                        )
-                    continue
-                if item_error and (row_id.startswith("basic:") or row_id.startswith("metric:")):
-                    continue
-                actual_value = rows_by_id.get(row_id)
-                if actual_value is None:
-                    frame_violations.append(f"required row {row_id!r} was missing")
-                elif str(expected_value) not in actual_value:
-                    frame_violations.append(
-                        f"row {row_id!r} did not contain {expected_value!r}"
-                    )
-        inputs = panel.get("inspectorInputs")
-        inputs_by_label = {
-            input_state.get("label"): input_state
-            for input_state in inputs or []
-            if isinstance(input_state, dict) and isinstance(input_state.get("label"), str)
-        }
-        expected_inputs = expected_content.get("inputs", {}) if expected_content else {}
-        for label in ("Notes", "Tags"):
-            input_state = inputs_by_label.get(label)
-            if input_state is None:
-                frame_violations.append(f"required {label} control was missing")
-                continue
-            if sidecar_error:
-                if not (
-                    input_state.get("disabled") is True
-                    and input_state.get("terminalError") is True
-                ):
-                    frame_violations.append(f"{label} did not expose its terminal error state")
-                continue
-            expected_value = expected_inputs.get(label)
-            actual_value = str(input_state.get("value") or "")
-            if expected_value is not None and actual_value != expected_value:
-                frame_violations.append(
-                    f"{label} value {actual_value!r} did not match {expected_value!r}"
-                )
-            elif expected_value is None and not actual_value.strip():
-                frame_violations.append(f"{label} painted blank")
+        if content.get("rows"):
+            frame_violations.extend(_row_violations(panel, content["rows"]))
+        frame_violations.extend(_input_violations(panel, content.get("inputs", {}), sidecar_error))
+        preview = _surface(surfaces, "preview_card")
+        if _check_preview(preview, presented_path, rgb_by_path.get(presented_path), frame_violations):
+            decoded_pixel_frames += 1
 
-        preview_state = _data_attribute(preview, "data-preview-state")
-        image = preview.get("image")
-        if preview_state == "ready":
-            if not isinstance(image, dict):
-                frame_violations.append("ready preview had no image element")
-            else:
-                if image.get("path") != presented_path:
-                    frame_violations.append("preview path did not match presented path")
-                if (
-                    image.get("complete") is not True
-                    or int(image.get("naturalWidth") or 0) <= 0
-                    or int(image.get("naturalHeight") or 0) <= 0
-                    or str(image.get("opacity")) != "1"
-                ):
-                    frame_violations.append("preview image was visible before decoded readiness")
-                expected_rgb = rgb_by_path.get(presented_path)
-                if expected_rgb and not _rgb_matches(image.get("rgb"), expected_rgb):
-                    frame_violations.append("preview pixels did not match presented path")
-                else:
-                    decoded_pixel_frames += 1
-        elif preview_state != "error":
-            frame_violations.append(f"settled presentation exposed preview state {preview_state!r}")
-
-        actions = panel.get("inspectorActions")
-        visible_actions = {
-            action.get("label")
-            for action in actions or []
-            if isinstance(action, dict) and action.get("visible") is True
-        }
+        visible = _visible_actions(panel)
         if sidecar_error:
             if "Couldn’t load notes or tags." not in panel_text:
                 frame_violations.append("Notes and Tags load error was missing")
-            if "Retry loading" not in visible_actions:
+            if "Retry loading" not in visible:
                 frame_violations.append("Notes and Tags retry action disappeared")
-        if expected_content:
-            required_actions = set(expected_content.get("actions", ()))
-            required_actions.update(expected_content.get("metadata_actions", ()))
-            for missing_action in sorted(required_actions - visible_actions):
-                frame_violations.append(f"required action {missing_action!r} disappeared")
-        copied_feedback_owner = marker.get("copiedFeedbackOwnerPath")
-        if isinstance(copied_feedback_owner, str) and presented_path != copied_feedback_owner:
-            if any(
-                isinstance(action, dict)
-                and str(action.get("title") or "").lower().endswith(" copied")
-                for action in actions or []
-            ):
-                frame_violations.append("copied feedback leaked into another Inspector identity")
-        visible_star_actions = {
-            action.get("label")
-            for action in actions or []
-            if isinstance(action, dict)
-            and action.get("visible") is True
-            and action.get("label") in {"1 star", "2 stars", "3 stars", "4 stars", "5 stars"}
-        }
-        if len(visible_star_actions) != 5:
+        required = set(content.get("actions", ())).union(content.get("metadata_actions", ()))
+        for missing in sorted(required - visible):
+            frame_violations.append(f"required action {missing!r} disappeared")
+        owner = marker.get("copiedFeedbackOwnerPath")
+        if isinstance(owner, str) and owner != presented_path and any(
+            isinstance(action, dict) and str(action.get("title") or "").lower().endswith(" copied")
+            for action in panel.get("inspectorActions") or []
+        ):
+            frame_violations.append("copied feedback leaked into another Inspector identity")
+        if not visible.issuperset(_STAR_ACTIONS):
             frame_violations.append("one or more star actions disappeared")
 
         if frame_violations:

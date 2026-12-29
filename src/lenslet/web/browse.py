@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import io
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from dataclasses import replace
 from functools import lru_cache
-from typing import Any, Callable, Iterable, Mapping, cast
+from typing import Any, Callable, Iterable, Literal, Mapping, cast
 
 from fastapi import HTTPException, Request
 
@@ -19,7 +19,6 @@ from ..browse.query import (
     BrowseQueryRecord,
     BrowseQueryResult,
     BrowseQuerySpec,
-    DerivedMetricStatus,
     browse_analysis_query_key,
     browse_query_request_token,
     evaluate_browse_records,
@@ -56,7 +55,6 @@ from .models import (
     CategoricalFacetPayload,
     CategoricalValueFacetPayload,
     DerivedMetricStatusPayload,
-    DerivedMetricZStatPayload,
     BrowseFieldCapabilitiesPayload,
     FieldCapabilitiesPayload,
     FieldCapabilityPayload,
@@ -238,15 +236,32 @@ def build_item_payload(
         sidecar_state = query_sidecar
     if source is None:
         source = getattr(cached, "source", None)
-    canonical = canonical_item_path(cached.path)
     metrics = normalize_metric_mapping(getattr(cached, "metrics", None))
     mutable_metrics = normalize_metric_mapping(sidecar_state.get("metrics"))
     if mutable_metrics:
         metrics = metrics or {}
         metrics.update(mutable_metrics)
-    metric_labels = getattr(cached, "metric_labels", None)
-    if categoricals is None:
-        categoricals = getattr(cached, "categoricals", None)
+    return _item_payload(
+        cached,
+        sidecar_state,
+        source=source,
+        metrics=metrics,
+        mutable_metric_keys=sorted(mutable_metrics or {}),
+        categoricals=categoricals if categoricals is not None else getattr(cached, "categoricals", None),
+        show_source=show_source,
+    )
+
+
+def _item_payload(
+    cached: BrowseItemRecord,
+    sidecar_state: SidecarState,
+    *,
+    source: str | None,
+    metrics: dict[str, float] | None,
+    mutable_metric_keys: list[str],
+    categoricals: dict[str, str] | None,
+    show_source: bool,
+) -> BrowseItemPayload:
     url = getattr(cached, "url", None)
     policy_source = url or source
     original_media = build_original_media_policy(
@@ -257,17 +272,14 @@ def build_item_payload(
         direct_browser_preferred=bool(url),
         local_streaming_available=policy_source is not None and not url,
     )
-    added_at = _added_at(float(getattr(cached, "mtime", 0) or 0))
     return BrowseItemPayload(
-        path=canonical,
+        path=canonical_item_path(cached.path),
         name=cached.name,
         mime=cached.mime,
         width=cached.width,
         height=cached.height,
         size=cached.size,
-        has_thumbnail=True,
-        has_metadata=True,
-        added_at=added_at,
+        added_at=_added_at(float(getattr(cached, "mtime", 0) or 0)),
         version=sidecar_version(sidecar_state),
         star=normalize_rating(sidecar_state.get("star")),
         notes=sidecar_state.get("notes", ""),
@@ -275,8 +287,8 @@ def build_item_payload(
         url=url if show_source else None,
         source=source if show_source else None,
         metrics=metrics,
-        mutable_metric_keys=sorted(mutable_metrics or {}),
-        metric_labels=metric_labels or None,
+        mutable_metric_keys=mutable_metric_keys,
+        metric_labels=getattr(cached, "metric_labels", None) or None,
         categoricals=categoricals or None,
         original_media=original_media.to_payload(),
     )
@@ -314,129 +326,60 @@ def build_table_query_item_payload(
     show_source: bool,
 ) -> BrowseItemPayload:
     """Build one table window DTO from its already-projected row snapshot."""
-    sidecar_state = cast(SidecarState, cached.sidecar_snapshot)
-    source = cached.source if show_source else None
-    policy_source = cached.url or cached.source
-    original_media = build_original_media_policy(
-        policy_source,
-        show_source=show_source,
-        proxy_available=policy_source is not None,
-        direct_browser_allowed=bool(cached.url),
-        direct_browser_preferred=bool(cached.url),
-        local_streaming_available=policy_source is not None and not cached.url,
-    )
-    mtime = float(cached.mtime or 0)
-    return BrowseItemPayload(
-        path=canonical_item_path(cached.path),
-        name=cached.name,
-        mime=cached.mime,
-        width=cached.width,
-        height=cached.height,
-        size=cached.size,
-        has_thumbnail=True,
-        has_metadata=True,
-        added_at=_added_at(mtime),
-        version=sidecar_version(sidecar_state),
-        star=normalize_rating(sidecar_state.get("star")),
-        notes=sidecar_state.get("notes", ""),
-        tags=sidecar_state.get("tags", []),
-        url=cached.url if show_source else None,
-        source=source,
+    return _item_payload(
+        cached,
+        cast(SidecarState, cached.sidecar_snapshot),
+        source=cached.source,
         metrics=cached.metrics or None,
         mutable_metric_keys=list(cached.mutable_metric_keys),
-        metric_labels=cached.metric_labels or None,
-        categoricals=cached.categoricals or None,
-        original_media=original_media.to_payload(),
+        categoricals=cached.categoricals,
+        show_source=show_source,
     )
 
 
 def categoricals_for_cached_item(storage: BrowseStorage, cached: BrowseItemRecord) -> dict[str, str] | None:
     getter = getattr(storage, "categoricals_for_path", None)
     if callable(getter):
-        categoricals = getter(cached.path)
-        return categoricals or None
-    categoricals = getattr(cached, "categoricals", None)
-    return categoricals or None
+        return getter(cached.path) or None
+    return getattr(cached, "categoricals", None) or None
 
 
-def _categorical_keys_from_cached_items(cached_items: Iterable[Any]) -> list[str]:
-    categorical_keys: set[str] = set()
-    for cached in cached_items:
-        categoricals = getattr(cached, "categoricals", None)
-        if not isinstance(categoricals, dict):
-            continue
-        for raw_key in categoricals.keys():
-            key = str(raw_key).strip()
-            if key:
-                categorical_keys.add(key)
-    return sorted(categorical_keys)
-
-
-def _categorical_keys_from_storage(storage: BrowseStorage) -> list[str] | None:
-    getter = getattr(storage, "categorical_keys", None)
+def _storage_keys(
+    storage: BrowseStorage, name: Literal["metric_keys", "categorical_keys"],
+) -> set[str] | None:
+    getter = getattr(storage, name, None)
     if not callable(getter):
         return None
-    keys: set[str] = set()
-    for raw_key in getter():
-        key = str(raw_key).strip()
-        if key:
-            keys.add(key)
-    return sorted(keys)
+    return {key for raw_key in getter() if (key := str(raw_key).strip())}
 
 
-def _metric_keys_from_storage(storage: BrowseStorage) -> list[str] | None:
-    getter = getattr(storage, "metric_keys", None)
-    if not callable(getter):
-        return None
-    keys: set[str] = set()
-    for raw_key in getter():
-        key = str(raw_key).strip()
-        if key:
-            keys.add(key)
-    return sorted(keys)
-
-
-def _metric_keys_for_folder(
+def _folder_field_keys(
     storage: BrowseStorage,
-    canonical_path: str,
-    index: Any,
-    *,
-    recursive: bool,
-    snapshots: tuple[RecursiveCachedItemSnapshot, ...] | None = None,
-) -> list[str]:
-    storage_keys = _metric_keys_from_storage(storage)
-    if storage_keys is not None:
-        return storage_keys
-    if recursive:
-        items = snapshots if snapshots is not None else storage.items_in_scope(canonical_path)
-    else:
-        items = getattr(index, "items", []) or []
-    keys: set[str] = set()
-    for item in items:
-        if metrics := getattr(item, "metrics", None):
-            keys.update(normalize_metric_mapping(metrics) or ())
-    sidecar_keys = getattr(storage, "sidecar_metric_keys_for_paths", None)
-    if callable(sidecar_keys):
-        keys.update(sidecar_keys(item.path for item in items))
-    return sorted(keys)
-
-
-def _categorical_keys_for_folder(
-    storage: BrowseStorage,
-    canonical_path: str,
-    index: Any,
-    *,
-    recursive: bool,
-    snapshots: Iterable[RecursiveCachedItemSnapshot] | None = None,
-) -> list[str]:
-    storage_keys = _categorical_keys_from_storage(storage)
-    if storage_keys is not None:
-        return storage_keys
-    if recursive:
-        if snapshots is not None:
-            return _categorical_keys_from_cached_items(snapshots)
-        return _categorical_keys_from_cached_items(storage.items_in_scope(canonical_path))
-    return _categorical_keys_from_cached_items(getattr(index, "items", []) or [])
+    path: str,
+    items: Sequence[BrowseItemRecord] | None,
+) -> tuple[list[str], list[str]]:
+    """Only scan an unmaterialized scope if the backend lacks a field inventory."""
+    metrics = _storage_keys(storage, "metric_keys")
+    categoricals = _storage_keys(storage, "categorical_keys")
+    if metrics is not None and categoricals is not None:
+        return sorted(metrics), sorted(categoricals)
+    if items is None:
+        items = storage.items_in_scope(path)
+    if metrics is None:
+        metrics = set()
+        for item in items:
+            if values := getattr(item, "metrics", None):
+                metrics.update(normalize_metric_mapping(values) or ())
+        sidecar_keys = getattr(storage, "sidecar_metric_keys_for_paths", None)
+        if callable(sidecar_keys):
+            metrics.update(sidecar_keys(item.path for item in items))
+    if categoricals is None:
+        categoricals = set()
+        for item in items:
+            values = getattr(item, "categoricals", None)
+            if isinstance(values, dict):
+                categoricals.update(key for raw_key in values if (key := str(raw_key).strip()))
+    return sorted(metrics), sorted(categoricals)
 
 
 FACET_HISTOGRAM_BINS = 40
@@ -464,8 +407,8 @@ def _field_capabilities_payload(
     *,
     items: Iterable[BrowseItemPayload] = (),
 ) -> FieldCapabilitiesPayload:
-    metric_key_list = sorted(dict.fromkeys(metric_keys))
-    categorical_key_list = sorted(dict.fromkeys(categorical_keys))
+    metric_key_list = sorted(set(metric_keys))
+    categorical_key_list = sorted(set(categorical_keys))
     labels = _metric_labels_from_items(items)
     metrics: dict[str, FieldCapabilityPayload] = {}
     for key in metric_key_list:
@@ -476,7 +419,6 @@ def _field_capabilities_payload(
             label=labels.get(key),
             kind="metric",
             source="derived" if derived else "backend",
-            display=True,
             sortable=True,
             filterable=True,
             numeric_formula_input=not derived,
@@ -486,8 +428,6 @@ def _field_capabilities_payload(
             key=key,
             raw_key=key,
             kind="categorical",
-            source="backend",
-            display=True,
             filterable=True,
             categorical_input=True,
         )
@@ -499,10 +439,7 @@ def _field_capabilities_payload(
         display_metrics=metric_key_list,
         sortable_metrics=metric_key_list,
         filterable_metrics=metric_key_list,
-        numeric_formula_inputs=[
-            key for key in metric_key_list
-            if not is_derived_metric_key(key)
-        ],
+        numeric_formula_inputs=[key for key, field in metrics.items() if field.numeric_formula_input],
         categorical_inputs=categorical_key_list,
     )
 
@@ -519,30 +456,27 @@ def _query_input_keys(
     records: tuple[BrowseQueryRecord[BrowseItemPayload], ...],
 ) -> tuple[set[str], set[str]]:
     """Use the full scope's fields for derived inputs, before filtering or projection."""
-    metrics = _metric_keys_from_storage(storage)
-    categoricals = _categorical_keys_from_storage(storage)
+    metrics = _storage_keys(storage, "metric_keys")
+    categoricals = _storage_keys(storage, "categorical_keys")
     return (
-        set(metrics) if metrics is not None else {key for row in records for key in row.metrics or {}},
-        set(categoricals) if categoricals is not None else {
+        metrics if metrics is not None else {key for row in records for key in row.metrics or {}},
+        categoricals if categoricals is not None else {
             key for row in records for key in row.categoricals or {}
         },
     )
 
 
 def _facets_from_records(
+    storage: BrowseStorage,
+    spec: BrowseQuerySpec,
     canonical: str,
     generated_at: str,
     records: tuple[BrowseQueryRecord[BrowseItemPayload], ...],
-    *,
-    spec: BrowseQuerySpec,
-    scope_total: int,
-    metric_keys: set[str],
-    categorical_keys: set[str],
 ) -> BrowseFacetsPayload:
-    facet_spec = _facet_query_spec(spec, scope_total)
+    metric_keys, categorical_keys = _query_input_keys(storage, records)
     evaluation = evaluate_browse_records(
         records,
-        facet_spec,
+        _facet_query_spec(spec, len(records)),
         metric_keys=metric_keys,
         categorical_keys=categorical_keys,
     )
@@ -585,7 +519,6 @@ def _facets_from_records(
             counts = categorical_counts[key]
             counts[value] = counts.get(value, 0) + 1
 
-    item_payloads = [record.payload for record in filtered_records]
     return BrowseFacetsPayload(
         path=canonical,
         generated_at=generated_at,
@@ -597,10 +530,8 @@ def _facets_from_records(
             else None
         ),
         count_provenance=BrowseFacetCountProvenancePayload(
-            scope_total=scope_total,
+            scope_total=len(records),
             query_filtered_total=evaluation.filtered_total,
-            loaded_window_total=None,
-            source="backend_query",
         ),
         metric_keys=metric_key_list,
         categorical_keys=categorical_key_list,
@@ -613,10 +544,7 @@ def _facets_from_records(
                         label=label,
                         population_count=count,
                     )
-                    for (code, label), count in sorted(
-                        metric_categories.get(key, {}).items(),
-                        key=lambda item: (item[0][0], item[0][1]),
-                    )
+                    for (code, label), count in sorted(metric_categories.get(key, {}).items())
                 ],
             )
             for key, values in metric_values.items()
@@ -636,40 +564,13 @@ def _facets_from_records(
         field_capabilities=_field_capabilities_payload(
             metric_key_list,
             categorical_key_list,
-            items=item_payloads,
+            items=(record.payload for record in filtered_records),
         ),
         dependency_manifest=_dependency_manifest_payload(
             spec,
             facet_metric_keys=metric_key_list,
             facet_categorical_keys=categorical_key_list,
         ),
-    )
-
-
-def _facets_from_items(
-    storage: BrowseStorage,
-    canonical: str,
-    index: Any,
-    *,
-    spec: BrowseQuerySpec,
-    recursive: bool,
-    to_item: ToItemFn,
-) -> BrowseFacetsPayload:
-    raw_items = (
-        storage.items_in_scope(canonical)
-        if recursive
-        else list(getattr(index, "items", []) or [])
-    )
-    records = _records_from_items(storage, raw_items, to_item)
-    metric_keys, categorical_keys = _query_input_keys(storage, records)
-    return _facets_from_records(
-        canonical,
-        index.generated_at,
-        records,
-        spec=spec,
-        scope_total=len(raw_items),
-        metric_keys=metric_keys,
-        categorical_keys=categorical_keys,
     )
 
 
@@ -689,14 +590,9 @@ def build_folder_facets(
         except FileNotFoundError as exc:
             raise HTTPException(404, "folder not found") from exc
         return build_folder_facets_from_summary(raw_payload, spec)
-    return _facets_from_items(
-        storage,
-        canonical,
-        index,
-        spec=spec,
-        recursive=spec.recursive,
-        to_item=to_item,
-    )
+    raw_items = storage.items_in_scope(canonical) if spec.recursive else (getattr(index, "items", None) or [])
+    records = _records_from_items(storage, raw_items, to_item)
+    return _facets_from_records(storage, spec, canonical, index.generated_at, records)
 
 
 def build_folder_facets_from_summary(
@@ -732,13 +628,6 @@ def _raise_recursive_items_limit() -> None:
     )
 
 
-def _raise_browse_query_fallback_limit() -> None:
-    raise HTTPException(
-        413,
-        "browse query fallback exceeds server safety limit; backend row-query support is required for larger scopes",
-    )
-
-
 def _recursive_items_hard_limit(storage: RecursiveLimitStorage) -> int | None:
     try:
         limit = storage.recursive_items_hard_limit()
@@ -750,32 +639,13 @@ def _recursive_items_hard_limit(storage: RecursiveLimitStorage) -> int | None:
         parsed_limit = int(limit)
     except (TypeError, ValueError):
         return RECURSIVE_ITEMS_HARD_LIMIT
-    if parsed_limit <= 0:
-        return None
-    return parsed_limit
+    return parsed_limit if parsed_limit > 0 else None
 
 
 def _snapshots_from_cached_items(
     cached_items: Iterable[Any],
 ) -> tuple[RecursiveCachedItemSnapshot, ...]:
-    return tuple(
-        RecursiveCachedItemSnapshot.from_cached_item(cached)
-        for cached in cached_items
-    )
-
-
-def _items_in_scope_window(
-    storage: BrowseStorage,
-    canonical_path: str,
-    *,
-    offset: int,
-    limit: int,
-) -> list[Any]:
-    window_loader = getattr(storage, "items_in_scope_window", None)
-    if callable(window_loader):
-        window_storage = cast(BrowseWindowStorage, storage)
-        return list(window_storage.items_in_scope_window(canonical_path, offset, limit))
-    return list(storage.items_in_scope(canonical_path))[offset:offset + limit]
+    return tuple(RecursiveCachedItemSnapshot.from_cached_item(cached) for cached in cached_items)
 
 
 def _validate_recursive_window(offset: int, limit: int | None) -> None:
@@ -812,13 +682,6 @@ def _build_recursive_snapshots(
     return snapshots, len(snapshots)
 
 
-def _count_recursive_items(
-    storage: BrowseStorage,
-    canonical_path: str,
-) -> int:
-    return int(storage.count_in_scope(canonical_path))
-
-
 def _build_recursive_window_snapshots(
     storage: BrowseStorage,
     canonical_path: str,
@@ -826,15 +689,13 @@ def _build_recursive_window_snapshots(
     offset: int,
     limit: int,
 ) -> tuple[tuple[RecursiveCachedItemSnapshot, ...], int]:
-    total_items = _count_recursive_items(storage, canonical_path)
+    total_items = int(storage.count_in_scope(canonical_path))
     if offset >= total_items:
         return (), total_items
-    cached_items = _items_in_scope_window(
-        storage,
-        canonical_path,
-        offset=offset,
-        limit=limit,
-    )
+    if callable(getattr(storage, "items_in_scope_window", None)):
+        cached_items = cast(BrowseWindowStorage, storage).items_in_scope_window(canonical_path, offset, limit)
+    else:
+        cached_items = storage.items_in_scope(canonical_path)[offset:offset + limit]
     return _snapshots_from_cached_items(cached_items), total_items
 
 
@@ -854,15 +715,16 @@ def _load_or_build_recursive_snapshots(
     storage: BrowseStorage,
     canonical_path: str,
     *,
-    sort_mode: str,
-    browse_cache: RecursiveBrowseCache,
+    browse_cache: RecursiveBrowseCache | None,
     defer_persist: bool = False,
     hotpath_metrics: HotpathTelemetry | None = None,
 ) -> tuple[tuple[RecursiveCachedItemSnapshot, ...], int]:
-    generation_token = build_browse_generation_token(storage)
     max_items = _recursive_items_hard_limit(storage)
+    if browse_cache is None:
+        return _build_recursive_snapshots(storage, canonical_path, max_items=max_items)
+    generation_token = build_browse_generation_token(storage)
     for _attempt in range(RECURSIVE_CACHE_BUILD_MAX_RETRIES):
-        cached_window = browse_cache.load(canonical_path, sort_mode, generation_token)
+        cached_window = browse_cache.load(canonical_path, RECURSIVE_SORT_MODE_SCAN, generation_token)
         if cached_window is not None:
             window, source = cached_window
             if hotpath_metrics is not None:
@@ -897,7 +759,7 @@ def _load_or_build_recursive_snapshots(
 
         _window, persist_status = browse_cache.save(
             canonical_path,
-            sort_mode,
+            RECURSIVE_SORT_MODE_SCAN,
             generation_token,
             snapshots,
             defer_persist=defer_persist,
@@ -931,13 +793,12 @@ def warm_recursive_cache(
     canonical = canonical_path(path)
     max_items = _recursive_items_hard_limit(storage)
     if max_items is not None:
-        total_items = _count_recursive_items(storage, canonical)
+        total_items = int(storage.count_in_scope(canonical))
         if total_items > max_items:
             return total_items
     _snapshots, total_items = _load_or_build_recursive_snapshots(
         storage,
         canonical,
-        sort_mode=RECURSIVE_SORT_MODE_SCAN,
         browse_cache=browse_cache,
         defer_persist=False,
         hotpath_metrics=hotpath_metrics,
@@ -947,10 +808,7 @@ def warm_recursive_cache(
 
 def _load_folder_index(storage: BrowseStorage, canonical: str, *, recursive: bool) -> Any:
     try:
-        if recursive:
-            index = storage.load_recursive_index(canonical)
-        else:
-            index = storage.load_index(canonical)
+        index = storage.load_recursive_index(canonical) if recursive else storage.load_index(canonical)
         if index is None:
             raise FileNotFoundError(canonical)
         return index
@@ -983,140 +841,36 @@ def _direct_folder_total_items(index: Any) -> int:
     return len(getattr(index, "items", []) or [])
 
 
-def _build_direct_folder_payload(
+def _recursive_folder_items(
     storage: BrowseStorage,
-    canonical: str,
-    index: Any,
-    to_item: ToItemFn,
+    path: str,
     *,
     count_only: bool,
-) -> BrowseFolderPayload:
-    if count_only:
-        return BrowseFolderPayload(
-            path=canonical,
-            generated_at=index.generated_at,
-            items=[],
-            folders=_folder_entries(storage, index),
-            metric_keys=[],
-            categorical_keys=[],
-            total_items=_direct_folder_total_items(index),
-        )
-
-    return BrowseFolderPayload(
-        path=canonical,
-        generated_at=index.generated_at,
-        items=[to_item(storage, it) for it in index.items],
-        folders=_folder_entries(storage, index),
-        metric_keys=_metric_keys_for_folder(storage, canonical, index, recursive=False),
-        categorical_keys=_categorical_keys_for_folder(storage, canonical, index, recursive=False),
-        total_items=None,
-    )
-
-
-def _load_recursive_payload_snapshots(
-    storage: BrowseStorage,
-    canonical: str,
+    offset: int,
+    limit: int | None,
     browse_cache: RecursiveBrowseCache | None,
     hotpath_metrics: HotpathTelemetry | None,
 ) -> tuple[tuple[RecursiveCachedItemSnapshot, ...], int]:
-    if browse_cache is not None:
-        return _load_or_build_recursive_snapshots(
+    _validate_recursive_window(offset, limit)
+    if hotpath_metrics is not None:
+        hotpath_metrics.increment("folders_recursive_requests_total")
+    started = time.perf_counter()
+    if count_only:
+        items, total = (), int(storage.count_in_scope(path))
+    elif limit is not None:
+        items, total = _build_recursive_window_snapshots(storage, path, offset=offset, limit=limit)
+    else:
+        items, total = _load_or_build_recursive_snapshots(
             storage,
-            canonical,
-            sort_mode=RECURSIVE_SORT_MODE_SCAN,
+            path,
             browse_cache=browse_cache,
             defer_persist=True,
             hotpath_metrics=hotpath_metrics,
         )
-    return _build_recursive_snapshots(
-        storage,
-        canonical,
-        max_items=_recursive_items_hard_limit(storage),
-    )
-
-
-def _record_recursive_traversal(
-    hotpath_metrics: HotpathTelemetry | None,
-    traversal_started: float,
-    total_items: int,
-) -> None:
-    if hotpath_metrics is None:
-        return
-    hotpath_metrics.observe_ms(
-        "folders_recursive_traversal_ms",
-        (time.perf_counter() - traversal_started) * 1000.0,
-    )
-    hotpath_metrics.increment("folders_recursive_items_total", total_items)
-
-
-def _build_recursive_folder_payload(
-    storage: BrowseStorage,
-    canonical: str,
-    index: Any,
-    to_item: ToItemFn,
-    *,
-    count_only: bool,
-    offset: int = 0,
-    limit: int | None = None,
-    browse_cache: RecursiveBrowseCache | None,
-    hotpath_metrics: HotpathTelemetry | None,
-) -> BrowseFolderPayload:
-    _validate_recursive_window(offset, limit)
     if hotpath_metrics is not None:
-        hotpath_metrics.increment("folders_recursive_requests_total")
-    traversal_started = time.perf_counter()
-
-    if count_only:
-        total_items = _count_recursive_items(storage, canonical)
-        _record_recursive_traversal(hotpath_metrics, traversal_started, total_items)
-        return BrowseFolderPayload(
-            path=canonical,
-            generated_at=index.generated_at,
-            items=[],
-            folders=_folder_entries(storage, index),
-            metric_keys=[],
-            categorical_keys=[],
-            total_items=total_items,
-        )
-
-    if limit is not None:
-        snapshots, total_items = _build_recursive_window_snapshots(
-            storage,
-            canonical,
-            offset=offset,
-            limit=limit,
-        )
-    else:
-        snapshots, total_items = _load_recursive_payload_snapshots(
-            storage,
-            canonical,
-            browse_cache,
-            hotpath_metrics,
-        )
-    _record_recursive_traversal(hotpath_metrics, traversal_started, total_items)
-    return BrowseFolderPayload(
-        path=canonical,
-        generated_at=index.generated_at,
-        items=[to_item(storage, snapshot) for snapshot in snapshots],
-        folders=_folder_entries(storage, index),
-        metric_keys=_metric_keys_for_folder(
-            storage,
-            canonical,
-            index,
-            recursive=True,
-            snapshots=snapshots,
-        ),
-        categorical_keys=_categorical_keys_for_folder(
-            storage,
-            canonical,
-            index,
-            recursive=True,
-            snapshots=snapshots,
-        ),
-        total_items=total_items if limit is not None else None,
-        offset=offset if limit is not None else None,
-        limit=limit,
-    )
+        hotpath_metrics.observe_ms("folders_recursive_traversal_ms", (time.perf_counter() - started) * 1000)
+        hotpath_metrics.increment("folders_recursive_items_total", total)
+    return items, total
 
 
 def build_folder_index(
@@ -1131,25 +885,37 @@ def build_folder_index(
     hotpath_metrics: HotpathTelemetry | None = None,
 ) -> BrowseFolderPayload:
     canonical = canonical_path(path)
+    index = _load_folder_index(storage, canonical, recursive=recursive)
+    rows: Sequence[BrowseItemRecord]
     if recursive:
-        return _build_recursive_folder_payload(
+        rows, total = _recursive_folder_items(
             storage,
             canonical,
-            _load_folder_index(storage, canonical, recursive=True),
-            to_item,
             count_only=count_only,
             offset=offset,
             limit=limit,
             browse_cache=browse_cache,
             hotpath_metrics=hotpath_metrics,
         )
+    elif count_only:
+        rows, total = (), _direct_folder_total_items(index)
+    else:
+        rows, total = index.items, None
 
-    return _build_direct_folder_payload(
-        storage,
-        canonical,
-        _load_folder_index(storage, canonical, recursive=False),
-        to_item,
-        count_only=count_only,
+    items = [to_item(storage, row) for row in rows]
+    folders = _folder_entries(storage, index)
+    metric_keys, categorical_keys = ([], []) if count_only else _folder_field_keys(storage, canonical, rows)
+    windowed = recursive and not count_only and limit is not None
+    return BrowseFolderPayload(
+        path=canonical,
+        generated_at=index.generated_at,
+        items=items,
+        folders=folders,
+        metric_keys=metric_keys,
+        categorical_keys=categorical_keys,
+        total_items=total if count_only or windowed else None,
+        offset=offset if windowed else None,
+        limit=limit if windowed else None,
     )
 
 
@@ -1161,13 +927,8 @@ def build_folder_field_capabilities(
 ) -> BrowseFieldCapabilitiesPayload:
     canonical = canonical_path(path)
     index = _load_folder_index(storage, canonical, recursive=recursive)
-    metric_keys = _metric_keys_for_folder(storage, canonical, index, recursive=recursive)
-    categorical_keys = _categorical_keys_for_folder(
-        storage,
-        canonical,
-        index,
-        recursive=recursive,
-    )
+    items = None if recursive else (getattr(index, "items", None) or [])
+    metric_keys, categorical_keys = _folder_field_keys(storage, canonical, items)
     return BrowseFieldCapabilitiesPayload(
         path=canonical,
         generated_at=index.generated_at,
@@ -1177,11 +938,11 @@ def build_folder_field_capabilities(
     )
 
 
-def _query_result_payload(
+def build_folder_query_from_result(
     storage: BrowseStorage,
     result: BrowseQueryResult[Any],
-    to_item: ToItemFn,
     spec: BrowseQuerySpec,
+    to_item: ToItemFn,
 ) -> BrowseQueryResponse:
     with request_phase("projection"):
         items = [
@@ -1205,7 +966,9 @@ def _query_result_payload(
             folders=_folder_payloads(result.folders),
             metric_keys=list(result.metric_keys),
             categorical_keys=list(result.categorical_keys),
-            derived_metric_status=_derived_metric_status_payload(result.derived_metric_status),
+            derived_metric_status=DerivedMetricStatusPayload.model_validate(
+                result.derived_metric_status, from_attributes=True,
+            ),
             field_capabilities=_field_capabilities_payload(
                 result.metric_keys,
                 result.categorical_keys,
@@ -1234,28 +997,6 @@ def _dependency_manifest_payload(
     )
 
 
-def _derived_metric_status_payload(status: DerivedMetricStatus) -> DerivedMetricStatusPayload:
-    return DerivedMetricStatusPayload(
-        key=status.key,
-        display_name=status.display_name,
-        status=status.status,
-        score_scope=status.score_scope,
-        score_population_count=status.score_population_count,
-        valid_count=status.valid_count,
-        invalid_count=status.invalid_count,
-        missing_numeric_inputs=list(status.missing_numeric_inputs),
-        unavailable_categorical_inputs=list(status.unavailable_categorical_inputs),
-        z_stats={
-            key: DerivedMetricZStatPayload(
-                mean=stat.mean,
-                std=stat.std,
-                count=stat.count,
-            )
-            for key, stat in status.z_stats.items()
-        },
-    )
-
-
 def _sidecar_state_for_query(storage: BrowseStorage, path: str) -> SidecarState:
     getter = getattr(storage, "get_sidecar_readonly", None)
     if not callable(getter):
@@ -1275,14 +1016,8 @@ def _query_record_from_payload(
     if not isinstance(tags, list):
         tags = []
     sidecar_source, sidecar_url = sidecar_source_fields(sidecar_state)
-    source = " ".join(
-        value for value in (payload.source, sidecar_source)
-        if value
-    ) or None
-    url = " ".join(
-        value for value in (payload.url, sidecar_url)
-        if value
-    ) or None
+    source = " ".join(value for value in (payload.source, sidecar_source) if value) or None
+    url = " ".join(value for value in (payload.url, sidecar_url) if value) or None
     search_text = build_search_haystack(
         logical_path=payload.path,
         name=payload.name,
@@ -1326,23 +1061,20 @@ def _records_from_items(
 
 
 def _raw_items_for_query_fallback(
-    storage: BrowseStorage,
-    canonical: str,
-    index: Any,
-    *,
-    recursive: bool,
-) -> tuple[list[Any], int]:
-    if not recursive:
-        raw_items = list(getattr(index, "items", []) or [])
-        return raw_items, _direct_folder_total_items(index)
+    storage: BrowseStorage, spec: BrowseQuerySpec, index: Any,
+) -> tuple[list[BrowseItem], int]:
+    if not spec.recursive:
+        return list(getattr(index, "items", None) or []), _direct_folder_total_items(index)
 
-    max_items = _recursive_items_hard_limit(storage)
-    if max_items is None or max_items > BROWSE_QUERY_FALLBACK_MAX_ITEMS:
-        max_items = BROWSE_QUERY_FALLBACK_MAX_ITEMS
-    scope_total = _count_recursive_items(storage, canonical)
-    if max_items is not None and scope_total > max_items:
-        _raise_browse_query_fallback_limit()
-    return list(storage.items_in_scope(canonical)), scope_total
+    limit = _recursive_items_hard_limit(storage)
+    scope_total = int(storage.count_in_scope(spec.path))
+    if scope_total > BROWSE_QUERY_FALLBACK_MAX_ITEMS or (limit is not None and scope_total > limit):
+        raise HTTPException(
+            413,
+            "browse query fallback exceeds server safety limit; "
+            "backend row-query support is required for larger scopes",
+        )
+    return list(storage.items_in_scope(spec.path)), scope_total
 
 
 def _fallback_browse_query_result(
@@ -1351,12 +1083,7 @@ def _fallback_browse_query_result(
     index: Any,
     to_item: ToItemFn,
 ) -> BrowseQueryResult[BrowseItemPayload]:
-    raw_items, scope_total = _raw_items_for_query_fallback(
-        storage,
-        spec.path,
-        index,
-        recursive=spec.recursive,
-    )
+    raw_items, scope_total = _raw_items_for_query_fallback(storage, spec, index)
     records = _records_from_items(storage, raw_items, to_item)
     available_metric_keys, available_categorical_keys = _query_input_keys(storage, records)
     evaluation = evaluate_browse_records(
@@ -1435,31 +1162,17 @@ def build_folder_query(
     to_item: ToItemFn,
 ) -> BrowseQueryResponse:
     index = _load_folder_index(storage, spec.path, recursive=spec.recursive)
-    query_provider = getattr(storage, "query_browse_scope", None)
-    if callable(query_provider):
+    result: BrowseQueryResult[Any]
+    if callable(getattr(storage, "query_browse_scope", None)):
         try:
             result = cast(BrowseQueryStorage, storage).query_browse_scope(spec)
         except ValueError as exc:
             raise HTTPException(400, "invalid path") from exc
         except FileNotFoundError as exc:
             raise HTTPException(404, "folder not found") from exc
-        return _query_result_payload(storage, result, to_item, spec)
-
-    return _query_result_payload(
-        storage,
-        _fallback_browse_query_result(storage, spec, index, to_item),
-        to_item,
-        spec,
-    )
-
-
-def build_folder_query_from_result(
-    storage: BrowseStorage,
-    result: BrowseQueryResult[Any],
-    spec: BrowseQuerySpec,
-    to_item: ToItemFn,
-) -> BrowseQueryResponse:
-    return _query_result_payload(storage, result, to_item, spec)
+    else:
+        result = _fallback_browse_query_result(storage, spec, index, to_item)
+    return build_folder_query_from_result(storage, result, spec, to_item)
 
 
 def search_results(

@@ -10,7 +10,7 @@ from typing_extensions import TypedDict
 from .lifecycle import register_lifecycle_handlers
 from .runtime import AppRuntime
 from .sync.events import EventBroker, PresenceEventData
-from .sync.presence import PresenceCount, PresenceMetrics, PresenceTracker
+from .sync.presence import PresenceCount, PresenceTracker
 
 _PRESENCE_PRUNE_INTERVAL_ATTR = "lenslet_presence_prune_interval"
 _PRESENCE_PRUNE_TASK_ATTR = "lenslet_presence_prune_task"
@@ -33,20 +33,16 @@ class PresenceRuntimePayload(TypedDict):
     connected_sse_clients: int
 
 
-def presence_runtime_payload(
-    *,
-    presence: PresenceTracker,
-    broker: EventBroker,
-    metrics: PresenceMetrics,
-    prune_interval_seconds: float,
-) -> PresenceRuntimePayload:
+def presence_runtime_payload(runtime: AppRuntime) -> PresenceRuntimePayload:
+    presence = runtime.presence
+    broker = runtime.broker
     presence_diag = presence.diagnostics()
     broker_diag = broker.diagnostics()
-    metric_diag = metrics.snapshot()
+    metric_diag = runtime.presence_metrics.snapshot()
     return {
         "view_ttl_seconds": presence.view_ttl_seconds,
         "edit_ttl_seconds": presence.edit_ttl_seconds,
-        "prune_interval_seconds": prune_interval_seconds,
+        "prune_interval_seconds": runtime.presence_prune_interval,
         "active_clients": presence_diag["active_clients"],
         "active_scopes": presence_diag["active_scopes"],
         "stale_pruned_total": presence_diag["stale_pruned_total"],
@@ -100,10 +96,6 @@ def run_presence_prune_cycle(
     return current
 
 
-def _presence_runtime_key(runtime) -> tuple[int, int]:
-    return (id(runtime.presence), id(runtime.broker))
-
-
 async def _run_presence_prune_loop(
     interval: float,
     get_runtime: Callable[[], AppRuntime],
@@ -114,7 +106,7 @@ async def _run_presence_prune_loop(
     while True:
         await asyncio.sleep(interval)
         runtime = get_runtime()
-        runtime_key = _presence_runtime_key(runtime)
+        runtime_key = (id(runtime.presence), id(runtime.broker))
         if runtime_key != previous_runtime_key:
             previous = runtime.presence.snapshot_counts()
             previous_runtime_key = runtime_key

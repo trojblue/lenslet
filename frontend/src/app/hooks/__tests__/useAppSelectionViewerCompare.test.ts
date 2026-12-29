@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { makeItem } from '../../../lib/__tests__/fixtures'
 import {
   mergeSelectionWindow,
   reconcileSettledSelection,
@@ -12,20 +13,14 @@ import {
   extendViewerOrder,
   viewerOrderEdits,
 } from '../useAppSelectionViewerCompare'
-import type { BrowseItemPayload } from '../../../lib/types'
 import { indexBrowseItems } from '../../model/browseEntityStore'
 
-function buildItem(path: string, name: string): BrowseItemPayload {
-  return {
-    path,
-    name,
-    mime: 'image/png',
-    width: 100,
-    height: 100,
-    size: 1,
-    has_thumbnail: true,
-    has_metadata: false,
-  }
+function photo(path: string, name = path) {
+  return makeItem(path, { name, mime: 'image/png', has_metadata: false })
+}
+
+function images(names: string[], source?: string) {
+  return names.map(name => photo(`/images/${name}.png`, source ? `${name}-from-${source}` : name))
 }
 
 describe('useAppSelectionViewerCompare guards', () => {
@@ -143,14 +138,8 @@ describe('useAppSelectionViewerCompare guards', () => {
 
   it('resolves compare/selection items in selected path order', () => {
     const selectedPaths = ['/images/b.png', '/images/a.png', '/images/missing.png']
-    const selectionPool = [
-      buildItem('/images/a.png', 'a-from-pool'),
-      buildItem('/images/b.png', 'b-from-pool'),
-    ]
-    const items = [
-      buildItem('/images/a.png', 'a-from-items'),
-      buildItem('/images/b.png', 'b-from-items'),
-    ]
+    const selectionPool = images(['a', 'b'], 'pool')
+    const items = images(['a', 'b'], 'items')
 
     const ordered = resolveSelectionOrderedItems(selectedPaths, indexBrowseItems(items, selectionPool))
     expect(ordered.map((item) => item.path)).toEqual(['/images/b.png', '/images/a.png'])
@@ -159,11 +148,7 @@ describe('useAppSelectionViewerCompare guards', () => {
 
   it('resolves gallery-ordered compare items from current sorted item list', () => {
     const selectedPaths = ['/images/b.png', '/images/a.png']
-    const items = [
-      buildItem('/images/a.png', 'a-from-items'),
-      buildItem('/images/b.png', 'b-from-items'),
-      buildItem('/images/c.png', 'c-from-items'),
-    ]
+    const items = images(['a', 'b', 'c'], 'items')
 
     const selection = resolveSelectionOrderedItems(selectedPaths, indexBrowseItems(items))
     const ordered = resolveCompareOrderedItems(selection, items, 'gallery')
@@ -173,14 +158,8 @@ describe('useAppSelectionViewerCompare guards', () => {
 
   it('switches compare ordering strategy based on compare order mode', () => {
     const selectedPaths = ['/images/b.png', '/images/a.png']
-    const selectionPool = [
-      buildItem('/images/a.png', 'a-from-pool'),
-      buildItem('/images/b.png', 'b-from-pool'),
-    ]
-    const items = [
-      buildItem('/images/a.png', 'a-from-items'),
-      buildItem('/images/b.png', 'b-from-items'),
-    ]
+    const selectionPool = images(['a', 'b'], 'pool')
+    const items = images(['a', 'b'], 'items')
 
     const selection = resolveSelectionOrderedItems(selectedPaths, indexBrowseItems(items, selectionPool))
     const galleryOrdered = resolveCompareOrderedItems(selection, items, 'gallery')
@@ -192,7 +171,7 @@ describe('useAppSelectionViewerCompare guards', () => {
   })
 
   it('keeps earlier and later selected photos in gallery order around an anchored page', () => {
-    const [first, second, third, fourth] = ['a', 'b', 'c', 'd'].map(path => buildItem(path, path))
+    const [first, second, third, fourth] = ['a', 'b', 'c', 'd'].map(path => photo(path))
     const loaded = [second, third]
     const sparse = [first, fourth]
     const positions = new Map([['a', 0], ['d', 1804]])
@@ -236,10 +215,7 @@ describe('useAppSelectionViewerCompare guards', () => {
   })
 
   it('projects retained entities only for paths that remain explicitly selected', () => {
-    const retained = [
-      buildItem('/images/a.png', 'a'),
-      buildItem('/images/b.png', 'b'),
-    ]
+    const retained = images(['a', 'b'])
 
     const byPath = indexBrowseItems(retained)
     expect(resolveSelectionOrderedItems(['/images/b.png'], byPath).map((item) => item.path))
@@ -248,10 +224,7 @@ describe('useAppSelectionViewerCompare guards', () => {
   })
 
   it('drops retained Compare items immediately when selection is explicitly cleared', () => {
-    const retained = [
-      buildItem('/images/a.png', 'a'),
-      buildItem('/images/b.png', 'b'),
-    ]
+    const retained = images(['a', 'b'])
 
     expect(resolveRetainedCompareItems([], retained, retained)).toEqual([])
     expect(resolveRetainedCompareItems(['/images/b.png'], retained, retained).map((item) => item.path))

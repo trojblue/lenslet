@@ -1,61 +1,13 @@
 from __future__ import annotations
 
-import sys
-from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from scripts.browser.responsive_geometry import evidence  # noqa: E402
-from scripts.browser.responsive_geometry.types import Scenario  # noqa: E402
-
-
-class _FakePage:
-    def __init__(self, responses: list[object]) -> None:
-        self.responses = list(responses)
-        self.calls: list[tuple[str, object | None]] = []
-
-    def evaluate(self, script: str, arg: object | None = None) -> object:
-        self.calls.append((script, arg))
-        if not self.responses:
-            raise AssertionError("unexpected page.evaluate call")
-        return self.responses.pop(0)
-
-
-def _toolbar_control(
-    name: str,
-    *,
-    visible: bool = True,
-    hit_target_ok: bool = True,
-    keyboard_focusable: bool = True,
-    focus_disabled: bool = False,
-) -> dict[str, Any]:
-    return {
-        "name": name,
-        "visible": visible,
-        "ariaHidden": None,
-        "hitTargetOk": hit_target_ok,
-        "keyboardFocusable": keyboard_focusable,
-        "focusDisabled": focus_disabled,
-        "rect": {"left": 0, "right": 40, "top": 0, "bottom": 32, "width": 40, "height": 32},
-    }
-
-
-def _visible_image(path: str = "/gallery/a.jpg", *, opacity: float = 1.0) -> dict[str, Any]:
-    return {
-        "complete": True,
-        "naturalWidth": 320,
-        "naturalHeight": 180,
-        "opacity": opacity,
-        "display": "block",
-        "visibility": "visible",
-        "currentPath": path,
-        "rect": {"left": 0, "right": 320, "top": 0, "bottom": 180, "width": 320, "height": 180},
-    }
+from scripts.browser.responsive_geometry import evidence
+from scripts.browser.responsive_geometry.types import Scenario
+from tests.browser.responsive_fixtures import toolbar_control, viewer_samples, visible_image
 
 
 def _contained_overlay_snapshot(name: str, *, mode: str = "viewer") -> dict[str, Any]:
@@ -84,7 +36,7 @@ def _contained_overlay_snapshot(name: str, *, mode: str = "viewer") -> dict[str,
             "overlay": {"left": 220, "right": 980, "width": 760},
             "compareStage": {"left": 230, "right": 970, "width": 740},
         },
-        "toolbarControls": [_toolbar_control("back")],
+        "toolbarControls": [toolbar_control("back")],
     }
 
 
@@ -123,25 +75,29 @@ def test_responsive_evidence_collect_snapshot_merges_all_collectors() -> None:
         "scroll": {"scrollWidth": 1200, "clientWidth": 1200},
         "rects": {"shell": {"width": 1200}},
     }
-    page = _FakePage([
+    page = Mock(spec=["evaluate"])
+    page.evaluate.side_effect = [
         shell_snapshot,
-        {"viewer": _visible_image()},
+        {"viewer": visible_image()},
         {"focus": {"activeElement": None}, "selection": {"ariaSelectedCount": 0}, "themeMenu": {"labels": []}, "storage": {}},
         {"leftPanel": None, "inspector": None},
-        [_toolbar_control("sort")],
-    ])
+        [toolbar_control("sort")],
+    ]
 
     snapshot = evidence.collect_snapshot(page, "desktop", {"width": 1200})
 
     assert snapshot["name"] == "desktop"
     assert snapshot["images"]["viewer"]["currentPath"] == "/gallery/a.jpg"
     assert snapshot["toolbarControls"][0]["name"] == "sort"
-    assert page.calls[0][1] == {"name": "desktop", "state": {"width": 1200}}
+    assert page.evaluate.call_args_list[0].args[1] == {"name": "desktop", "state": {"width": 1200}}
 
 
 def test_responsive_evidence_collect_snapshot_rejects_missing_shell() -> None:
+    page = Mock(spec=["evaluate"])
+    page.evaluate.side_effect = [{"name": "missing", "missingShell": True}]
     with pytest.raises(evidence.ResponsiveGeometryFailure, match="App shell"):
-        evidence.collect_snapshot(_FakePage([{"name": "missing", "missingShell": True}]), "missing")
+        evidence.collect_snapshot(page, "missing")
+    page.evaluate.assert_called_once()
 
 
 def test_responsive_evidence_overlay_contracts_accept_contained_viewer() -> None:
@@ -174,33 +130,21 @@ def test_responsive_evidence_overlay_contracts_reject_suppression_and_bad_chrome
     with pytest.raises(evidence.ResponsiveGeometryFailure, match="suppressed the left side"):
         evidence.assert_overlay_layout(before, after, "viewer")
     with pytest.raises(evidence.ResponsiveGeometryFailure, match="back control"):
-        evidence.assert_viewer_toolbar_chrome({**before, "toolbarControls": [_toolbar_control("back", hit_target_ok=False)]})
+        blocked = toolbar_control("back", hit_target_ok=False)
+        evidence.assert_viewer_toolbar_chrome({**before, "toolbarControls": [blocked]})
 
 
 def test_responsive_evidence_overlay_image_stability_checks_paths_and_visibility() -> None:
-    samples = {
-        "name": "viewer",
-        "samples": [
-            {"frame": 0, "images": {"viewer": _visible_image("/gallery/a.jpg")}},
-            {"frame": 1, "images": {"viewer": _visible_image("/gallery/a.jpg")}},
-        ],
-    }
+    def check(*frames: dict[str, Any]) -> None:
+        evidence.assert_overlay_image_stable(
+            viewer_samples(*frames), ("viewer",), {"viewer": "/gallery/a.jpg"},
+        )
 
-    evidence.assert_overlay_image_stable(samples, ("viewer",), {"viewer": "/gallery/a.jpg"})
-
-    wrong_path = {"name": "viewer", "samples": [{"frame": 0, "images": {"viewer": _visible_image("/gallery/b.jpg")}}]}
+    check(visible_image(), visible_image())
     with pytest.raises(evidence.ResponsiveGeometryFailure, match="wrong current path"):
-        evidence.assert_overlay_image_stable(wrong_path, ("viewer",), {"viewer": "/gallery/a.jpg"})
-
-    flicker = {
-        "name": "viewer",
-        "samples": [
-            {"frame": 0, "images": {"viewer": _visible_image("/gallery/a.jpg")}},
-            {"frame": 1, "images": {"viewer": _visible_image("/gallery/a.jpg", opacity=0.0)}},
-        ],
-    }
+        check(visible_image("/gallery/b.jpg"))
     with pytest.raises(evidence.ResponsiveGeometryFailure, match="became invisible"):
-        evidence.assert_overlay_image_stable(flicker, ("viewer",), {"viewer": "/gallery/a.jpg"})
+        check(visible_image(), visible_image(opacity=0.0))
 
 
 def test_responsive_evidence_metrics_left_760_accepts_visible_and_suppressed_states() -> None:

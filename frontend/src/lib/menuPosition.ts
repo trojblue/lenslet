@@ -1,5 +1,5 @@
 export const MENU_VIEWPORT_MARGIN_PX = 8
-export const MENU_SIDE_OFFSET_PX = 6
+const MENU_SIDE_OFFSET_PX = 6
 
 export type MenuAlign = 'left' | 'right'
 export type MenuSide = 'above' | 'below'
@@ -188,11 +188,4 @@ export function subscribeVisibleViewportChanges(onChange: () => void): () => voi
     visualViewport?.removeEventListener('resize', onChange)
     visualViewport?.removeEventListener('scroll', onChange)
   }
-}
-
-export function getViewportSize(): ViewportSize {
-  if (typeof window === 'undefined') {
-    return { width: 1024, height: 768 }
-  }
-  return { width: window.innerWidth, height: window.innerHeight }
 }

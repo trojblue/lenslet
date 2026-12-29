@@ -413,6 +413,17 @@ def stop_painted_frame_trace(page: Any) -> dict[str, Any]:
     return result
 
 
+def index_painted_frames(frames: list[Any]) -> dict[str, list[int]]:
+    """Keep trace order and original indices for diagnostics shared by per-action checks."""
+    by_action: dict[str, list[int]] = {}
+    for index, frame in enumerate(frames):
+        marker = frame.get("marker") if isinstance(frame, dict) else None
+        action = marker.get("actionId") if isinstance(marker, dict) else None
+        if isinstance(action, str):
+            by_action.setdefault(action, []).append(index)
+    return by_action
+
+
 def _surface_text(surface: Any) -> str:
     if not isinstance(surface, dict):
         return ""
@@ -442,6 +453,82 @@ def _surface_is_visible(surface: Any) -> bool:
         return float(rect["width"]) > 0 and float(rect["height"]) > 0
     except (KeyError, TypeError, ValueError):
         return False
+
+
+def _pressed(surface: Any) -> bool:
+    attrs = surface.get("attrs") if isinstance(surface, dict) else None
+    return isinstance(attrs, dict) and attrs.get("ariaPressed") == "true"
+
+
+def _pressed_stars(surfaces: dict[str, Any]) -> list[int] | None:
+    """An absent control is different from an unrated image."""
+    stars = [surfaces.get(f"star_{star}") for star in range(1, 6)]
+    if not all(map(_surface_is_visible, stars)):
+        return None
+    return [star for star, surface in enumerate(stars, 1) if _pressed(surface)]
+
+
+def _matches_paint(surfaces: dict[str, Any], marker: dict[str, Any]) -> bool:
+    star = marker.get("expectedStar")
+    if isinstance(star, int):
+        pressed = _pressed_stars(surfaces)
+        if pressed is None:
+            return False
+        return _pressed(surfaces.get(f"star_{star}")) if star else not pressed
+    path = marker.get("expectedPath")
+    filename = path.rsplit("/", 1)[-1] if isinstance(path, str) else ""
+    return bool(filename) and filename in _surface_text(surfaces.get("filename"))
+
+
+def _check_action_paints(
+    frames: list[Any],
+    markers: dict[str, dict[str, Any]],
+    violations: list[str],
+    failing_frames: list[dict[str, Any]],
+) -> list[float]:
+    by_action = index_painted_frames(frames)
+    timings = []
+    for action_id, marker in markers.items():
+        action = f"action {action_id!r}"
+        indices = by_action.get(action_id, [])
+        valid = [(i, frames[i]["surfaces"]) for i in indices if isinstance(frames[i].get("surfaces"), dict)]
+        if not valid:
+            violations.append(f"{action} has no post-action painted frame")
+            continue
+
+        first = next((i for i, surfaces in valid if _matches_paint(surfaces, marker)), None)
+        if first is not None:
+            try:
+                timings.append(float(frames[first]["timestamp"]) - float(marker.get("startedAt")))
+            except (KeyError, TypeError, ValueError):
+                violations.append(f"{action} has invalid paint timing")
+        elif marker.get("requireExpectedPaint") is not False:
+            violations.append(f"{action} never painted its expected state")
+            if len(failing_frames) < 20:
+                last = indices[-1]
+                failing_frames.append({
+                    "frame_index": last,
+                    "reason": "expected state was never painted",
+                    "frame": frames[last],
+                })
+
+        # A later matching frame must not excuse a transient incorrect rating.
+        star = marker.get("expectedStar")
+        if marker.get("enforceStarInvariant") is not True or not isinstance(star, int):
+            continue
+        filename = str(marker.get("expectedPath")).rsplit("/", 1)[-1]
+        for i, surfaces in valid:
+            if filename not in _surface_text(surfaces.get("filename")):
+                continue
+            pressed = _pressed_stars(surfaces)
+            if pressed == ([star] if star else []):
+                continue
+            reason = "star controls were absent or invisible" if pressed is None else f"pressed={pressed!r}"
+            violations.append(f"{action} violated its rating invariant: {reason}")
+            if len(failing_frames) < 20:
+                failing_frames.append({"frame_index": i, "frame": frames[i]})
+            break
+    return timings
 
 
 def summarize_painted_frame_trace(
@@ -488,8 +575,6 @@ def summarize_painted_frame_trace(
     max_anchor_delta_px = 0.0
     max_anchor_surface: str | None = None
     anchor_deltas_px = {name: 0.0 for name in required_surfaces}
-    marker_frame_counts: dict[str, int] = {}
-    first_paint_ms: list[float] = []
     failing_frames: list[dict[str, Any]] = []
 
     for frame_index, frame in enumerate(frames):
@@ -502,9 +587,6 @@ def summarize_painted_frame_trace(
         surfaces = frame["surfaces"]
         marker = frame.get("marker")
         action_id = marker.get("actionId") if isinstance(marker, dict) else None
-        if isinstance(action_id, str):
-            marker_frame_counts[action_id] = marker_frame_counts.get(action_id, 0) + 1
-
         if any(not _surface_is_visible(surfaces.get(name)) for name in required_surfaces):
             missing_frames += 1
             frame_failed = True
@@ -563,110 +645,7 @@ def summarize_painted_frame_trace(
         for marker in markers
         if isinstance(marker, dict) and isinstance(marker.get("actionId"), str)
     }
-    for action_id, marker in marker_by_id.items():
-        if marker_frame_counts.get(action_id, 0) == 0:
-            violations.append(f"action {action_id!r} has no post-action painted frame")
-            continue
-        expected_star = marker.get("expectedStar")
-        expected_path = marker.get("expectedPath")
-        started_at = marker.get("startedAt")
-        matching_frame: dict[str, Any] | None = None
-        for frame in frames:
-            if not isinstance(frame, dict) or not isinstance(frame.get("marker"), dict):
-                continue
-            if frame["marker"].get("actionId") != action_id:
-                continue
-            surfaces = frame.get("surfaces")
-            if not isinstance(surfaces, dict):
-                continue
-            if isinstance(expected_star, int):
-                if not all(
-                    _surface_is_visible(surfaces.get(f"star_{star}"))
-                    for star in range(1, 6)
-                ):
-                    continue
-                if expected_star == 0:
-                    star_pressed = any(
-                        isinstance(surfaces.get(f"star_{star}"), dict)
-                        and isinstance(surfaces[f"star_{star}"].get("attrs"), dict)
-                        and surfaces[f"star_{star}"]["attrs"].get("ariaPressed") == "true"
-                        for star in range(1, 6)
-                    )
-                    if not star_pressed:
-                        matching_frame = frame
-                        break
-                else:
-                    star_surface = surfaces.get(f"star_{expected_star}")
-                    attrs = star_surface.get("attrs") if isinstance(star_surface, dict) else None
-                    if isinstance(attrs, dict) and attrs.get("ariaPressed") == "true":
-                        matching_frame = frame
-                        break
-            elif isinstance(expected_path, str):
-                filename = expected_path.rsplit("/", 1)[-1]
-                if filename and filename in _surface_text(surfaces.get("filename")):
-                    matching_frame = frame
-                    break
-        if matching_frame is None:
-            if marker.get("requireExpectedPaint") is not False:
-                violations.append(f"action {action_id!r} never painted its expected state")
-                for frame_index in range(len(frames) - 1, -1, -1):
-                    candidate = frames[frame_index]
-                    if (
-                        isinstance(candidate, dict)
-                        and isinstance(candidate.get("marker"), dict)
-                        and candidate["marker"].get("actionId") == action_id
-                    ):
-                        if len(failing_frames) < 20:
-                            failing_frames.append(
-                                {
-                                    "frame_index": frame_index,
-                                    "reason": "expected state was never painted",
-                                    "frame": candidate,
-                                }
-                            )
-                        break
-        else:
-            try:
-                first_paint_ms.append(float(matching_frame["timestamp"]) - float(started_at))
-            except (KeyError, TypeError, ValueError):
-                violations.append(f"action {action_id!r} has invalid paint timing")
-        if marker.get("enforceStarInvariant") is True and isinstance(expected_star, int):
-            for frame_index, frame in enumerate(frames):
-                if not isinstance(frame, dict) or not isinstance(frame.get("marker"), dict):
-                    continue
-                if frame["marker"].get("actionId") != action_id:
-                    continue
-                surfaces = frame.get("surfaces")
-                if not isinstance(surfaces, dict):
-                    continue
-                expected_filename = str(expected_path).rsplit("/", 1)[-1]
-                if expected_filename not in _surface_text(surfaces.get("filename")):
-                    continue
-                if not all(
-                    _surface_is_visible(surfaces.get(f"star_{star}"))
-                    for star in range(1, 6)
-                ):
-                    violations.append(
-                        f"action {action_id!r} violated its rating invariant: "
-                        "star controls were absent or invisible"
-                    )
-                    if len(failing_frames) < 20:
-                        failing_frames.append({"frame_index": frame_index, "frame": frame})
-                    break
-                pressed = [
-                    star
-                    for star in range(1, 6)
-                    if isinstance(surfaces.get(f"star_{star}"), dict)
-                    and isinstance(surfaces[f"star_{star}"].get("attrs"), dict)
-                    and surfaces[f"star_{star}"]["attrs"].get("ariaPressed") == "true"
-                ]
-                if pressed != ([] if expected_star == 0 else [expected_star]):
-                    violations.append(
-                        f"action {action_id!r} violated its rating invariant: pressed={pressed!r}"
-                    )
-                    if len(failing_frames) < 20:
-                        failing_frames.append({"frame_index": frame_index, "frame": frame})
-                    break
+    first_paint_ms = _check_action_paints(frames, marker_by_id, violations, failing_frames)
 
     if missing_frames:
         violations.append(f"required inspector surfaces were absent in {missing_frames} painted frames")

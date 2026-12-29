@@ -23,16 +23,6 @@ export type RecentTouchDisplay = {
 
 type TimestampFormatter = (timestampMs: number, nowMs: number) => string
 
-type UsePresenceActivityResult = {
-  offViewActivity: RecentActivity[]
-  recentTouches: RecentActivity[]
-  highlightedPaths: Map<string, string>
-  onVisiblePathsChange: (paths: Set<string>) => void
-  markRecentActivity: (path: string, kind: RecentActivityKind, eventId: number | null) => void
-  markRecentTouch: (path: string, kind: RecentActivityKind, updatedAt?: string | null) => void
-  clearOffViewActivity: () => void
-}
-
 function pruneVisibleEntries(activity: RecentActivity[], visiblePaths: Set<string>): RecentActivity[] {
   const next = activity.filter((entry) => !visiblePaths.has(entry.path))
   return next.length === activity.length ? activity : next
@@ -59,8 +49,6 @@ export function buildRecentTouchesDisplay(
   nowMs: number,
   formatTimestamp: TimestampFormatter,
 ): RecentTouchDisplay[] {
-  if (!recentTouches.length) return []
-
   return recentTouches.map((entry) => ({
     path: entry.path,
     label: galleryPathLabel(entry.path),
@@ -68,10 +56,10 @@ export function buildRecentTouchesDisplay(
   }))
 }
 
-export function usePresenceActivity(visibleItemPaths: string[]): UsePresenceActivityResult {
+export function usePresenceActivity(visibleItemPaths: string[]) {
   const [offViewActivity, setOffViewActivity] = useState<RecentActivity[]>([])
   const [recentTouches, setRecentTouches] = useState<RecentActivity[]>([])
-  const [highlightedPaths, setHighlightedPaths] = useState<Map<string, string>>(new Map())
+  const [highlightedPaths, setHighlightedPaths] = useState(() => new Map<string, string>())
   const highlightTimersRef = useRef<Map<string, number>>(new Map())
   const seenHighlightEventIdsRef = useRef<Set<number>>(new Set())
   const visibleFilteredPathsRef = useRef(visibleItemPaths)
@@ -96,13 +84,12 @@ export function usePresenceActivity(visibleItemPaths: string[]): UsePresenceActi
 
   const markHighlight = useCallback((path: string, eventId: number | null) => {
     if (eventId != null) {
-      if (seenHighlightEventIdsRef.current.has(eventId)) return
-      seenHighlightEventIdsRef.current.add(eventId)
-      if (seenHighlightEventIdsRef.current.size > MAX_HIGHLIGHT_EVENT_IDS) {
-        const oldestId = seenHighlightEventIdsRef.current.values().next().value
-        if (oldestId != null) {
-          seenHighlightEventIdsRef.current.delete(oldestId)
-        }
+      const seen = seenHighlightEventIdsRef.current
+      if (seen.has(eventId)) return
+      seen.add(eventId)
+      if (seen.size > MAX_HIGHLIGHT_EVENT_IDS) {
+        const oldestId = seen.values().next().value
+        if (oldestId != null) seen.delete(oldestId)
       }
     }
 

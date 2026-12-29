@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { MemoryStorage } from '../../../lib/__tests__/fixtures'
 import {
   DEFAULT_LEFT_SIDEBAR_WIDTH,
   SIDEBAR_STORAGE_KEYS,
@@ -6,29 +7,6 @@ import {
   persistSidebarWidth,
   readPersistedSidebarWidths,
 } from '../useSidebars'
-
-class MemoryStorage implements Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> {
-  private readonly data = new Map<string, string>()
-
-  constructor(initial?: Record<string, string>) {
-    if (!initial) return
-    for (const [key, value] of Object.entries(initial)) {
-      this.data.set(key, value)
-    }
-  }
-
-  getItem(key: string): string | null {
-    return this.data.get(key) ?? null
-  }
-
-  setItem(key: string, value: string): void {
-    this.data.set(key, value)
-  }
-
-  removeItem(key: string): void {
-    this.data.delete(key)
-  }
-}
 
 describe('useSidebars resize and persistence helpers', () => {
   it('uses a compact fresh-install left sidebar width', () => {

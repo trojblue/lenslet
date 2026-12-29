@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { BrowseItemPayload, Sidecar } from '../../../../lib/types'
+import { makeItem } from '../../../../lib/__tests__/fixtures'
+import type { Sidecar } from '../../../../lib/types'
 import {
   buildInspectorTargetCandidate,
   inspectorIdentity,
@@ -10,15 +11,12 @@ import {
   type StoredInspectorPresentation,
 } from '../inspectorPresentation'
 
-const item = (path: string): BrowseItemPayload => ({
-  path,
+const item = (path: string) => makeItem(path, {
   name: path.slice(1),
   mime: 'image/png',
   width: 64,
   height: 48,
   size: 123,
-  has_thumbnail: true,
-  has_metadata: true,
 })
 
 const sidecar = (notes: string): Sidecar => ({

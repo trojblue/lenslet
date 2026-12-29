@@ -14,44 +14,37 @@ from typing import NamedTuple, Protocol
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from ...browse.names import filename_contains, sort_by_filename
+from ...browse.names import sort_by_filename
 from ...browse.query import (
-    DERIVED_METRIC_ID_RE,
     BrowseFilterAst,
     BrowseFilterClause,
     BrowseQuerySpec,
     BrowseSortSpec,
+    BrowseWindowProjection,
     CategoricalInFilter,
-    DateRangeFilter,
     DescendingTextSortKey,
     DerivedMetricSpec,
     DerivedMetricStatus,
-    HeightCompareFilter,
     MetricFilter,
     MetricSortSpec,
-    NameContainsFilter,
-    NameNotContainsFilter,
-    NotesContainsFilter,
-    NotesNotContainsFilter,
     OrderEdit,
     QueryDependencyManifest,
     SortTerm,
-    StarsInFilter,
-    StarsNotInFilter,
-    UrlContainsFilter,
-    UrlNotContainsFilter,
-    WidthCompareFilter,
+    StarsFilter,
+    applied_derived_metric,
     browse_filter_query_key,
     browse_order_key,
     browse_order_query_key,
-    derived_metric_key,
+    compile_filters,
+    derived_metric_score,
     is_derived_metric_key,
     missing_fields_available,
-    normalize_derived_metric_spec,
     normalize_filter_ast,
+    normalize_query_text,
     parse_query_date_bound,
+    prepare_derived_metric,
     query_dependency_manifest,
-    query_references_derived_metric,
+    random_order_key,
     sort_by_terms,
     sort_terms,
     split_derived_metric_filters,
@@ -75,7 +68,7 @@ from ..source.paths import normalize_item_path
 from . import query_numeric
 from .categoricals import build_categorical_columns
 from .query_distributions import DistributionIndex
-from .row_store import TableRowStore
+from .row_store import TableRowStore, TableRowViewItem
 from .schema import query_column_names
 
 
@@ -166,10 +159,13 @@ class TableColumnStore:
         metric_columns: Mapping[str, object] | None = None,
         show_source: bool = True,
     ) -> TableColumnStore:
-        row_ids = tuple(row_store.path_to_row[path] for path in row_store.paths)
+        # The path index is built in accepted source order, including any gaps.
+        row_ids = tuple(row_store.path_to_row.values())
         metric_names = _normalized_keys(metric_keys)
         categorical_names = query_column_names(categorical_keys)
-        packed = query_numeric.source_columns(metric_columns, metric_names, row_ids)
+        # A complete scan is in source order, so the Arrow columns already align.
+        selected_rows = None if len(row_ids) == row_store.row_count else row_ids
+        packed = query_numeric.source_columns(metric_columns, metric_names, selected_rows)
         metric_buffers = {} if packed is not None else {
             key: array("d", [math.nan]) * len(row_ids)
             for key in metric_names
@@ -177,6 +173,11 @@ class TableColumnStore:
         # Row-store tuples are already immutable and in gallery slot order.
         # URL clauses need source fields even when text search omits them.
         paths, names = row_store.paths, row_store.names
+        normalized = tuple(map(normalize_item_path, paths))
+        # Dense galleries already have an immutable path index for this generation.
+        path_to_slot = row_store.path_to_row
+        if row_store.row_to_slot is not None or normalized != paths:
+            path_to_slot = {path: slot for slot, path in enumerate(normalized)}
         sources = row_store.sources if show_source else (None,) * len(row_ids)
         urls = row_store.urls if show_source else (None,) * len(row_ids)
         identities: list[str] = []
@@ -186,7 +187,7 @@ class TableColumnStore:
         heights = array("d")
 
         for slot, row_id in enumerate(row_ids):
-            canonical = _canonical_path(paths[slot])
+            canonical = "/" + normalized[slot]
             identities.append(canonical)
             width, height = row_store.dimensions_for_row(row_id)
             mtime = row_store.mtimes[slot]
@@ -195,9 +196,9 @@ class TableColumnStore:
             heights.append(_finite_or_nan(height))
             search_text.append(
                 build_search_haystack(
-                    logical_path=canonical,
+                    logical_path=normalized[slot],
                     name=names[slot],
-                    tags=[],
+                    tags=(),
                     notes="",
                     source=sources[slot] if include_source_in_search else None,
                     url=urls[slot] if include_source_in_search else None,
@@ -221,25 +222,10 @@ class TableColumnStore:
         # column names. Remap once after projection, including the Arrow path.
         categories = build_categorical_columns(categoricals_for_row, tuple(categorical_names.values()), row_ids)
         categorical_columns = {key: categories[source] for key, source in categorical_names.items()}
-        reference_slots = sum(
-            len(values)
-            for values in (
-                paths,
-                identities,
-                names,
-                sources,
-                urls,
-                search_text,
-                row_ids,
-                *categorical_columns.values(),
-            )
-        )
-        numeric_nbytes = (
-            added_ms.buffer_info()[1] * added_ms.itemsize
-            + widths.buffer_info()[1] * widths.itemsize
-            + heights.buffer_info()[1] * heights.itemsize
-            + sum(column.nbytes for column in numeric_columns.values())
-        )
+        references = (paths, identities, names, sources, urls, search_text, row_ids, *categorical_columns.values())
+        reference_slots = sum(map(len, references))
+        numeric_nbytes = sum(len(values) * values.itemsize for values in (added_ms, widths, heights))
+        numeric_nbytes += sum(column.nbytes for column in numeric_columns.values())
         return cls(
             source_generation=source_generation,
             row_ids=row_ids,
@@ -261,10 +247,7 @@ class TableColumnStore:
                 MappingProxyType({row_id: slot for slot, row_id in enumerate(row_ids)})
                 if row_store.row_to_slot is not None else None
             ),
-            _path_to_slot=MappingProxyType({
-                normalize_item_path(path): slot
-                for slot, path in enumerate(paths)
-            }),
+            _path_to_slot=MappingProxyType(path_to_slot),
         )
 
     def slot_for_row(self, row_id: int) -> int:
@@ -340,17 +323,14 @@ class _MutableColumns:
     def __init__(self, store: TableColumnStore) -> None:
         self._store = store
         self._lock = RLock()
-        self._versions = [1] * len(store.row_ids)
-        self._stars = bytearray([_MISSING_STAR]) * len(store.row_ids)
-        self._notes = [""] * len(store.row_ids)
-        self._tags: list[tuple[str, ...]] = [()] * len(store.row_ids)
+        count = len(store.row_ids)
+        self._versions = [1] * count
+        self._stars = bytearray([_MISSING_STAR]) * count
+        self._notes = [""] * count
+        self._tags: list[tuple[str, ...]] = [()] * count
         self._search_text = list(store.static_search_text)
-        self._dimension_overrides: list[tuple[float | None, float | None] | None] = [
-            None for _row_id in store.row_ids
-        ]
-        self._dynamic_metrics: list[tuple[tuple[str, float], ...]] = [
-            () for _row_id in store.row_ids
-        ]
+        self._dimension_overrides: list[tuple[float | None, float | None] | None] = [None] * count
+        self._dynamic_metrics: list[tuple[tuple[str, float], ...]] = [()] * count
         self._dynamic_metric_counts: dict[str, int] = {}
         self._star_generation = 0
         self._text_generation = 0
@@ -401,12 +381,13 @@ class _MutableColumns:
         return True
 
     def replace(self, sidecars: Mapping[str, SidecarState]) -> None:
-        versions = [1] * len(self._store.row_ids)
-        stars = bytearray([_MISSING_STAR]) * len(self._store.row_ids)
-        notes = [""] * len(self._store.row_ids)
-        tags: list[tuple[str, ...]] = [()] * len(self._store.row_ids)
+        count = len(self._store.row_ids)
+        versions = [1] * count
+        stars = bytearray([_MISSING_STAR]) * count
+        notes = [""] * count
+        tags: list[tuple[str, ...]] = [()] * count
         search_text = list(self._store.static_search_text)
-        metrics: list[tuple[tuple[str, float], ...]] = [() for _row_id in self._store.row_ids]
+        metrics: list[tuple[tuple[str, float], ...]] = [()] * count
         for path, sidecar in sidecars.items():
             slot = self._store.slot_for_path(path)
             if slot is None:
@@ -440,9 +421,9 @@ class _MutableColumns:
             self._dynamic_metric_counts = _metric_counts(metrics)
 
     def snapshot(self, spec: BrowseQuerySpec) -> _MutableSnapshot:
-        requirements = _dependency_requirements(spec)
+        manifest = query_dependency_manifest(spec)
         with self._lock:
-            stamp = self._dependency_stamp_locked(*requirements)
+            stamp = self._dependency_stamp_locked(manifest)
             # One immutable copy per annotation generation. Changing the query
             # may change the dependencies, but never the values we captured.
             if self._snapshot is not None:
@@ -485,33 +466,24 @@ class _MutableColumns:
             }))
 
     def dependency_stamp(self, spec: BrowseQuerySpec) -> TableDependencyStamp:
-        requirements = _dependency_requirements(spec)
+        manifest = query_dependency_manifest(spec)
         with self._lock:
-            return self._dependency_stamp_locked(*requirements)
+            return self._dependency_stamp_locked(manifest)
 
-    def _dependency_stamp_locked(
-        self,
-        star_dependency: bool,
-        text_dependency: bool,
-        dimension_dependency: bool,
-        metric_dependencies: frozenset[str],
-        unknown_dependency: bool,
-    ) -> TableDependencyStamp:
+    def _dependency_stamp_locked(self, manifest: QueryDependencyManifest) -> TableDependencyStamp:
         return TableDependencyStamp(
             source_generation=self._store.source_generation,
-            star_generation=self._star_generation if star_dependency else 0,
-            text_generation=self._text_generation if text_dependency else 0,
-            dimension_generation=(
-                self._dimension_generation if dimension_dependency else 0
-            ),
+            star_generation=self._star_generation if "star" in manifest.fields else 0,
+            text_generation=self._text_generation if "notes" in manifest.fields else 0,
+            dimension_generation=self._dimension_generation if {"width", "height"} & manifest.fields else 0,
             # A static sort column cannot invalidate filter membership. Track
             # only keys with real edits, including a cleared metric override.
             metric_generations=tuple(
                 (key, self._metric_generations[key])
-                for key in sorted(metric_dependencies)
-                if key in self._metric_generations
+                for key in sorted(manifest.metric_keys)
+                if key in self._metric_generations and not is_derived_metric_key(key)
             ),
-            unknown_generation=self._mutation_generation if unknown_dependency else 0,
+            unknown_generation=self._mutation_generation if manifest.unknown else 0,
         )
 
     def _replace_row_metrics(
@@ -782,28 +754,42 @@ class TableQueryEngine:
             _mutable=mutable,
         )
 
-    def project_metrics(
+    def project_row(
         self,
+        store: TableRowStore,
         analysis: TableFilterAnalysis,
         row_id: int,
-        metric_keys: tuple[str, ...],
-    ) -> tuple[dict[str, float], tuple[str, ...]]:
-        slot = self.columns.slot_for_row(row_id)
-        overrides = analysis._mutable.dynamic_metrics[slot]
-        # Most rows need only immutable source columns. Read the full
-        # analysis when an edit or derived score can change a value.
-        if not overrides and analysis.derived_metric_status.key is None:
-            return {
-                key: value for key in metric_keys
-                if (value := self.columns.metric_value(slot, key)) is not None
-            }, ()
-
-        values = {
-            key: value for key in metric_keys
-            if (value := self._analysis_metric_value(analysis, row_id, slot, key)) is not None
-        }
-        mutable_keys = {key for key, _ in overrides}
-        return values, tuple(key for key in metric_keys if key in mutable_keys)
+        projection: BrowseWindowProjection,
+    ) -> TableRowViewItem:
+        """Read the requested fields from the same snapshot that selected this row."""
+        columns = self.columns
+        slot = columns.slot_for_row(row_id)
+        mutable = analysis._mutable
+        width, height = mutable.dimension_overrides[slot] or (
+            columns.widths.value(slot), columns.heights.value(slot),
+        )
+        item = store.materialize_item(
+            row_id,
+            dimensions=(int(width or 0), int(height or 0)),
+            sidecar_snapshot=self.project_sidecar(analysis, row_id),
+        )
+        keys = projection.metric_keys
+        overrides = mutable.dynamic_metrics[slot]
+        if overrides or analysis.derived_metric_status.key is not None:
+            item.metrics = {
+                key: value for key in keys
+                if (value := self._analysis_metric_value(analysis, row_id, slot, key)) is not None
+            }
+            edited = {key for key, _ in overrides}
+            item.mutable_metric_keys = tuple(key for key in keys if key in edited)
+        else:
+            item.metrics = {
+                key: value for key in keys
+                if (value := columns.metric_value(slot, key)) is not None
+            }
+        if projection.categorical_keys:
+            item.categoricals = self.project_categoricals(row_id, projection.categorical_keys)
+        return item
 
     def project_sidecar(
         self,
@@ -830,17 +816,6 @@ class TableQueryEngine:
             if value is not None:
                 values[key] = value
         return values
-
-    def project_dimensions(
-        self,
-        analysis: TableFilterAnalysis,
-        row_id: int,
-    ) -> tuple[int, int]:
-        slot = self.columns.slot_for_row(row_id)
-        return (
-            int(self._dimension_value(slot, "width", analysis._mutable) or 0),
-            int(self._dimension_value(slot, "height", analysis._mutable) or 0),
-        )
 
     def _analysis_slots(self, analysis: TableFilterAnalysis) -> Iterable[int]:
         if analysis._slots is not None:
@@ -1067,7 +1042,7 @@ class TableQueryEngine:
             checkpoint.force()
             if not len(slots):
                 return (), None
-            if isinstance(clause, (StarsInFilter, StarsNotInFilter)):
+            if isinstance(clause, StarsFilter):
                 slots = query_numeric.filter_ratings(slots, mutable.rating_buckets(slots), clause)
                 continue
             assert isinstance(clause, MetricFilter)
@@ -1087,13 +1062,12 @@ class TableQueryEngine:
         checkpoint: _CancellationCheckpoint, *, text_query: str | None = None,
         scores: Mapping[int, float] | None = None, score_key: str | None = None,
     ) -> tuple[tuple[int, ...], pa.Array | None]:
-        date_bounds = _prepare_date_bounds(filters)
+        matches = self._matches_filters(filters, mutable, scores, score_key) if filters.and_clauses else None
+        needle = text_query.lower() if text_query else None
         kept: list[int] = []
         for row in rows:
             slot = self.columns.slot_for_row(row)
-            if _matches_text(mutable.search_text[slot], text_query) and self._matches_filters(
-                slot, filters, mutable, scores, score_key, date_bounds,
-            ):
+            if (needle is None or needle in mutable.search_text[slot].lower()) and (matches is None or matches(slot)):
                 kept.append(row)
             checkpoint.step()
         matched = tuple(kept)
@@ -1111,12 +1085,12 @@ class TableQueryEngine:
         checkpoint.force()
         filters = normalize_filter_ast(spec.filters)
         base_filters, derived_filters = split_derived_metric_filters(filters)
-        text_query = _normalize_text(spec.text_query)
+        text_query = normalize_query_text(spec.text_query)
         mutable = self._mutable.snapshot(spec)
         key = self._filter_key(spec, mutable.dependency_stamp)
         if expected_key is not None and key != expected_key:
             raise TableQueryStale("table query dependencies changed")
-        packed = (MetricFilter, StarsInFilter, StarsNotInFilter)
+        packed = (MetricFilter, StarsFilter)
         clauses = base_filters.and_clauses
         conditions = BrowseFilterAst(tuple(c for c in clauses if not isinstance(c, packed)))
         ranges = BrowseFilterAst(tuple(c for c in clauses if isinstance(c, packed)))
@@ -1126,17 +1100,20 @@ class TableQueryEngine:
         base_filtered, slots = self._select_rows(
             scope.rows, scope.slots, ranges, mutable, checkpoint, start=scope.contiguous_start,
         )
-        if spec.derived_metric is not None or query_references_derived_metric(spec):
-            derived_scores, derived_status = self._evaluate_derived(
-                base_filtered,
-                spec.derived_metric,
-                mutable,
-                checkpoint,
-                slots,
+        derived_scores: Mapping[int, float] = MappingProxyType({})
+        derived_status = DerivedMetricStatus()
+        if spec.derived_metric is not None:
+            prepared = prepare_derived_metric(
+                spec.derived_metric, len(base_filtered),
+                metric_keys=mutable.available_metric_keys,
+                categorical_keys=self.columns.categoricals,
             )
-        else:
-            derived_scores = MappingProxyType({})
-            derived_status = DerivedMetricStatus()
+            if isinstance(prepared, DerivedMetricStatus):
+                derived_status = prepared
+            else:
+                derived_scores, derived_status = self._score_population(
+                    base_filtered, slots, prepared, mutable, checkpoint,
+                )
 
         filtered, slots = self._select_rows(
             base_filtered, slots, derived_filters, mutable, checkpoint,
@@ -1261,14 +1238,7 @@ class TableQueryEngine:
         elif numeric:
             ordered = self._sparse_order(analysis, sort, checkpoint)
         elif sort.key == "random":
-            seed = str(random_seed if random_seed is not None else "")
-            ordered = sorted(
-                rows,
-                key=lambda row_id: (
-                    _random_key(seed, self._identity(row_id)),
-                    self._identity(row_id),
-                ),
-            )
+            ordered = sorted(rows, key=lambda row: random_order_key(random_seed, self._identity(row)))
         elif sort.key == "name":
             ordered = sort_by_filename(rows, self._identity, descending=sort.direction == "desc")
         elif sort.key == "row":
@@ -1293,7 +1263,7 @@ class TableQueryEngine:
         # cannot invalidate membership unless ratings also affect the filter.
         if stamp.star_generation and not (spec.facet_fields and spec.facet_fields.include_ratings):
             clauses = normalize_filter_ast(spec.filters).and_clauses
-            if not any(isinstance(clause, (StarsInFilter, StarsNotInFilter)) for clause in clauses):
+            if not any(isinstance(clause, StarsFilter) for clause in clauses):
                 stamp = replace(stamp, star_generation=0)
         return TableFilterKey(
             semantic_key=browse_filter_query_key(spec),
@@ -1302,133 +1272,34 @@ class TableQueryEngine:
         )
 
     def _matches_filters(
-        self,
-        slot: int,
-        filters: BrowseFilterAst,
-        mutable: _MutableSnapshot,
-        derived_scores: Mapping[int, float] | None,
-        derived_key: str | None,
-        date_bounds: Mapping[
-            DateRangeFilter,
-            tuple[float | None, float | None] | None,
-        ],
-    ) -> bool:
-        return all(
-            self._matches_clause(
-                slot,
-                clause,
-                mutable,
-                derived_scores,
-                derived_key,
-                date_bounds,
-            )
-            for clause in filters.and_clauses
+        self, filters: BrowseFilterAst, mutable: _MutableSnapshot,
+        scores: Mapping[int, float] | None, score_key: str | None,
+    ) -> Callable[[int], bool]:
+        columns = self.columns
+
+        def metric(slot: int, key: str) -> float | None:
+            if is_derived_metric_key(key):
+                return scores.get(columns.row_ids[slot]) if scores and key == score_key else None
+            return self._metric_value(slot, key, mutable)
+
+        def added_ms(slot: int) -> float | None:
+            # Table timestamps use zero or negative sentinels for missing dates.
+            value = columns.added_ms.value(slot)
+            return value if value is not None and value > 0 else None
+
+        return compile_filters(
+            filters,
+            star=lambda slot: mutable.star(slot) or 0,
+            path=columns.paths.__getitem__,
+            notes=mutable.notes.__getitem__,
+            url=lambda slot: columns.sources[slot] or columns.urls[slot],
+            added_ms=added_ms,
+            width=lambda slot: self._dimension_value(slot, "width", mutable),
+            height=lambda slot: self._dimension_value(slot, "height", mutable),
+            metric=metric,
+            category=columns.categorical_value,
+            parse_bound=parse_query_date_bound,
         )
-
-    def _matches_clause(
-        self,
-        slot: int,
-        clause: BrowseFilterClause,
-        mutable: _MutableSnapshot,
-        derived_scores: Mapping[int, float] | None,
-        derived_key: str | None,
-        date_bounds: Mapping[
-            DateRangeFilter,
-            tuple[float | None, float | None] | None,
-        ],
-    ) -> bool:
-        if isinstance(clause, StarsInFilter):
-            return (mutable.star(slot) or 0) in clause.values
-        if isinstance(clause, StarsNotInFilter):
-            return (mutable.star(slot) or 0) not in clause.values
-        if isinstance(clause, NameContainsFilter):
-            return filename_contains(self.columns.paths[slot], clause.value)
-        if isinstance(clause, NameNotContainsFilter):
-            return not filename_contains(self.columns.paths[slot], clause.value)
-        if isinstance(clause, NotesContainsFilter):
-            notes = mutable.notes[slot]
-            return bool(notes) and clause.value.lower() in notes.lower()
-        if isinstance(clause, NotesNotContainsFilter):
-            notes = mutable.notes[slot]
-            return bool(notes) and clause.value.lower() not in notes.lower()
-        if isinstance(clause, (UrlContainsFilter, UrlNotContainsFilter)):
-            value = self.columns.sources[slot] or self.columns.urls[slot]
-            if not value:
-                return False
-            contains = clause.value.lower() in value.lower()
-            return contains if isinstance(clause, UrlContainsFilter) else not contains
-        if isinstance(clause, DateRangeFilter):
-            return _matches_date(self.columns.added_ms.value(slot), date_bounds[clause])
-        if isinstance(clause, WidthCompareFilter):
-            value = self._dimension_value(slot, "width", mutable)
-            return _matches_dimension(value, clause.op, clause.value)
-        if isinstance(clause, HeightCompareFilter):
-            value = self._dimension_value(slot, "height", mutable)
-            return _matches_dimension(value, clause.op, clause.value)
-        if isinstance(clause, MetricFilter):
-            if is_derived_metric_key(clause.key):
-                row_id = self.columns.row_ids[slot]
-                value = derived_scores.get(row_id) if derived_scores and clause.key == derived_key else None
-            else:
-                value = self._metric_value(slot, clause.key, mutable)
-            return clause.matches(value)
-        if isinstance(clause, CategoricalInFilter):
-            value = self.columns.categorical_value(slot, clause.key)
-            return bool(value) and value in clause.values
-        return True
-
-    def _evaluate_derived(
-        self,
-        row_ids: Sequence[int],
-        raw_spec: DerivedMetricSpec | None,
-        mutable: _MutableSnapshot,
-        checkpoint: _CancellationCheckpoint,
-        slots: pa.Array | None,
-    ) -> tuple[Mapping[int, float], DerivedMetricStatus]:
-        population = len(row_ids)
-        spec = normalize_derived_metric_spec(raw_spec)
-        if raw_spec is None:
-            return MappingProxyType({}), DerivedMetricStatus()
-        if spec is None:
-            raw_id = _normalize_text(raw_spec.id)
-            raw_name = _normalize_text(raw_spec.name)
-            key = derived_metric_key(raw_id) if raw_id and DERIVED_METRIC_ID_RE.fullmatch(raw_id) else None
-            return MappingProxyType({}), DerivedMetricStatus(
-                key=key,
-                display_name=raw_name,
-                status="invalid",
-                score_population_count=population,
-                invalid_count=population,
-            )
-
-        missing_numeric = tuple(
-            sorted({
-                term.key
-                for term in spec.numeric_terms
-                if term.key not in mutable.available_metric_keys
-            })
-        )
-        missing_categorical = tuple(
-            sorted({
-                term.key
-                for term in spec.categorical_terms
-                if term.key not in self.columns.categoricals
-            })
-        )
-        key = derived_metric_key(spec)
-        if missing_numeric or missing_categorical:
-            return MappingProxyType({}), DerivedMetricStatus(
-                key=key,
-                display_name=spec.name,
-                status="unavailable",
-                score_scope="query_filtered",
-                score_population_count=population,
-                invalid_count=population,
-                missing_numeric_inputs=missing_numeric,
-                unavailable_categorical_inputs=missing_categorical,
-            )
-
-        return self._score_population(row_ids, slots, spec, mutable, checkpoint)
 
     def _category_matches(
         self, slots: pa.Array, key: str, value: str, checkpoint: _CancellationCheckpoint,
@@ -1476,25 +1347,20 @@ class TableQueryEngine:
         else:
             z_stats = self._derived_z_stats(row_ids, spec, mutable, checkpoint)
             checkpoint.force()
+
+            def metric(slot: int, key: str) -> float | None:
+                return self._metric_value(slot, key, mutable)
+
             scores: dict[int, float] = {}
             for row_id in row_ids:
                 slot = self.columns.slot_for_row(row_id)
-                score = self._derived_score(slot, spec, mutable, z_stats)
+                score = derived_metric_score(slot, spec, z_stats, metric, self.columns.categorical_value)
                 if score is not None:
                     scores[row_id] = score
                 checkpoint.step()
             frozen = MappingProxyType(scores)
         checkpoint.force()
-        status = DerivedMetricStatus(
-            key=derived_metric_key(spec),
-            display_name=spec.name,
-            status="applied",
-            score_scope="query_filtered",
-            score_population_count=len(row_ids),
-            valid_count=len(frozen),
-            invalid_count=len(row_ids) - len(frozen),
-            z_stats=MappingProxyType(z_stats),
-        )
+        status = applied_derived_metric(spec, len(row_ids), len(frozen), MappingProxyType(z_stats))
         if packed:
             self._last_scores = _ScoredPopulation(row_ids, mutable.dependency_stamp, spec, frozen, status)
         return frozen, status
@@ -1514,29 +1380,6 @@ class TableQueryEngine:
                 yield self._metric_value(self.columns.slot_for_row(row_id), key, mutable)
 
         return {key: stats for key in keys if (stats := z_score_stats(values(key))) is not None}
-
-    def _derived_score(
-        self,
-        slot: int,
-        spec: DerivedMetricSpec,
-        mutable: _MutableSnapshot,
-        z_stats: Mapping[str, DerivedMetricZStat],
-    ) -> float | None:
-        score = spec.intercept
-        for term in spec.numeric_terms:
-            value = self._metric_value(slot, term.key, mutable)
-            if value is None:
-                if term.missing == "invalid":
-                    return None
-                continue
-            if term.z_normalize:
-                stats = z_stats.get(term.key)
-                value = stats.normalize(value) if stats else 0.0
-            score += value * term.weight
-        for term in spec.categorical_terms:
-            if self.columns.categorical_value(slot, term.key) == term.value:
-                score += term.weight
-        return score if math.isfinite(score) else None
 
     def _metric_value(self, slot: int, key: str, mutable: _MutableSnapshot) -> float | None:
         dynamic = mutable.dynamic_metric_value(slot, key)
@@ -1615,11 +1458,6 @@ class _CancellationCheckpoint:
         self._deadline = now + CHECKPOINT_SECONDS
 
 
-def _canonical_path(path: str) -> str:
-    normalized = normalize_item_path(path)
-    return f"/{normalized}" if normalized else "/"
-
-
 def _normalized_keys(keys: Iterable[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(key.strip() for key in keys if isinstance(key, str) and key.strip()))
 
@@ -1632,13 +1470,6 @@ def _finite_or_nan(value: object) -> float:
 def _finite_dimension(value: object) -> float | None:
     number = coerce_finite_metric_value(value)
     return number if number is not None and number > 0 else None
-
-
-def _normalize_text(value: str | None) -> str | None:
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    return text or None
 
 
 def _sidecar_columns(
@@ -1693,69 +1524,3 @@ def _metric_counts(rows: Iterable[tuple[tuple[str, float], ...]]) -> dict[str, i
         for key, _value in metrics:
             counts[key] = counts.get(key, 0) + 1
     return counts
-
-
-def _dependency_requirements(
-    spec: BrowseQuerySpec,
-) -> tuple[bool, bool, bool, frozenset[str], bool]:
-    manifest: QueryDependencyManifest = query_dependency_manifest(spec)
-    star = "star" in manifest.fields
-    text = bool(_normalize_text(spec.text_query)) or any(
-        isinstance(clause, (NotesContainsFilter, NotesNotContainsFilter))
-        for clause in normalize_filter_ast(spec.filters).and_clauses
-    )
-    dimensions = bool({"width", "height"} & manifest.fields)
-    metric_keys = frozenset(key for key in manifest.metric_keys if not is_derived_metric_key(key))
-    return star, text, dimensions, metric_keys, manifest.unknown
-
-
-def _matches_text(search_text: str, query: str | None) -> bool:
-    return query is None or query.lower() in search_text.lower()
-
-
-def _prepare_date_bounds(
-    filters: BrowseFilterAst,
-) -> dict[DateRangeFilter, tuple[float | None, float | None] | None]:
-    bounds: dict[DateRangeFilter, tuple[float | None, float | None] | None] = {}
-    for clause in filters.and_clauses:
-        if not isinstance(clause, DateRangeFilter) or clause in bounds:
-            continue
-        try:
-            bounds[clause] = (
-                parse_query_date_bound(clause.from_value, as_end=False),
-                parse_query_date_bound(clause.to_value, as_end=True),
-            )
-        except (TypeError, ValueError):
-            bounds[clause] = None
-    return bounds
-
-
-def _matches_date(
-    value_ms: float | None,
-    bounds: tuple[float | None, float | None] | None,
-) -> bool:
-    if value_ms is None or value_ms <= 0 or bounds is None:
-        return False
-    from_ms, to_ms = bounds
-    return not (
-        (from_ms is not None and value_ms < from_ms) or (to_ms is not None and value_ms > to_ms)
-    )
-
-
-def _matches_dimension(value: float | None, op: str, target: float) -> bool:
-    if value is None or value <= 0:
-        return False
-    if op == "<":
-        return value < target
-    if op == "<=":
-        return value <= target
-    if op == ">":
-        return value > target
-    if op == ">=":
-        return value >= target
-    return True
-
-
-def _random_key(seed: str, stable_identity: str) -> int:
-    digest = hashlib.sha256(f"{seed}\0{stable_identity}".encode("utf-8")).digest()
-    return int.from_bytes(digest[:8], "big", signed=False)

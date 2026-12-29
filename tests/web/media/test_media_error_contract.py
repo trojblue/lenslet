@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-import asyncio
 import logging
+from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -20,18 +23,19 @@ from lenslet.media_errors import (
     RemoteMediaReadError,
 )
 from lenslet.server import StorageAppOptions
-from lenslet.web.browse import build_image_metadata
-from lenslet.web.app.factory import create_app_from_storage
-from lenslet.web.media import file_response, thumb_response_async
-from lenslet.web.thumbs import ThumbnailScheduler
 from lenslet.storage.memory import MemoryStorage
 from lenslet.storage.source.media import HTTP_STREAM_MAX_BYTES, MediaReadService
 from lenslet.storage.table import TableStorage, TableStorageOptions
+from lenslet.web.app.factory import create_app_from_storage
+from lenslet.web.browse import build_image_metadata
+from lenslet.web.media import file_response, thumb_response_async
+from lenslet.web.thumbs import ThumbnailScheduler
+from tests.helpers import app_client, make_image
+from tests.web.thumbnail_helpers import ThumbnailRequest
 
 
 def _make_image(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (8, 8), color=(32, 96, 160)).save(path, format="JPEG")
+    make_image(path, (8, 8), (32, 96, 160))
 
 
 def test_memory_storage_raises_decode_error_for_invalid_image_bytes(tmp_path: Path) -> None:
@@ -195,7 +199,8 @@ def test_thumb_route_maps_decode_failures_to_422(
     assert response.json()["detail"] == "failed to decode source image"
 
 
-def test_oversized_remote_image_fails_before_the_first_byte_but_honors_ranges() -> None:
+@pytest.mark.anyio
+async def test_oversized_remote_image_fails_before_the_first_byte_but_honors_ranges() -> None:
     size = HTTP_STREAM_MAX_BYTES + 1
     responses: list[httpx.Response] = []
 
@@ -218,10 +223,9 @@ def test_oversized_remote_image_fails_before_the_first_byte_but_honors_ranges() 
     )
     app = create_app_from_storage(storage)
 
-    async def check() -> None:
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test",
-        ) as client:
+    with httpx.Client(transport=httpx.MockTransport(fetch)) as upstream:
+        storage._media_reads._clients.http = upstream
+        async with app_client(app) as client:
             params = {"path": "/photo.jpg"}
             for endpoint in ("/file", "/thumb", "/preview", "/metadata"):
                 result = await client.get(endpoint, params=params)
@@ -233,88 +237,57 @@ def test_oversized_remote_image_fails_before_the_first_byte_but_honors_ranges() 
             assert part.headers["content-range"] == f"bytes 0-7/{size}"
             assert part.content == b"12345678"
 
-    with httpx.Client(transport=httpx.MockTransport(fetch)) as upstream:
-        storage._media_reads._clients.http = upstream
-        asyncio.run(check())
 
-
-def test_file_response_maps_remote_permission_failure_to_403() -> None:
-    class Storage:
-        @staticmethod
-        def guess_mime(_path: str) -> str:
-            return "image/jpeg"
-
-        @staticmethod
-        def resolve_local_file_path(_path: str) -> None:
-            return None
-
-        @staticmethod
-        def read_bytes(path: str) -> bytes:
-            raise RemoteMediaReadError(path, "https://example.test/a.jpg", "permission", "HTTP 403")
-
-    with pytest.raises(HTTPException) as exc_info:
-        file_response(Storage(), "/remote/a.jpg")
-
-    assert exc_info.value.status_code == 403
-    assert exc_info.value.detail == "remote source access denied"
-
-
-def test_file_response_exposes_safe_s3_authentication_diagnostic() -> None:
-    class Storage:
-        @staticmethod
-        def guess_mime(_path: str) -> str:
-            return "image/jpeg"
-
-        @staticmethod
-        def resolve_local_file_path(_path: str) -> None:
-            return None
-
-        @staticmethod
-        def read_bytes(path: str) -> bytes:
-            raise RemoteMediaReadError(
-                path,
-                "s3://bucket/a.jpg",
-                "permission",
-                "untrusted upstream detail",
-                error_code="InvalidAccessKeyId",
-            )
+@pytest.mark.parametrize("handler", [file_response, build_image_metadata])
+@pytest.mark.parametrize(("path", "error", "status", "detail"), [
+    pytest.param(
+        "/remote/a.jpg",
+        RemoteMediaReadError("/remote/a.jpg", "https://example.test/a.jpg", "permission", "HTTP 403"),
+        403, "remote source access denied", id="permission",
+    ),
+    pytest.param(
+        "/remote/a.jpg",
+        RemoteMediaReadError(
+            "/remote/a.jpg", "s3://bucket/a.jpg", "permission", "untrusted upstream detail",
+            error_code="InvalidAccessKeyId",
+        ),
+        403, "S3 authentication failed (InvalidAccessKeyId); "
+        "the configured AWS access key ID is not recognized.",
+        id="safe-s3-diagnostic",
+    ),
+    pytest.param(
+        "/remote/missing.jpg",
+        RemoteMediaNotFoundError("/remote/missing.jpg", "https://example.test/missing.jpg", "HTTP 404"),
+        404, "remote source not found", id="remote-missing",
+    ),
+    pytest.param(
+        "/gallery/sample.jpg", PermissionError("blocked"),
+        500, "failed to read source image", id="raw-io",
+    ),
+])
+def test_media_handlers_translate_read_failures(
+    handler: Callable, path: str, error: Exception, status: int, detail: str,
+) -> None:
+    storage = SimpleNamespace(guess_mime=lambda _: "image/jpeg", read_bytes=Mock(side_effect=error))
+    if handler is file_response:
+        storage.resolve_local_file_path = lambda _: None
 
     with pytest.raises(HTTPException) as exc_info:
-        file_response(Storage(), "/remote/a.jpg")
+        handler(storage, path)
+    assert exc_info.value.status_code == status
+    assert exc_info.value.detail == detail
+    storage.read_bytes.assert_called_once_with(path)
 
-    assert exc_info.value.status_code == 403
-    assert exc_info.value.detail == (
-        "S3 authentication failed (InvalidAccessKeyId); "
-        "the configured AWS access key ID is not recognized."
+
+@pytest.mark.parametrize("handler", [file_response, build_image_metadata])
+def test_media_handlers_propagate_unexpected_read_errors(handler: Callable) -> None:
+    storage = SimpleNamespace(
+        guess_mime=lambda _: "image/jpeg", read_bytes=Mock(side_effect=RuntimeError("read bug")),
     )
-
-
-def test_file_response_maps_remote_not_found_separately_from_local_missing() -> None:
-    class Storage:
-        @staticmethod
-        def guess_mime(_path: str) -> str:
-            return "image/jpeg"
-
-        @staticmethod
-        def resolve_local_file_path(_path: str) -> None:
-            return None
-
-        @staticmethod
-        def read_bytes(path: str) -> bytes:
-            raise RemoteMediaNotFoundError(path, "https://example.test/missing.jpg", "HTTP 404")
-
-    with pytest.raises(HTTPException) as exc_info:
-        file_response(Storage(), "/remote/missing.jpg")
-
-    assert exc_info.value.status_code == 404
-    assert exc_info.value.detail == "remote source not found"
-
-
-async def _collect_streaming_response(response: StreamingResponse) -> bytes:
-    body = b""
-    async for chunk in response.body_iterator:
-        body += chunk
-    return body
+    if handler is file_response:
+        storage.resolve_local_file_path = lambda _: None
+    with pytest.raises(RuntimeError, match="read bug"):
+        handler(storage, "/gallery/sample.jpg")
 
 
 @pytest.mark.parametrize(
@@ -326,7 +299,8 @@ async def _collect_streaming_response(response: StreamingResponse) -> bytes:
         ("no-store", "no-store"),
     ],
 )
-def test_file_response_streams_remote_original_without_read_bytes(
+@pytest.mark.anyio
+async def test_file_response_streams_remote_original_without_read_bytes(
     upstream_cache: str, expected_cache: str,
 ) -> None:
     class RemoteStream:
@@ -383,12 +357,13 @@ def test_file_response_streams_remote_original_without_read_bytes(
     assert response.headers["cache-control"] == expected_cache
     assert "x-private" not in response.headers
     assert storage.range_header == "bytes=0-10"
-    assert asyncio.run(_collect_streaming_response(response)) == b"remote-bytes"
+    assert b"".join([chunk async for chunk in response.body_iterator]) == b"remote-bytes"
     assert storage.stream.closed is True
 
 
 @pytest.mark.parametrize("disconnect_at", ["http.response.start", "http.response.body"])
-def test_file_response_closes_upstream_on_downstream_disconnect(disconnect_at: str) -> None:
+@pytest.mark.anyio
+async def test_file_response_closes_upstream_on_downstream_disconnect(disconnect_at: str) -> None:
     storage = TableStorage(
         [{"path": "a.jpg", "source": "https://fixture.test/a.jpg"}],
         options=TableStorageOptions(source_column="source", path_column="path", skip_dimension_probe=True),
@@ -402,7 +377,8 @@ def test_file_response_closes_upstream_on_downstream_disconnect(disconnect_at: s
     async def receive() -> Message:
         return {"type": "http.disconnect"}
 
-    async def check() -> None:
+    with httpx.Client(transport=httpx.MockTransport(lambda request: upstream)) as client:
+        storage._media_reads._clients.http = client
         response = file_response(storage, "/a.jpg")
         assert not upstream.is_closed
         with pytest.raises(ClientDisconnect):
@@ -410,71 +386,12 @@ def test_file_response_closes_upstream_on_downstream_disconnect(disconnect_at: s
         # The iterator can still be reachable here. Cleanup must not wait for GC.
         assert upstream.is_closed
 
-    with httpx.Client(transport=httpx.MockTransport(lambda request: upstream)) as client:
-        storage._media_reads._clients.http = client
-        asyncio.run(check())
-
-
-def test_metadata_response_maps_remote_permission_failure_to_403() -> None:
-    class Storage:
-        @staticmethod
-        def guess_mime(_path: str) -> str:
-            return "image/jpeg"
-
-        @staticmethod
-        def read_bytes(path: str) -> bytes:
-            raise RemoteMediaReadError(path, "https://example.test/a.jpg", "permission", "HTTP 403")
-
-    with pytest.raises(HTTPException) as exc_info:
-        build_image_metadata(Storage(), "/remote/a.jpg")
-
-    assert exc_info.value.status_code == 403
-    assert exc_info.value.detail == "remote source access denied"
-
-
-def test_metadata_response_maps_raw_io_errors_to_read_failure() -> None:
-    class Storage:
-        @staticmethod
-        def guess_mime(_path: str) -> str:
-            return "image/jpeg"
-
-        @staticmethod
-        def read_bytes(_path: str) -> bytes:
-            raise PermissionError("blocked")
-
-    with pytest.raises(HTTPException) as exc_info:
-        build_image_metadata(Storage(), "/gallery/sample.jpg")
-
-    assert exc_info.value.status_code == 500
-    assert exc_info.value.detail == "failed to read source image"
-
-
-def test_metadata_response_propagates_unexpected_read_errors() -> None:
-    class Storage:
-        @staticmethod
-        def guess_mime(_path: str) -> str:
-            return "image/jpeg"
-
-        @staticmethod
-        def read_bytes(_path: str) -> bytes:
-            raise RuntimeError("read bug")
-
-    with pytest.raises(RuntimeError, match="read bug"):
-        build_image_metadata(Storage(), "/gallery/sample.jpg")
-
 
 def test_metadata_response_maps_parser_failure_to_422() -> None:
-    class Storage:
-        @staticmethod
-        def guess_mime(_path: str) -> str:
-            return "image/png"
-
-        @staticmethod
-        def read_bytes(_path: str) -> bytes:
-            return b"not a png"
+    storage = SimpleNamespace(guess_mime=lambda _: "image/png", read_bytes=lambda _: b"not a png")
 
     with pytest.raises(HTTPException) as exc_info:
-        build_image_metadata(Storage(), "/gallery/broken.png")
+        build_image_metadata(storage, "/gallery/broken.png")
 
     assert exc_info.value.status_code == 422
     assert exc_info.value.detail == "failed to decode source image"
@@ -522,177 +439,64 @@ def test_comparison_export_maps_remote_read_failures_to_shared_status(
 
 
 def test_file_response_propagates_unexpected_local_resolver_errors() -> None:
-    class Storage:
-        @staticmethod
-        def guess_mime(_path: str) -> str:
-            return "image/jpeg"
-
-        @staticmethod
-        def resolve_local_file_path(_path: str) -> str:
-            raise RuntimeError("resolver bug")
-
-        @staticmethod
-        def read_bytes(_path: str) -> bytes:
-            raise AssertionError("fallback should not hide resolver bugs")
-
+    storage = SimpleNamespace(
+        guess_mime=lambda _: "image/jpeg",
+        resolve_local_file_path=Mock(side_effect=RuntimeError("resolver bug")),
+        read_bytes=Mock(side_effect=AssertionError("fallback should not hide resolver bugs")),
+    )
     with pytest.raises(RuntimeError, match="resolver bug"):
-        file_response(Storage(), "/gallery/sample.jpg")
+        file_response(storage, "/gallery/sample.jpg")
+    storage.read_bytes.assert_not_called()
 
 
-def test_file_response_propagates_unexpected_read_errors() -> None:
-    class Storage:
-        @staticmethod
-        def guess_mime(_path: str) -> str:
-            return "image/jpeg"
-
-        @staticmethod
-        def resolve_local_file_path(_path: str) -> None:
-            return None
-
-        @staticmethod
-        def read_bytes(_path: str) -> bytes:
-            raise RuntimeError("read bug")
-
-    with pytest.raises(RuntimeError, match="read bug"):
-        file_response(Storage(), "/gallery/sample.jpg")
+@pytest.mark.anyio
+@pytest.mark.parametrize(("operation", "message"), [
+    ("get_cached_thumbnail", "cache bug"),
+    ("get_or_build_thumbnail", "thumbnail bug"),
+])
+async def test_thumb_response_propagates_unexpected_errors(operation: str, message: str) -> None:
+    storage = SimpleNamespace(get_or_build_thumbnail=lambda _: b"thumb")
+    setattr(storage, operation, Mock(side_effect=RuntimeError(message)))
+    with closing(ThumbnailScheduler(max_workers=1)) as queue:
+        with pytest.raises(RuntimeError, match=message):
+            await thumb_response_async(storage, "/gallery/sample.jpg", ThumbnailRequest(), queue)
 
 
-def test_file_response_maps_raw_io_errors_to_read_failure() -> None:
-    class Storage:
-        @staticmethod
-        def guess_mime(_path: str) -> str:
-            return "image/jpeg"
-
-        @staticmethod
-        def resolve_local_file_path(_path: str) -> None:
-            return None
-
-        @staticmethod
-        def read_bytes(_path: str) -> bytes:
-            raise PermissionError("blocked")
-
-    with pytest.raises(HTTPException) as exc_info:
-        file_response(Storage(), "/gallery/sample.jpg")
-
-    assert exc_info.value.status_code == 500
-    assert exc_info.value.detail == "failed to read source image"
-
-
-def test_thumb_response_propagates_unexpected_memory_cache_errors() -> None:
-    class Request:
-        @staticmethod
-        async def is_disconnected() -> bool:
-            return False
-
-    class Storage:
-        @staticmethod
-        def get_cached_thumbnail(_path: str) -> bytes | None:
-            raise RuntimeError("cache bug")
-
-        @staticmethod
-        def get_or_build_thumbnail(_path: str) -> bytes:
-            return b"thumb"
-
-    queue: ThumbnailScheduler[bytes | None] = ThumbnailScheduler(max_workers=1)
-    try:
-        with pytest.raises(RuntimeError, match="cache bug"):
-            asyncio.run(thumb_response_async(Storage(), "/gallery/sample.jpg", Request(), queue))
-    finally:
-        queue.close()
-
-
-def test_thumb_response_propagates_unexpected_generation_errors() -> None:
-    class Request:
-        @staticmethod
-        async def is_disconnected() -> bool:
-            return False
-
-    class Storage:
-        @staticmethod
-        def get_or_build_thumbnail(_path: str) -> bytes:
-            raise RuntimeError("thumbnail bug")
-
-    queue: ThumbnailScheduler[bytes | None] = ThumbnailScheduler(max_workers=1)
-    try:
-        with pytest.raises(RuntimeError, match="thumbnail bug"):
-            asyncio.run(thumb_response_async(Storage(), "/gallery/sample.jpg", Request(), queue))
-    finally:
-        queue.close()
-
-
-def test_thumb_response_maps_raw_io_errors_to_read_failure() -> None:
-    class Request:
-        @staticmethod
-        async def is_disconnected() -> bool:
-            return False
-
-    class Storage:
-        @staticmethod
-        def get_or_build_thumbnail(_path: str) -> bytes:
-            raise PermissionError("blocked")
-
-    queue: ThumbnailScheduler[bytes | None] = ThumbnailScheduler(max_workers=1)
-    try:
+@pytest.mark.anyio
+async def test_thumb_response_maps_raw_io_errors_to_read_failure() -> None:
+    storage = SimpleNamespace(get_or_build_thumbnail=Mock(side_effect=PermissionError("blocked")))
+    with closing(ThumbnailScheduler(max_workers=1)) as queue:
         with pytest.raises(HTTPException) as exc_info:
-            asyncio.run(thumb_response_async(Storage(), "/gallery/sample.jpg", Request(), queue))
-    finally:
-        queue.close()
+            await thumb_response_async(storage, "/gallery/sample.jpg", ThumbnailRequest(), queue)
 
     assert exc_info.value.status_code == 500
     assert exc_info.value.detail == "failed to read source image"
 
 
-def test_og_route_returns_422_when_all_candidate_tiles_fail(
-    tmp_path: Path,
-    monkeypatch,
-    caplog,
+@pytest.mark.parametrize(("category", "status", "detail"), [
+    ("decode", 422, "failed to decode source image"),
+    ("permission", 403, "remote source access denied"),
+    ("timeout", 504, "remote source timed out"),
+])
+def test_og_route_maps_all_failed_tiles_to_shared_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    category: str, status: int, detail: str,
 ) -> None:
     _make_image(tmp_path / "gallery" / "sample.jpg")
     storage = MemoryStorage(str(tmp_path))
 
-    def _raise(_path: str) -> bytes:
-        raise MediaDecodeError("/gallery/sample.jpg", "corrupt payload")
-
-    monkeypatch.setattr(storage, "get_or_build_thumbnail", _raise)
-
-    with caplog.at_level(logging.WARNING):
-        with TestClient(create_app_from_storage(storage, options=StorageAppOptions(og_preview=True))) as client:
-            response = client.get("/og-image", params={"path": "/gallery/sample.jpg"})
-
-    assert response.status_code == 422
-    assert response.json()["detail"] == "failed to decode source image"
-    assert "og thumbnail generation failed" in caplog.text
-
-
-@pytest.mark.parametrize(
-    ("category", "expected_status", "expected_detail"),
-    [
-        ("permission", 403, "remote source access denied"),
-        ("timeout", 504, "remote source timed out"),
-    ],
-)
-def test_og_route_maps_remote_thumbnail_failures_to_shared_status(
-    tmp_path: Path,
-    monkeypatch,
-    caplog,
-    category: str,
-    expected_status: int,
-    expected_detail: str,
-) -> None:
-    _make_image(tmp_path / "gallery" / "sample.jpg")
-    storage = MemoryStorage(str(tmp_path))
-
-    def _raise(path: str) -> bytes:
+    def fail_thumbnail(path: str) -> bytes:
+        if category == "decode":
+            raise MediaDecodeError(path, "corrupt payload")
         raise RemoteMediaReadError(path, "https://example.test/sample.jpg", category, "upstream")
 
-    monkeypatch.setattr(storage, "get_or_build_thumbnail", _raise)
+    monkeypatch.setattr(storage, "get_or_build_thumbnail", fail_thumbnail)
+    app = create_app_from_storage(storage, options=StorageAppOptions(og_preview=True))
+    with caplog.at_level(logging.WARNING), TestClient(app) as client:
+        response = client.get("/og-image", params={"path": "/gallery/sample.jpg"})
 
-    with caplog.at_level(logging.WARNING):
-        with TestClient(create_app_from_storage(storage, options=StorageAppOptions(og_preview=True))) as client:
-            response = client.get("/og-image", params={"path": "/gallery/sample.jpg"})
-
-    assert response.status_code == expected_status
-    assert response.json()["detail"] == expected_detail
+    assert response.status_code == status
+    assert response.json()["detail"] == detail
     assert "og thumbnail generation failed" in caplog.text
 
 

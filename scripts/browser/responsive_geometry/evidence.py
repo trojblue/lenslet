@@ -25,21 +25,7 @@ def _snapshot_shell_layout(page: Any, name: str, state: dict[str, Any]) -> dict[
           if (!shell) return { name, missingShell: true };
           const shellStyle = getComputedStyle(shell);
           const doc = document.documentElement;
-          const rectPayload = (rect) => ({
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            left: rect.left,
-            right: rect.right,
-            top: rect.top,
-            bottom: rect.bottom,
-          });
-          const rectFor = (selector) => {
-            const el = document.querySelector(selector);
-            if (!el) return null;
-            return rectPayload(el.getBoundingClientRect());
-          };
+          const rectFor = selector => document.querySelector(selector)?.getBoundingClientRect().toJSON() ?? null;
           return {
             name,
             state,
@@ -100,46 +86,49 @@ def _snapshot_shell_layout(page: Any, name: str, state: dict[str, Any]) -> dict[
     )
 
 
-def _snapshot_media_images(page: Any) -> dict[str, Any]:
-    return page.evaluate(
-        """() => {
-          const rectPayload = (rect) => ({
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            left: rect.left,
-            right: rect.right,
-            top: rect.top,
-            bottom: rect.bottom,
-          });
-          const imageFor = (selector) => {
-            const el = document.querySelector(selector);
-            if (!(el instanceof HTMLImageElement)) return null;
-            const style = getComputedStyle(el);
-            return {
-              selector,
-              src: el.currentSrc || el.src || null,
-              currentPath: el.getAttribute("data-current-path"),
-              complete: el.complete,
-              naturalWidth: el.naturalWidth,
-              naturalHeight: el.naturalHeight,
-              opacity: Number(style.opacity || "0"),
-              display: style.display,
-              visibility: style.visibility,
-              rect: rectPayload(el.getBoundingClientRect()),
-            };
-          };
-          return {
-            viewer: imageFor('[role="dialog"][aria-label="Image viewer"] img[data-viewer-image="preview"]'),
-            viewerThumb: imageFor('[role="dialog"][aria-label="Image viewer"] img[alt="thumb"]'),
-            compareA: imageFor('[role="dialog"][aria-label="Compare images"] img[data-compare-image="a"]'),
-            compareB: imageFor('[role="dialog"][aria-label="Compare images"] img[data-compare-image="b"]'),
-            compareThumbA: imageFor('[role="dialog"][aria-label="Compare images"] img[alt="thumb A"]'),
-            compareThumbB: imageFor('[role="dialog"][aria-label="Compare images"] img[alt="thumb B"]'),
-          };
-        }"""
-    )
+# Read the same decoded image fields for single layout snapshots and for
+# every navigation sample. Only layout snapshots include the thumbnail slots.
+_OVERLAY_IMAGES = """async options => {
+  const read = selector => {
+    const el = document.querySelector(selector);
+    if (!(el instanceof HTMLImageElement)) return null;
+    const style = getComputedStyle(el);
+    return {
+      selector,
+      src: el.currentSrc || el.src || null,
+      currentPath: el.getAttribute("data-current-path"),
+      complete: el.complete,
+      naturalWidth: el.naturalWidth,
+      naturalHeight: el.naturalHeight,
+      opacity: Number(style.opacity || "0"),
+      display: style.display,
+      visibility: style.visibility,
+      rect: el.getBoundingClientRect().toJSON(),
+    };
+  };
+  const viewer = '[role="dialog"][aria-label="Image viewer"]';
+  const compare = '[role="dialog"][aria-label="Compare images"]';
+  const photos = () => ({
+    viewer: read(viewer + ' img[data-viewer-image="preview"]'),
+    compareA: read(compare + ' img[data-compare-image="a"]'),
+    compareB: read(compare + ' img[data-compare-image="b"]'),
+  });
+  if (!options) return {
+    ...photos(),
+    viewerThumb: read(viewer + ' img[alt="thumb"]'),
+    compareThumbA: read(compare + ' img[alt="thumb A"]'),
+    compareThumbB: read(compare + ' img[alt="thumb B"]'),
+  };
+
+  const {name, frames, intervalMs} = options;
+  const startedAt = performance.now();
+  const samples = [];
+  for (let frame = 0; frame < frames; frame++) {
+    await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, intervalMs)));
+    samples.push({frame, elapsedMs: Math.round(performance.now() - startedAt), images: photos()});
+  }
+  return {name, frames, intervalMs, samples};
+}"""
 
 
 def _snapshot_focus_selection_storage(page: Any) -> dict[str, Any]:
@@ -193,111 +182,81 @@ def _snapshot_focus_selection_storage(page: Any) -> dict[str, Any]:
 
 def _snapshot_side_panels(page: Any) -> dict[str, Any]:
     return page.evaluate(
-        """() => {
-          const rectPayload = (rect) => ({
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            left: rect.left,
-            right: rect.right,
-            top: rect.top,
-            bottom: rect.bottom,
+        r"""() => {
+          const text = el => (el?.textContent || '').replace(/\s+/g, ' ').trim();
+          const overflows = (rect, panel) =>
+            rect.left < panel.left - 1 || rect.right > panel.right + 1;
+
+          const inspector = document.querySelector('.app-right-panel');
+          const right = inspector?.getBoundingClientRect();
+          const fields = [
+            '.inspector-preview-card', '.inspector-star-row', '.inspector-section-header',
+            '.ui-kv-row', '.inspector-field',
+          ];
+          const inspectorChecks = Array.from(inspector?.querySelectorAll(fields.join(',')) || [], el => {
+            const rect = el.getBoundingClientRect();
+            return {
+              selector: el.className,
+              left: rect.left,
+              right: rect.right,
+              width: rect.width,
+              overflowsPanel: overflows(rect, right),
+            };
           });
-          const rectFor = (selector) => {
-            const el = document.querySelector(selector);
-            if (!el) return null;
-            return rectPayload(el.getBoundingClientRect());
-          };
-          const elementText = (el) => el ? (el.textContent || '').replace(/\\s+/g, ' ').trim() : '';
-          const panel = document.querySelector('.app-right-panel');
-          const inspectorChecks = panel
-            ? Array.from(panel.querySelectorAll([
-                '.inspector-preview-card',
-                '.inspector-star-row',
-                '.inspector-section-header',
-                '.ui-kv-row',
-                '.inspector-field',
-              ].join(','))).map((el) => {
-                const rect = el.getBoundingClientRect();
-                const panelRect = panel.getBoundingClientRect();
-                return {
-                  selector: el.className,
-                  left: rect.left,
-                  right: rect.right,
-                  width: rect.width,
-                  overflowsPanel: rect.left < panelRect.left - 1 || rect.right > panelRect.right + 1,
-                };
-              })
-            : [];
-          const leftPanel = document.querySelector('.app-left-panel');
-          const selection = leftPanel?.querySelector('[data-count-role="selected"][data-active="true"]');
-          const selectedMetricsCard = selection?.offsetWidth && elementText(selection)
+
+          const panel = document.querySelector('.app-left-panel');
+          const left = panel?.getBoundingClientRect();
+          const selection = panel?.querySelector('[data-count-role="selected"][data-active="true"]');
+          const card = selection?.offsetWidth && text(selection)
             ? selection.closest('[data-metric-histogram-card], [data-metric-category-card], [data-categorical-card]')
             : null;
-          const selectedMetricsChecks = leftPanel && selectedMetricsCard
-            ? Array.from(selectedMetricsCard.querySelectorAll('*')).map((el) => {
-              const rect = el.getBoundingClientRect();
-              const panelRect = leftPanel.getBoundingClientRect();
-              return {
-                className: typeof el.className === 'string' ? el.className : null,
-                text: elementText(el).slice(0, 120),
-                rect: rectPayload(rect),
-                overflowsPanel: rect.left < panelRect.left - 1 || rect.right > panelRect.right + 1,
-              };
-            })
-            : [];
-          const leftPanelContentChecks = leftPanel
-            ? Array.from(leftPanel.querySelectorAll('*'))
-              .filter((el) => !el.closest('.sidebar-resize-handle'))
-              .map((el) => {
-                const rect = el.getBoundingClientRect();
-                const panelRect = leftPanel.getBoundingClientRect();
-                return {
-                  className: typeof el.className === 'string' ? el.className : null,
-                  text: elementText(el).slice(0, 120),
-                  rect: rectPayload(rect),
-                  overflowsPanel: rect.left < panelRect.left - 1 || rect.right > panelRect.right + 1,
-                };
-              })
-            : [];
-          const activeLeftTool = leftPanel
-            ? (
-              leftPanel.querySelector('button[aria-label="Metrics and Filters"]')?.getAttribute('aria-pressed') === 'true'
-                ? 'metrics'
-                : leftPanel.querySelector('button[aria-label="Folders"]')?.getAttribute('aria-pressed') === 'true'
-                  ? 'folders'
-                  : null
-            )
-            : null;
+          const cardRect = card?.getBoundingClientRect();
+          const checks = [];
+          const examples = [];
+          let overflowCount = 0;
+          for (const el of panel?.querySelectorAll('*') || []) {
+            const rect = el === card ? cardRect : el.getBoundingClientRect();
+            const overflowsPanel = overflows(rect, left);
+            const inCard = card && el !== card && card.contains(el);
+            const escaped = overflowsPanel && !el.closest('.sidebar-resize-handle');
+            if (escaped) overflowCount++;
+            const showExample = escaped && examples.length < 6;
+            if (!inCard && !showExample) continue;
+            const check = {
+              className: typeof el.className === 'string' ? el.className : null,
+              text: text(el).slice(0, 120),
+              rect: rect.toJSON(),
+              overflowsPanel,
+            };
+            if (inCard) checks.push(check);
+            if (showExample) examples.push(check);
+          }
+          const active = label =>
+            panel.querySelector('button[aria-label="' + label + '"]')?.getAttribute('aria-pressed') === 'true';
           return {
-            leftPanel: leftPanel ? {
-              clientWidth: leftPanel.clientWidth,
-              scrollWidth: leftPanel.scrollWidth,
-              rect: rectFor('.app-left-panel'),
-              contentOpen: leftPanel.getAttribute('data-left-content-open'),
-              activeTool: activeLeftTool,
-              horizontalOverflow: leftPanel.scrollWidth > leftPanel.clientWidth + 1,
-              contentOverflowCount: leftPanelContentChecks.filter((check) => check.overflowsPanel).length,
-              contentOverflowExamples: leftPanelContentChecks.filter((check) => check.overflowsPanel).slice(0, 6),
-              selectedMetricsCard: selectedMetricsCard ? {
-                clientWidth: selectedMetricsCard.clientWidth,
-                scrollWidth: selectedMetricsCard.scrollWidth,
-                rect: rectPayload(selectedMetricsCard.getBoundingClientRect()),
-                text: elementText(selectedMetricsCard).slice(0, 320),
-                overflowsPanel: (() => {
-                  const rect = selectedMetricsCard.getBoundingClientRect();
-                  const panelRect = leftPanel.getBoundingClientRect();
-                  return rect.left < panelRect.left - 1 || rect.right > panelRect.right + 1;
-                })(),
-                childOverflowCount: selectedMetricsChecks.filter((check) => check.overflowsPanel).length,
-                checks: selectedMetricsChecks,
-              } : null,
-            } : null,
-            inspector: panel ? {
+            leftPanel: panel ? {
               clientWidth: panel.clientWidth,
               scrollWidth: panel.scrollWidth,
-              rect: rectFor('.app-right-panel'),
+              rect: left.toJSON(),
+              contentOpen: panel.getAttribute('data-left-content-open'),
+              activeTool: active('Metrics and Filters') ? 'metrics' : active('Folders') ? 'folders' : null,
+              horizontalOverflow: panel.scrollWidth > panel.clientWidth + 1,
+              contentOverflowCount: overflowCount,
+              contentOverflowExamples: examples,
+              selectedMetricsCard: card ? {
+                clientWidth: card.clientWidth,
+                scrollWidth: card.scrollWidth,
+                rect: cardRect.toJSON(),
+                text: text(card).slice(0, 320),
+                overflowsPanel: overflows(cardRect, left),
+                childOverflowCount: checks.filter(check => check.overflowsPanel).length,
+                checks,
+              } : null,
+            } : null,
+            inspector: inspector ? {
+              clientWidth: inspector.clientWidth,
+              scrollWidth: inspector.scrollWidth,
+              rect: right.toJSON(),
               checks: inspectorChecks,
             } : null,
           };
@@ -308,16 +267,6 @@ def _snapshot_side_panels(page: Any) -> dict[str, Any]:
 def _snapshot_toolbar_controls(page: Any) -> list[dict[str, Any]]:
     return page.evaluate(
         """() => {
-          const rectPayload = (rect) => ({
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            left: rect.left,
-            right: rect.right,
-            top: rect.top,
-            bottom: rect.bottom,
-          });
           return Array.from(document.querySelectorAll('[data-toolbar-control]')).map((el) => {
             const rect = el.getBoundingClientRect();
             const style = getComputedStyle(el);
@@ -348,7 +297,7 @@ def _snapshot_toolbar_controls(page: Any) -> list[dict[str, Any]]:
                 focusStyle.display !== 'none' &&
                 focusStyle.visibility !== 'hidden'
               ),
-              rect: rectPayload(rect),
+              rect: rect.toJSON(),
             };
           });
         }"""
@@ -359,7 +308,7 @@ def collect_snapshot(page: Any, name: str, state: dict[str, Any] | None = None) 
     snapshot = _snapshot_shell_layout(page, name, state or {})
     if not isinstance(snapshot, dict) or snapshot.get("missingShell"):
         raise ResponsiveGeometryFailure(f"App shell was not available for scenario {name!r}.")
-    snapshot["images"] = _snapshot_media_images(page)
+    snapshot["images"] = page.evaluate(_OVERLAY_IMAGES)
     snapshot.update(_snapshot_focus_selection_storage(page))
     snapshot.update(_snapshot_side_panels(page))
     snapshot["toolbarControls"] = _snapshot_toolbar_controls(page)
@@ -739,54 +688,7 @@ def sample_overlay_images(
     interval_ms: int = 35,
 ) -> dict[str, Any]:
     evidence = page.evaluate(
-        """async ({ name, frames, intervalMs }) => {
-          const rectPayload = (rect) => ({
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            left: rect.left,
-            right: rect.right,
-            top: rect.top,
-            bottom: rect.bottom,
-          });
-          const readImage = (selector) => {
-            const el = document.querySelector(selector);
-            if (!(el instanceof HTMLImageElement)) return null;
-            const rect = el.getBoundingClientRect();
-            const style = getComputedStyle(el);
-            return {
-              selector,
-              src: el.currentSrc || el.src || null,
-              currentPath: el.getAttribute("data-current-path"),
-              complete: el.complete,
-              naturalWidth: el.naturalWidth,
-              naturalHeight: el.naturalHeight,
-              opacity: Number(style.opacity || "0"),
-              display: style.display,
-              visibility: style.visibility,
-              rect: rectPayload(rect),
-            };
-          };
-          const sleep = () => new Promise((resolve) => {
-            requestAnimationFrame(() => window.setTimeout(resolve, intervalMs));
-          });
-          const startedAt = performance.now();
-          const samples = [];
-          for (let frame = 0; frame < frames; frame += 1) {
-            await sleep();
-            samples.push({
-              frame,
-              elapsedMs: Math.round(performance.now() - startedAt),
-              images: {
-                viewer: readImage('[role="dialog"][aria-label="Image viewer"] img[data-viewer-image="preview"]'),
-                compareA: readImage('[role="dialog"][aria-label="Compare images"] img[data-compare-image="a"]'),
-                compareB: readImage('[role="dialog"][aria-label="Compare images"] img[data-compare-image="b"]'),
-              },
-            });
-          }
-          return { name, frames, intervalMs, samples };
-        }""",
+        _OVERLAY_IMAGES,
         {"name": name, "frames": frames, "intervalMs": interval_ms},
     )
     if not isinstance(evidence, dict):
@@ -816,70 +718,33 @@ def assert_overlay_image_stable(
     required_images: tuple[str, ...],
     expected_paths: dict[str, str] | None = None,
 ) -> None:
-    raw_samples = _require_overlay_image_samples(samples)
+    name = samples.get("name")
+    frames = samples.get("samples")
+    if not isinstance(frames, list) or not frames:
+        raise ResponsiveGeometryFailure(f"Missing image samples for {name!r}.")
     for image_name in required_images:
         expected_path = expected_paths.get(image_name) if expected_paths else None
-        _assert_required_overlay_image_stable(samples, raw_samples, image_name, expected_path)
-
-
-def _require_overlay_image_samples(samples: dict[str, Any]) -> list[Any]:
-    raw_samples = samples.get("samples")
-    if not isinstance(raw_samples, list) or not raw_samples:
-        raise ResponsiveGeometryFailure(f"Missing image samples for {samples.get('name')!r}.")
-    return raw_samples
-
-
-def _sample_overlay_image(sample: Any, image_name: str) -> Any:
-    if not isinstance(sample, dict):
-        return None
-    images = sample.get("images")
-    if not isinstance(images, dict):
-        return None
-    return images.get(image_name)
-
-
-def _assert_required_overlay_image_stable(
-    samples: dict[str, Any],
-    raw_samples: list[Any],
-    image_name: str,
-    expected_path: str | None,
-) -> None:
-    seen_visible = False
-    last_image: Any = None
-    for sample in raw_samples:
-        image = _sample_overlay_image(sample, image_name)
-        last_image = image
-        visible = _sample_image_visible(image)
-        if visible:
-            _assert_overlay_image_path(samples, image_name, image, expected_path)
-            seen_visible = True
-            continue
-        if seen_visible:
-            frame = sample.get("frame") if isinstance(sample, dict) else None
+        seen_visible = False
+        for sample in frames:
+            images = sample.get("images") if isinstance(sample, dict) else None
+            image = images.get(image_name) if isinstance(images, dict) else None
+            if _sample_image_visible(image):
+                if expected_path is not None and image.get("currentPath") != expected_path:
+                    raise ResponsiveGeometryFailure(
+                        f"{image_name} shows the wrong current path in {name}: "
+                        f"expected={expected_path!r}, image={image!r}."
+                    )
+                seen_visible = True
+            elif seen_visible:
+                frame = sample.get("frame") if isinstance(sample, dict) else None
+                raise ResponsiveGeometryFailure(
+                    f"{image_name} became invisible after becoming visible in {name}: "
+                    f"frame={frame}, image={image!r}."
+                )
+        if not seen_visible:
             raise ResponsiveGeometryFailure(
-                f"{image_name} became invisible after becoming visible in {samples.get('name')}: "
-                f"frame={frame}, image={image!r}."
+                f"{image_name} did not become visibly loaded in {name}: last={image!r}."
             )
-    if not seen_visible:
-        raise ResponsiveGeometryFailure(
-            f"{image_name} did not become visibly loaded in {samples.get('name')}: last={last_image!r}."
-        )
-
-
-def _assert_overlay_image_path(
-    samples: dict[str, Any],
-    image_name: str,
-    image: Any,
-    expected_path: str | None,
-) -> None:
-    if expected_path is None or not isinstance(image, dict):
-        return
-    if image.get("currentPath") == expected_path:
-        return
-    raise ResponsiveGeometryFailure(
-        f"{image_name} shows the wrong current path in {samples.get('name')}: "
-        f"expected={expected_path!r}, image={image!r}."
-    )
 
 
 def assert_viewer_toolbar_chrome(snapshot: dict[str, Any]) -> None:
@@ -926,107 +791,70 @@ def assert_inspector_contained(snapshot: dict[str, Any]) -> None:
         )
 
 
-def assert_metrics_left_760_observed(snapshot: dict[str, Any]) -> None:
-    layout, left_panel, effective_left_width = _metrics_left_760_context(snapshot)
-    if effective_left_width <= 0:
-        _assert_metrics_left_suppression_reason(snapshot, layout)
-        return
-    _assert_metrics_left_visible_panel(snapshot, left_panel)
-
-
-def _metrics_left_760_context(snapshot: dict[str, Any]) -> tuple[dict[str, Any], Any, float]:
-    _assert_metrics_left_state(snapshot)
-    _assert_metrics_left_selection(snapshot)
-    _assert_metrics_left_viewport(snapshot)
-    _assert_metrics_left_storage(snapshot)
-    layout = _require_metrics_left_narrow_layout(snapshot)
-    effective_left_width = _parse_px(f"{layout.get('effectiveLeftWidth', '0')}px")
-    return layout, snapshot.get("leftPanel"), effective_left_width
-
-
-def _assert_metrics_left_state(snapshot: dict[str, Any]) -> None:
-    state = snapshot.get("state")
-    if not isinstance(state, dict) or state.get("activeLeftTool") != "metrics":
-        raise ResponsiveGeometryFailure(f"Missing active metrics-left state for {snapshot.get('name')}.")
-    if int(state.get("selectedCount", 0)) < 2:
-        raise ResponsiveGeometryFailure(f"Metrics-left scenario did not keep selected items in {snapshot.get('name')}.")
-
-
-def _assert_metrics_left_selection(snapshot: dict[str, Any]) -> None:
+def _require_metrics_selection(snapshot: dict[str, Any]) -> None:
     selection = snapshot.get("selection")
     if not isinstance(selection, dict) or int(selection.get("ariaSelectedCount", 0)) < 2:
         raise ResponsiveGeometryFailure(f"Metrics-left DOM selection was not preserved in {snapshot.get('name')}.")
 
 
-def _assert_metrics_left_viewport(snapshot: dict[str, Any]) -> None:
+def _visible_metrics_card(snapshot: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    name = snapshot.get("name")
+    panel = snapshot.get("leftPanel")
+    if not isinstance(panel, dict):
+        raise ResponsiveGeometryFailure(f"Visible metrics-left panel is missing in {name}.")
+    if panel.get("activeTool") != "metrics":
+        raise ResponsiveGeometryFailure(f"Left panel did not render Metrics tool in {name}.")
+    card = panel.get("selectedMetricsCard")
+    if not isinstance(card, dict):
+        raise ResponsiveGeometryFailure(f"Reserved metric selection region is missing in {name}.")
+    if card.get("overflowsPanel") or int(card.get("childOverflowCount", 0)) > 0:
+        raise ResponsiveGeometryFailure(
+            f"Reserved metric selection region escaped the left panel in {name}: {card!r}."
+        )
+    return panel, card
+
+
+def assert_metrics_left_760_observed(snapshot: dict[str, Any]) -> None:
+    name = snapshot.get("name")
+    state = snapshot.get("state")
+    if not isinstance(state, dict) or state.get("activeLeftTool") != "metrics":
+        raise ResponsiveGeometryFailure(f"Missing active metrics-left state for {name}.")
+    if int(state.get("selectedCount", 0)) < 2:
+        raise ResponsiveGeometryFailure(f"Metrics-left scenario did not keep selected items in {name}.")
+    _require_metrics_selection(snapshot)
     viewport = snapshot.get("viewport")
     if not isinstance(viewport, dict) or int(viewport.get("width", 0)) != 760:
         raise ResponsiveGeometryFailure(f"Metrics-left R10 observation must run at 760px: {viewport!r}.")
-
-
-def _assert_metrics_left_storage(snapshot: dict[str, Any]) -> None:
     storage = snapshot.get("storage")
     if not isinstance(storage, dict) or storage.get("leftOpen") != "1" or storage.get("rightOpen") != "1":
         raise ResponsiveGeometryFailure(
             f"Metrics-left R10 observation must preserve both sidebar preferences: {storage!r}."
         )
-
-
-def _require_metrics_left_narrow_layout(snapshot: dict[str, Any]) -> dict[str, Any]:
     layout = snapshot.get("layout")
     if not isinstance(layout, dict) or layout.get("mode") != "narrow":
         raise ResponsiveGeometryFailure(f"Metrics-left R10 observation expected narrow mode: {layout!r}.")
-    return layout
 
-
-def _assert_metrics_left_suppression_reason(snapshot: dict[str, Any], layout: dict[str, Any]) -> None:
-    if layout.get("leftSuppressionReason") in {"insufficient-center-space", "viewport-too-narrow"}:
+    if _parse_px(f"{layout.get('effectiveLeftWidth', '0')}px") <= 0:
+        if layout.get("leftSuppressionReason") not in {"insufficient-center-space", "viewport-too-narrow"}:
+            raise ResponsiveGeometryFailure(
+                f"Metrics-left panel was suppressed for an unexpected reason in {name}: {layout!r}."
+            )
         return
-    raise ResponsiveGeometryFailure(
-        f"Metrics-left panel was suppressed for an unexpected reason in {snapshot.get('name')}: "
-        f"{layout!r}."
-    )
-
-
-def _assert_metrics_left_visible_panel(snapshot: dict[str, Any], left_panel: Any) -> None:
-    if not isinstance(left_panel, dict):
-        raise ResponsiveGeometryFailure(f"Metrics-left panel is visible but missing evidence in {snapshot.get('name')}.")
-    if left_panel.get("activeTool") != "metrics":
-        raise ResponsiveGeometryFailure(f"Left panel did not render Metrics tool in {snapshot.get('name')}.")
-    if left_panel.get("horizontalOverflow"):
-        raise ResponsiveGeometryFailure(f"Metrics-left panel has horizontal overflow in {snapshot.get('name')}.")
-    selected_card = left_panel.get("selectedMetricsCard")
-    if not isinstance(selected_card, dict):
-        raise ResponsiveGeometryFailure(f"Reserved metric selection region is missing in {snapshot.get('name')}.")
-    if selected_card.get("overflowsPanel") or int(selected_card.get("childOverflowCount", 0)) > 0:
-        raise ResponsiveGeometryFailure(
-            f"Reserved metric selection region escaped the left panel in {snapshot.get('name')}: {selected_card!r}."
-        )
+    panel, _ = _visible_metrics_card(snapshot)
+    if panel.get("horizontalOverflow"):
+        raise ResponsiveGeometryFailure(f"Metrics-left panel has horizontal overflow in {name}.")
 
 
 def assert_visible_metrics_left_contained(snapshot: dict[str, Any]) -> None:
-    selection = snapshot.get("selection")
-    if not isinstance(selection, dict) or int(selection.get("ariaSelectedCount", 0)) < 2:
-        raise ResponsiveGeometryFailure(f"Visible metrics-left scenario has fewer than 2 selected items in {snapshot.get('name')}.")
-    left_panel = snapshot.get("leftPanel")
-    if not isinstance(left_panel, dict):
-        raise ResponsiveGeometryFailure(f"Visible metrics-left panel is missing in {snapshot.get('name')}.")
-    if left_panel.get("activeTool") != "metrics":
-        raise ResponsiveGeometryFailure(f"Visible left panel did not render Metrics tool in {snapshot.get('name')}.")
-    if int(left_panel.get("contentOverflowCount", 0)) > 0:
+    _require_metrics_selection(snapshot)
+    panel, card = _visible_metrics_card(snapshot)
+    if int(panel.get("contentOverflowCount", 0)) > 0:
         raise ResponsiveGeometryFailure(
             f"Visible metrics-left content escaped the panel in {snapshot.get('name')}: "
-            f"{left_panel.get('contentOverflowExamples')!r}."
+            f"{panel.get('contentOverflowExamples')!r}."
         )
-    selected_card = left_panel.get("selectedMetricsCard")
-    if not isinstance(selected_card, dict):
-        raise ResponsiveGeometryFailure(f"Visible reserved metric selection region is missing in {snapshot.get('name')}.")
-    if float(selected_card.get("scrollWidth", 0)) > float(selected_card.get("clientWidth", 0)) + 1:
+    if float(card.get("scrollWidth", 0)) > float(card.get("clientWidth", 0)) + 1:
         raise ResponsiveGeometryFailure(
             f"Reserved metric selection region has horizontal overflow in {snapshot.get('name')}: "
-            f"scrollWidth={selected_card.get('scrollWidth')}, clientWidth={selected_card.get('clientWidth')}."
-        )
-    if selected_card.get("overflowsPanel") or int(selected_card.get("childOverflowCount", 0)) > 0:
-        raise ResponsiveGeometryFailure(
-            f"Reserved metric selection region escaped the visible left panel in {snapshot.get('name')}: {selected_card!r}."
+            f"scrollWidth={card.get('scrollWidth')}, clientWidth={card.get('clientWidth')}."
         )

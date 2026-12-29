@@ -6,11 +6,20 @@ import logging
 import math
 import threading
 import time
+from dataclasses import replace
+from pathlib import Path
 
-from lenslet.web.cache.browse import RecursiveBrowseCache, RecursiveCachedItemSnapshot
-from lenslet.web.cache.browse import CACHE_PERSIST_QUEUED, CACHE_PERSIST_SKIPPED, CACHE_PERSIST_WRITTEN
-from lenslet.web.cache.browse_snapshot import RecursiveSnapshotWindow
+import pytest
+
 from lenslet.web.browse import _record_recursive_cache_persist_status
+from lenslet.web.cache.browse import (
+    CACHE_PERSIST_QUEUED,
+    CACHE_PERSIST_SKIPPED,
+    CACHE_PERSIST_WRITTEN,
+    RecursiveBrowseCache,
+    RecursiveCachedItemSnapshot,
+)
+from lenslet.web.cache.browse_snapshot import RecursiveSnapshotWindow
 from lenslet.web.hotpath import HotpathTelemetry
 
 
@@ -58,14 +67,8 @@ def test_recursive_snapshot_window_round_trips_payloads() -> None:
 
 
 def test_recursive_snapshot_window_round_trips_metric_labels() -> None:
-    item = RecursiveCachedItemSnapshot(
-        path="/animals/cat.jpg",
-        name="cat.jpg",
-        mime="image/jpeg",
-        width=640,
-        height=480,
-        size=2048,
-        mtime=1700000000.0,
+    item = replace(
+        _snapshot("/animals/cat.jpg", 0), source=None,
         metrics={"style": 0.0},
         metric_labels={"style": "anime"},
     )
@@ -77,14 +80,8 @@ def test_recursive_snapshot_window_round_trips_metric_labels() -> None:
 
 
 def test_recursive_snapshot_payload_omits_nonfinite_metrics() -> None:
-    item = RecursiveCachedItemSnapshot(
-        path="/animals/cat.jpg",
-        name="cat.jpg",
-        mime="image/jpeg",
-        width=640,
-        height=480,
-        size=2048,
-        mtime=1700000000.0,
+    item = replace(
+        _snapshot("/animals/cat.jpg", 0), source=None,
         metrics={
             "score": 1.0,
             "nan_score": math.nan,
@@ -94,36 +91,34 @@ def test_recursive_snapshot_payload_omits_nonfinite_metrics() -> None:
     )
 
     payload = item.to_payload()
-    restored = RecursiveCachedItemSnapshot.from_payload(
-        {
-            **payload,
-            "metrics": {
-                "score": 1.0,
-                "nan_score": math.nan,
-                "infinite_score": "Infinity",
-                "negative_infinite_score": -math.inf,
-            },
-        }
-    )
+    restored = RecursiveCachedItemSnapshot.from_payload({
+        **payload,
+        "metrics": {
+            "score": 1.0,
+            "nan_score": math.nan,
+            "infinite_score": "Infinity",
+            "negative_infinite_score": -math.inf,
+        },
+    })
 
     assert payload["metrics"] == {"score": 1.0}
     assert restored.metrics == {"score": 1.0}
 
 
-def test_recursive_browse_cache_disk_payload_omits_nonfinite_metrics(tmp_path) -> None:
-    cache = RecursiveBrowseCache(
-        cache_dir=tmp_path / "browse-cache",
-        max_disk_bytes=100_000,
-        max_memory_entries=2,
+def _disk_cache(
+    root: Path, *, max_entries: int = 2, max_bytes: int = 20_000,
+) -> RecursiveBrowseCache:
+    return RecursiveBrowseCache(
+        cache_dir=root / "browse-cache",
+        max_disk_bytes=max_bytes,
+        max_memory_entries=max_entries,
     )
-    item = RecursiveCachedItemSnapshot(
-        path="/animals/cat.jpg",
-        name="cat.jpg",
-        mime="image/jpeg",
-        width=640,
-        height=480,
-        size=2048,
-        mtime=1700000000.0,
+
+
+def test_recursive_browse_cache_disk_payload_omits_nonfinite_metrics(tmp_path: Path) -> None:
+    cache = _disk_cache(tmp_path, max_bytes=100_000)
+    item = replace(
+        _snapshot("/animals/cat.jpg", 0), source=None,
         metrics={"score": 1.0, "nan_score": math.nan, "infinite_score": math.inf},
     )
 
@@ -155,13 +150,9 @@ def test_recursive_snapshot_window_round_trips_categoricals() -> None:
     assert restored.categoricals == {"l0r_viewpoint_family": "frontal"}
 
 
-def test_recursive_browse_cache_enforces_disk_cap(tmp_path):
+def test_recursive_browse_cache_enforces_disk_cap(tmp_path: Path) -> None:
     cap_bytes = 8_000
-    cache = RecursiveBrowseCache(
-        cache_dir=tmp_path / "browse-cache",
-        max_disk_bytes=cap_bytes,
-        max_memory_entries=3,
-    )
+    cache = _disk_cache(tmp_path, max_entries=3, max_bytes=cap_bytes)
 
     for idx in range(8):
         items = [
@@ -173,7 +164,7 @@ def test_recursive_browse_cache_enforces_disk_cap(tmp_path):
     assert cache.disk_usage_bytes() <= cap_bytes
 
 
-def test_recursive_browse_cache_save_reports_persistence_status(tmp_path):
+def test_recursive_browse_cache_save_reports_persistence_status(tmp_path: Path) -> None:
     persisted = RecursiveBrowseCache(
         cache_dir=tmp_path / "browse-cache",
         max_disk_bytes=20_000,
@@ -197,12 +188,8 @@ def test_recursive_browse_cache_save_reports_persistence_status(tmp_path):
     assert skipped_status == CACHE_PERSIST_SKIPPED
 
 
-def test_recursive_browse_cache_invalidate_path_clears_matching_entries(tmp_path):
-    cache = RecursiveBrowseCache(
-        cache_dir=tmp_path / "browse-cache",
-        max_disk_bytes=20_000,
-        max_memory_entries=4,
-    )
+def test_recursive_browse_cache_invalidate_path_clears_matching_entries(tmp_path: Path) -> None:
+    cache = _disk_cache(tmp_path, max_entries=4)
     cache.save("/gallery", "scan", "gen-1", [_snapshot("/gallery/a.jpg", seed=1)])
 
     before = cache.load("/gallery", "scan", "gen-1")
@@ -214,34 +201,21 @@ def test_recursive_browse_cache_invalidate_path_clears_matching_entries(tmp_path
     assert after is None
 
 
-def test_recursive_browse_cache_invalidate_path_keeps_unrelated_persisted_entries(tmp_path):
-    cache_dir = tmp_path / "browse-cache"
-    seeded = RecursiveBrowseCache(
-        cache_dir=cache_dir,
-        max_disk_bytes=20_000,
-        max_memory_entries=2,
-    )
-    seeded.save("/", "scan", "gen-root", [_snapshot("/gallery/root.jpg", seed=1)])
-    seeded.save("/gallery", "scan", "gen-gallery", [_snapshot("/gallery/a.jpg", seed=2)])
-    seeded.save(
-        "/gallery/child",
-        "scan",
-        "gen-child",
-        [_snapshot("/gallery/child/b.jpg", seed=3)],
-    )
-    seeded.save(
-        "/gallery/sibling",
-        "scan",
-        "gen-sibling",
-        [_snapshot("/gallery/sibling/c.jpg", seed=4)],
-    )
-    seeded.save("/other", "scan", "gen-other", [_snapshot("/other/d.jpg", seed=5)])
+def test_recursive_browse_cache_invalidate_path_keeps_unrelated_persisted_entries(
+    tmp_path: Path,
+) -> None:
+    seeded = _disk_cache(tmp_path)
+    entries = [
+        ("/", "gen-root", "/gallery/root.jpg"),
+        ("/gallery", "gen-gallery", "/gallery/a.jpg"),
+        ("/gallery/child", "gen-child", "/gallery/child/b.jpg"),
+        ("/gallery/sibling", "gen-sibling", "/gallery/sibling/c.jpg"),
+        ("/other", "gen-other", "/other/d.jpg"),
+    ]
+    for seed, (scope, generation, path) in enumerate(entries, start=1):
+        seeded.save(scope, "scan", generation, [_snapshot(path, seed)])
 
-    cache = RecursiveBrowseCache(
-        cache_dir=cache_dir,
-        max_disk_bytes=20_000,
-        max_memory_entries=2,
-    )
+    cache = _disk_cache(tmp_path)
     assert cache.load("/", "scan", "gen-root") is not None
     assert cache.load("/gallery/sibling", "scan", "gen-sibling") is not None
     assert cache.load("/other", "scan", "gen-other") is not None
@@ -255,12 +229,10 @@ def test_recursive_browse_cache_invalidate_path_keeps_unrelated_persisted_entrie
     assert cache.load("/other", "scan", "gen-other") is not None
 
 
-def test_recursive_browse_cache_invalidate_path_cancels_pending_persist_write(tmp_path, monkeypatch):
-    cache = RecursiveBrowseCache(
-        cache_dir=tmp_path / "browse-cache",
-        max_disk_bytes=20_000,
-        max_memory_entries=4,
-    )
+def test_recursive_browse_cache_invalidate_path_cancels_pending_persist_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = _disk_cache(tmp_path, max_entries=4)
     started = threading.Event()
     release = threading.Event()
     original_save = cache._save_disk_window
@@ -302,12 +274,8 @@ def test_recursive_browse_cache_invalidate_path_cancels_pending_persist_write(tm
     assert cache.load("/gallery", "scan", "gen-1") is None
 
 
-def test_recursive_browse_cache_invalidate_path_cancels_pending_warm(tmp_path):
-    cache = RecursiveBrowseCache(
-        cache_dir=tmp_path / "browse-cache",
-        max_disk_bytes=20_000,
-        max_memory_entries=4,
-    )
+def test_recursive_browse_cache_invalidate_path_cancels_pending_warm(tmp_path: Path) -> None:
+    cache = _disk_cache(tmp_path, max_entries=4)
     started = threading.Event()
     release = threading.Event()
 
@@ -344,12 +312,10 @@ def test_recursive_cache_persist_status_metrics_are_distinct() -> None:
     assert counters["folders_recursive_cache_persist_skipped_total"] == 1
 
 
-def test_recursive_browse_cache_records_invalid_disk_payload(tmp_path, caplog):
-    cache = RecursiveBrowseCache(
-        cache_dir=tmp_path / "browse-cache",
-        max_disk_bytes=20_000,
-        max_memory_entries=2,
-    )
+def test_recursive_browse_cache_records_invalid_disk_payload(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    cache = _disk_cache(tmp_path)
     disk_path = cache._disk_path_for("/gallery", "scan", "gen-1")
     disk_path.parent.mkdir(parents=True, exist_ok=True)
     disk_path.write_bytes(b"not a gzip payload")

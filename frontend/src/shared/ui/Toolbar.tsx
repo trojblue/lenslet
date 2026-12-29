@@ -186,17 +186,12 @@ export default function Toolbar({
   // A similarity result has a fixed order and no text search. Keep Filters
   // on the toolbar so a narrowed result is still apparent in a small window.
   const drawerSort = showMobileDrawer && collapseSort && !similarityActive
-  const isCompactViewer = Boolean(viewerActive) && isToolbarCompact
-  const sortSlotsVisible = !isCompactViewer
-  const topToolbarActionsVisible = !showMobileDrawer
-  const showRefreshButton = Boolean(!viewerActive && onRefreshRoot)
-  const showTopRefreshButton = showRefreshButton && topToolbarActionsVisible
+  const hideSort = !!viewerActive && isToolbarCompact
   const showDesktopSearch = !viewerActive && !isPhone && (!isNarrow || !similarityActive)
   const showNarrowSearchToggle = !viewerActive && isPhone && !similarityActive
   const searchValue = similarityActive ? '' : query
   const searchDisabled = similarityActive || similarityPending
   const searchActive = Boolean(searchValue.trim())
-  const clearSearch = searchActive && !searchDisabled ? () => onSearch('') : undefined
   const mobileSearchInteractive = showNarrowSearchToggle && mobileSearchOpen
   const { inputRef, focusSearch } = useSearchFocus({
     mobile: showNarrowSearchToggle,
@@ -213,15 +208,8 @@ export default function Toolbar({
   usePopoverDismiss(filtersOpen, filtersRef, () => setFiltersOpen(false))
 
   useEffect(() => {
-    if (!filtersOpen) return
-    if (!sortSlotsVisible || viewerActive || (drawerSort && !mobileDrawerOpen)) {
-      setFiltersOpen(false)
-    }
-  }, [filtersOpen, sortSlotsVisible, viewerActive, drawerSort, mobileDrawerOpen, setFiltersOpen])
-
-  const handleZoomPercentInput = (event: React.FormEvent<HTMLInputElement>) => {
-    onZoomPercentChange?.(Number(event.currentTarget.value))
-  }
+    if (filtersOpen && (viewerActive || (drawerSort && !mobileDrawerOpen))) setFiltersOpen(false)
+  }, [filtersOpen, viewerActive, drawerSort, mobileDrawerOpen, setFiltersOpen])
 
   function dismissDrawer(event: React.KeyboardEvent<HTMLDivElement>) {
     if (!showMobileDrawer || !mobileDrawerOpen || event.key !== 'Escape' || event.defaultPrevented) return
@@ -239,10 +227,17 @@ export default function Toolbar({
   const draft = useState<SortTerm[]>()
   const sortControls = {
     sortSpec, pendingSort, tableOrder, metricKeys, metricDisplayNames, onSortChange, similarityActive,
-    disabled: similarityPending, draft,
+    disabled: !!viewerActive || similarityPending, draft,
   }
   const starsInFilterList = starsInFilter ?? []
-  const totalFilterCount = getTotalFilterCount(filterCount, starsInFilterList.length)
+  const filters = {
+    filtersOpen, filtersRef, starsInFilterList, starCounts, onOpenFilters, onToggleStarsIn, onClearFilters,
+    totalFilterCount: filterCount ?? (starsInFilterList.length ? 1 : 0),
+    onClearSearch: searchActive && !searchDisabled ? () => onSearch('') : undefined,
+    onToggleFilters: () => {
+      if (!viewerActive) setFiltersOpen(!filtersOpen)
+    },
+  }
   const sizeControl = onGridItemSize && (
     <ThumbnailSize size={gridItemSize} onChange={onGridItemSize} />
   )
@@ -263,19 +258,19 @@ export default function Toolbar({
         {!viewerActive && (
           <GalleryScope count={itemCount} total={totalCount} selectedCount={selectedCount} navigation={navigation} />
         )}
-        {topToolbarActionsVisible && onRefreshRoot && (
-          <div className="toolbar-slot toolbar-slot-refresh" hidden={!showTopRefreshButton} data-toolbar-slot="refresh">
+        {!showMobileDrawer && onRefreshRoot && (
+          <div className="toolbar-slot toolbar-slot-refresh" hidden={viewerActive} data-toolbar-slot="refresh">
             <button
               data-toolbar-control="refresh"
-              className={`btn btn-icon ${showTopRefreshButton ? '' : 'toolbar-control-hidden'} ${refreshBusy ? 'opacity-50 cursor-not-allowed' : ''}`}
+              className={`btn btn-icon ${viewerActive ? 'toolbar-control-hidden' : ''} ${refreshBusy ? 'opacity-50 cursor-not-allowed' : ''}`}
               title={refreshBusy ? 'Refreshing root folder…' : 'Refresh root folder'}
               onClick={onRefreshRoot}
               aria-label="Refresh root folder"
               aria-busy={refreshBusy || undefined}
-              aria-disabled={!showTopRefreshButton || refreshBusy}
-              aria-hidden={!showTopRefreshButton}
-              disabled={!showTopRefreshButton || refreshBusy}
-              tabIndex={showTopRefreshButton ? 0 : -1}
+              aria-disabled={viewerActive || refreshBusy}
+              aria-hidden={!!viewerActive}
+              disabled={viewerActive || refreshBusy}
+              tabIndex={viewerActive ? -1 : 0}
             >
               <RefreshCw size={16} aria-hidden />
             </button>
@@ -284,28 +279,16 @@ export default function Toolbar({
         {!drawerSort && (
           <div className="toolbar-sort">
             {!collapseSort && <div
-              className={`toolbar-sort-controls ${sortSlotsVisible ? '' : 'toolbar-control-hidden'}`}
-              aria-hidden={!sortSlotsVisible}
+              className={`toolbar-sort-controls ${hideSort ? 'toolbar-control-hidden' : ''}`}
+              aria-hidden={hideSort}
             >
-              <SortControls {...sortControls} disabled={viewerActive || !sortSlotsVisible || similarityPending} />
+              <SortControls {...sortControls} />
             </div>}
             <ToolbarFilterMenu
-              viewerActive={Boolean(viewerActive)}
+              {...filters}
+              viewerActive={!!viewerActive}
               dataToolbarControl="filters"
-              suppressed={!sortSlotsVisible}
-              filtersOpen={filtersOpen}
-              filtersRef={filtersRef}
-              totalFilterCount={totalFilterCount}
-              starsInFilterList={starsInFilterList}
-              starCounts={starCounts}
-              onToggleFilters={() => {
-                if (!sortSlotsVisible || viewerActive) return
-                setFiltersOpen(!filtersOpen)
-              }}
-              onOpenFilters={onOpenFilters}
-              onToggleStarsIn={onToggleStarsIn}
-              onClearFilters={onClearFilters}
-              onClearSearch={clearSearch}
+              suppressed={hideSort}
             />
           </div>
         )}
@@ -357,7 +340,7 @@ export default function Toolbar({
               step={1}
               value={zoom?.percent ?? 100}
               aria-valuetext={zoom ? `${zoom.percent}%` : 'Fit image to window'}
-              onChange={handleZoomPercentInput}
+              onChange={event => onZoomPercentChange?.(Number(event.currentTarget.value))}
               className="zoom-slider"
               aria-label="Zoom level"
             />
@@ -415,7 +398,7 @@ export default function Toolbar({
             <Ellipsis size={17} aria-hidden />
           </button>
         )}
-        {topToolbarActionsVisible && (
+        {!showMobileDrawer && (
           <div className="toolbar-panels" role="group" aria-label="Panels">
             <PanelButton tool={leftTool} open={leftOpen} onToggle={onToggleLeft} />
             <PanelButton tool="inspector" open={rightOpen} onToggle={onToggleRight} />
@@ -485,36 +468,18 @@ export default function Toolbar({
       )}
       {showMobileDrawer && (
         <ToolbarMobileDrawer
+          {...filters}
           open={mobileDrawerOpen}
           viewMode={viewMode}
           sizeControl={collapseSize ? sizeControl : undefined}
           drawerSort={drawerSort}
           sortControls={sortControls}
           settings={settings}
-          filtersOpen={filtersOpen}
-          filtersRef={filtersRef}
-          totalFilterCount={totalFilterCount}
-          starsInFilterList={starsInFilterList}
-          starCounts={starCounts}
           refreshBusy={refreshBusy}
           onViewMode={onViewMode}
-          onToggleFilters={() => {
-            if (viewerActive) return
-            setFiltersOpen(!filtersOpen)
-          }}
-          onOpenFilters={onOpenFilters}
-          onToggleStarsIn={onToggleStarsIn}
-          onClearFilters={onClearFilters}
-          onClearSearch={clearSearch}
           onRefreshRoot={onRefreshRoot}
         />
       )}
     </div>
   )
-}
-
-function getTotalFilterCount(filterCount: number | undefined, activeStarsInCount: number): number {
-  if (typeof filterCount === 'number') return filterCount
-  if (activeStarsInCount > 0) return 1
-  return 0
 }

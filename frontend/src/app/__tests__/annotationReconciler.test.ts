@@ -1,5 +1,6 @@
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { deferred, makeItem } from '../../lib/__tests__/fixtures'
 import { shareFieldData } from '../../api/fieldCache'
 import type { QueryDependencyManifest } from '../../lib/types'
 import { browseEntityStore } from '../model/browseEntityStore'
@@ -21,19 +22,20 @@ function manifest(fields: string[]): QueryDependencyManifest {
   }
 }
 
-function activateQuery(
-  queryClient: QueryClient,
-  queryKey: readonly unknown[],
-  dependencyManifest: QueryDependencyManifest,
-): () => void {
-  const data = { dependency_manifest: dependencyManifest }
-  const observer = new QueryObserver(queryClient, {
-    queryKey,
-    queryFn: async () => data,
-    initialData: data,
-    staleTime: Infinity,
-  })
-  return observer.subscribe(() => undefined)
+function activeQueries(queryFields: string[], facetFields?: string[]) {
+  const client = new QueryClient()
+  function observe(queryKey: readonly unknown[], fields: string[]) {
+    const data = { dependency_manifest: manifest(fields) }
+    const observer = new QueryObserver(client, {
+      queryKey, queryFn: async () => data, initialData: data, staleTime: Infinity,
+    })
+    onTestFinished(observer.subscribe(() => {}))
+  }
+  observe(QUERY_KEY, queryFields)
+  if (facetFields) observe(FACET_KEY, facetFields)
+  const invalidate = vi.spyOn(client, 'invalidateQueries')
+  const project = vi.fn()
+  return { invalidate, project, reconciler: new AnnotationReconciler(client, project) }
 }
 
 function projection(mutationId: string) {
@@ -97,10 +99,9 @@ describe('AnnotationReconciler', () => {
           projection: { metric_keys: kind === 'unprojected' ? [] : fields.metric_keys, categorical_keys: [] },
         } },
       }).subscribe(() => {})
-      browseEntityStore.ingest([{
-        path, name: 'a.jpg', mime: 'image/jpeg', width: 8, height: 8, size: 1,
-        has_thumbnail: true, has_metadata: false, star: null, metrics: { q: 1, ['__proto__']: 0 },
-      }])
+      browseEntityStore.ingest([makeItem(path, {
+        width: 8, height: 8, has_metadata: false, star: null, metrics: { q: 1, ['__proto__']: 0 },
+      })])
       try {
         const sync = new AnnotationReconciler(client, patch => browseEntityStore.patch(patch))
         sync.accept(edit)
@@ -176,15 +177,14 @@ describe('AnnotationReconciler', () => {
 
   it.each(['folder-query', 'folder-facets'])('supersedes a first %s read that predates a peer rating', async (key) => {
     const client = new QueryClient()
-    let release!: () => void
-    const first = new Promise<void>((resolve) => { release = resolve })
+    const first = deferred<void>()
     let matches = 1
     const observer = new QueryObserver(client, {
       queryKey: [key, 'five-stars'],
       queryFn: (context) => {
         const count = matches
         const data = { count, dependency_manifest: manifest(['star']) }
-        return guardBrowseRead(context, count === 1 ? first.then(() => data) : Promise.resolve(data))
+        return guardBrowseRead(context, count === 1 ? first.promise.then(() => data) : Promise.resolve(data))
       },
       staleTime: Infinity,
     })
@@ -196,7 +196,7 @@ describe('AnnotationReconciler', () => {
     const reconciler = new AnnotationReconciler(client, vi.fn())
     matches = 2
     reconciler.accept(projection('peer-rating'))
-    release()
+    first.resolve()
     await reconciler.whenIdle()
     stop()
 
@@ -204,31 +204,22 @@ describe('AnnotationReconciler', () => {
   })
 
   it('projects an irrelevant star change without query or facet requests', async () => {
-    const queryClient = new QueryClient()
-    const stopQuery = activateQuery(queryClient, QUERY_KEY, manifest(['added_at']))
-    const stopFacets = activateQuery(queryClient, FACET_KEY, manifest([]))
-    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
-    const project = vi.fn()
-    const reconciler = new AnnotationReconciler(queryClient, project)
-
+    const { invalidate, project, reconciler } = activeQueries(['added_at'], [])
     expect(reconciler.accept(projection('patch-1'))).toBe(true)
     await reconciler.whenIdle()
 
     expect(project).toHaveBeenCalledTimes(1)
     expect(invalidate).not.toHaveBeenCalled()
-    stopQuery()
-    stopFacets()
   })
 
   it.each(['success', 'failure'])('ignores superseded %s during a rapid rating burst', async (outcome) => {
     const client = new QueryClient()
     const data = (lead: string) => ({ lead, dependency_manifest: manifest(['star']) })
-    let release!: () => void
-    const first = new Promise<void>((resolve) => { release = resolve })
+    const first = deferred<void>()
     let reads = 0
     const read = async () => {
       if (++reads > 1) return data('c')
-      await first
+      await first.promise
       if (outcome === 'failure') throw new Error('obsolete failure')
       return data('b')
     }
@@ -249,7 +240,7 @@ describe('AnnotationReconciler', () => {
     reconciler.accept(projection('five-stars'))
     reconciler.accept(projection('one-star'))
     reconciler.accept(projection('four-stars'))
-    release()
+    first.resolve()
     await reconciler.whenIdle()
     stop()
 
@@ -291,39 +282,28 @@ describe('AnnotationReconciler', () => {
     }
   })
 
-  it.each([
-    ['response-first', ['patch-1', 'patch-1']],
-    ['event-first', ['patch-1', 'patch-1']],
-  ])('coalesces %s delivery into one logical mutation', async (_label, mutationIds) => {
-    const queryClient = new QueryClient()
-    const stopQuery = activateQuery(queryClient, QUERY_KEY, manifest(['star']))
-    const invalidate = vi.spyOn(queryClient, 'invalidateQueries').mockResolvedValue()
-    const project = vi.fn()
-    const reconciler = new AnnotationReconciler(queryClient, project)
+  it.each(['response-first', 'event-first'])('coalesces %s delivery into one logical mutation', async order => {
+    const { invalidate, project, reconciler } = activeQueries(['star'])
+    invalidate.mockResolvedValue()
+    const response = projection('patch-1')
+    const event = { ...response, item: { ...response.item, metrics: { quality: 0.5 } }, replaceMutableMetrics: true }
+    const [first, duplicate] = order === 'response-first' ? [response, event] : [event, response]
 
-    expect(reconciler.accept(projection(mutationIds[0]))).toBe(true)
-    expect(reconciler.accept(projection(mutationIds[1]))).toBe(false)
+    expect(reconciler.accept(first)).toBe(true)
+    expect(reconciler.accept(structuredClone(first))).toBe(false)
+    expect(reconciler.accept(duplicate)).toBe(false)
     await reconciler.whenIdle()
 
     expect(project).toHaveBeenCalledTimes(1)
+    expect(project.mock.calls[0][0]).toEqual(first.item)
     expect(invalidate).toHaveBeenCalledTimes(1)
-    stopQuery()
   })
 
   it('allows only one dirty trailing pass for a rapid relevant burst', async () => {
-    const queryClient = new QueryClient()
-    const stopQuery = activateQuery(queryClient, QUERY_KEY, manifest(['star']))
-    const stopFacets = activateQuery(queryClient, FACET_KEY, manifest(['star']))
+    const { invalidate, reconciler } = activeQueries(['star'], ['star'])
     const resolvers: Array<() => void> = []
-    const invalidate = vi.spyOn(queryClient, 'invalidateQueries').mockImplementation(() => (
-      new Promise<void>((resolve) => resolvers.push(resolve))
-    ))
-    const reconciler = new AnnotationReconciler(queryClient, vi.fn())
-
-    reconciler.accept(projection('patch-0'))
-    for (let index = 1; index < 20; index += 1) {
-      reconciler.accept(projection(`patch-${index}`))
-    }
+    invalidate.mockImplementation(() => new Promise<void>(resolve => resolvers.push(resolve)))
+    for (let i = 0; i < 20; i++) reconciler.accept(projection('patch-' + i))
     expect(invalidate).toHaveBeenCalledTimes(2)
 
     resolvers.splice(0).forEach((resolve) => resolve())
@@ -334,8 +314,6 @@ describe('AnnotationReconciler', () => {
     await reconciler.whenIdle()
 
     expect(reconciler.diagnostics().reconciliationPasses).toBe(2)
-    stopQuery()
-    stopFacets()
   })
 
   it('bounds seen mutation IDs by count and TTL', () => {
@@ -354,34 +332,22 @@ describe('AnnotationReconciler', () => {
   })
 
   it('forces one active query and facet repair after a persistence epoch change', async () => {
-    const queryClient = new QueryClient()
-    const stopQuery = activateQuery(queryClient, QUERY_KEY, manifest([]))
-    const stopFacets = activateQuery(queryClient, FACET_KEY, manifest([]))
-    const invalidate = vi.spyOn(queryClient, 'invalidateQueries').mockResolvedValue()
-    const reconciler = new AnnotationReconciler(queryClient, vi.fn())
-
+    const { invalidate, reconciler } = activeQueries([], [])
+    invalidate.mockResolvedValue()
     await reconciler.reconcileAll()
 
     expect(invalidate).toHaveBeenCalledTimes(2)
     expect(reconciler.diagnostics().reconciliationPasses).toBe(1)
-    stopQuery()
-    stopFacets()
   })
 
   it('propagates forced repair refetch failures to the persistence retry owner', async () => {
-    const queryClient = new QueryClient()
-    const stopQuery = activateQuery(queryClient, QUERY_KEY, manifest([]))
-    const invalidate = vi.spyOn(queryClient, 'invalidateQueries').mockRejectedValue(
-      new Error('offline'),
-    )
-    const reconciler = new AnnotationReconciler(queryClient, vi.fn())
-
+    const { invalidate, reconciler } = activeQueries([])
+    invalidate.mockRejectedValue(new Error('offline'))
     await expect(reconciler.reconcileAll()).rejects.toThrow('offline')
     expect(invalidate).toHaveBeenCalledWith(
       expect.objectContaining({ queryKey: QUERY_KEY }),
       { throwOnError: true },
     )
-    stopQuery()
   })
 })
 

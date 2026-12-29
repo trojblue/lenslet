@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Star } from 'lucide-react'
 import type { FilterAST } from '../../../lib/types'
 import {
+  type Comparison,
   getDateRangeFilter,
   getHeightCompareFilter,
   getNameContainsFilter,
@@ -28,8 +29,7 @@ import Dropdown from '../../../shared/ui/Dropdown'
 import { useFilterDraft } from '../hooks/useFilterDraft'
 import { usePrepaintEffect } from '../model/facetPresentation'
 
-type CompareOp = '<' | '<=' | '>' | '>='
-type Comparison = { op: CompareOp; value: number }
+type CompareOp = Comparison['op']
 
 interface AttributesPanelProps {
   hidden?: boolean

@@ -2,7 +2,7 @@
 
 [Run the example notebook](examples/notebook_example.ipynb) to compare three local images without downloading a dataset. It generates the images in a temporary directory.
 
-Install Lenslet in the Python 3.10–3.13 environment that runs your notebook or script. For a checkout, follow the [source installation instructions](DEVELOPMENT.md#development-setup).
+Install Lenslet in the Python 3.11–3.13 environment that runs your notebook or script. For a checkout, follow the [source installation instructions](DEVELOPMENT.md#development-setup).
 
 ```bash
 pip install lenslet
@@ -135,11 +135,11 @@ Both `LaunchOptions` and `TableLaunchOptions` default to `host="127.0.0.1"`, `po
 
 Both launchers measure missing remote image sizes as you browse. For a large gallery, pass known `width` and `height` columns to `launch_table` to show those sizes immediately. Set `probe_remote_dimensions=True` in either options class to read missing sizes before the gallery opens. That can add a network request for every distinct remote image.
 
-You can mix local files, HTTP or HTTPS URLs and S3 URIs. For S3 images, configure AWS credentials and install the S3 extra. For remote Parquet or Hugging Face tables in the CLI, install the remote extra.
+You can mix local files, HTTP or HTTPS URLs and S3 URIs. HTTP images and HTTP Parquet tables work with the base installation. Configure AWS credentials for S3 and choose one extra if needed.
 
 ```bash
-pip install "lenslet[s3]"      # S3 images
-pip install "lenslet[remote]"  # Remote tables
+pip install "lenslet[s3]"      # S3 images and tables
+pip install "lenslet[remote]"  # Hugging Face datasets and S3
 ```
 
 Run [the example script](examples/programmatic_api_example.py) from a directory containing `runs/*.png`. See the [module map](DEVELOPMENT.md#module-map) for the launchers and storage implementations.

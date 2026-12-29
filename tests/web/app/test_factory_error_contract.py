@@ -1,54 +1,48 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
-from PIL import Image
 
 import lenslet.storage.local.preindex as preindex
-from lenslet.storage.local.preindex import PreindexResult
+import lenslet.web.app.local as local_app
 from lenslet.server import LocalAppOptions, StorageAppOptions, create_app
+from lenslet.storage.local.preindex import PreindexResult
 from lenslet.storage.memory import MemoryStorage
 from lenslet.storage.table import TableStorage, TableStorageOptions
 from lenslet.storage.table.launch import TableLaunchRequest, TableLaunchResult
+from lenslet.web.app.factory import create_app_from_storage
+from lenslet.web.app.health import REFRESH_NOTE_TABLE_STATIC
 from lenslet.web.auth import READ_ONLY_MUTATION_POLICY, mutation_denial_payload
 from lenslet.web.context import get_app_context
-from lenslet.web.app.health import REFRESH_NOTE_TABLE_STATIC
-import lenslet.web.app.local as local_app
-from lenslet.web.app.factory import create_app_from_storage
 from lenslet.web.thumbs import ThumbnailScheduler
 from lenslet.workspace import Workspace
-
-LOCAL_ORIGIN = "http://localhost:7070"
+from tests.helpers import LOCAL_ORIGIN, app_client, make_image
 
 
 def _make_image(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (8, 8), color=(50, 100, 150)).save(path, format="JPEG")
+    make_image(path, (8, 8), (50, 100, 150))
 
 
-def test_writable_workspace_without_trusted_origins_is_read_only(
-    tmp_path: Path,
+@pytest.mark.anyio
+@pytest.mark.parametrize(("base_url", "options"), [
+    ("https://public.trycloudflare.com", LocalAppOptions(trusted_write_origins=())),
+    ("http://localhost:9090", None),
+], ids=["no-trusted-origins", "default-app-wrong-port"])
+async def test_writable_workspace_rejects_untrusted_origin(
+    tmp_path: Path, base_url: str, options: LocalAppOptions | None,
 ) -> None:
     _make_image(tmp_path / "sample.jpg")
-    app = create_app(
-        str(tmp_path),
-        options=LocalAppOptions(trusted_write_origins=()),
-    )
-
-    with TestClient(
-        app,
-        base_url="https://public.trycloudflare.com",
-        headers={"Origin": LOCAL_ORIGIN},
-    ) as client:
-        health = client.get("/health")
-        response = client.put(
-            "/item",
-            params={"path": "/sample.jpg"},
-            json={"tags": ["blocked"], "notes": "blocked", "star": 1},
+    app = create_app(str(tmp_path), options=options)
+    params = {"path": "/sample.jpg"}
+    async with app_client(app, base_url=base_url, headers={"Origin": LOCAL_ORIGIN}) as client:
+        health = await client.get("/health")
+        response = await client.put(
+            "/item", params=params, json={"tags": ["blocked"], "notes": "blocked", "star": 1},
         )
-        item = client.get("/item", params={"path": "/sample.jpg"})
+        item = await client.get("/item", params=params)
 
     assert health.status_code == 200
     assert health.json()["can_write"] is False
@@ -80,24 +74,6 @@ def test_allow_remote_writes_enables_health_and_view_persistence_from_public_ori
     assert (tmp_path / ".lenslet" / "views.json").is_file()
 
 
-def test_default_local_app_does_not_trust_default_port_origin(tmp_path: Path) -> None:
-    _make_image(tmp_path / "sample.jpg")
-    app = create_app(str(tmp_path))
-
-    with TestClient(app, base_url="http://localhost:9090", headers={"Origin": LOCAL_ORIGIN}) as client:
-        health = client.get("/health")
-        response = client.put(
-            "/item",
-            params={"path": "/sample.jpg"},
-            json={"tags": ["blocked"], "notes": "blocked", "star": 1},
-        )
-
-    assert health.status_code == 200
-    assert health.json()["can_write"] is False
-    assert response.status_code == 403
-    assert response.json() == mutation_denial_payload(READ_ONLY_MUTATION_POLICY)
-
-
 def test_create_app_raises_when_items_parquet_is_invalid(tmp_path: Path) -> None:
     _make_image(tmp_path / "gallery" / "sample.jpg")
     (tmp_path / "items.parquet").write_text("not a parquet file", encoding="utf-8")
@@ -106,42 +82,27 @@ def test_create_app_raises_when_items_parquet_is_invalid(tmp_path: Path) -> None
         create_app(str(tmp_path))
 
 
-def test_create_app_raises_when_workspace_init_fails(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize(("owner", "method", "message"), [
+    (Workspace, "ensure", "failed to initialize workspace: disk full"),
+    (local_app, "ensure_local_preindex", "preindex build failed: disk full"),
+])
+def test_create_app_explains_startup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: object, method: str, message: str,
+) -> None:
     _make_image(tmp_path / "sample.jpg")
-    workspace = Workspace.for_dataset(str(tmp_path), can_write=True)
-
-    def _raise(self) -> None:
-        raise OSError("disk full")
-
-    monkeypatch.setattr(Workspace, "ensure", _raise)
-
-    with pytest.raises(RuntimeError, match="failed to initialize workspace: disk full"):
+    monkeypatch.setattr(owner, method, Mock(side_effect=OSError("disk full")))
+    with pytest.raises(RuntimeError, match=message):
         create_app(str(tmp_path))
 
 
-def test_preindex_does_not_downgrade_writable_workspace_failures(monkeypatch, tmp_path: Path) -> None:
+def test_preindex_does_not_downgrade_writable_workspace_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _make_image(tmp_path / "sample.jpg")
     workspace = Workspace.for_dataset(str(tmp_path), can_write=True)
-
-    def _raise(self) -> None:
-        raise OSError("disk full")
-
-    monkeypatch.setattr(Workspace, "ensure", _raise)
-
+    monkeypatch.setattr(Workspace, "ensure", Mock(side_effect=OSError("disk full")))
     with pytest.raises(OSError, match="disk full"):
         preindex.ensure_local_preindex(tmp_path, workspace)
-
-
-def test_create_app_raises_when_preindex_build_fails(monkeypatch, tmp_path: Path) -> None:
-    _make_image(tmp_path / "sample.jpg")
-
-    def _raise(*_args, **_kwargs):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(local_app, "ensure_local_preindex", _raise)
-
-    with pytest.raises(RuntimeError, match="preindex build failed: disk full"):
-        create_app(str(tmp_path))
 
 
 def test_create_app_empty_dataset_falls_back_to_memory_mode(tmp_path: Path) -> None:
@@ -176,21 +137,20 @@ def test_create_app_raises_when_preindex_reload_returns_no_storage(
         create_app(str(tmp_path))
 
 
-def test_create_app_consumes_prebuilt_table_launch_without_reloading(
-    monkeypatch,
-    tmp_path: Path,
-) -> None:
-    image_path = tmp_path / "image.jpg"
-    _make_image(image_path)
+def _prebuilt_table(root: Path) -> TableLaunchResult:
+    image = root / "image.jpg"
+    _make_image(image)
     storage = TableStorage(
-        [{"path": "gallery/image.jpg", "source": str(image_path)}],
+        [{"path": "gallery/image.jpg", "source": str(image)}],
         options=TableStorageOptions(root=None, skip_dimension_probe=True),
     )
-    launch_result = TableLaunchResult(
-        storage=storage,
-        effective_root=str(tmp_path),
-        default_root=str(tmp_path),
-    )
+    return TableLaunchResult(storage=storage, effective_root=str(root), default_root=str(root))
+
+
+def test_create_app_consumes_prebuilt_table_launch_without_reloading(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    launch_result = _prebuilt_table(tmp_path)
 
     def _unexpected_prepare(*_args, **_kwargs):
         raise AssertionError("prebuilt table launch should be consumed directly")
@@ -206,7 +166,7 @@ def test_create_app_consumes_prebuilt_table_launch_without_reloading(
     )
     context = get_app_context(app)
 
-    assert context.storage is storage
+    assert context.storage is launch_result.storage
     assert context.storage_mode == "table"
     assert context.storage_origin == "parquet"
     with TestClient(app, base_url=LOCAL_ORIGIN, headers={"Origin": LOCAL_ORIGIN}) as client:
@@ -216,18 +176,8 @@ def test_create_app_consumes_prebuilt_table_launch_without_reloading(
 
 
 def test_local_storage_startup_consumes_prebuilt_table_launch(tmp_path: Path) -> None:
-    image_path = tmp_path / "image.jpg"
-    _make_image(image_path)
-    storage = TableStorage(
-        [{"path": "gallery/image.jpg", "source": str(image_path)}],
-        options=TableStorageOptions(root=None, skip_dimension_probe=True),
-    )
+    launch_result = _prebuilt_table(tmp_path)
     workspace = Workspace.for_dataset(str(tmp_path), can_write=True)
-    launch_result = TableLaunchResult(
-        storage=storage,
-        effective_root=str(tmp_path),
-        default_root=str(tmp_path),
-    )
     options = LocalAppOptions()
 
     startup = local_app.resolve_local_storage_startup(
@@ -239,7 +189,7 @@ def test_local_storage_startup_consumes_prebuilt_table_launch(tmp_path: Path) ->
         table_launch=launch_result,
     )
 
-    assert startup.storage is storage
+    assert startup.storage is launch_result.storage
     assert startup.workspace is workspace
     assert startup.storage_mode == "table"
     assert startup.storage_origin == "parquet"
@@ -279,24 +229,9 @@ def test_create_app_prepares_items_parquet_with_table_launch_helper(
     tmp_path: Path,
 ) -> None:
     (tmp_path / "items.parquet").write_bytes(b"unused by fake launch")
-    image_path = tmp_path / "image.jpg"
-    _make_image(image_path)
-    storage = TableStorage(
-        [{"path": "gallery/image.jpg", "source": str(image_path)}],
-        options=TableStorageOptions(root=None, skip_dimension_probe=True),
-    )
-    launch_result = TableLaunchResult(
-        storage=storage,
-        effective_root=str(tmp_path),
-        default_root=str(tmp_path),
-    )
-    captured: dict[str, object] = {}
-
-    def _fake_prepare_table_launch(request: TableLaunchRequest):
-        captured["request"] = request
-        return launch_result
-
-    monkeypatch.setattr(local_app, "prepare_table_launch", _fake_prepare_table_launch)
+    launch_result = _prebuilt_table(tmp_path)
+    prepare = Mock(return_value=launch_result)
+    monkeypatch.setattr(local_app, "prepare_table_launch", prepare)
 
     app = create_app(
         str(tmp_path),
@@ -307,8 +242,9 @@ def test_create_app_prepares_items_parquet_with_table_launch_helper(
         ),
     )
 
-    assert get_app_context(app).storage is storage
-    request = captured["request"]
+    assert get_app_context(app).storage is launch_result.storage
+    prepare.assert_called_once()
+    request, = prepare.call_args.args
     assert isinstance(request, TableLaunchRequest)
     assert request.parquet_path == tmp_path / "items.parquet"
     assert request.base_dir == str(tmp_path)

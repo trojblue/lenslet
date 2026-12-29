@@ -1,6 +1,6 @@
 import type { BuiltinSortKey } from './builtinSort'
 
-export type Mime = 'image/webp' | 'image/jpeg' | 'image/png'
+type Mime = 'image/webp' | 'image/jpeg' | 'image/png'
 
 export type BrowseItemPayload = {
   path: string
@@ -40,7 +40,7 @@ export type OriginalMediaPolicy = {
   warnings?: string[]
 }
 
-export type BrowseFolderEntryPayload = {
+type BrowseFolderEntryPayload = {
   name: string
   kind: 'branch' | 'leaf'
 }
@@ -127,7 +127,7 @@ export type BrowseQueryPage = Omit<BrowseQueryResponse, 'items'> & {
   excludedRatingPath?: string
 }
 
-export type DerivedMetricZStatPayload = {
+type DerivedMetricZStatPayload = {
   mean: number
   std: number
   count: number
@@ -149,7 +149,7 @@ export type DerivedMetricStatusPayload = {
   z_stats: Record<string, DerivedMetricZStatPayload>
 }
 
-export type FieldCapability = {
+type FieldCapability = {
   key: string
   raw_key: string
   kind: 'metric' | 'categorical'
@@ -190,23 +190,23 @@ export type MetricHistogramFacet = {
   count: number
 }
 
-export type MetricCategoryFacet = {
+type MetricCategoryFacet = {
   code: number
   label: string
   population_count: number
 }
 
-export type MetricFacet = {
+type MetricFacet = {
   histogram?: MetricHistogramFacet | null
   categories: MetricCategoryFacet[]
 }
 
-export type CategoricalValueFacet = {
+type CategoricalValueFacet = {
   value: string
   population_count: number
 }
 
-export type CategoricalFacet = {
+type CategoricalFacet = {
   values: CategoricalValueFacet[]
 }
 
@@ -451,7 +451,7 @@ export type EmbeddingsResponse = {
   rejected: EmbeddingRejected[]
 }
 
-export type EmbeddingSearchQuery =
+type EmbeddingSearchQuery =
   | { kind: 'path'; path: string }
   | { kind: 'vector'; vector_b64: string }
 
@@ -499,6 +499,16 @@ export type ExportComparisonRequest = ExportComparisonRequestV2
 
 export type ViewMode = 'grid' | 'adaptive'
 export type CompareOrderMode = 'gallery' | 'selection'
+
+export type GalleryPreferences = {
+  compactCaptions: boolean
+  showMagnifier: boolean
+  preloadThumbnails: boolean
+  viewerQuality?: 'preview' | 'original'
+  autoloadImageMetadata: boolean
+  compareOrderMode: CompareOrderMode
+  proxyHttpOriginals: boolean
+}
 
 export type SortTerm =
   | { kind: 'builtin'; key: BuiltinSortKey; dir: 'asc' | 'desc' }
@@ -568,7 +578,7 @@ export type ViewState = {
   derivedMetric?: DerivedMetricViewSpec | null
 }
 
-export type ViewPool = { kind: 'folder'; path: string }
+type ViewPool = { kind: 'folder'; path: string }
 
 export type SavedView = {
   id: string

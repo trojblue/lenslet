@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import re
 import time
-from dataclasses import dataclass
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from urllib.parse import quote, unquote
 from zipfile import ZipFile
 
@@ -24,37 +24,14 @@ from scripts.browser.gui_smoke.links import check_gallery_links
 from scripts.browser.gui_smoke.refresh import check_folder_refresh, check_search_return
 
 try:
-    from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
+    from playwright.sync_api import Browser, BrowserContext, Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
 except ImportError as exc:  # pragma: no cover - runtime dependency guard
     raise SystemExit(
         "playwright is required: run python scripts/setup_dev.py from the repo root"
     ) from exc
 
 
-@dataclass(frozen=True)
-class SmokeResult:
-    indexing_banner_seen: bool
-    sidebar_resize_delta_px: float
-    left_collapsed_width_px: float
-    left_hotkey_reopen_width_px: float
-    right_resized_width_px: float
-    center_width_after_right_resize_px: float
-    anchor_before: str
-    anchor_restored: str
-    anchor_settled: str
-    anchor_reentry_exact: bool
-    search_visible_matches: list[str]
-    viewer_restore_open_path: str
-    viewer_restore_navigated_path: str
-    viewer_restore_focused_path: str
-    inspector_default_order: list[str]
-    inspector_reordered_order: list[str]
-    inspector_reloaded_order: list[str]
-    inspector_compare_over_cap_message: str
-
-
-@dataclass(frozen=True)
-class DerivedMetricSmokeResult:
+class DerivedMetricSmokeResult(TypedDict):
     metric_inputs: list[str]
     backend_request_seen: bool
     restored_sort_key: str
@@ -62,8 +39,7 @@ class DerivedMetricSmokeResult:
     metric_rail_summary_count: int
 
 
-@dataclass(frozen=True)
-class BackendBrowseFilterSmokeResult:
+class BackendBrowseFilterSmokeResult(TypedDict):
     scope_total: int
     filtered_total: int
     initial_visible_paths: list[str]
@@ -74,21 +50,18 @@ class BackendBrowseFilterSmokeResult:
     shared_url_restored_paths: list[str]
 
 
-@dataclass(frozen=True)
-class LeftPanelScenarioResult:
+class LeftPanelScenarioResult(TypedDict):
     sidebar_resize_delta_px: float
     left_collapsed_width_px: float
     left_hotkey_reopen_width_px: float
 
 
-@dataclass(frozen=True)
-class RightPanelResizeScenarioResult:
+class RightPanelResizeScenarioResult(TypedDict):
     right_resized_width_px: float
     center_width_after_right_resize_px: float
 
 
-@dataclass(frozen=True)
-class AnchorSearchScenarioResult:
+class AnchorSearchScenarioResult(TypedDict):
     anchor_before: str
     anchor_restored: str
     anchor_settled: str
@@ -96,25 +69,27 @@ class AnchorSearchScenarioResult:
     search_visible_matches: list[str]
 
 
-@dataclass(frozen=True)
-class ViewerRestoreScenarioResult:
-    open_path: str
-    navigated_path: str
-    focused_path: str
+class ViewerRestoreScenarioResult(TypedDict):
+    viewer_restore_open_path: str
+    viewer_restore_navigated_path: str
+    viewer_restore_focused_path: str
 
 
-@dataclass(frozen=True)
-class InspectorReorderScenarioResult:
+class InspectorReorderScenarioResult(TypedDict):
     inspector_default_order: list[str]
     inspector_reordered_order: list[str]
     inspector_reloaded_order: list[str]
 
 
-def top_visible_grid_path(page: Page) -> str:
-    paths = visible_grid_paths(page)
-    if not paths:
-        raise SmokeFailure("No visible gallery grid path found.")
-    return paths[0]
+class SmokeResult(
+    LeftPanelScenarioResult,
+    RightPanelResizeScenarioResult,
+    AnchorSearchScenarioResult,
+    ViewerRestoreScenarioResult,
+    InspectorReorderScenarioResult,
+):
+    indexing_banner_seen: bool
+    inspector_compare_over_cap_message: str
 
 
 def visible_grid_cell_ids(page: Page) -> list[str]:
@@ -134,23 +109,12 @@ def visible_grid_cell_ids(page: Page) -> list[str]:
     )
     if not isinstance(raw, list):
         raise SmokeFailure("Failed to evaluate visible grid cells.")
-    result: list[str] = []
-    for candidate in raw:
-        if isinstance(candidate, str) and candidate.startswith("cell-"):
-            result.append(candidate)
-    return result
+    return [cell for cell in raw if isinstance(cell, str) and cell.startswith("cell-")]
 
 
-def visible_grid_paths(page: Page) -> list[str]:
-    paths: list[str] = []
-    for cell_id in visible_grid_cell_ids(page):
-        encoded = cell_id.removeprefix("cell-")
-        try:
-            path = unquote(encoded)
-        except Exception:
-            continue
-        paths.append(path if path.startswith("/") else f"/{path}")
-    return paths
+def paths_from_cell_ids(cell_ids: list[str]) -> list[str]:
+    paths = (unquote(cell.removeprefix("cell-")) for cell in cell_ids)
+    return [path if path.startswith("/") else f"/{path}" for path in paths]
 
 
 def wait_for_visible_grid_cell_ids(page: Page, minimum_count: int, timeout_ms: float) -> list[str]:
@@ -171,27 +135,8 @@ def wait_for_visible_grid_paths(
     minimum_count: int,
     timeout_ms: float,
 ) -> list[str]:
-    wait_for_visible_grid_cell_ids(page, minimum_count=minimum_count, timeout_ms=timeout_ms)
-    paths = visible_grid_paths(page)
-    if len(paths) >= minimum_count:
-        return paths
-    raise SmokeFailure(
-        f"Visible grid ids were available but only {len(paths)} paths decoded: {paths!r}"
-    )
-
-
-def wait_for_top_path(page: Page, expected_path: str, timeout_ms: float) -> str:
-    deadline = time.monotonic() + (timeout_ms / 1000.0)
-    last_path: str | None = None
-    while time.monotonic() < deadline:
-        try:
-            last_path = top_visible_grid_path(page)
-            if last_path == expected_path:
-                return last_path
-        except SmokeFailure:
-            pass
-        page.wait_for_timeout(120)
-    raise SmokeFailure(f"Timed out waiting for top path {expected_path!r}. Last observed: {last_path!r}")
+    # Decode the exact frame that met the minimum, even if the next frame reflows.
+    return paths_from_cell_ids(wait_for_visible_grid_cell_ids(page, minimum_count, timeout_ms))
 
 
 def assert_switch_to_most_recent_absent(page: Page) -> None:
@@ -204,13 +149,10 @@ def wait_for_top_name_prefix(page: Page, prefix: str, timeout_ms: float) -> str:
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     last_name: str | None = None
     while time.monotonic() < deadline:
-        try:
-            current = top_visible_grid_path(page)
-            last_name = current
-            if current.startswith(prefix):
-                return current
-        except SmokeFailure:
-            pass
+        if cells := visible_grid_cell_ids(page):
+            last_name = paths_from_cell_ids(cells[:1])[0]
+            if last_name.startswith(prefix):
+                return last_name
         page.wait_for_timeout(120)
     raise SmokeFailure(
         f"Timed out waiting for top visible filename prefix '{prefix}'. Last observed: {last_name!r}"
@@ -458,10 +400,7 @@ def wait_for_grid_cell_restored_to_path(page: Page, path: str, timeout_ms: float
     ).json_value()
     if not isinstance(payload, dict) or payload.get("path") != path:
         raise SmokeFailure(f"Grid cell for viewer path {path!r} was not restored.")
-    focused_path = payload.get("path")
-    if not isinstance(focused_path, str):
-        raise SmokeFailure(f"Invalid restored grid-cell payload: {payload!r}.")
-    return focused_path
+    return path
 
 
 def run_viewer_restore_scenario(page: Page, timeout_ms: float) -> ViewerRestoreScenarioResult:
@@ -493,9 +432,9 @@ def run_viewer_restore_scenario(page: Page, timeout_ms: float) -> ViewerRestoreS
     if selection != expected:
         raise SmokeFailure(f"Shift-click after viewer return selected {selection!r}, expected {expected!r}.")
     return ViewerRestoreScenarioResult(
-        open_path=open_path,
-        navigated_path=navigated_path,
-        focused_path=focused_path,
+        viewer_restore_open_path=open_path,
+        viewer_restore_navigated_path=navigated_path,
+        viewer_restore_focused_path=focused_path,
     )
 
 
@@ -579,8 +518,8 @@ def wait_for_expected_visible_paths(
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     latest_paths: list[str] = []
     while time.monotonic() < deadline:
-        latest_paths = visible_grid_paths(page)
-        if expected_paths.issubset(set(latest_paths)):
+        latest_paths = paths_from_cell_ids(visible_grid_cell_ids(page))
+        if expected_paths.issubset(latest_paths):
             return latest_paths
         page.wait_for_timeout(120)
     raise SmokeFailure(
@@ -1129,65 +1068,52 @@ def run_metadata_compare_cap_scenario(page: Page, timeout_ms: float) -> str:
     return inspector_compare_over_cap_message
 
 
+@contextmanager
+def smoke_browser() -> Iterator[tuple[Browser, BrowserContext]]:
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        with browser.new_context(viewport={"width": 1440, "height": 980}) as context:
+            yield browser, context
+
+
+def open_gallery(context: BrowserContext, base_url: str, timeout_ms: float) -> Page:
+    page = context.new_page()
+    page.set_default_timeout(timeout_ms)
+    page.goto(base_url, wait_until="domcontentloaded")
+    return page
+
+
 def run_browser_checks(base_url: str, timeout_ms: float, strict_reentry_anchor: bool) -> SmokeResult:
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
-        context = browser.new_context(viewport={"width": 1440, "height": 980})
-        try:
-            page = context.new_page()
-            page.set_default_timeout(timeout_ms)
-            page.goto(base_url, wait_until="domcontentloaded")
-            page.get_by_role("grid", name="Gallery").wait_for(state="visible")
+    with smoke_browser() as (browser, context):
+        page = open_gallery(context, base_url, timeout_ms)
+        page.get_by_role("grid", name="Gallery").wait_for(state="visible")
 
-            indexing_banner_seen = run_indexing_banner_scenario(page)
-            left_panel = run_left_panel_scenario(page)
-            right_panel = run_right_panel_resize_scenario(page)
-            anchor_search = run_anchor_and_search_scenario(page, timeout_ms, strict_reentry_anchor)
-            viewer_restore = run_viewer_restore_scenario(page, timeout_ms)
-            inspector_reorder = run_inspector_reorder_scenario(page, timeout_ms)
-            run_compare_export_scenario(page, timeout_ms)
-            inspector_compare_over_cap_message = run_metadata_compare_cap_scenario(page, timeout_ms)
-            check_gallery_links(browser, base_url, timeout_ms)
-            check_folder_refresh(browser, base_url, timeout_ms)
+        indexing_banner_seen = run_indexing_banner_scenario(page)
+        left_panel = run_left_panel_scenario(page)
+        right_panel = run_right_panel_resize_scenario(page)
+        anchor_search = run_anchor_and_search_scenario(page, timeout_ms, strict_reentry_anchor)
+        viewer_restore = run_viewer_restore_scenario(page, timeout_ms)
+        inspector_reorder = run_inspector_reorder_scenario(page, timeout_ms)
+        run_compare_export_scenario(page, timeout_ms)
+        inspector_compare_over_cap_message = run_metadata_compare_cap_scenario(page, timeout_ms)
+        check_gallery_links(browser, base_url, timeout_ms)
+        check_folder_refresh(browser, base_url, timeout_ms)
 
-            return SmokeResult(
-                indexing_banner_seen=indexing_banner_seen,
-                sidebar_resize_delta_px=left_panel.sidebar_resize_delta_px,
-                left_collapsed_width_px=left_panel.left_collapsed_width_px,
-                left_hotkey_reopen_width_px=left_panel.left_hotkey_reopen_width_px,
-                right_resized_width_px=right_panel.right_resized_width_px,
-                center_width_after_right_resize_px=right_panel.center_width_after_right_resize_px,
-                anchor_before=anchor_search.anchor_before,
-                anchor_restored=anchor_search.anchor_restored,
-                anchor_settled=anchor_search.anchor_settled,
-                anchor_reentry_exact=anchor_search.anchor_reentry_exact,
-                search_visible_matches=anchor_search.search_visible_matches,
-                viewer_restore_open_path=viewer_restore.open_path,
-                viewer_restore_navigated_path=viewer_restore.navigated_path,
-                viewer_restore_focused_path=viewer_restore.focused_path,
-                inspector_default_order=inspector_reorder.inspector_default_order,
-                inspector_reordered_order=inspector_reorder.inspector_reordered_order,
-                inspector_reloaded_order=inspector_reorder.inspector_reloaded_order,
-                inspector_compare_over_cap_message=inspector_compare_over_cap_message,
-            )
-        finally:
-            context.close()
-            browser.close()
+        return SmokeResult(
+            indexing_banner_seen=indexing_banner_seen,
+            **left_panel,
+            **right_panel,
+            **anchor_search,
+            **viewer_restore,
+            **inspector_reorder,
+            inspector_compare_over_cap_message=inspector_compare_over_cap_message,
+        )
 
 
 def run_derived_metric_checks(base_url: str, timeout_ms: float) -> DerivedMetricSmokeResult:
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
-        context = browser.new_context(viewport={"width": 1440, "height": 980})
-        try:
-            check_search_return(browser, base_url, timeout_ms)
-            page = context.new_page()
-            page.set_default_timeout(timeout_ms)
-            page.goto(base_url, wait_until="domcontentloaded")
-            return run_derived_metric_workflow(page, timeout_ms)
-        finally:
-            context.close()
-            browser.close()
+    with smoke_browser() as (browser, context):
+        check_search_return(browser, base_url, timeout_ms)
+        page = open_gallery(context, base_url, timeout_ms)
+        return run_derived_metric_workflow(page, timeout_ms)
 
 
 def run_backend_browse_filter_checks(
@@ -1198,20 +1124,12 @@ def run_backend_browse_filter_checks(
     categorical_value: str,
     expected_paths: list[str],
 ) -> BackendBrowseFilterSmokeResult:
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
-        context = browser.new_context(viewport={"width": 1440, "height": 980})
-        try:
-            page = context.new_page()
-            page.set_default_timeout(timeout_ms)
-            page.goto(base_url, wait_until="domcontentloaded")
-            return run_backend_browse_filter_workflow(
-                page,
-                timeout_ms,
-                categorical_key=categorical_key,
-                categorical_value=categorical_value,
-                expected_paths=expected_paths,
-            )
-        finally:
-            context.close()
-            browser.close()
+    with smoke_browser() as (_, context):
+        page = open_gallery(context, base_url, timeout_ms)
+        return run_backend_browse_filter_workflow(
+            page,
+            timeout_ms,
+            categorical_key=categorical_key,
+            categorical_value=categorical_value,
+            expected_paths=expected_paths,
+        )

@@ -17,44 +17,18 @@ describe('facet field presentation', () => {
     expect(facetFieldQueryState(states, 'metrics', 'settled_metric', 'pending')).toBe('settled')
   })
 
-  it('keeps settled same-field data ready during refetch', () => {
-    expect(resolveFacetFieldState({
-      facetDataState: 'ready',
-      localDataState: 'absent',
-      queryState: 'pending',
-    })).toBe('ready')
-    expect(resolveFacetFieldState({
-      facetDataState: 'empty',
-      localDataState: 'absent',
-      queryState: 'pending',
-    })).toBe('empty')
-  })
-
-  it('treats a field omitted by its settled batch as empty', () => {
-    expect(resolveFacetFieldState({
-      facetDataState: 'absent',
-      localDataState: 'absent',
-      queryState: 'settled',
-    })).toBe('empty')
-  })
-
-  it('reports terminal field errors without discarding complete local data', () => {
-    expect(resolveFacetFieldState({
-      facetDataState: 'absent',
-      localDataState: 'absent',
-      queryState: 'error',
-    })).toBe('error')
-    expect(resolveFacetFieldState({
-      facetDataState: 'absent',
-      localDataState: 'ready',
-      queryState: 'error',
-    })).toBe('ready')
-    expect(resolveFacetFieldState({
-      facetDataState: 'absent',
-      localDataState: 'empty',
-      queryState: 'pending',
-    })).toBe('empty')
-  })
+  it.each([
+    ['ready', 'absent', 'pending', 'ready'],
+    ['empty', 'absent', 'pending', 'empty'],
+    ['absent', 'absent', 'settled', 'empty'],
+    ['absent', 'absent', 'error', 'error'],
+    ['absent', 'ready', 'error', 'ready'],
+    ['absent', 'empty', 'pending', 'empty'],
+  ] as const)('with %s facet data and %s local data, query state %s shows %s',
+    (facetDataState, localDataState, queryState, expected) => {
+      expect(resolveFacetFieldState({ facetDataState, localDataState, queryState })).toBe(expected)
+    },
+  )
 
   it('retains one complete terminal field until the requested field settles', () => {
     const previous = {

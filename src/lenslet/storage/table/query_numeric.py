@@ -15,7 +15,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from ...browse.query import (
-    DerivedMetricSpec, MetricFilter, MetricMissingFilter, SortDirection, StarsInFilter, StarsNotInFilter,
+    DerivedMetricSpec, MetricFilter, MetricMissingFilter, SortDirection, StarsFilter, StarsNotInFilter,
 )
 from ...metrics import DerivedMetricZStat, HistogramDomain, z_score_stats
 from .pyarrow_runtime import numeric_buffer
@@ -64,7 +64,7 @@ def _scalar(value: float) -> pa.DoubleScalar:
 
 
 def source_columns(
-    columns: Mapping[str, object] | None, keys: tuple[str, ...], rows: tuple[int, ...],
+    columns: Mapping[str, object] | None, keys: tuple[str, ...], rows: tuple[int, ...] | None,
 ) -> dict[str, memoryview] | None:
     """Pack typed Parquet metrics in gallery order, skipping rejected source rows."""
     if columns is None or columns.keys() != set(keys):
@@ -77,13 +77,14 @@ def source_columns(
         return None
     if not keys:
         return {}
-    slots = slots_for(rows)
+    slots = None if rows is None else slots_for(rows)
     missing = _scalar(math.nan)
     result: dict[str, memoryview] = {}
     for key in keys:
         # Index construction has already excluded integer identifiers that
         # would lose precision as doubles. Match scalar handling of infinities.
-        values = pc.cast(pc.take(columns[key], slots), pa.float64())
+        values = columns[key] if slots is None else pc.take(columns[key], slots)
+        values = pc.cast(values, pa.float64())
         values = pc.if_else(pc.is_finite(values), values, missing)
         if values.null_count:
             values = pc.fill_null(values, missing)
@@ -103,7 +104,7 @@ def code_mask(codes: pa.Array, allowed: Iterable[int]) -> pa.Array:
 def filter_ratings(
     slots: pa.Array,
     buckets: pa.Array,
-    clause: StarsInFilter | StarsNotInFilter,
+    clause: StarsFilter,
 ) -> pa.Array:
     mask = code_mask(buckets, clause.values)
     return pc.filter(slots, pc.invert(mask) if isinstance(clause, StarsNotInFilter) else mask)

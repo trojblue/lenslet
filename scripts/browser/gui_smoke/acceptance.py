@@ -172,11 +172,11 @@ def build_summary(
     indexing_lifecycle_proof = has_indexing_lifecycle_proof(initial_health) or has_indexing_lifecycle_proof(final_health)
 
     warnings: list[str] = []
-    if not result.indexing_banner_seen and not indexing_lifecycle_proof:
+    if not result["indexing_banner_seen"] and not indexing_lifecycle_proof:
         warnings.append(
             "Indexing banner was not observed and `/health.indexing` did not provide deterministic lifecycle timestamps."
         )
-    if not result.anchor_reentry_exact:
+    if not result["anchor_reentry_exact"]:
         warnings.append(
             "Folder re-entry anchor did not restore to the exact pre-switch path in this run."
         )
@@ -188,47 +188,19 @@ def build_summary(
         "initial_health": initial_health,
         "final_health": final_health,
         "checks": {
-            "indexing_banner_seen": result.indexing_banner_seen,
+            **result,
             "indexing_lifecycle_proof": indexing_lifecycle_proof,
-            "sidebar_resize_delta_px": result.sidebar_resize_delta_px,
-            "left_collapsed_width_px": result.left_collapsed_width_px,
-            "left_hotkey_reopen_width_px": result.left_hotkey_reopen_width_px,
-            "right_resized_width_px": result.right_resized_width_px,
-            "center_width_after_right_resize_px": result.center_width_after_right_resize_px,
-            "anchor_before": result.anchor_before,
-            "anchor_restored": result.anchor_restored,
-            "anchor_settled": result.anchor_settled,
-            "anchor_reentry_exact": result.anchor_reentry_exact,
-            "search_visible_matches": result.search_visible_matches,
-            "viewer_restore_open_path": result.viewer_restore_open_path,
-            "viewer_restore_navigated_path": result.viewer_restore_navigated_path,
-            "viewer_restore_focused_path": result.viewer_restore_focused_path,
-            "inspector_default_order": result.inspector_default_order,
-            "inspector_reordered_order": result.inspector_reordered_order,
-            "inspector_reloaded_order": result.inspector_reloaded_order,
-            "inspector_reorder_persisted": result.inspector_reordered_order == result.inspector_reloaded_order,
-            "inspector_compare_over_cap_message": result.inspector_compare_over_cap_message,
+            "inspector_reorder_persisted": result["inspector_reordered_order"] == result["inspector_reloaded_order"],
             "inspector_continuity": None if inspector_result is None else {
                 **compact_inspector_continuity(inspector_result),
                 "server_log": None if inspector_server_log is None else str(inspector_server_log),
             },
             "backend_browse_filter": None if backend_filter_result is None else {
-                "scope_total": backend_filter_result.scope_total,
-                "filtered_total": backend_filter_result.filtered_total,
-                "initial_visible_paths": backend_filter_result.initial_visible_paths,
-                "filtered_visible_paths": backend_filter_result.filtered_visible_paths,
-                "toolbar_count_label": backend_filter_result.toolbar_count_label,
-                "shared_url_sort": backend_filter_result.shared_url_sort,
-                "shared_url_filter_count": backend_filter_result.shared_url_filter_count,
-                "shared_url_restored_paths": backend_filter_result.shared_url_restored_paths,
+                **backend_filter_result,
                 "server_log": None if backend_filter_server_log is None else str(backend_filter_server_log),
             },
             "derived_metric_ranking": None if derived_metric_result is None else {
-                "metric_inputs": derived_metric_result.metric_inputs,
-                "backend_request_seen": derived_metric_result.backend_request_seen,
-                "restored_sort_key": derived_metric_result.restored_sort_key,
-                "visible_paths_after_rank": derived_metric_result.visible_paths_after_rank,
-                "metric_rail_summary_count": derived_metric_result.metric_rail_summary_count,
+                **derived_metric_result,
                 "server_log": None if derived_metric_server_log is None else str(derived_metric_server_log),
             },
         },

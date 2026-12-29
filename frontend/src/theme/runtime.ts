@@ -46,7 +46,7 @@ export function buildThemedFaviconHref(color: string): string {
   return `data:image/svg+xml,${encodeURIComponent(svg)}`
 }
 
-export function upsertThemedFavicon(color: string, doc?: Document | null): string {
+function upsertThemedFavicon(color: string, doc?: Document | null): string {
   const activeDocument = getDocument(doc)
   const href = buildThemedFaviconHref(color)
   if (!activeDocument) return href

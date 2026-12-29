@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 
 from ...browse.query import (
@@ -10,6 +10,7 @@ from ...browse.query import (
     normalize_derived_metric_spec,
 )
 from ...diagnostics import request_phase
+from ...metrics import MetricHistogram
 from .query_engine import CancellationProbe, TableFilterAnalysis, TableQueryCancelled, TableQueryEngine
 
 
@@ -31,6 +32,37 @@ def _requested_fields(keys: Iterable[str], cancel: CancellationProbe | None) -> 
         if cancel is not None and cancel():
             raise TableQueryCancelled("table facet calculation cancelled")
         yield key
+
+
+def facet_summary(
+    *,
+    path: str,
+    generated_at: str,
+    total: int,
+    histograms: Mapping[str, MetricHistogram | None],
+    categorical_counts: Mapping[str, Mapping[str, int]],
+) -> dict[str, Any]:
+    return {
+        "version": 1,
+        "path": path,
+        "generated_at": generated_at,
+        "total_items": total,
+        "metric_keys": sorted(histograms),
+        "categorical_keys": sorted(categorical_counts),
+        "metrics": {
+            key: {"histogram": histogram, "categories": []}
+            for key, histogram in histograms.items() if histogram is not None
+        },
+        "categoricals": {
+            key: {
+                "values": [
+                    {"value": value, "population_count": count}
+                    for value, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+                ]
+            }
+            for key, counts in categorical_counts.items() if counts
+        },
+    }
 
 
 def build_table_query_facet_summary(
@@ -58,14 +90,15 @@ def build_table_query_facet_summary(
             for key in _requested_fields(categorical_keys, cancel)
         }
 
-        metric_keys_out = sorted(histograms)
-        categorical_keys_out = sorted(categorical_counts)
         return {
-            "version": 1,
-            "path": canonical_path,
-            "generated_at": generated_at,
+            **facet_summary(
+                path=canonical_path,
+                generated_at=generated_at,
+                total=len(analysis.row_ids),
+                histograms=histograms,
+                categorical_counts=categorical_counts,
+            ),
             "analysis_query_key": browse_analysis_query_key(spec),
-            "total_items": len(analysis.row_ids),
             "rating_counts": (
                 engine.rating_counts(analysis)
                 if spec.facet_fields and spec.facet_fields.include_ratings
@@ -76,28 +109,5 @@ def build_table_query_facet_summary(
                 "query_filtered_total": len(analysis.row_ids),
                 "loaded_window_total": None,
                 "source": "backend_query",
-            },
-            "metric_keys": metric_keys_out,
-            "categorical_keys": categorical_keys_out,
-            "metrics": {
-                key: {
-                    "histogram": histogram,
-                    "categories": [],
-                }
-                for key, histogram in histograms.items()
-                if histogram is not None
-            },
-            "categoricals": {
-                key: {
-                    "values": [
-                        {"value": value, "population_count": count}
-                        for value, count in sorted(
-                            counts.items(),
-                            key=lambda item: (-item[1], item[0]),
-                        )
-                    ]
-                }
-                for key, counts in categorical_counts.items()
-                if counts
             },
         }

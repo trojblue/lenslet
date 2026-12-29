@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from dataclasses import dataclass, field
-from functools import partial
 import hashlib
 from typing import Callable
 
@@ -15,31 +14,21 @@ from ..search_text import normalize_search_path
 from ..source.backed import SourceBackedConfig, SourceBackedServices
 from ..source.media import MediaReadService
 from ..source.probe import RemoteDimensionTask
-from ..source.paths import (
-    extract_name,
-    is_http_url,
-    normalize_item_path,
-)
-from .schema import coerce_dimension, coerce_int, coerce_timestamp
+from ..source.paths import normalize_item_path
 from .row_scan import (
     IndexColumns,
     LocalSkipCounts,
     ScannedRow,
-    _can_scan_uniform_http_rows,
-    _cached_dimensions_for_row,
-    _row_mime,
     scan_rows,
 )
 from .index_types import TableIndexInput
-from .row_paths import RowPaths, http_gallery_path
-from .source_detection import normalized_source_text, table_path_text
+from .row_paths import RowPaths
 
 
 MetricProvider = Callable[[int], dict[str, float]]
-MediaUpdateCallback = Callable[[int, int, int], None]
 
 
-@dataclass(init=False, slots=True)
+@dataclass(kw_only=True, slots=True)
 class TableRowViewItem:
     """Materialized table-row browse item produced only at API/media boundaries."""
 
@@ -52,57 +41,14 @@ class TableRowViewItem:
     mtime: float
     url: str | None
     source: str | None
-    metric_labels: dict[str, str]
-    categoricals: dict[str, str]
     row_idx: int
-    _metrics: dict[str, float] | None
-    _metrics_provider: MetricProvider | None
-    _media_update: MediaUpdateCallback | None
-    sidecar_snapshot: SidecarState | None
-    mutable_metric_keys: tuple[str, ...]
-
-    def __init__(
-        self,
-        *,
-        path: str,
-        name: str,
-        mime: ImageMime,
-        width: int,
-        height: int,
-        size: int,
-        mtime: float,
-        url: str | None,
-        source: str | None,
-        row_idx: int,
-        metric_labels: dict[str, str] | None = None,
-        categoricals: dict[str, str] | None = None,
-        metrics: dict[str, float] | None = None,
-        metrics_provider: MetricProvider | None = None,
-        media_update: MediaUpdateCallback | None = None,
-        sidecar_snapshot: SidecarState | None = None,
-        mutable_metric_keys: tuple[str, ...] = (),
-    ) -> None:
-        self.path = path
-        self.name = name
-        self.mime = mime
-        self._width = width
-        self._height = height
-        self._size = size
-        self.mtime = mtime
-        self.url = url
-        self.source = source
-        self.metric_labels = metric_labels or {}
-        self.categoricals = categoricals or {}
-        self.row_idx = row_idx
-        self._metrics = metrics
-        self._metrics_provider = metrics_provider
-        self._media_update = media_update
-        self.sidecar_snapshot = sidecar_snapshot
-        self.mutable_metric_keys = mutable_metric_keys
-
-    def _write_media_update(self) -> None:
-        if self._media_update is not None:
-            self._media_update(self._width, self._height, self._size)
+    metric_labels: dict[str, str] = field(default_factory=dict)
+    categoricals: dict[str, str] = field(default_factory=dict)
+    _metrics: dict[str, float] | None = None
+    _metrics_provider: MetricProvider | None = None
+    _media_update: Callable[[TableRowViewItem], None] = field(repr=False)
+    sidecar_snapshot: SidecarState | None = None
+    mutable_metric_keys: tuple[str, ...] = ()
 
     @property
     def width(self) -> int:
@@ -111,7 +57,7 @@ class TableRowViewItem:
     @width.setter
     def width(self, value: int) -> None:
         self._width = value
-        self._write_media_update()
+        self._media_update(self)
 
     @property
     def height(self) -> int:
@@ -120,7 +66,7 @@ class TableRowViewItem:
     @height.setter
     def height(self, value: int) -> None:
         self._height = value
-        self._write_media_update()
+        self._media_update(self)
 
     @property
     def size(self) -> int:
@@ -129,16 +75,13 @@ class TableRowViewItem:
     @size.setter
     def size(self, value: int) -> None:
         self._size = value
-        self._write_media_update()
+        self._media_update(self)
 
     @property
     def metrics(self) -> dict[str, float]:
         metrics = self._metrics
         if metrics is None:
-            if self._metrics_provider is None:
-                metrics = {}
-            else:
-                metrics = self._metrics_provider(self.row_idx)
+            metrics = {} if self._metrics_provider is None else self._metrics_provider(self.row_idx)
             self._metrics = metrics
         return metrics
 
@@ -156,14 +99,12 @@ class TableRowStore:
     sources: tuple[str, ...]
     names: tuple[str, ...]
     mimes: tuple[ImageMime, ...]
-    widths: tuple[int, ...]
-    heights: tuple[int, ...]
     sizes: tuple[int, ...]
     mtimes: tuple[float, ...]
     urls: tuple[str | None, ...]
-    sorted_paths: tuple[str, ...]
-    sorted_rows: tuple[int, ...]
-    source_digest: bytes
+    sorted_paths: tuple[str, ...] = field(init=False)
+    sorted_rows: tuple[int, ...] = field(init=False)
+    source_digest: bytes = field(init=False)
     path_to_row: dict[str, int]
     row_to_path: list[str | None]
     row_to_slot: list[int] | None
@@ -171,9 +112,26 @@ class TableRowStore:
     folder_children: dict[str, tuple[BrowseQueryFolderEntry, ...]]
     row_dimensions: list[tuple[int, int] | None]
     paths_disambiguated: bool
-    dimensions: dict[str, tuple[int, int]] = field(default_factory=dict)
     size_overrides: dict[int, int] = field(default_factory=dict)
     materialized_item_count: int = 0
+
+    def __post_init__(self) -> None:
+        # Recursive browse snapshots depend on all rows, including those
+        # outside the metadata sample. Prefix lengths disambiguate names.
+        digest = hashlib.sha256()
+        self.sorted_paths = tuple(sorted(self.path_to_row))
+        rows = []
+        for path in self.sorted_paths:
+            row = self.path_to_row[path]
+            rows.append(row)
+            slot = row if self.row_to_slot is None else self.row_to_slot[row]
+            source = self.sources[slot]
+            width, height = self.dimensions_for_row(row)
+            digest.update(
+                f"{row}:{width}:{height}:{len(path)}:{path}{len(source)}:{source}".encode()
+            )
+        self.sorted_rows = tuple(rows)
+        self.source_digest = digest.digest()
 
     def total_rows(self) -> int:
         return len(self.paths)
@@ -189,22 +147,12 @@ class TableRowStore:
                 return slot
         raise FileNotFoundError(row_idx)
 
-    def _path_candidates(self, path: str) -> tuple[str, ...]:
-        normalized = normalize_item_path(path)
-        rooted = f"/{normalized}" if normalized else "/"
-        candidates: list[str] = []
-        for candidate in (path, normalized, path.lstrip("/"), rooted):
-            cleaned = normalize_item_path(candidate)
-            if cleaned and cleaned not in candidates:
-                candidates.append(cleaned)
-        return tuple(candidates)
-
     def row_index_for_path(self, path: str) -> int | None:
-        for candidate in self._path_candidates(path):
-            row_idx = self.path_to_row.get(candidate)
-            if row_idx is not None:
-                return row_idx
-        return None
+        normalized = normalize_item_path(path)
+        row = self.path_to_row.get(normalized)
+        if row is None and normalized.startswith("./"):
+            return self.path_to_row.get(normalize_item_path(normalized))
+        return row
 
     def path_for_row_index(self, row_idx: int) -> str | None:
         if 0 <= row_idx < len(self.row_to_path):
@@ -261,21 +209,18 @@ class TableRowStore:
             self.mimes[slot],
             width,
             height,
-            self.size_for_row(row_idx),
+            self.size_overrides.get(row_idx, self.sizes[slot]),
             self.mtimes[slot],
             self.urls[slot],
             self.sources[slot],
         )
 
     def dimensions_for_row(self, row_idx: int) -> tuple[int, int]:
-        path = self.path_for_row_index(row_idx)
-        if path is not None and path in self.dimensions:
-            return self.dimensions[path]
+        # Every accepted row has a pair, including (0, 0) for unknown sizes.
         dims = self.row_dimensions[row_idx] if 0 <= row_idx < len(self.row_dimensions) else None
-        if dims is not None:
-            return dims
-        slot = self._slot_for_row(row_idx)
-        return self.widths[slot], self.heights[slot]
+        if dims is None:
+            raise FileNotFoundError(row_idx)
+        return dims
 
     def dimensions_for_path(self, path: str) -> tuple[int, int]:
         row_idx = self.row_index_for_path(path)
@@ -293,10 +238,6 @@ class TableRowStore:
         row_idx = self.row_index_for_path(path)
         if row_idx is None:
             raise FileNotFoundError(path)
-        logical_path = self.path_for_row_index(row_idx)
-        if logical_path is None:
-            raise FileNotFoundError(path)
-        self.dimensions[logical_path] = dims
         self.row_dimensions[row_idx] = dims
         if size is not None:
             self.size_overrides[row_idx] = size
@@ -307,17 +248,9 @@ class TableRowStore:
             raise FileNotFoundError(path)
         self.size_overrides[row_idx] = size
 
-    def _update_materialized_media(
-        self,
-        row_idx: int,
-        path: str,
-        width: int,
-        height: int,
-        size: int,
-    ) -> None:
-        self.dimensions[path] = (width, height)
-        self.row_dimensions[row_idx] = (width, height)
-        self.size_overrides[row_idx] = size
+    def _update_materialized_media(self, item: TableRowViewItem) -> None:
+        self.row_dimensions[item.row_idx] = (item.width, item.height)
+        self.size_overrides[item.row_idx] = item.size
 
     def folder_entries(self, path: str) -> tuple[BrowseQueryFolderEntry, ...]:
         return self.folder_children.get(normalize_search_path(path), ())
@@ -366,17 +299,17 @@ class TableRowStore:
             path=path,
             name=name,
             mime=mime,
-            width=width,
-            height=height,
-            size=size,
+            _width=width,
+            _height=height,
+            _size=size,
             mtime=mtime,
             url=url,
             source=source,
             row_idx=row_idx,
-            metrics_provider=metrics_provider,
+            _metrics_provider=metrics_provider,
             sidecar_snapshot=sidecar_snapshot,
             mutable_metric_keys=mutable_metric_keys,
-            media_update=partial(self._update_materialized_media, row_idx, path),
+            _media_update=self._update_materialized_media,
         )
 
 
@@ -391,15 +324,7 @@ class TableRowStoreBuildResult:
     local_dimension_keys: list[str | None] | None = None
 
 
-def _record_folder_children(
-    folder_norm: str,
-    *,
-    seen_folders: set[str],
-    dir_children: dict[str, set[str]],
-) -> None:
-    if folder_norm in seen_folders:
-        return
-    seen_folders.add(folder_norm)
+def _record_folder_children(folder_norm: str, dir_children: dict[str, set[str]]) -> None:
     parts = folder_norm.split("/") if folder_norm else []
     for depth in range(len(parts)):
         parent = "/".join(parts[:depth])
@@ -420,99 +345,14 @@ def _folder_entries(children: dict[str, set[str]]) -> dict[str, tuple[BrowseQuer
     return entries
 
 
-def _folder_norm(logical_path: str) -> str:
-    if "/" not in logical_path:
-        return ""
-    return logical_path.rsplit("/", 1)[0]
-
-
-def _remember_row_slot(
-    row_to_slot: list[int] | None,
-    *,
-    row_count: int,
-    row_idx: int,
-    slot: int,
-) -> list[int] | None:
-    if row_to_slot is None:
-        if row_idx == slot:
-            return None
-        row_to_slot = [-1] * row_count
-        # Until the first skipped row every row occupied its own slot.
-        for previous in range(slot):
-            row_to_slot[previous] = previous
-    row_to_slot[row_idx] = slot
-    return row_to_slot
-
-
-def _finish_row_store(
-    *,
-    row_count: int,
-    paths: list[str],
-    sources: list[str],
-    names: list[str],
-    mimes: list[ImageMime],
-    widths: list[int],
-    heights: list[int],
-    sizes: list[int],
-    mtimes: list[float],
-    urls: list[str | None],
-    path_to_row: dict[str, int],
-    row_to_path: list[str | None],
-    row_to_slot: list[int] | None,
-    folder_rows: dict[str, list[int]],
-    dir_children: dict[str, set[str]],
-    row_dimensions: list[tuple[int, int] | None],
-    paths_disambiguated: bool,
-) -> TableRowStore:
-    folder_rows.setdefault("", [])
-    # Recursive browse snapshots store dimensions even for rows outside
-    # the signature's metadata sample. Bind them to every gallery ID.
-    # Lengths keep arbitrary path and URI contents unambiguous.
-    source_digest = hashlib.sha256()
-    sorted_paths = tuple(sorted(path_to_row))
-    sorted_rows: list[int] = []
-    for path in sorted_paths:
-        row = path_to_row[path]
-        sorted_rows.append(row)
-        slot = row if row_to_slot is None else row_to_slot[row]
-        source = sources[slot]
-        source_digest.update(
-            f"{row}:{widths[slot]}:{heights[slot]}:{len(path)}:{path}{len(source)}:{source}".encode()
-        )
-    return TableRowStore(
-        row_count=row_count,
-        paths=tuple(paths),
-        sources=tuple(sources),
-        names=tuple(names),
-        mimes=tuple(mimes),
-        widths=tuple(widths),
-        heights=tuple(heights),
-        sizes=tuple(sizes),
-        mtimes=tuple(mtimes),
-        urls=tuple(urls),
-        sorted_paths=sorted_paths,
-        sorted_rows=tuple(sorted_rows),
-        source_digest=source_digest.digest(),
-        path_to_row=path_to_row,
-        row_to_path=row_to_path,
-        row_to_slot=row_to_slot,
-        folder_rows={key: tuple(value) for key, value in folder_rows.items()},
-        folder_children=_folder_entries(dir_children),
-        row_dimensions=row_dimensions,
-        paths_disambiguated=paths_disambiguated,
-    )
-
-
 def build_table_row_store(
     context: TableIndexInput,
     columns: IndexColumns,
 ) -> TableRowStoreBuildResult:
-    if _can_scan_uniform_http_rows(context, columns):
-        return _build_uniform_http_row_store(context, columns)
-
     row_paths = RowPaths(context, columns.path_values)
     table = context.table
     policy = context.policy
+    row_count = table.row_count
     skipped = LocalSkipCounts()
     remote_tasks: list[RemoteDimensionTask] = []
 
@@ -520,19 +360,15 @@ def build_table_row_store(
     sources: list[str] = []
     names: list[str] = []
     mimes: list[ImageMime] = []
-    widths: list[int] = []
-    heights: list[int] = []
     sizes: list[int] = []
     mtimes: list[float] = []
     urls: list[str | None] = []
-    path_to_row: dict[str, int] = {}
-    row_to_path: list[str | None] = [None] * table.row_count
+    row_to_path: list[str | None] = [None] * row_count
     row_to_slot: list[int] | None = None
-    row_dimensions: list[tuple[int, int] | None] = [None] * table.row_count
+    row_dimensions: list[tuple[int, int] | None] = [None] * row_count
     local_dimension_keys: list[str | None] | None = None
     folder_rows: dict[str, list[int]] = {}
     dir_children: dict[str, set[str]] = {}
-    seen_folders: set[str] = set()
 
     progress = ProgressTicker(
         total=table.row_count,
@@ -540,65 +376,67 @@ def build_table_row_store(
         emit=context.progress,
     )
 
+    batch = 2048 if table.trusted_http else 1
     for row_idx, row in enumerate(scan_rows(context, columns, row_paths)):
+        if (row_idx + 1) % batch == 0:
+            progress.step(batch)
         if not isinstance(row, ScannedRow):
             skipped.record(row)
-            progress.step()
             continue
 
-        identity, size, mtime, dimensions, local_key = row
-        width, height = dimensions
-        if local_key is not None:
+        path = row.logical_path
+        width, height = row.dimensions
+        if row.local_key is not None:
             if local_dimension_keys is None:
-                local_dimension_keys = [None] * table.row_count
-            local_dimension_keys[row_idx] = local_key
-        folder_norm = _folder_norm(identity.logical_path)
-        row_to_slot = _remember_row_slot(
-            row_to_slot,
-            row_count=table.row_count,
-            row_idx=row_idx,
-            slot=len(paths),
-        )
+                local_dimension_keys = [None] * row_count
+            local_dimension_keys[row_idx] = row.local_key
+        slot = len(paths)
+        if row_idx != slot:
+            if row_to_slot is None:
+                # Until the first skipped row every row occupied its own slot.
+                row_to_slot = [-1] * row_count
+                for previous in range(slot):
+                    row_to_slot[previous] = previous
+            row_to_slot[row_idx] = slot
 
-        paths.append(identity.logical_path)
-        sources.append(identity.source)
-        names.append(identity.name)
-        mimes.append(identity.mime)
-        widths.append(width)
-        heights.append(height)
-        sizes.append(size)
-        mtimes.append(mtime or 0.0)
-        urls.append(identity.source if identity.is_http else None)
-        path_to_row[identity.logical_path] = row_idx
-        row_to_path[row_idx] = identity.logical_path
-        row_dimensions[row_idx] = dimensions
-        folder_rows.setdefault(folder_norm, []).append(row_idx)
-        _record_folder_children(
-            folder_norm,
-            seen_folders=seen_folders,
-            dir_children=dir_children,
-        )
-        if policy.probe_remote_dimensions and (identity.is_s3 or identity.is_http) and (width == 0 or height == 0):
-            remote_tasks.append(RemoteDimensionTask(identity.logical_path, identity.source, identity.name))
-        progress.step()
+        paths.append(path)
+        sources.append(row.source)
+        names.append(row.name)
+        mimes.append(row.mime)
+        sizes.append(row.size)
+        mtimes.append(row.mtime or 0.0)
+        urls.append(row.source if row.kind == "http" else None)
+        row_to_path[row_idx] = path
+        row_dimensions[row_idx] = row.dimensions
+        folder = path.rpartition("/")[0]
+        if folder not in folder_rows:
+            folder_rows[folder] = []
+            _record_folder_children(folder, dir_children)
+        folder_rows[folder].append(row_idx)
+        if policy.probe_remote_dimensions and row.kind != "local" and (width == 0 or height == 0):
+            remote_tasks.append(RemoteDimensionTask(path, row.source, row.name))
 
     progress.finish()
-    store = _finish_row_store(
-        row_count=table.row_count,
-        paths=paths,
-        sources=sources,
-        names=names,
-        mimes=mimes,
-        widths=widths,
-        heights=heights,
-        sizes=sizes,
-        mtimes=mtimes,
-        urls=urls,
+    folder_rows.setdefault("", [])
+    # The path allocator already collected the exact index on a complete
+    # scan. Skipped rows and earlier sources reserve additional names.
+    path_to_row = row_paths.owners
+    if len(paths) != row_count or table.preceding_source_columns:
+        path_to_row = {path: row for row, path in enumerate(row_to_path) if path is not None}
+    store = TableRowStore(
+        row_count=row_count,
+        paths=tuple(paths),
+        sources=tuple(sources),
+        names=tuple(names),
+        mimes=tuple(mimes),
+        sizes=tuple(sizes),
+        mtimes=tuple(mtimes),
+        urls=tuple(urls),
         path_to_row=path_to_row,
         row_to_path=row_to_path,
         row_to_slot=row_to_slot,
-        folder_rows=folder_rows,
-        dir_children=dir_children,
+        folder_rows={key: tuple(value) for key, value in folder_rows.items()},
+        folder_children=_folder_entries(dir_children),
         row_dimensions=row_dimensions,
         paths_disambiguated=bool(row_paths.next_suffix),
     )
@@ -610,147 +448,6 @@ def build_table_row_store(
         skipped_local_outside_root=skipped.outside_root,
         skipped_local_resolved_outside_root=skipped.resolved_outside_root,
         skipped_local_missing=skipped.missing,
-    )
-
-
-def _build_uniform_http_row_store(
-    context: TableIndexInput,
-    columns: IndexColumns,
-) -> TableRowStoreBuildResult:
-    table = context.table
-    policy = context.policy
-    row_count = table.row_count
-    row_paths = RowPaths(context, columns.path_values)
-    remote_tasks: list[RemoteDimensionTask] = []
-
-    paths: list[str] = []
-    sources: list[str] = []
-    names: list[str] = []
-    mimes: list[ImageMime] = []
-    widths: list[int] = []
-    heights: list[int] = []
-    sizes: list[int] = []
-    mtimes: list[float] = []
-    urls: list[str | None] = []
-    path_to_row: dict[str, int] = {}
-    row_to_path: list[str | None] = [None] * row_count
-    row_to_slot: list[int] | None = None
-    row_dimensions: list[tuple[int, int] | None] = [None] * row_count
-    folder_rows: dict[str, list[int]] = {}
-    dir_children: dict[str, set[str]] = {}
-    seen_folders: set[str] = set()
-
-    source_values = columns.source_values
-    name_values = columns.name_values
-    mime_values = columns.mime_values
-    width_values = columns.width_values
-    height_values = columns.height_values
-    size_values = columns.size_values
-    mtime_values = columns.mtime_values
-    has_path_column = table.path_column is not None
-    has_name_column = table.name_column is not None
-    has_size_column = table.size_column is not None
-    has_mtime_column = table.mtime_column is not None
-    has_width_column = table.width_column is not None
-    has_height_column = table.height_column is not None
-
-    progress = ProgressTicker(
-        total=row_count,
-        label=f"table:{table.source_column}",
-        emit=context.progress,
-    )
-    progress_batch_size = 2048
-
-    for row_idx in range(row_count):
-        if (row_idx + 1) % progress_batch_size == 0:
-            progress.step(progress_batch_size)
-
-        source = normalized_source_text(source_values[row_idx])
-        if has_path_column:
-            logical_path = row_paths.resolve(row_idx, source)
-            if not source or not is_http_url(source) or not logical_path:
-                continue
-            folder_norm = _folder_norm(logical_path)
-            source_name = extract_name(source)
-        else:
-            if not source or not is_http_url(source):
-                continue
-            # Parse the URL once. Only the gallery path receives a suffix.
-            path = http_gallery_path(source)
-            if not path:
-                continue
-            folder_norm, _, source_name = path.rpartition("/")
-            logical_path = row_paths.reserve(row_idx, path)
-        explicit_name = table_path_text(name_values[row_idx]) if has_name_column else ""
-        image_name = explicit_name or source_name or extract_name(logical_path) or "image"
-        mime = _row_mime(context, mime_values[row_idx], source_name, logical_path, image_name)
-        size = (coerce_int(size_values[row_idx]) or 0) if has_size_column else 0
-        mtime = (coerce_timestamp(mtime_values[row_idx]) or 0.0) if has_mtime_column else 0.0
-        width = coerce_dimension(width_values[row_idx]) if has_width_column else 0
-        height = coerce_dimension(height_values[row_idx]) if has_height_column else 0
-        cached_dims = None
-        if width <= 0 or height <= 0:
-            cached_dims = _cached_dimensions_for_row(context.table, row_idx, source, logical_path)
-            if cached_dims is not None:
-                width, height = cached_dims
-
-        row_to_slot = _remember_row_slot(
-            row_to_slot,
-            row_count=row_count,
-            row_idx=row_idx,
-            slot=len(paths),
-        )
-        paths.append(logical_path)
-        sources.append(source)
-        names.append(image_name)
-        mimes.append(mime)
-        widths.append(width)
-        heights.append(height)
-        sizes.append(size)
-        mtimes.append(mtime)
-        urls.append(source)
-        path_to_row[logical_path] = row_idx
-        row_to_path[row_idx] = logical_path
-        row_dimensions[row_idx] = cached_dims or (width, height)
-        folder_rows.setdefault(folder_norm, []).append(row_idx)
-        _record_folder_children(
-            folder_norm,
-            seen_folders=seen_folders,
-            dir_children=dir_children,
-        )
-        if policy.probe_remote_dimensions and (width == 0 or height == 0):
-            remote_tasks.append(RemoteDimensionTask(logical_path, source, image_name))
-
-    remainder = row_count % progress_batch_size
-    if remainder:
-        progress.step(remainder)
-    progress.finish()
-    store = _finish_row_store(
-        row_count=row_count,
-        paths=paths,
-        sources=sources,
-        names=names,
-        mimes=mimes,
-        widths=widths,
-        heights=heights,
-        sizes=sizes,
-        mtimes=mtimes,
-        urls=urls,
-        path_to_row=path_to_row,
-        row_to_path=row_to_path,
-        row_to_slot=row_to_slot,
-        folder_rows=folder_rows,
-        dir_children=dir_children,
-        row_dimensions=row_dimensions,
-        paths_disambiguated=bool(row_paths.next_suffix),
-    )
-    return TableRowStoreBuildResult(
-        store=store,
-        remote_tasks=remote_tasks,
-        skipped_local_disabled=0,
-        skipped_local_outside_root=0,
-        skipped_local_resolved_outside_root=0,
-        skipped_local_missing=0,
     )
 
 

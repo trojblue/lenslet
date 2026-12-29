@@ -1,25 +1,13 @@
 import { useId } from 'react'
-import type { ComparisonExportFailure } from '../hooks/useInspectorCompareExport'
+import type { ComparisonExportControls } from '../hooks/useInspectorCompareExport'
 import {
   EXPORT_COMPARISON_MIN_SELECTIONS_MESSAGE,
   MAX_EXPORT_COMPARISON_PATHS_V2,
   MAX_EXPORT_COMPARISON_PATHS_V2_GIF,
 } from '../compareExportBoundary'
 
-interface SelectionExportSectionProps {
+interface SelectionExportSectionProps extends ComparisonExportControls {
   selectedCount: number
-  compareExportLabelsText: string
-  onCompareExportLabelsTextChange: (value: string) => void
-  compareExportEmbedMetadata: boolean
-  onCompareExportEmbedMetadataChange: (checked: boolean) => void
-  compareExportReverseOrder: boolean
-  onCompareExportReverseOrderChange: (checked: boolean) => void
-  compareExportHighQualityGif: boolean
-  onCompareExportHighQualityGifChange: (checked: boolean) => void
-  compareExportBusy: boolean
-  compareExportMode: 'png' | 'gif' | null
-  onComparisonExport: (outputFormat: 'png' | 'gif') => void
-  compareExportError: ComparisonExportFailure | null
 }
 
 export function buildGifExportTooltip(compareExportHighQualityGif: boolean): string {

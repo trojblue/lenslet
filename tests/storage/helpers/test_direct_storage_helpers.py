@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from io import BytesIO
 from collections.abc import Iterable
@@ -28,6 +28,7 @@ import lenslet.storage.table.index as table_index
 import lenslet.storage.image_media as image_media
 import lenslet.storage.table.schema as table_schema
 from lenslet.storage.local import LocalStorage
+from tests.storage.table.fixtures import SOURCE_CONFIG, index_input
 
 
 @dataclass(frozen=True)
@@ -41,82 +42,13 @@ class _SourceItem:
     mtime: float = 1.0
     url: str | None = None
     source: str | None = None
-    metrics: dict[str, float] | None = None
-
-    def __post_init__(self) -> None:
-        if self.metrics is None:
-            object.__setattr__(self, "metrics", {})
+    metrics: dict[str, float] = field(default_factory=dict)
 
 
 def _png_bytes(size: tuple[int, int] = (13, 7)) -> bytes:
     buffer = BytesIO()
     Image.new("RGB", size, color=(10, 20, 30)).save(buffer, format="PNG")
     return buffer.getvalue()
-
-
-def _table_index_context() -> table_index.TableIndexInput:
-    data = table_index.TableIndexData(
-        root=None,
-        row_count=1,
-        column_values={
-            "source": ["/tmp/cat.jpg"],
-            "path": ["animals/cat.jpg"],
-            "metrics": [
-                {
-                    "score": "0.75",
-                    "note": "sharp",
-                    "nan_score": math.nan,
-                    "infinite_score": "Infinity",
-                    "__index_level_0__": 2,
-                }
-            ],
-            "metric_score": [0.5],
-            "quality_score": [math.inf],
-            "loss_metric": [math.nan],
-            "label": ["cat"],
-            "__index_level_1__": ["hidden"],
-        },
-        columns=[
-            "source",
-            "path",
-            "metrics",
-            "metric_score",
-            "quality_score",
-            "loss_metric",
-            "label",
-            "__index_level_1__",
-        ],
-        source_column="source",
-        path_column="path",
-        name_column=None,
-        mime_column=None,
-        width_column=None,
-        height_column=None,
-        size_column=None,
-        mtime_column=None,
-        metrics_column="metrics",
-        categorical_columns=(),
-        local_prefix=None,
-        s3_prefixes={},
-        s3_use_bucket=False,
-        image_exts=(".jpg", ".png"),
-    )
-    return table_index.TableIndexInput(
-        table=data,
-        policy=table_index.TableIndexPolicy(
-            allow_local=True,
-            probe_local_dimensions=True,
-            probe_remote_dimensions=True,
-            skip_local_realpath_validation=True,
-        ),
-        source_resolver=table_index.TableSourceResolver(
-            guess_mime=lambda name: "image/jpeg",
-            allows_extensionless_source_image=lambda source: False,
-            resolve_local_source=lambda source: source,
-            resolve_local_source_lexical=lambda source: source,
-        ),
-        progress=lambda _done, _total, _leaf: None,
-    )
 
 
 def test_image_media_reads_dimensions_from_image_bytes() -> None:
@@ -196,11 +128,8 @@ def test_source_path_helpers_preserve_visible_local_prefix_and_names(tmp_path: P
     nested = root / "batch" / "nested" / "bird.jpg"
     branch_a = root / "groups" / "cats" / "one.jpg"
     branch_b = root / "groups" / "dogs" / "two.jpg"
-    direct.parent.mkdir(parents=True)
-    nested.parent.mkdir(parents=True)
-    branch_a.parent.mkdir(parents=True)
-    branch_b.parent.mkdir(parents=True)
     for path in (direct, sibling, nested, branch_a, branch_b):
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"x")
 
     local_prefix = source_paths.compute_local_prefix([direct, sibling])
@@ -228,7 +157,25 @@ def test_shareable_gallery_paths_exclude_http_userinfo_query_and_fragment() -> N
 
 
 def test_table_index_extracts_metrics_and_display_fields() -> None:
-    context = _table_index_context()
+    values = {
+        "source": ["/tmp/cat.jpg"],
+        "path": ["animals/cat.jpg"],
+        "metrics": [
+            {
+                "score": "0.75",
+                "note": "sharp",
+                "nan_score": math.nan,
+                "infinite_score": "Infinity",
+                "__index_level_0__": 2,
+            }
+        ],
+        "metric_score": [0.5],
+        "quality_score": [math.inf],
+        "loss_metric": [math.nan],
+        "label": ["cat"],
+        "__index_level_1__": ["hidden"],
+    }
+    context = index_input(values, probe_dimensions=True, image_exts=(".jpg", ".png"))
 
     assert table_index.extract_row_metrics(context, 0) == {"metric_score": 0.5}
     assert table_index.extract_row_metrics_map(context, 0) == {"score": 0.75}
@@ -294,14 +241,7 @@ def test_source_backed_base_provides_common_item_lookup_methods() -> None:
 
     storage = _Storage()
     storage._initialize_source_backed_state(
-        config=source_backed.SourceBackedConfig(
-            thumb_size=64,
-            thumb_quality=70,
-            include_source_in_search=True,
-            remote_header_bytes=128,
-            remote_dim_workers=1,
-            remote_dim_workers_max=1,
-        ),
+        config=SOURCE_CONFIG,
         services=source_backed.SourceBackedServices(
             normalize_item_path=lambda path: "/" + path.strip("/"),
             canonical_sidecar_key=lambda path: "/" + path.strip("/"),

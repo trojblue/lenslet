@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { QueryClient } from '@tanstack/react-query'
+import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import {
   api,
   connectEvents,
@@ -22,6 +22,7 @@ import {
   setSidecarQueryDataForPath,
   sidecarQueryKey,
   subscribeAnnotationSnapshots,
+  updateItemDetailQueryDataForPath,
 } from '../../api/items'
 import type {
   AcceptedEventIdentity,
@@ -29,11 +30,8 @@ import type {
   Sidecar,
   StarRating,
 } from '../../lib/types'
-import {
-  AnnotationReconciler,
-  type ItemCacheUpdateOptions,
-  type ItemCacheUpdatePayload,
-} from '../model/appShellStateSync'
+import { AnnotationReconciler, ItemQueryPathIndex, patchIndexedItemQueries } from '../model/appShellStateSync'
+import { browseEntityStore, patchBrowseEntity } from '../model/browseEntityStore'
 import type { RecentActivityKind } from '../presenceActivity'
 import { refreshTableSourceColumns } from './useTableSourceColumns'
 import { refreshSmartFolders } from '../../api/views'
@@ -97,8 +95,6 @@ export function createBoundedRetryScheduler(
 type UseAppSyncEventsParams = {
   initialEventId: number
   initialEpoch?: string
-  queryClient: QueryClient
-  updateItemCaches: (payload: ItemCacheUpdatePayload, options?: ItemCacheUpdateOptions) => void
   markRecentActivity: (path: string, eventType: RecentActivityKind, eventId: number | null) => void
   markRecentTouch: (path: string, eventType: RecentActivityKind, updatedAt?: string | null) => void
   updateLastEdited: (updatedAt?: string | null) => void
@@ -119,35 +115,34 @@ export function getConnectionLabel(status: ConnectionStatus): string {
   }
 }
 
+function annotationSync(client: QueryClient) {
+  const index = new ItemQueryPathIndex()
+  const reconciler = new AnnotationReconciler(client, (payload, options) => {
+    browseEntityStore.patch(payload, options)
+    updateItemDetailQueryDataForPath(client, payload.path, current =>
+      current && patchBrowseEntity(current, payload, options),
+    )
+    patchIndexedItemQueries(client, index, payload, options)
+  })
+  return { client, index, reconciler }
+}
+
 export function useAppSyncEvents({
   initialEventId,
   initialEpoch,
-  queryClient,
-  updateItemCaches,
   markRecentActivity,
   markRecentTouch,
   updateLastEdited,
 }: UseAppSyncEventsParams): ConnectionStatus {
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('idle')
-  const updateItemCachesRef = useRef(updateItemCaches)
-  updateItemCachesRef.current = updateItemCaches
-  const reconcilerRef = useRef<{
-    queryClient: QueryClient
-    reconciler: AnnotationReconciler
-  } | null>(null)
-  if (!reconcilerRef.current || reconcilerRef.current.queryClient !== queryClient) {
-    reconcilerRef.current = {
-      queryClient,
-      reconciler: new AnnotationReconciler(
-        queryClient,
-        (payload, options) => updateItemCachesRef.current(payload, options),
-      ),
-    }
-  }
+  const queryClient = useQueryClient()
+  // Keep the mutation history and index together across stream reconnects.
+  const sync = useRef<ReturnType<typeof annotationSync>>()
+  if (sync.current?.client !== queryClient) sync.current = annotationSync(queryClient)
+  const { index, reconciler } = sync.current
+  useEffect(() => index.subscribe(queryClient), [index, queryClient])
 
   useEffect(() => {
-    const reconciler = reconcilerRef.current?.reconciler
-    if (!reconciler) return
     const fieldSchemaRefresh = createFieldSchemaRefreshScheduler(() => {
       void queryClient.invalidateQueries({
         queryKey: ['folder-fields'],
@@ -399,6 +394,7 @@ export function useAppSyncEvents({
     markRecentActivity,
     markRecentTouch,
     queryClient,
+    reconciler,
     updateLastEdited,
   ])
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 
 def install_facet_controller(page: Any) -> None:
@@ -136,6 +136,32 @@ def configure_facets(page: Any, **updates: Any) -> None:
           Object.assign(controller, updates);
         }""",
         updates,
+    )
+
+
+def facet_offsets(page: Any) -> tuple[int, int]:
+    """Take both offsets before an action, in the same browser turn."""
+    requests, completions = page.evaluate("""() => {
+      const controller = window.__lensletFacetController;
+      return [controller.requests.length, controller.completions.length];
+    }""")
+    return requests, completions
+
+
+def wait_for_facet_event(
+    page: Any,
+    event: Literal["requests", "completions"],
+    kind: Literal["metric", "categorical"],
+    field: str,
+    timeout_ms: float,
+    *,
+    since: int = 0,
+) -> None:
+    page.wait_for_function(
+        """([event, fields, field, offset]) => window.__lensletFacetController[event]
+          .slice(offset).some(entry => entry[fields].includes(field))""",
+        arg=[event, f"{kind}Fields", field, since],
+        timeout=timeout_ms,
     )
 
 

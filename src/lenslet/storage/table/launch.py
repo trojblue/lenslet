@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
 from threading import RLock
-from typing import TYPE_CHECKING, Any, Callable, TypeAlias
+from typing import TYPE_CHECKING, Any, Callable, Literal, TypeAlias
 
 from .categoricals import (
     ArrowCategoricalRows,
@@ -37,11 +37,17 @@ from .pyarrow_runtime import (
     load_parquet_table,
     pyarrow_exception_types,
     require_pyarrow,
-    require_pyarrow_parquet,
+    row_field_read_errors,
 )
 from .input import _startup_column_values
-from .schema import resolve_column, resolve_metrics_column, resolve_named_column, resolve_path_column
-from .source_detection import SourceColumnScore, better_source_column
+from .schema import (
+    require_source_column,
+    resolve_display_columns,
+    resolve_metrics_column,
+    resolve_named_column,
+    resolve_path_column,
+)
+from .source_detection import SourceColumnScore
 from .source_refresh import (
     TABLE_SOURCE_CHANGED_MESSAGE,
     TableSourceChangedError,
@@ -50,7 +56,7 @@ from .source_refresh import (
 
 if TYPE_CHECKING:
     from ...embeddings.detect import EmbeddingDetection as EmbeddingDetectionType
-    from .storage import TableStorage, TableStorageOptions
+    from .storage import TableStorage
 
 else:
     EmbeddingDetectionType: TypeAlias = Any
@@ -60,19 +66,6 @@ PyArrowTable: TypeAlias = Any
 logger = logging.getLogger(__name__)
 
 _DIMENSION_VALUE_ERRORS = (OverflowError, TypeError, ValueError)
-_LOGICAL_PATH_COLUMNS = (
-    "path",
-    "logical_path",
-    "rel_path",
-    "relative_path",
-    "display_path",
-)
-_NAME_COLUMNS = ("name", "filename", "file_name")
-_MIME_COLUMNS = ("mime", "mime_type")
-_WIDTH_COLUMNS = ("width", "w")
-_HEIGHT_COLUMNS = ("height", "h")
-_SIZE_COLUMNS = ("size", "bytes")
-_MTIME_COLUMNS = ("mtime", "modified", "modified_at")
 _ROW_GROUP_CACHE_SIZE = 4
 _FIELD_BATCH_ROWS = 2048
 _PARQUET_READ_BUFFER = 64 * 1024
@@ -87,34 +80,6 @@ def _table_schema_errors() -> tuple[type[BaseException], ...]:
         TypeError,
         ValueError,
     )
-
-
-def _parquet_row_field_read_errors() -> tuple[type[BaseException], ...]:
-    return pyarrow_exception_types() + (
-        IndexError,
-        KeyError,
-        OSError,
-        ValueError,
-    )
-
-
-class _LazyTableStorage:
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        from .storage import TableStorage as RealTableStorage
-
-        return RealTableStorage(*args, **kwargs)
-
-
-class _LazyTableStorageOptions:
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        from .storage import TableStorageOptions as RealTableStorageOptions
-
-        return RealTableStorageOptions(*args, **kwargs)
-
-
-if not TYPE_CHECKING:
-    TableStorage = _LazyTableStorage()
-    TableStorageOptions = _LazyTableStorageOptions()
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,6 +152,8 @@ class SourceDimensionCacheResult:
 
 
 def prepare_table_launch(request: TableLaunchRequest) -> TableLaunchResult:
+    from .storage import TableStorage, TableStorageOptions
+
     parquet_path = request.parquet_path
     source_refresh_tracker = TableSourceRefreshTracker.for_local_file(parquet_path)
     column_selection = select_embedding_columns(parquet_path, request.embedding_config)
@@ -203,10 +170,11 @@ def prepare_table_launch(request: TableLaunchRequest) -> TableLaunchResult:
         count_missing=request.cache_dimensions or request.dimension_cache_dir is not None,
     )
     probe_notices = _dimension_probe_notices(request, dimensions.missing_count)
+    source_column = browse_columns.source_column or request.source_column
     root_resolution = resolve_launch_root(
         parquet_path=parquet_path,
         table=table,
-        source_column=browse_columns.source_column or request.source_column,
+        source_column=source_column,
         base_dir=request.base_dir,
         auto_detect_root=request.auto_detect_root,
     )
@@ -215,7 +183,7 @@ def prepare_table_launch(request: TableLaunchRequest) -> TableLaunchResult:
             parquet_path=parquet_path,
             schema=schema,
             row_count=table.num_rows,
-            source_column=browse_columns.source_column or request.source_column,
+            source_column=source_column,
             path_column=browse_columns.path_column,
             root=root_resolution.effective_root,
             base_dir=request.base_dir,
@@ -229,13 +197,15 @@ def prepare_table_launch(request: TableLaunchRequest) -> TableLaunchResult:
         if dimension_cache_identity is not None else None
     )
     categories = browse_columns.categories
+    policy = _dimension_cache_policy(request)
+    notices = [*column_selection.notices, *probe_notices, *root_resolution.notices]
     storage = TableStorage(
         table=table,
         options=TableStorageOptions(
             root=root_resolution.effective_root,
             thumb_size=request.thumb_size,
             thumb_quality=request.thumb_quality,
-            source_column=browse_columns.source_column or request.source_column,
+            source_column=source_column,
             path_column=request.path_column,
             skip_dimension_probe=request.skip_dimension_probe,
             allow_remote_source_probe=request.allow_remote_source_probe,
@@ -244,13 +214,9 @@ def prepare_table_launch(request: TableLaunchRequest) -> TableLaunchResult:
             categorical_row_provider=categories,
             browse_signature_seed=parquet_browse_signature_seed(parquet_path),
             dimension_overrides=dimension_overrides,
-            dimension_cache_policy=_dimension_cache_policy(request),
-            dimension_write_policy=_dimension_write_policy(request),
-            launch_warnings=tuple(notice.message for notice in (
-                *column_selection.notices,
-                *probe_notices,
-                *root_resolution.notices,
-            )),
+            dimension_cache_policy=policy,
+            dimension_write_policy=policy,
+            launch_warnings=tuple(notice.message for notice in notices),
         ),
     )
 
@@ -264,17 +230,13 @@ def prepare_table_launch(request: TableLaunchRequest) -> TableLaunchResult:
         row_dims=storage.row_dimensions() if request.cache_dimensions and dimensions.missing_count else [],
         source_guard=source_refresh_tracker.ensure_current,
     )
-    notices = [
-        *column_selection.notices,
-        *probe_notices,
-        *root_resolution.notices,
-        *dimension_cache_result.notices,
-        *cache_workspace_dimensions(
+    notices.extend(dimension_cache_result.notices)
+    if dimension_cache_identity is not None:
+        notices.extend(cache_workspace_dimensions(
             dimension_cache_dir=request.dimension_cache_dir,
             dimension_cache_identity=dimension_cache_identity,
-            rows=storage.take_launch_dimension_rows() if dimension_cache_identity is not None else [],
-        ),
-    ]
+            rows=storage.take_launch_dimension_rows(),
+        ))
     if dimension_cache_result.rewritten_table is not None:
         source_refresh_tracker = TableSourceRefreshTracker.for_local_file(parquet_path)
         try:
@@ -309,14 +271,6 @@ def prepare_table_launch(request: TableLaunchRequest) -> TableLaunchResult:
 
 
 def _dimension_cache_policy(request: TableLaunchRequest) -> str:
-    if request.cache_dimensions:
-        return "source"
-    if request.dimension_cache_dir is not None:
-        return "workspace"
-    return "none"
-
-
-def _dimension_write_policy(request: TableLaunchRequest) -> str:
     if request.cache_dimensions:
         return "source"
     if request.dimension_cache_dir is not None:
@@ -362,20 +316,22 @@ def select_browse_columns(
 ) -> BrowseColumnSelection:
     schema_names = list(schema.names)
     readable = set(readable_columns) if readable_columns is not None else set(schema_names)
-    requested = resolve_column(schema_names, request.source_column) if request.source_column else None
-    if request.source_column and requested is None:
-        raise ValueError(f"source column '{request.source_column}' not found")
-    path_column = resolve_path_column(
-        schema_names,
-        request.path_column,
-        logical_path_columns=_LOGICAL_PATH_COLUMNS,
-    )
-    table_fields = select_table_field_columns(schema=schema, readable=readable, path_column=path_column)
+    requested = require_source_column(schema_names, request.source_column) if request.source_column else None
+    path_column = resolve_path_column(schema_names, request.path_column)
+    display = resolve_display_columns(schema_names)
+    metrics_column = resolve_metrics_column(schema_names)
+    duplicates = {path_column, *display}
+    kinds = {name: _column_kind(schema, name) for name in schema_names if name in readable}
+    numeric = [name for name, kind in kinds.items() if kind == "numeric"]
+    table_fields = [
+        name for name, kind in kinds.items()
+        if name not in duplicates and not is_internal_metric_key(name)
+        and kind != "list" and (kind != "numeric" or name == metrics_column)
+    ]
     source_column, source_candidates, categories = _scan_browse_columns(
         parquet_path=parquet_path,
         base_dir=request.base_dir or os.path.abspath(str(parquet_path.parent)),
-        schema=schema,
-        readable=readable,
+        kinds=kinds,
         requested=requested,
         table_fields=set(table_fields),
     )
@@ -389,34 +345,9 @@ def select_browse_columns(
             is_projected=readable_columns is not None,
         )
 
-    selected: list[str] = []
-
-    def add(column: str | None) -> None:
-        if column is None or column not in readable or column in selected:
-            return
-        selected.append(column)
-
-    add(source_column)
-    add(path_column)
-    for candidates in (
-        _NAME_COLUMNS,
-        _MIME_COLUMNS,
-        _WIDTH_COLUMNS,
-        _HEIGHT_COLUMNS,
-        _SIZE_COLUMNS,
-        _MTIME_COLUMNS,
-    ):
-        add(resolve_named_column(schema_names, candidates))
-    add(resolve_metrics_column(schema_names))
-    for column in source_candidates:
-        add(column)
-    for column in schema_names:
-        if column not in readable:
-            continue
-        if not is_numeric_metric_candidate(schema, column):
-            continue
-        add(column)
-
+    # The projection preserves the first use of each column, including aliases.
+    ordered = (source_column, path_column, *display, metrics_column, *source_candidates, *numeric)
+    selected = list(dict.fromkeys(name for name in ordered if name is not None and name in readable))
     return BrowseColumnSelection(
         columns=selected,
         source_column=source_column,
@@ -431,8 +362,7 @@ def _scan_browse_columns(
     *,
     parquet_path: Path,
     base_dir: str,
-    schema: Any,
-    readable: set[str],
+    kinds: dict[str, _ColumnKind],
     requested: str | None,
     table_fields: set[str],
     sample_size: int = 50,
@@ -443,11 +373,11 @@ def _scan_browse_columns(
     best: SourceColumnScore | None = None
     arrow, parquet = require_pyarrow()
     with parquet.ParquetFile(str(parquet_path), buffer_size=_PARQUET_READ_BUFFER) as source:
-        for column in schema.names:
-            if column == requested or column not in readable:
+        for column, kind in kinds.items():
+            if column == requested:
                 continue
-            boolean = column in table_fields and is_boolean_browse_column(schema, column)
-            if not boolean and not is_string_browse_column(schema, column):
+            boolean = column in table_fields and kind == "boolean"
+            if not boolean and kind != "string":
                 continue
             try:
                 batches = source.iter_batches(
@@ -460,7 +390,7 @@ def _scan_browse_columns(
                     score = source_column_score(column, first.slice(0, sample_size), base_dir)
                     if score is not None:
                         candidates.append((score.score, column))
-                        if better_source_column(score, best):
+                        if best is None or score.rank > best.rank:
                             best = score
                     if column not in table_fields or is_categorical_identifier_column(column):
                         continue
@@ -477,112 +407,40 @@ def _scan_browse_columns(
     return selected, names, ArrowCategoricalRows(arrow.table(categories)) if categories else None
 
 
-def is_browse_scalar_column(schema: Any, column: str) -> bool:
-    try:
-        pyarrow, _parquet = require_pyarrow()
-        dtype = schema.field(column).type
-        return not (
-            pyarrow.types.is_list(dtype)
-            or pyarrow.types.is_large_list(dtype)
-            or pyarrow.types.is_fixed_size_list(dtype)
-        )
-    except _table_schema_errors():
-        return True
-
-
-def is_numeric_browse_column(schema: Any, column: str) -> bool:
-    try:
-        pyarrow, _parquet = require_pyarrow()
-        dtype = schema.field(column).type
-        return (
-            pyarrow.types.is_integer(dtype)
-            or pyarrow.types.is_floating(dtype)
-            or pyarrow.types.is_decimal(dtype)
-        )
-    except _table_schema_errors():
-        return False
-
-
-def is_boolean_browse_column(schema: Any, column: str) -> bool:
-    try:
-        pyarrow, _parquet = require_pyarrow()
-        dtype = schema.field(column).type
-        return pyarrow.types.is_boolean(dtype)
-    except _table_schema_errors():
-        return False
+_ColumnKind = Literal["numeric", "boolean", "string", "list", "other"]
 
 
 def is_numeric_metric_candidate(schema: Any, column: str) -> bool:
     if is_internal_metric_key(column):
         return False
-    if not is_numeric_browse_column(schema, column):
-        return False
-    if is_boolean_browse_column(schema, column):
-        return False
-    return is_browse_scalar_column(schema, column)
-
-
-def is_string_browse_column(schema: Any, column: str) -> bool:
     try:
-        pyarrow, _parquet = require_pyarrow()
+        arrow, _ = require_pyarrow()
+        types = arrow.types
         dtype = schema.field(column).type
-        if pyarrow.types.is_dictionary(dtype):
-            dtype = dtype.value_type
-        return (
-            pyarrow.types.is_string(dtype)
-            or pyarrow.types.is_large_string(dtype)
-            or pyarrow.types.is_string_view(dtype)
-        )
+        return types.is_integer(dtype) or types.is_floating(dtype) or types.is_decimal(dtype)
     except _table_schema_errors():
         return False
 
 
-def _duplicate_display_columns(
-    *,
-    path_column: str | None,
-    schema_names: list[str],
-) -> set[str]:
-    return {
-        column
-        for column in (
-            path_column,
-            resolve_named_column(schema_names, _NAME_COLUMNS),
-            resolve_named_column(schema_names, _MIME_COLUMNS),
-            resolve_named_column(schema_names, _WIDTH_COLUMNS),
-            resolve_named_column(schema_names, _HEIGHT_COLUMNS),
-            resolve_named_column(schema_names, _SIZE_COLUMNS),
-            resolve_named_column(schema_names, _MTIME_COLUMNS),
-        )
-        if column
-    }
-
-
-def select_table_field_columns(
-    *,
-    schema: Any,
-    readable: set[str],
-    path_column: str | None,
-) -> list[str]:
-    schema_names = list(schema.names)
-    metrics_column = resolve_metrics_column(schema_names)
-    duplicates = _duplicate_display_columns(
-        path_column=path_column,
-        schema_names=schema_names,
-    )
-    fields: list[str] = []
-    for column in schema_names:
-        if column not in readable:
-            continue
-        if column in duplicates:
-            continue
-        if is_internal_metric_key(column):
-            continue
-        if column != metrics_column and is_numeric_metric_candidate(schema, column):
-            continue
-        if not is_browse_scalar_column(schema, column):
-            continue
-        fields.append(column)
-    return fields
+def _column_kind(schema: Any, column: str) -> _ColumnKind:
+    """Classify each projected field once. Unrecognized scalars remain inspectable."""
+    if is_numeric_metric_candidate(schema, column):
+        return "numeric"
+    try:
+        arrow, _ = require_pyarrow()
+        types = arrow.types
+        dtype = schema.field(column).type
+        if types.is_list(dtype) or types.is_large_list(dtype) or types.is_fixed_size_list(dtype):
+            return "list"
+        if types.is_boolean(dtype):
+            return "boolean"
+        if types.is_dictionary(dtype):
+            dtype = dtype.value_type
+        if types.is_string(dtype) or types.is_large_string(dtype) or types.is_string_view(dtype):
+            return "string"
+    except _table_schema_errors():
+        pass
+    return "other"
 
 
 def parquet_browse_signature_seed(parquet_path: Path) -> str:
@@ -594,8 +452,8 @@ def parquet_browse_signature_seed(parquet_path: Path) -> str:
 
 
 def inspect_table_dimensions(table: PyArrowTable, *, count_missing: bool = True) -> TableDimensionState:
-    width_name = find_dimension_column(table, "width")
-    height_name = find_dimension_column(table, "height")
+    width_name = resolve_named_column(table.schema.names, ("width",))
+    height_name = resolve_named_column(table.schema.names, ("height",))
     if not count_missing:
         missing_count = 0 if width_name and height_name else table.num_rows
     else:
@@ -610,11 +468,11 @@ def inspect_table_dimensions(table: PyArrowTable, *, count_missing: bool = True)
 def _needs_dimension_cache(table: PyArrowTable, dimensions: TableDimensionState) -> bool:
     # Explicit source writes target width and height. The row index can use
     # a preceding w or h alias instead, so only elide matching complete data.
-    names = table.schema.names
+    display = resolve_display_columns(table.schema.names)
     return (
         dimensions.missing_count > 0
-        or dimensions.width_name != resolve_named_column(names, _WIDTH_COLUMNS)
-        or dimensions.height_name != resolve_named_column(names, _HEIGHT_COLUMNS)
+        or dimensions.width_name != display.width
+        or dimensions.height_name != display.height
     )
 
 
@@ -766,14 +624,6 @@ def resolve_table_root(
     return common_root
 
 
-def find_dimension_column(table: PyArrowTable, target: str) -> str | None:
-    target_lower = target.lower()
-    for name in table.schema.names:
-        if name.lower() == target_lower:
-            return name
-    return None
-
-
 def count_missing_dimensions(table: PyArrowTable, width_name: str | None, height_name: str | None) -> int:
     if width_name is None or height_name is None:
         return table.num_rows
@@ -793,55 +643,6 @@ def valid_dimension(value: object) -> bool:
         return False
 
 
-def merged_dimension_value(existing_value: object, dims: tuple[int, int] | None, index: int) -> tuple[object, bool]:
-    if valid_dimension(existing_value):
-        return existing_value, False
-    if dims and dims[index] > 0:
-        return dims[index], True
-    return existing_value, False
-
-
-def existing_dimension_values(table: PyArrowTable, column_name: str | None) -> list[Any]:
-    return table[column_name].to_pylist() if column_name else [None] * table.num_rows
-
-
-def merged_dimension_arrays(
-    table: PyArrowTable,
-    width_name: str | None,
-    height_name: str | None,
-    row_dims: list[tuple[int, int] | None],
-) -> tuple[list[object], list[object], bool]:
-    widths: list[object] = []
-    heights: list[object] = []
-    existing_width = existing_dimension_values(table, width_name)
-    existing_height = existing_dimension_values(table, height_name)
-
-    changed = False
-    for idx in range(table.num_rows):
-        dims = row_dims[idx] if idx < len(row_dims) else None
-        w_existing = existing_width[idx] if idx < len(existing_width) else None
-        h_existing = existing_height[idx] if idx < len(existing_height) else None
-        w_final, width_changed = merged_dimension_value(w_existing, dims, 0)
-        h_final, height_changed = merged_dimension_value(h_existing, dims, 1)
-        changed = changed or width_changed or height_changed
-        widths.append(w_final)
-        heights.append(h_final)
-    return widths, heights, changed
-
-
-def upsert_dimension_column(
-    table: PyArrowTable,
-    column_name: str | None,
-    fallback_name: str,
-    values: object,
-) -> tuple[PyArrowTable, str]:
-    resolved_name = column_name or fallback_name
-    if column_name is None:
-        return table.append_column(resolved_name, values), resolved_name
-    idx = table.schema.get_field_index(column_name)
-    return table.set_column(idx, resolved_name, values), resolved_name
-
-
 def write_missing_dimensions(
     parquet_path: Path,
     table: PyArrowTable,
@@ -850,20 +651,27 @@ def write_missing_dimensions(
     row_dims: list[tuple[int, int] | None],
 ) -> PyArrowTable | None:
     pyarrow, parquet = require_pyarrow()
-    widths, heights, changed = merged_dimension_arrays(table, width_name, height_name, row_dims)
-
+    names = (width_name, height_name)
+    columns = [table[name].to_pylist() if name else [None] * table.num_rows for name in names]
+    changed = False
+    for row, dims in zip(range(table.num_rows), row_dims):
+        if dims is None:
+            continue
+        for axis, values in enumerate(columns):
+            if dims[axis] > 0 and not valid_dimension(values[row]):
+                values[row] = dims[axis]
+                changed = True
     if not changed and width_name and height_name:
         return None
 
-    width_arr = pyarrow.array(widths, type=pyarrow.int64())
-    height_arr = pyarrow.array(heights, type=pyarrow.int64())
-
-    table_out = table
-    table_out, width_name = upsert_dimension_column(table_out, width_name, "width", width_arr)
-    table_out, height_name = upsert_dimension_column(table_out, height_name, "height", height_arr)
-
-    parquet.write_table(table_out, str(parquet_path))
-    return table_out
+    for name, fallback, values in zip(names, ("width", "height"), columns):
+        column = pyarrow.array(values, type=pyarrow.int64())
+        if name is None:
+            table = table.append_column(fallback, column)
+        else:
+            table = table.set_column(table.schema.get_field_index(name), name, column)
+    parquet.write_table(table, str(parquet_path))
+    return table
 
 
 @dataclass(slots=True)
@@ -949,7 +757,7 @@ class ParquetRowFieldProvider:
                 return fields
             try:
                 fields.update(self._fields(group, row_idx))
-            except _parquet_row_field_read_errors() as exc:
+            except row_field_read_errors() as exc:
                 self._failed_row_groups.add(group)
                 self._row_group_cache.pop(group, None)
                 logger.warning(

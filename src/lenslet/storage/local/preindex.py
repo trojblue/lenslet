@@ -135,50 +135,45 @@ def ensure_local_preindex(
         return None
 
     meta = load_preindex_meta(paths.meta_path)
-    if meta and _meta_signature_matches(meta, signature):
-        if _preindex_payload_exists(paths, meta):
-            skipped_image_count, skipped_image_examples = _preindex_skips_from_meta(meta)
-            _print_preindex_skip_summary(skipped_image_count, skipped_image_examples)
-            return PreindexResult(
-                workspace=effective_workspace,
-                paths=paths,
-                signature=signature,
-                image_count=int(meta.get("image_count", len(entries))),
-                format=str(meta.get("format", "parquet")),
-                reused=True,
-                scanned_files=scanned_files,
-                skipped_image_count=skipped_image_count,
-                skipped_image_examples=skipped_image_examples,
-            )
+    if meta and str(meta.get("signature", "")) == signature and _preindex_payload_exists(paths, meta):
+        skipped_count, examples = _preindex_skips_from_meta(meta)
+        _print_preindex_skip_summary(skipped_count, examples)
+        image_count = int(meta.get("image_count", len(entries)))
+        fmt = str(meta.get("format", "parquet"))
+        reused = True
+    else:
+        dimensions: dict[bytes, tuple[int, int]] = {}
+        if meta and meta.get("root") == str(root.resolve()) and meta.get("format") == "parquet":
+            dimensions = _previous_dimensions(paths)
+        build = build_preindex_rows(entries, progress=progress or ProgressBar(), dimensions=dimensions)
+        skipped_count = len(build.skipped)
+        examples = build.skipped[:PREINDEX_SKIP_EXAMPLE_LIMIT]
+        _print_preindex_skip_summary(skipped_count, examples)
+        if not build.rows:
+            return None
 
-    progress = progress or ProgressBar()
-    dimensions: dict[bytes, tuple[int, int]] = {}
-    if meta and meta.get("root") == str(root.resolve()) and meta.get("format") == "parquet":
-        dimensions = _previous_dimensions(paths)
-    build = build_preindex_rows(entries, progress=progress, dimensions=dimensions)
-    _print_preindex_skip_summary(len(build.skipped), build.skipped)
-    if not build.rows:
-        return None
+        image_count = len(build.rows)
+        fmt = write_preindex(build.rows, paths)
+        write_preindex_meta(
+            paths.meta_path,
+            signature=signature,
+            image_count=image_count,
+            fmt=fmt,
+            root=root,
+            skipped_images=build.skipped,
+        )
+        reused = False
 
-    fmt = write_preindex(build.rows, paths)
-    write_preindex_meta(
-        paths.meta_path,
-        signature=signature,
-        image_count=len(build.rows),
-        fmt=fmt,
-        root=root,
-        skipped_images=build.skipped,
-    )
     return PreindexResult(
         workspace=effective_workspace,
         paths=paths,
         signature=signature,
-        image_count=len(build.rows),
+        image_count=image_count,
         format=fmt,
-        reused=False,
+        reused=reused,
         scanned_files=scanned_files,
-        skipped_image_count=len(build.skipped),
-        skipped_image_examples=build.skipped[:PREINDEX_SKIP_EXAMPLE_LIMIT],
+        skipped_image_count=skipped_count,
+        skipped_image_examples=examples,
     )
 
 
@@ -360,11 +355,8 @@ def write_preindex_meta(
 
 
 def load_preindex_meta(path: Path) -> PreindexMeta | None:
-    if not path.exists():
-        return None
     try:
-        raw = path.read_text(encoding="utf-8")
-        data = json.loads(raw)
+        data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return None
         version = int(data.get("version", 0))
@@ -408,7 +400,7 @@ def _load_json_rows(path: Path) -> list[PreindexRow]:
         raise ValueError("preindex json must be a list of row objects")
     if not all(isinstance(row, dict) for row in data):
         raise ValueError("preindex json rows must be objects")
-    return [dict(row) for row in data]
+    return data
 
 
 def _entry_to_row(entry: LocalImageEntry) -> PreindexRow | PreindexSkippedImage:
@@ -463,10 +455,6 @@ def _probe_dimensions(path: Path) -> tuple[tuple[int, int] | None, str | None]:
 def _format_probe_error(exc: BaseException) -> str:
     detail = str(exc).strip()
     return detail or exc.__class__.__name__
-
-
-def _meta_signature_matches(meta: PreindexMeta, signature: str) -> bool:
-    return str(meta.get("signature", "")) == signature
 
 
 def _preindex_payload_exists(paths: PreindexPaths, meta: PreindexMeta) -> bool:

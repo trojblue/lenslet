@@ -1,7 +1,7 @@
 import { networkHints } from '../../../lib/networkHints'
 
-export const VIEWER_FILE_PREFETCH_OFFSETS = [1, -1, 2, -2] as const
-export const COMPARE_FILE_PREFETCH_OFFSETS = [-2, -1, 0, 1, 2, 3] as const
+const VIEWER_FILE_PREFETCH_OFFSETS = [1, -1, 2, -2] as const
+const COMPARE_FILE_PREFETCH_OFFSETS = [-2, -1, 0, 1, 2, 3] as const
 
 export const MAX_VIEWER_FILE_PREFETCH = VIEWER_FILE_PREFETCH_OFFSETS.length
 export const MAX_COMPARE_FILE_PREFETCH = COMPARE_FILE_PREFETCH_OFFSETS.length

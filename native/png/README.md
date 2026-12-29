@@ -22,4 +22,4 @@ Pillow opens the image and supplies its metadata. The extension decodes a single
 
 The extension declines inputs larger than 96 million bytes, 32 million pixels or 32,768 pixels on either axis. It limits the intermediate raster to 12 million pixels and the preflight check to 16,384 chunk headers. Animated images, trailing metadata and unsupported formats take the regular Pillow path. A file that falls back after inspection may cost an extra read. Measure on the image mix and storage you use before enabling this option on a shared server.
 
-The Rust module uses [png](https://docs.rs/png/0.18.1/png/) and [PyO3](https://docs.rs/pyo3/0.30.1/pyo3/). The tested build uses CPython 3.10–3.13 on x86-64 Linux.
+The Rust module uses [png](https://docs.rs/png/0.18.1/png/) and [PyO3](https://docs.rs/pyo3/0.30.1/pyo3/). The tested build uses CPython 3.11–3.13 on x86-64 Linux.

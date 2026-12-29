@@ -49,6 +49,10 @@ def pyarrow_exception_types() -> tuple[type[BaseException], ...]:
         return ()
 
 
+def row_field_read_errors() -> tuple[type[BaseException], ...]:
+    return pyarrow_exception_types() + (IndexError, KeyError, OSError, ValueError)
+
+
 def numeric_buffer(values: pa.Array | pa.ChunkedArray, code: str) -> memoryview:
     """Expose the selected slice of a null-free fixed-width column."""
     if not len(values):

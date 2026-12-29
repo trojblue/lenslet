@@ -1,25 +1,42 @@
-import { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { GRID_ITEM_SIZE_CONTRACT } from '../../lib/gridItemSize'
 import {
   createDeferredWriteScheduler,
   type PersistedAppShellSettings,
 } from '../model/appShellStateSync'
 
-const STORAGE_KEYS = {
-  viewMode: 'viewMode',
-  compactCaptions: 'compactCaptions',
-  showMagnifier: 'showMagnifier',
-  viewerQuality: 'viewerQuality',
-  preloadThumbnails: 'preloadThumbnails',
-  gridItemSize: 'gridItemSize',
-  leftOpen: 'leftOpen',
-  rightOpen: 'rightOpen',
-  autoloadImageMetadata: 'autoloadImageMetadata',
-  compareOrderMode: 'compareOrderMode',
-  proxyHttpOriginals: 'proxyHttpOriginals',
-} as const satisfies Record<keyof PersistedAppShellSettings, string>
+type PreferenceKey = keyof PersistedAppShellSettings
 
-const preferenceKeys = Object.keys(STORAGE_KEYS) as Array<keyof PersistedAppShellSettings>
+function readFlag(value: string | null) {
+  if (value === '0' || value === '1') return value === '1'
+}
+
+function readBoolean(value: string | null) {
+  if (value === 'false' || value === 'true') return value === 'true'
+  return readFlag(value)
+}
+
+const preferences: {
+  [K in PreferenceKey]: (value: string | null) => PersistedAppShellSettings[K] | undefined
+} = {
+  viewMode: value => value === 'grid' || value === 'adaptive' ? value : undefined,
+  compactCaptions: readFlag,
+  showMagnifier: readFlag,
+  viewerQuality: value => value === 'preview' || value === 'original' ? value : undefined,
+  preloadThumbnails: readFlag,
+  gridItemSize: value => {
+    const size = Number(value)
+    const { min, max } = GRID_ITEM_SIZE_CONTRACT
+    return size >= min && size <= max ? size : undefined
+  },
+  leftOpen: readBoolean,
+  rightOpen: readBoolean,
+  autoloadImageMetadata: readBoolean,
+  compareOrderMode: value => value === 'gallery' || value === 'selection' ? value : undefined,
+  proxyHttpOriginals: readBoolean,
+}
+
+const preferenceKeys = Object.keys(preferences) as PreferenceKey[]
 const LEGACY_VIEW_STORAGE_KEYS = [
   'viewState',
   'sortKey',
@@ -35,71 +52,30 @@ export function writePersistedSettingsToStorage(
   storage: Storage,
   settings: PersistedAppShellSettings,
   previous?: PersistedAppShellSettings,
+  initial?: PersistedAppShellSettings,
 ): void {
   if (!previous) {
     for (const key of LEGACY_VIEW_STORAGE_KEYS) storage.removeItem(key)
+    // A delayed first write can run after another window has already made
+    // a choice. Only a difference from this window's first render is ours.
+    previous = initial
   }
   // Another tab may have its own settings. Only save the values changed here.
   for (const key of preferenceKeys) {
     const value = settings[key]
     if (value == null || value === previous?.[key]) continue
-    storage.setItem(STORAGE_KEYS[key], String(typeof value === 'boolean' ? Number(value) : value))
+    storage.setItem(key, String(typeof value === 'boolean' ? Number(value) : value))
   }
 }
 
 export function readPersistedSettingsFromStorage(storage: Storage): RestoredAppShellSettings {
   const restored: RestoredAppShellSettings = {}
 
-  const storedViewMode = storage.getItem(STORAGE_KEYS.viewMode)
-  if (storedViewMode === 'grid' || storedViewMode === 'adaptive') {
-    restored.viewMode = storedViewMode
+  function read<K extends PreferenceKey>(key: K) {
+    const value = preferences[key](storage.getItem(key))
+    if (value !== undefined) restored[key] = value
   }
-
-  const storedGridSize = storage.getItem(STORAGE_KEYS.gridItemSize)
-  if (storedGridSize) {
-    const size = Number(storedGridSize)
-    if (
-      !Number.isNaN(size)
-      && size >= GRID_ITEM_SIZE_CONTRACT.min
-      && size <= GRID_ITEM_SIZE_CONTRACT.max
-    ) {
-      restored.gridItemSize = size
-    }
-  }
-
-  const quality = storage.getItem(STORAGE_KEYS.viewerQuality)
-  if (quality === 'preview' || quality === 'original') restored.viewerQuality = quality
-
-  for (const key of ['compactCaptions', 'showMagnifier', 'preloadThumbnails'] as const) {
-    const value = storage.getItem(STORAGE_KEYS[key])
-    if (value === '0' || value === '1') restored[key] = value === '1'
-  }
-
-  for (const key of ['leftOpen', 'rightOpen'] as const) {
-    const value = storage.getItem(STORAGE_KEYS[key])
-    if (value === '0' || value === 'false') restored[key] = false
-    if (value === '1' || value === 'true') restored[key] = true
-  }
-
-  const storedAutoloadImageMetadata = storage.getItem(STORAGE_KEYS.autoloadImageMetadata)
-  if (storedAutoloadImageMetadata === '0' || storedAutoloadImageMetadata === 'false') {
-    restored.autoloadImageMetadata = false
-  } else if (storedAutoloadImageMetadata === '1' || storedAutoloadImageMetadata === 'true') {
-    restored.autoloadImageMetadata = true
-  }
-
-  const storedCompareOrderMode = storage.getItem(STORAGE_KEYS.compareOrderMode)
-  if (storedCompareOrderMode === 'gallery' || storedCompareOrderMode === 'selection') {
-    restored.compareOrderMode = storedCompareOrderMode
-  }
-
-  const storedProxyHttpOriginals = storage.getItem(STORAGE_KEYS.proxyHttpOriginals)
-  if (storedProxyHttpOriginals === '1' || storedProxyHttpOriginals === 'true') {
-    restored.proxyHttpOriginals = true
-  } else if (storedProxyHttpOriginals === '0' || storedProxyHttpOriginals === 'false') {
-    restored.proxyHttpOriginals = false
-  }
-
+  preferenceKeys.forEach(read)
   return restored
 }
 
@@ -112,11 +88,11 @@ export function readInitialPersistedAppShellSettings(): RestoredAppShellSettings
   }
 }
 
-function settingsWriter() {
+function settingsWriter(initial: PersistedAppShellSettings) {
   let saved: PersistedAppShellSettings | undefined
   return createDeferredWriteScheduler<PersistedAppShellSettings>((settings) => {
     try {
-      writePersistedSettingsToStorage(window.localStorage, settings, saved)
+      writePersistedSettingsToStorage(window.localStorage, settings, saved, initial)
       saved = settings
     } catch {
       // Keep the live preference even if storage is unavailable.
@@ -125,31 +101,25 @@ function settingsWriter() {
 }
 
 export function usePersistedAppShellSettings(settings: PersistedAppShellSettings): void {
-  const writer = useMemo(settingsWriter, [])
+  const [writer] = useState(() => settingsWriter(settings))
   const previous = useRef<PersistedAppShellSettings>()
   useLayoutEffect(() => {
     const last = previous.current
-    const changed = preferenceKeys.filter((key) => settings[key] !== last?.[key])
-    if (!changed.length) return
+    const discrete = preferenceKeys.some(key => key !== 'gridItemSize' && settings[key] !== last?.[key])
+    if (!discrete && settings.gridItemSize === last?.gridItemSize) return
     previous.current = settings
     writer.schedule(settings)
     // Dragging the size slider can produce many changes per second. Commit
     // discrete choices right away, before a reload or another tab can read them.
-    if (last && changed.some((key) => key !== 'gridItemSize')) writer.flush()
+    if (last && discrete) writer.flush()
   }, [settings, writer])
 
   useEffect(() => {
-    const flush = () => writer.flush()
-    window.addEventListener('pagehide', flush)
-    window.addEventListener('beforeunload', flush)
     // Capture the final position of a mouse, touch or keyboard size adjustment.
-    window.addEventListener('pointerup', flush)
-    window.addEventListener('keyup', flush)
+    const events = ['pagehide', 'beforeunload', 'pointerup', 'keyup']
+    for (const event of events) window.addEventListener(event, writer.flush)
     return () => {
-      window.removeEventListener('pagehide', flush)
-      window.removeEventListener('beforeunload', flush)
-      window.removeEventListener('pointerup', flush)
-      window.removeEventListener('keyup', flush)
+      for (const event of events) window.removeEventListener(event, writer.flush)
       writer.flush()
     }
   }, [writer])

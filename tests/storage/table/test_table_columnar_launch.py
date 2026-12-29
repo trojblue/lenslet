@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from decimal import Decimal
 import json
 import math
+from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 
-from PIL import Image
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -15,7 +15,9 @@ from lenslet.storage.source.media import MediaReadService
 from lenslet.storage.table import TableStorage, TableStorageOptions, load_parquet_table, row_scan
 from lenslet.storage.table.categoricals import ArrowCategoricalRows, build_categorical_columns
 from lenslet.storage.table.input import table_to_columns
-from lenslet.storage.table.launch import TableLaunchRequest, prepare_table_launch
+from lenslet.storage.table.launch import prepare_table_launch
+from tests.helpers import make_image
+from tests.storage.table.fixtures import gallery_request
 
 
 def test_projected_file_preserves_column_order_and_missing_field_errors(tmp_path: Path) -> None:
@@ -41,8 +43,9 @@ def test_metadata_slices_preserve_signedness_nulls_and_exact_values() -> None:
         assert {key: list(columns[key]) for key in names} == data.slice(1).to_pydict()
 
 
-def test_typed_metrics_follow_accepted_rows_across_chunks(tmp_path: Path) -> None:
-    Image.new("RGB", (10, 7)).save(tmp_path / "a.jpg")
+@pytest.mark.parametrize("source_column", [None, "source"])
+def test_typed_metrics_follow_accepted_rows_across_chunks(tmp_path: Path, source_column: str | None) -> None:
+    make_image(tmp_path / "a.jpg", (10, 7), "black")
     data = pa.table({
         "source": ["a.jpg", "missing.jpg", "a.jpg", "a.jpg", "a.jpg", "a.jpg"],
         "path": ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg"],
@@ -50,16 +53,18 @@ def test_typed_metrics_follow_accepted_rows_across_chunks(tmp_path: Path) -> Non
         "height": [7] * 6,
         "quality": pa.array([0.125, 8, None, math.inf, -math.inf, math.nan], pa.float32()),
         "distance": pa.array([-2**53 + 1, 7, -1, 0, 2, 2**53 - 1], pa.int64()),
+        "empty_int": pa.nulls(6, pa.int64()),
+        "no_score": pa.nulls(6, pa.float64()),
         "exact": pa.array([2**63 + row for row in range(6)], pa.uint64()),
     })
     storage = TableStorage(
         pa.concat_tables([data.slice(0, 2), data.slice(2)]),
-        options=TableStorageOptions(root=str(tmp_path), source_column="source", path_column="path"),
+        options=TableStorageOptions(root=str(tmp_path), source_column=source_column, path_column="path"),
     )
     columns = storage.query_engine.columns
     assert columns.row_ids == (0, 2, 3, 4, 5)
     assert columns.paths == ("a.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg")
-    assert set(columns.metrics) == {"quality", "distance"}
+    assert set(columns.metrics) == {"quality", "distance", "empty_int", "no_score"}
     for slot, row in enumerate(columns.row_ids):
         expected = storage._metrics_for_row(row)
         for key in columns.metrics:
@@ -93,17 +98,14 @@ def test_category_dictionaries_follow_their_own_chunk_and_slice(index_type: pa.D
 
 
 def test_parquet_categories_stay_on_their_source_rows_after_a_skip(tmp_path: Path) -> None:
-    Image.new("RGB", (10, 7)).save(tmp_path / "photo.jpg")
+    make_image(tmp_path / "photo.jpg", (10, 7), "black")
     source = tmp_path / "categories.parquet"
     pq.write_table(pa.table({
         "source": ["photo.jpg", "missing.jpg", "photo.jpg", "photo.jpg", "photo.jpg"],
         "path": ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"],
         "scene": ["one", "skip", None, " two ", "one"],
     }), source, row_group_size=2)
-    storage = prepare_table_launch(TableLaunchRequest(
-        parquet_path=source, base_dir=str(tmp_path), source_column="source", path_column="path",
-        cache_dimensions=False, skip_dimension_probe=True,
-    )).storage
+    storage = prepare_table_launch(gallery_request(source, tmp_path)).storage
     columns = storage.query_engine.columns
     assert columns.row_ids == (0, 2, 3, 4)
     assert columns.categoricals["scene"] == ("one", None, "two", "one")
@@ -113,11 +115,10 @@ def test_local_aliases_share_metadata_only_within_one_validation_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root = tmp_path / "gallery"
-    root.mkdir()
     photo = root / "photo.jpg"
     outside = tmp_path / "outside.jpg"
-    Image.new("RGB", (16, 9)).save(photo)
-    Image.new("RGB", (32, 18)).save(outside)
+    make_image(photo, (16, 9), "black")
+    make_image(outside, (32, 18), "black")
     (root / "linked.jpg").symlink_to(photo)
     (root / "escape.jpg").symlink_to(outside)
     files = ["photo"] * 3 + ["linked"] * 2 + ["escape"] * 2 + ["missing"] * 2
@@ -153,11 +154,8 @@ def test_local_aliases_share_metadata_only_within_one_validation_scan(
 def test_workspace_caches_only_probed_dimensions(tmp_path: Path, width_key: str) -> None:
     source = tmp_path / "items.parquet"
     cache = tmp_path / "cache"
-    Image.new("RGB", (16, 9)).save(tmp_path / "photo.jpg")
-    request = TableLaunchRequest(
-        parquet_path=source, base_dir=str(tmp_path), source_column="source", path_column="path",
-        cache_dimensions=False, skip_dimension_probe=True, dimension_cache_dir=cache,
-    )
+    make_image(tmp_path / "photo.jpg", (16, 9), "black")
+    request = replace(gallery_request(source, tmp_path), dimension_cache_dir=cache)
     data = {
         "source": ["photo.jpg"] * 2,
         "path": ["first.jpg", "second.jpg"],
@@ -182,11 +180,13 @@ def test_workspace_remeasures_only_http_rows_when_the_requested_representation_c
 ) -> None:
     table = tmp_path / "items.parquet"
     urls = ["https://example.test/a.jpg", "http://example.test/b.jpg"]
-    Image.new("RGB", (16, 9)).save(tmp_path / "photo.jpg")
+    make_image(tmp_path / "photo.jpg", (16, 9), "black")
     pq.write_table(pa.table({"source": ["photo.jpg", "s3://bucket/c.jpg", *urls]}), table)
-    request = TableLaunchRequest(
-        parquet_path=table, base_dir=str(tmp_path), source_column="source",
-        cache_dimensions=False, skip_dimension_probe=False, dimension_cache_dir=tmp_path / "cache",
+    request = replace(
+        gallery_request(table, tmp_path),
+        path_column=None,
+        skip_dimension_probe=False,
+        dimension_cache_dir=tmp_path / "cache",
     )
     probes: list[str] = []
     shape = (30, 20)

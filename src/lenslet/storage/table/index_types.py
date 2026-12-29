@@ -49,6 +49,10 @@ class TableIndexData:
     preceding_source_columns: tuple[str, ...] = ()
     inspected_dimensions: Mapping[str, tuple[int, int]] | None = None
 
+    @property
+    def trusted_http(self) -> bool:
+        return self.source_kind == "http" and self.extensionless_source_all_trusted
+
 
 @dataclass(frozen=True, slots=True)
 class TableIndexPolicy:

@@ -1,13 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { deferred } from '../../../lib/__tests__/fixtures'
 import { createLatestHealthRequestGuard } from '../useAppHealthPolling'
-
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  const promise = new Promise<T>((complete) => {
-    resolve = complete
-  })
-  return { promise, resolve }
-}
 
 describe('health request ordering', () => {
   it('rejects an older response that finishes after a source transition', async () => {

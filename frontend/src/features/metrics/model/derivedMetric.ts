@@ -21,7 +21,7 @@ const DEFAULT_VIEW_STATE: ViewState = {
   sort: { kind: 'builtin', key: 'added', dir: 'desc' },
 }
 
-export type DerivedMetricStatus = 'none' | 'valid' | 'unavailable' | 'invalid'
+type DerivedMetricStatus = 'none' | 'valid' | 'unavailable' | 'invalid'
 
 export type DerivedMetricEvaluation = {
   items: BrowseItemPayload[]
@@ -55,14 +55,8 @@ export type EvaluateDerivedMetricParams = {
   totalItems?: number | null
 }
 
-export type EvaluateBackendDerivedMetricParams = {
-  items: BrowseItemPayload[]
-  metricKeys: readonly string[] | undefined
-  categoricalKeys: readonly string[] | undefined
-  spec?: unknown
+export type EvaluateBackendDerivedMetricParams = EvaluateDerivedMetricParams & {
   backendStatus?: DerivedMetricStatusPayload | null
-  loadedCount?: number
-  totalItems?: number | null
 }
 
 type ZStat = { count: number; scale: number; origin: number; offset: number; m2: number; deviation: number }
@@ -88,14 +82,7 @@ export function withAppliedScore(
 
 export function normalizeDerivedMetricSpec(raw: unknown): DerivedMetricSpec | null {
   if (!raw || typeof raw !== 'object') return null
-  const value = raw as {
-    version?: unknown
-    id?: unknown
-    name?: unknown
-    intercept?: unknown
-    numericTerms?: unknown
-    categoricalTerms?: unknown
-  }
+  const value = raw as Partial<Record<keyof DerivedMetricSpec, unknown>>
   if (value.version !== 1) return null
 
   const id = normalizeDerivedId(value.id)
@@ -118,13 +105,7 @@ export function normalizeDerivedMetricSpec(raw: unknown): DerivedMetricSpec | nu
 
 export function normalizeViewState(raw: unknown, fallback: ViewState = DEFAULT_VIEW_STATE): ViewState {
   if (!raw || typeof raw !== 'object') return { ...fallback }
-  const value = raw as {
-    filters?: unknown
-    sort?: unknown
-    selectedMetric?: unknown
-    selectedCategorical?: unknown
-    derivedMetric?: unknown
-  }
+  const value = raw as Partial<Record<keyof ViewState, unknown>>
   const filters = normalizeFilterAst(value.filters) ?? fallback.filters
   const sort = normalizeSortSpec(value.sort) ?? fallback.sort
   const selectedCategorical = normalizeMetricKey(value.selectedCategorical) ?? fallback.selectedCategorical
@@ -147,226 +128,109 @@ function normalizeDerivedMetricViewSpec(raw: unknown): DerivedMetricViewSpec | n
   return { ...(raw as Record<string, unknown>) }
 }
 
-export function evaluateDerivedMetric({
-  items,
-  metricKeys,
-  categoricalKeys,
-  spec = null,
-  loadedCount = items.length,
-  totalItems = null,
-}: EvaluateDerivedMetricParams): DerivedMetricEvaluation {
-  const sourceMetricKeys = filterSourceMetricKeys(metricKeys)
-  const sourceCategoricalKeys = uniqueSortedStrings(categoricalKeys)
-  const normalizedSpec = normalizeDerivedMetricSpec(spec)
-  const definitionIdentity = derivedMetricDefinitionIdentity(spec)
-  const normalizedTotalItems = normalizeTotalItems(totalItems)
-  const partialLoadWarning = normalizedTotalItems != null && loadedCount < normalizedTotalItems
+function readDefinition(raw: unknown) {
+  const spec = normalizeDerivedMetricSpec(raw)
+  // Preserve a stable identity even for an invalid saved definition.
+  const definitionIdentity = raw == null ? null : JSON.stringify(spec ?? canonicalizeDefinitionValue(raw))
+  return { spec, definitionIdentity }
+}
 
-  if (!normalizedSpec) {
-    const invalidMetadata = spec == null ? null : extractInvalidDerivedMetricMetadata(spec)
-    const invalidKey = invalidMetadata?.key ?? null
-    const invalidName = invalidMetadata?.name ?? null
-    return {
-      items: stripReservedDerivedMetrics(items),
-      metricKeys: sourceMetricKeys,
-      categoricalKeys: sourceCategoricalKeys,
-      metricDisplayNames: invalidKey && invalidName ? { [invalidKey]: invalidName } : {},
-      spec: null,
-      definitionIdentity,
-      key: invalidKey,
-      name: invalidName,
-      status: spec == null ? 'none' : 'invalid',
-      validCount: 0,
-      invalidCount: spec == null ? 0 : items.length,
-      invalidReasons: spec == null ? [] : ['Invalid derived metric definition.'],
-      missingMetricKeys: [],
-      missingCategoricalKeys: [],
-      loadedCount,
-      totalItems: normalizedTotalItems,
-      partialLoadWarning: spec == null ? false : partialLoadWarning,
-      scoreScope: 'loaded_window',
-      scorePopulationCount: normalizedTotalItems,
-      zStats: {},
-    }
-  }
+export function derivedMetricDefinitionIdentity(raw: unknown): string | null {
+  return readDefinition(raw).definitionIdentity
+}
 
-  const key = derivedMetricKey(normalizedSpec)
-  const displayName = normalizedSpec.name
-  const missingMetricKeys = findMissingKeys(
-    normalizedSpec.numericTerms.map((term) => term.key),
-    sourceMetricKeys,
-  )
-  const missingCategoricalKeys = findMissingKeys(
-    normalizedSpec.categoricalTerms.map((term) => term.key),
-    sourceCategoricalKeys,
-  )
-  const metricDisplayNames = { [key]: displayName }
+export function evaluateDerivedMetric(params: EvaluateDerivedMetricParams): DerivedMetricEvaluation {
+  const { items, loadedCount = items.length } = params
+  const { spec, definitionIdentity } = readDefinition(params.spec)
+  const totalItems = normalizeTotalItems(params.totalItems)
+  const metricKeys = filterSourceMetricKeys(params.metricKeys)
+  const categoricalKeys = uniqueSortedStrings(params.categoricalKeys)
+  const invalid = spec ? null : extractInvalidDerivedMetricMetadata(params.spec)
+  const key = spec ? derivedMetricKey(spec) : invalid?.key ?? null
+  const name = spec?.name ?? invalid?.name ?? null
+  const missingMetricKeys = spec ? findMissingKeys(spec.numericTerms.map(term => term.key), metricKeys) : []
+  const missingCategoricalKeys = spec ? findMissingKeys(spec.categoricalTerms.map(term => term.key), categoricalKeys) : []
+  const status = !spec
+    ? params.spec == null ? 'none' : 'invalid'
+    : missingMetricKeys.length || missingCategoricalKeys.length ? 'unavailable' : 'valid'
 
-  if (missingMetricKeys.length || missingCategoricalKeys.length) {
-    return {
-      items: stripReservedDerivedMetrics(items),
-      metricKeys: sourceMetricKeys,
-      categoricalKeys: sourceCategoricalKeys,
-      metricDisplayNames,
-      spec: normalizedSpec,
-      definitionIdentity,
-      key,
-      name: displayName,
-      status: 'unavailable',
-      validCount: 0,
-      invalidCount: items.length,
-      invalidReasons: [],
-      missingMetricKeys,
-      missingCategoricalKeys,
-      loadedCount,
-      totalItems: normalizedTotalItems,
-      partialLoadWarning,
-      scoreScope: 'loaded_window',
-      scorePopulationCount: normalizedTotalItems,
-      zStats: {},
-    }
-  }
-
-  let changed = false
+  // Drop stale scores even when the new definition cannot be evaluated.
+  // Preserve both row and array identity when nothing changed.
+  const stats = spec && status === 'valid' ? buildZStats(items, spec.numericTerms) : null
   let validCount = 0
-  let invalidCount = 0
-  const zStats = buildZStats(items, normalizedSpec.numericTerms)
-  const augmentedItems = items.map((item) => {
-    const score = evaluateItemScore(item, normalizedSpec, zStats)
-    if (score == null) {
-      invalidCount += 1
-      const stripped = withoutReservedDerivedMetricKeys(item.metrics)
-      if (!stripped.changed) return item
-      changed = true
-      return { ...item, metrics: stripped.metrics }
+  let changed = false
+  const rows = items.map(item => {
+    let metrics = withoutReservedDerivedMetricKeys(item.metrics)
+    if (spec && stats && key) {
+      const score = evaluateItemScore(item, spec, stats)
+      if (score != null) {
+        validCount += 1
+        metrics = { ...metrics, [key]: score }
+      }
     }
-    validCount += 1
-    const stripped = withoutReservedDerivedMetricKeys(item.metrics)
+    if (metrics === item.metrics) return item
     changed = true
-    return {
-      ...item,
-      metrics: {
-        ...(stripped.metrics ?? {}),
-        [key]: score,
-      },
-    }
+    return { ...item, metrics }
   })
 
   return {
-    items: changed ? augmentedItems : items,
-    metricKeys: appendMetricKey(sourceMetricKeys, key),
-    categoricalKeys: sourceCategoricalKeys,
-    metricDisplayNames,
-    spec: normalizedSpec,
+    items: changed ? rows : items,
+    metricKeys: status === 'valid' && key ? appendMetricKey(metricKeys, key) : metricKeys,
+    categoricalKeys,
+    metricDisplayNames: key && name ? { [key]: name } : {},
+    spec,
     definitionIdentity,
     key,
-    name: displayName,
-    status: 'valid',
+    name,
+    status,
     validCount,
-    invalidCount,
-    invalidReasons: [],
-    missingMetricKeys: [],
-    missingCategoricalKeys: [],
+    invalidCount: status === 'none' ? 0 : items.length - validCount,
+    invalidReasons: status === 'invalid' ? ['Invalid derived metric definition.'] : [],
+    missingMetricKeys,
+    missingCategoricalKeys,
     loadedCount,
-    totalItems: normalizedTotalItems,
-    partialLoadWarning,
+    totalItems,
+    partialLoadWarning: status !== 'none' && totalItems != null && loadedCount < totalItems,
     scoreScope: 'loaded_window',
-    scorePopulationCount: normalizedTotalItems,
+    scorePopulationCount: totalItems,
     zStats: {},
   }
 }
 
-export function evaluateBackendDerivedMetric({
-  items,
-  metricKeys,
-  categoricalKeys,
-  spec = null,
-  backendStatus = null,
-  loadedCount = items.length,
-  totalItems = null,
-}: EvaluateBackendDerivedMetricParams): DerivedMetricEvaluation {
+export function evaluateBackendDerivedMetric(params: EvaluateBackendDerivedMetricParams): DerivedMetricEvaluation {
+  const { items, backendStatus, loadedCount = items.length } = params
+  const { spec, definitionIdentity } = readDefinition(params.spec)
   const status = backendStatus?.status ?? 'none'
-  const normalizedSpec = normalizeDerivedMetricSpec(spec)
-  const definitionIdentity = derivedMetricDefinitionIdentity(spec)
-  if (status === 'none') {
-    if (spec != null && !normalizedSpec) {
-      return evaluateDerivedMetric({
-        items,
-        metricKeys,
-        categoricalKeys,
-        spec,
-        loadedCount,
-        totalItems,
-      })
-    }
-    const key = normalizedSpec ? derivedMetricKey(normalizedSpec) : null
-    return {
-      items,
-      metricKeys: filterSourceMetricKeys(metricKeys),
-      categoricalKeys: uniqueSortedStrings(categoricalKeys),
-      metricDisplayNames: key ? { [key]: normalizedSpec!.name } : {},
-      spec: normalizedSpec,
-      definitionIdentity,
-      key,
-      name: normalizedSpec?.name ?? null,
-      status: 'none',
-      validCount: 0,
-      invalidCount: 0,
-      invalidReasons: [],
-      missingMetricKeys: [],
-      missingCategoricalKeys: [],
-      loadedCount,
-      totalItems: normalizeTotalItems(totalItems),
-      partialLoadWarning: false,
-      scoreScope: 'none',
-      scorePopulationCount: null,
-      zStats: {},
-    }
-  }
+  if (status === 'none' && params.spec != null && !spec) return evaluateDerivedMetric(params)
 
-  const sourceMetricKeys = filterSourceMetricKeys(metricKeys)
-  const sourceCategoricalKeys = uniqueSortedStrings(categoricalKeys)
-  const normalizedTotalItems = normalizeTotalItems(totalItems)
-  const key = normalizeMetricKey(backendStatus?.key) ?? (
-    normalizedSpec ? derivedMetricKey(normalizedSpec) : null
-  )
-  const displayName = normalizeDisplayName(backendStatus?.display_name ?? normalizedSpec?.name)
-  const metricDisplayNames = key ? { [key]: displayName } : {}
-  const validCount = normalizeCount(backendStatus?.valid_count)
-  const invalidCount = normalizeCount(backendStatus?.invalid_count)
-  const scorePopulationCount = normalizeCount(backendStatus?.score_population_count)
-  const scoreScope = backendStatus?.score_scope ?? 'none'
-  const zStats = backendStatus?.z_stats ?? {}
+  // An inactive response contributes neither a population nor measured scores.
+  // Keep the local definition so its editor and label remain available.
+  const backend = status === 'none' ? null : backendStatus
+  const metricKeys = filterSourceMetricKeys(params.metricKeys)
+  const key = normalizeMetricKey(backend?.key) ?? (spec ? derivedMetricKey(spec) : null)
+  const name = key ? normalizeDisplayName(backend?.display_name ?? spec?.name) : null
   return {
     items,
-    metricKeys: key && status === 'applied'
-      ? appendMetricKey(sourceMetricKeys, key)
-      : sourceMetricKeys,
-    categoricalKeys: sourceCategoricalKeys,
-    metricDisplayNames,
-    spec: normalizedSpec,
+    metricKeys: key && status === 'applied' ? appendMetricKey(metricKeys, key) : metricKeys,
+    categoricalKeys: uniqueSortedStrings(params.categoricalKeys),
+    metricDisplayNames: key && name ? { [key]: name } : {},
+    spec,
     definitionIdentity,
     key,
-    name: key ? displayName : null,
+    name,
     status: status === 'applied' ? 'valid' : status,
-    validCount,
-    invalidCount,
+    validCount: normalizeCount(backend?.valid_count),
+    invalidCount: normalizeCount(backend?.invalid_count),
     invalidReasons: status === 'invalid' ? ['Invalid derived metric definition.'] : [],
-    missingMetricKeys: uniqueSortedStrings(backendStatus?.missing_numeric_inputs),
-    missingCategoricalKeys: uniqueSortedStrings(backendStatus?.unavailable_categorical_inputs),
+    missingMetricKeys: uniqueSortedStrings(backend?.missing_numeric_inputs),
+    missingCategoricalKeys: uniqueSortedStrings(backend?.unavailable_categorical_inputs),
     loadedCount,
-    totalItems: normalizedTotalItems,
+    totalItems: normalizeTotalItems(params.totalItems),
     partialLoadWarning: false,
-    scoreScope,
-    scorePopulationCount,
-    zStats,
+    scoreScope: backend?.score_scope ?? 'none',
+    scorePopulationCount: backend ? normalizeCount(backend.score_population_count) : null,
+    zStats: backend?.z_stats ?? {},
   }
-}
-
-export function derivedMetricDefinitionIdentity(raw: unknown): string | null {
-  if (raw == null) return null
-  const normalized = normalizeDerivedMetricSpec(raw)
-  return JSON.stringify(normalized ?? canonicalizeDefinitionValue(raw))
 }
 
 function canonicalizeDefinitionValue(value: unknown): unknown {
@@ -463,8 +327,7 @@ function normalizeTotalItems(value: number | null | undefined): number | null {
 }
 
 function normalizeCount(value: number | null | undefined): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 0
-  return Math.trunc(value)
+  return Math.trunc(normalizeTotalItems(value) ?? 0)
 }
 
 function uniqueSortedStrings(values: readonly string[] | undefined): string[] {
@@ -567,34 +430,15 @@ function evaluateItemScore(item: BrowseItemPayload, spec: DerivedMetricSpec, zSt
   return finiteMetricValue(score)
 }
 
-function stripReservedDerivedMetrics(items: BrowseItemPayload[]): BrowseItemPayload[] {
-  let changed = false
-  const nextItems = items.map((item) => {
-    const stripped = withoutReservedDerivedMetricKeys(item.metrics)
-    if (!stripped.changed) return item
-    changed = true
-    return { ...item, metrics: stripped.metrics }
-  })
-  return changed ? nextItems : items
-}
-
-function withoutReservedDerivedMetricKeys(
-  metrics: BrowseItemPayload['metrics'],
-): { metrics: BrowseItemPayload['metrics']; changed: boolean } {
-  if (!metrics) return { metrics, changed: false }
-  let changed = false
-  const nextMetrics = createFieldRecord<number | null>()
-  for (const [key, value] of Object.entries(metrics)) {
-    if (isDerivedMetricKey(key)) {
-      changed = true
-      continue
-    }
-    nextMetrics[key] = value
+function withoutReservedDerivedMetricKeys(metrics: BrowseItemPayload['metrics']): BrowseItemPayload['metrics'] {
+  if (!metrics) return metrics
+  const keys = Object.keys(metrics)
+  if (!keys.some(isDerivedMetricKey)) return metrics
+  let source: BrowseItemPayload['metrics']
+  for (const key of keys) {
+    if (isDerivedMetricKey(key)) continue
+    source ??= createFieldRecord<number | null>()
+    source[key] = metrics[key]
   }
-  if (!changed) return { metrics, changed: false }
-  const keys = Object.keys(nextMetrics)
-  return {
-    metrics: keys.length ? nextMetrics : undefined,
-    changed: true,
-  }
+  return source
 }

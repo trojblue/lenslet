@@ -1,138 +1,62 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as client from '../client'
+import { stubClientWindow } from './browser'
+import { persistenceStatus } from './sidecars'
 
-class MemoryStorage implements Storage {
-  private store = new Map<string, string>()
-
-  get length(): number {
-    return this.store.size
-  }
-
-  clear(): void {
-    this.store.clear()
-  }
-
-  getItem(key: string): string | null {
-    return this.store.has(key) ? this.store.get(key) ?? null : null
-  }
-
-  key(index: number): string | null {
-    return Array.from(this.store.keys())[index] ?? null
-  }
-
-  removeItem(key: string): void {
-    this.store.delete(key)
-  }
-
-  setItem(key: string, value: string): void {
-    this.store.set(key, value)
-  }
-}
-
-class FakeEventSource {
+class FakeEventSource extends EventTarget {
   static CONNECTING = 0
   static OPEN = 1
   static CLOSED = 2
   static instances: FakeEventSource[] = []
 
-  static reset(): void {
-    FakeEventSource.instances = []
-  }
-
-  static latest(): FakeEventSource {
-    const latest = FakeEventSource.instances[FakeEventSource.instances.length - 1]
-    if (!latest) {
-      throw new Error('no EventSource instances created')
-    }
-    return latest
+  static latest() {
+    const { instances } = FakeEventSource
+    return instances[instances.length - 1]
   }
 
   readyState = FakeEventSource.CONNECTING
-  onopen: ((this: EventSource, ev: Event) => unknown) | null = null
-  onerror: ((this: EventSource, ev: Event) => unknown) | null = null
-  readonly url: string
-  private listeners = new Map<string, Array<(evt: MessageEvent) => void>>()
+  onopen?: (event: Event) => void
+  onerror?: (event: Event) => void
 
-  constructor(url: string) {
-    this.url = url
+  constructor(readonly url: string) {
+    super()
     FakeEventSource.instances.push(this)
   }
 
-  addEventListener(type: string, listener: (evt: MessageEvent) => void): void {
-    const existing = this.listeners.get(type) ?? []
-    existing.push(listener)
-    this.listeners.set(type, existing)
-  }
-
-  close(): void {
+  close() {
     this.readyState = FakeEventSource.CLOSED
   }
 
-  emitOpen(): void {
+  emitOpen() {
     this.readyState = FakeEventSource.OPEN
-    this.onopen?.call(this as unknown as EventSource, new Event('open'))
+    this.onopen?.(new Event('open'))
   }
 
-  emitError(): void {
-    this.readyState = FakeEventSource.CLOSED
-    this.onerror?.call(this as unknown as EventSource, new Event('error'))
+  emitError() {
+    this.close()
+    this.onerror?.(new Event('error'))
   }
 
-  emitEvent(type: string, data: unknown, id?: number): void {
-    const listeners = this.listeners.get(type) ?? []
-    const payload = typeof data === 'string' ? data : JSON.stringify(data)
-    const evt = {
-      data: payload,
-      lastEventId: id != null ? String(id) : '',
-    } as MessageEvent
-    for (const listener of listeners) {
-      listener(evt)
-    }
+  emitEvent(type: string, data: unknown, id: number) {
+    this.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(data), lastEventId: String(id) }))
   }
 }
 
-function setWindow(localStorage: Storage, sessionStorage: Storage): void {
-  Object.defineProperty(globalThis, 'window', {
-    configurable: true,
-    writable: true,
-    value: {
-      localStorage,
-      sessionStorage,
-      location: {
-        origin: 'http://localhost:5173',
-        hostname: 'localhost',
-      },
-      setTimeout,
-      clearTimeout,
-    },
-  })
-}
-
-function setEventSource(value: unknown): void {
-  Object.defineProperty(globalThis, 'EventSource', {
-    configurable: true,
-    writable: true,
-    value,
-  })
-}
+beforeEach(() => {
+  vi.useFakeTimers()
+  stubClientWindow()
+  vi.stubGlobal('EventSource', FakeEventSource)
+})
 
 afterEach(() => {
+  client.__resetClientStateForTests()
+  FakeEventSource.instances = []
+  vi.unstubAllGlobals()
   vi.useRealTimers()
-  vi.restoreAllMocks()
-  FakeEventSource.reset()
-  delete (globalThis as { window?: unknown }).window
-  delete (globalThis as { EventSource?: unknown }).EventSource
 })
 
 describe('event stream reconnect lifecycle', () => {
-  it('reconnects with backoff and recovers to live status', async () => {
-    vi.useFakeTimers()
-    vi.resetModules()
-    setWindow(new MemoryStorage(), new MemoryStorage())
-    setEventSource(FakeEventSource)
-
-    const client = await import('../client')
-    client.__resetClientStateForTests()
-
+  it('reconnects with backoff and recovers to live status', () => {
     client.connectEvents(0)
     expect(client.getEventStatus()).toBe('connecting')
     expect(FakeEventSource.instances).toHaveLength(1)
@@ -156,15 +80,7 @@ describe('event stream reconnect lifecycle', () => {
     expect(client.getEventStatus()).toBe('offline')
   })
 
-  it('switches to offline + polling mode after max reconnect attempts', async () => {
-    vi.useFakeTimers()
-    vi.resetModules()
-    setWindow(new MemoryStorage(), new MemoryStorage())
-    setEventSource(FakeEventSource)
-
-    const client = await import('../client')
-    client.__resetClientStateForTests()
-
+  it('switches to offline + polling mode after max reconnect attempts', () => {
     client.connectEvents(0)
     expect(FakeEventSource.instances).toHaveLength(1)
 
@@ -183,15 +99,7 @@ describe('event stream reconnect lifecycle', () => {
     client.disconnectEvents()
   })
 
-  it('starts at the boot snapshot and resumes at the last event received by this page', async () => {
-    vi.useFakeTimers()
-    vi.resetModules()
-    setWindow(new MemoryStorage(), new MemoryStorage())
-    setEventSource(FakeEventSource)
-
-    const client = await import('../client')
-    client.__resetClientStateForTests()
-
+  it('starts at the boot snapshot and resumes at the last event received by this page', () => {
     client.connectEvents(39, 'first')
     const first = FakeEventSource.latest()
     expect(first.url).toContain('last_event_id=39')
@@ -218,28 +126,12 @@ describe('event stream reconnect lifecycle', () => {
     client.disconnectEvents()
   })
 
-  it('delivers persistence watermark events to sync subscribers', async () => {
-    vi.resetModules()
-    setWindow(new MemoryStorage(), new MemoryStorage())
-    setEventSource(FakeEventSource)
-    const client = await import('../client')
-    client.__resetClientStateForTests()
+  it('delivers persistence watermark events to sync subscribers', () => {
     const listener = vi.fn()
     const unsubscribe = client.subscribeEvents(listener)
 
     client.connectEvents(0)
-    FakeEventSource.latest().emitEvent('persistence', {
-      enabled: true,
-      boot_epoch: 'epoch-a',
-      state: 'saved',
-      durable_watermark: { boot_epoch: 'epoch-a', event_id: 4 },
-      pending_count: 0,
-      pending_bytes: 0,
-      max_pending_count: 10_000,
-      max_pending_bytes: 16 * 1024 * 1024,
-      failure_total: 0,
-      deadline_breach_total: 0,
-    }, 5)
+    FakeEventSource.latest().emitEvent('persistence', persistenceStatus('epoch-a', 4), 5)
 
     expect(listener).toHaveBeenCalledWith(expect.objectContaining({
       type: 'persistence',
@@ -250,23 +142,15 @@ describe('event stream reconnect lifecycle', () => {
     client.disconnectEvents()
   })
 
-  it('delivers table source and shared view updates and notifies health refresh subscribers', async () => {
-    vi.resetModules()
-    setWindow(new MemoryStorage(), new MemoryStorage())
-    setEventSource(FakeEventSource)
-    const client = await import('../client')
-    client.__resetClientStateForTests()
+  it('delivers table source and shared view updates and notifies health refresh subscribers', () => {
     const eventListener = vi.fn()
     const healthListener = vi.fn()
     const unsubscribeEvent = client.subscribeEvents(eventListener)
     const unsubscribeHealth = client.subscribeHealthRefresh(healthListener)
 
     client.connectEvents(0)
-    FakeEventSource.latest().emitEvent('table-source', {
-      state: 'restart-required',
-      generation: 'generation-a',
-      message: 'restart required',
-    }, 6)
+    const update = { state: 'restart-required', generation: 'generation-a', message: 'restart required' }
+    FakeEventSource.latest().emitEvent('table-source', update, 6)
     FakeEventSource.latest().emitEvent('views-updated', { state: 'current' }, 7)
     client.requestHealthRefresh()
 
@@ -278,11 +162,7 @@ describe('event stream reconnect lifecycle', () => {
     expect(eventListener).toHaveBeenCalledWith({
       type: 'table-source',
       id: 6,
-      data: {
-        state: 'restart-required',
-        generation: 'generation-a',
-        message: 'restart required',
-      },
+      data: update,
     })
     expect(healthListener).toHaveBeenCalledTimes(1)
     unsubscribeEvent()

@@ -1,5 +1,6 @@
 import { QueryClient } from '@tanstack/react-query'
 import { describe, expect, it } from 'vitest'
+import { makeItem } from '../../lib/__tests__/fixtures'
 import {
   itemDetailQueryKey,
   setSidecarQueryDataForPath,
@@ -17,20 +18,6 @@ import {
   patchIndexedItemQueries,
 } from '../model/appShellStateSync'
 
-function makeItem(path: string, overrides: Partial<BrowseItemPayload> = {}): BrowseItemPayload {
-  return {
-    path,
-    name: path.split('/').pop() ?? path,
-    mime: 'image/jpeg',
-    width: 100,
-    height: 100,
-    size: 1,
-    has_thumbnail: true,
-    has_metadata: true,
-    ...overrides,
-  }
-}
-
 function makeFolder(path: string, items: BrowseItemPayload[]): BrowseFolderPayload {
   return {
     version: 1,
@@ -47,7 +34,7 @@ function makeSearch(items: BrowseItemPayload[]): BrowseSearchResultsPayload {
   return { items }
 }
 
-function makeBrowseQueryPages(items: BrowseItemPayload[]) {
+function makeBrowseQueryPages(paths: readonly string[]) {
   return {
     pages: [{
       version: 1,
@@ -56,11 +43,11 @@ function makeBrowseQueryPages(items: BrowseItemPayload[]) {
       generation_token: 'gen',
       order_token: 'order',
       request_token: 'req',
-      scope_total: items.length,
-      filtered_total: items.length,
+      scope_total: paths.length,
+      filtered_total: paths.length,
       offset: 0,
       limit: 1000,
-      item_paths: items.map((item) => item.path),
+      item_paths: [...paths],
       folders: [],
       metric_keys: [],
       categorical_keys: [],
@@ -143,50 +130,42 @@ describe('live update cache patching', () => {
     expect(nextFolderShots).not.toBe(folderShots)
     expect(nextSearchB).not.toBe(searchB)
     expect(nextFolderArchive).toBe(folderArchive)
-    expect(nextFolderShots?.items[1].star).toBe(5)
-    expect(nextFolderShots?.items[1].notes).toBe('fresh note')
-    expect(nextFolderShots?.items[1].tags).toEqual(['light', 'forest'])
-    expect(nextSearchB?.items[0].star).toBe(5)
-    expect(nextSearchB?.items[0].notes).toBe('fresh note')
-    expect(nextSearchB?.items[0].tags).toEqual(['light', 'forest'])
+    for (const item of [nextFolderShots?.items[1], nextSearchB?.items[0]]) {
+      expect(item?.star).toBe(5)
+      expect(item?.notes).toBe('fresh note')
+      expect(item?.tags).toEqual(['light', 'forest'])
+    }
   })
 
-  it('does not rewrite normalized backend browse-query pages', () => {
-    const queryClient = new QueryClient()
-    const itemA = makeItem('/shots/a.jpg', { star: 1 })
-    const itemB = makeItem('/shots/b.jpg', { star: 2 })
-    const queryKey = [
-      'folder-query',
-      [
-        'analysis-query',
-        '/shots',
-        'recursive',
-        { and: [] },
-        { kind: 'builtin', key: 'added', dir: 'desc' },
-        '',
-        null,
-        null,
-        null,
-      ],
-      0,
-      1000,
-      null,
-    ]
-    const browseQuery = makeBrowseQueryPages([itemA, itemB])
-
-    queryClient.setQueryData(queryKey, browseQuery)
-
+  it.each([
+    {
+      reason: 'an annotation change',
+      paths: ['/shots/a.jpg', '/shots/b.jpg'],
+      filters: { and: [] },
+      patch: { path: '/shots/b.jpg', star: 5, notes: 'backend note' },
+    },
+    {
+      reason: 'a conclusive filter mismatch',
+      paths: ['/shots/unrated.jpg', '/shots/unrelated.jpg'],
+      filters: { and: [{ starsIn: { values: [0] } }] },
+      patch: { path: '/shots/unrated.jpg', star: 1 },
+    },
+  ] as const)('does not rewrite normalized backend pages for $reason', ({ paths, filters, patch }) => {
+    const client = new QueryClient()
+    const sort = { kind: 'builtin', key: 'added', dir: 'desc' }
+    const analysis = ['analysis-query', '/shots', 'recursive', filters, sort, '', null, null, null]
+    const key = ['folder-query', analysis, 0, 1000, null]
+    const pages = makeBrowseQueryPages(paths)
+    client.setQueryData(key, pages)
     const index = new ItemQueryPathIndex()
-    index.seed(queryClient.getQueryCache().getAll())
+    index.seed(client.getQueryCache().getAll())
 
-    patchIndexedItemQueries(queryClient, index, {
-      path: '/shots/b.jpg',
-      star: 5,
-      notes: 'backend note',
-    })
+    patchIndexedItemQueries(client, index, patch)
 
-    const nextBrowseQuery = queryClient.getQueryData<typeof browseQuery>(queryKey)
-    expect(nextBrowseQuery).toBe(browseQuery)
+    const next = client.getQueryData<typeof pages>(key)
+    expect(next).toBe(pages)
+    expect(next?.pages[0].item_paths).toEqual(paths)
+    expect(next?.pages[0].filtered_total).toBe(2)
   })
 
   it('keeps overlapping search and folder membership through refetches, edits and removal', () => {
@@ -232,42 +211,5 @@ describe('live update cache patching', () => {
     const nextSearch = queryClient.getQueryData<BrowseSearchResultsPayload>(['search', 'shots', '/'])
     expect(nextSearch?.items[0].path).toBe('/shots/z.jpg')
     expect(nextSearch?.items[0].star).toBeUndefined()
-  })
-
-  it('does not rewrite normalized membership for conclusive filter mismatches', () => {
-    const queryClient = new QueryClient()
-    const queryKey = [
-      'folder-query',
-      [
-        'analysis-query',
-        '/shots',
-        'recursive',
-        { and: [{ starsIn: { values: [0] } }] },
-        { kind: 'builtin', key: 'added', dir: 'desc' },
-        '',
-        null,
-        null,
-        null,
-      ],
-      0,
-      1000,
-      null,
-    ]
-    queryClient.setQueryData(queryKey, makeBrowseQueryPages([
-      makeItem('/shots/unrated.jpg', { star: null }),
-      makeItem('/shots/unrelated.jpg', { star: 1 }),
-    ]))
-    const index = new ItemQueryPathIndex()
-    index.seed(queryClient.getQueryCache().getAll())
-
-    patchIndexedItemQueries(
-      queryClient,
-      index,
-      { path: '/shots/unrated.jpg', star: 1 },
-    )
-
-    const next = queryClient.getQueryData<ReturnType<typeof makeBrowseQueryPages>>(queryKey)
-    expect(next?.pages[0].item_paths).toEqual(['/shots/unrated.jpg', '/shots/unrelated.jpg'])
-    expect(next?.pages[0].filtered_total).toBe(2)
   })
 })

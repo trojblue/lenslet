@@ -1,6 +1,6 @@
 # Lenslet command line
 
-Use Python 3.10–3.13. The package includes the web interface. To develop Lenslet from a checkout, follow the [development setup](../DEVELOPMENT.md#development-setup).
+Use Python 3.11–3.13. The package includes the web interface. To develop Lenslet from a checkout, follow the [development setup](../DEVELOPMENT.md#development-setup).
 
 ```bash
 python -m pip install lenslet
@@ -28,16 +28,17 @@ Each command starts a separate gallery. Use `--source-column` to select the file
 
 ### Remote images and tables
 
-Install the extra for the resource you need. A local table can point to HTTP or HTTPS images with the base installation. To read S3 images, configure AWS credentials and install the S3 extra. A remote table with S3 images can need both extras.
+The base installation reads HTTP and HTTPS images and Parquet files. Install `s3` for S3 images or tables, or `remote` for both Hugging Face and S3. Configure AWS credentials for S3.
 
 ```bash
 python -m pip install "lenslet[s3]"
 python -m pip install "lenslet[remote]"
 ```
 
-Open a remote Parquet file or a Hugging Face dataset by name.
+Lenslet downloads HTTP and S3 Parquet files to temporary storage, then reads their columns with Arrow. Allow enough temporary disk space for one copy of the file. Hugging Face datasets use the Hub cache.
 
 ```bash
+lenslet https://example.org/items.parquet --source-column image_path
 lenslet s3://my-bucket/items.parquet --source-column image_path
 lenslet org/dataset
 ```

@@ -1,11 +1,12 @@
 import './metrics.css'
 import { useMemo, useRef } from 'react'
-import type { FilterAST, BrowseFacetsPayload, BrowseItemPayload, MetricFilter, MetricDisplayNames } from '../../lib/types'
+import type { FilterAST, MetricFilter, MetricDisplayNames } from '../../lib/types'
 import { useDelayedVisibility } from '../../shared/hooks/useDelayedVisibility'
 import { LAZY_SURFACE_LOADING_COPY_DELAY_MS } from '../../shared/ui/lazySurface'
 import AttributesPanel from './components/AttributesPanel'
 import { folderContains } from '../../lib/paths'
 import CategoricalPanel from './components/CategoricalPanel'
+import type { FacetInputs } from './components/FacetPanel'
 import { FacetRetryButton } from './components/FacetHeading'
 import MetricRangePanel from './components/MetricRangePanel'
 import { collectMetricValuesByKey } from './model/metricValues'
@@ -13,9 +14,7 @@ import {
   facetFieldQueryState,
   useFacetFieldPresentation,
   usePrepaintEffect,
-  type FacetFieldQueryStates,
   type FacetGroup,
-  type FacetQueryState,
   type FacetResultKey,
   type FacetSchemaRequest,
   type FacetSelection,
@@ -28,31 +27,20 @@ import { resolveMetricsFacetFields } from './model/facetDemand'
 import { revealFocusedField } from './model/fieldNavigation'
 import { useMetricPanelScroll } from './hooks/useMetricPanelScroll'
 
-interface MetricsPanelProps {
-  active?: boolean
+interface MetricsPanelProps extends FacetInputs {
   folder?: string
   schemaRequest?: FacetSchemaRequest
-  items: BrowseItemPayload[]
-  filteredItems: BrowseItemPayload[]
   metricKeys: string[]
   categoricalKeys: string[]
   metricDisplayNames?: MetricDisplayNames | null
-  facets?: BrowseFacetsPayload | null
-  filteredFacets?: BrowseFacetsPayload | null
-  facetsState?: FacetQueryState
-  facetFieldStates?: FacetFieldQueryStates
   onRetry?: () => void
-  populationItemsComplete?: boolean
-  filteredItemsComplete?: boolean
   selection?: FacetSelection
   selectedMetric?: string
   validScoreKey?: string | null
   resultCount?: number | null
   facetDemand: MetricsFacetDemand
-  presentationResetKey?: string
   resultKey?: FacetResultKey
   onSelectMetric: (key: string) => void
-  filters: FilterAST
   onChangeRange: (key: string, range: MetricFilter) => void
   onChangeCategoricalValues: (key: string, values: string[] | null) => void
   onChangeFilters: (filters: FilterAST) => void
@@ -138,33 +126,13 @@ export default function MetricsPanel({
         : failed('categoricals', requestedFacetFields.categorical_keys) ? 'categoricals' : null,
   }, resultKey.score)
   const retry = onRetry ? { run: onRetry, retained, retrying: facetFieldStates?.retrying } : undefined
+  const inputs = {
+    active, items, filteredItems, facets, filteredFacets, facetsState, facetFieldStates,
+    populationItemsComplete, filteredItemsComplete, selectedItems, selectionSize,
+    filters, presentationResetKey, onDemandAction: onFacetDemandAction,
+  }
   // With no schema there is no presentation to retain. Mount both field
   // panels only once they can request a real key, even when hidden.
-  const categoricalPanel = categoricalKeys.length > 0 && (
-    <CategoricalPanel
-      active={active}
-      populationFolder={metricKeys.length ? undefined : populationFolder}
-      items={items}
-      filteredItems={filteredItems}
-      categoricalKeys={categoricalKeys}
-      facets={facets}
-      filteredFacets={filteredFacets}
-      facetsState={facetsState}
-      facetFieldStates={facetFieldStates}
-      retry={presentation.value === 'categoricals' ? retry : undefined}
-      populationItemsComplete={populationItemsComplete}
-      filteredItemsComplete={filteredItemsComplete}
-      selectedItems={selectedItems}
-      selectionSize={selectionSize}
-      filters={filters}
-      demand={facetDemand.categorical}
-      presentationResetKey={presentationResetKey}
-      resultKey={resultKey.rows}
-      onChangeValues={onChangeCategoricalValues}
-      onDemandAction={onFacetDemandAction}
-    />
-  )
-
   return (
     <div
       ref={panel}
@@ -192,36 +160,33 @@ export default function MetricsPanel({
       )}
       {metricKeys.length > 0 && (
         <MetricRangePanel
-          active={active}
+          {...inputs}
           populationFolder={populationFolder}
-          items={items}
-          filteredItems={filteredItems}
           metricKeys={metricKeys}
           metricDisplayNames={metricDisplayNames}
-          facets={facets}
-          filteredFacets={filteredFacets}
-          facetsState={facetsState}
-          facetFieldStates={facetFieldStates}
           retry={presentation.value === 'metrics' ? retry : undefined}
-          populationItemsComplete={populationItemsComplete}
-          filteredItemsComplete={filteredItemsComplete}
-          selectedItems={selectedItems}
-          selectionSize={selectionSize}
           selectedValuesByKey={selectedValuesByKey}
           scoreStatus={typeof selection === 'object' ? selection.scoreStatus : undefined}
           selectedMetric={selectedMetric}
           validScoreKey={validScoreKey}
           resultCount={resultCount}
           demand={facetDemand.metric}
-          presentationResetKey={presentationResetKey}
           resultKey={resultKey}
           onSelectMetric={onSelectMetric}
-          filters={filters}
           onChangeRange={onChangeRange}
-          onDemandAction={onFacetDemandAction}
         />
       )}
-      {categoricalPanel}
+      {categoricalKeys.length > 0 && (
+        <CategoricalPanel
+          {...inputs}
+          populationFolder={metricKeys.length ? undefined : populationFolder}
+          categoricalKeys={categoricalKeys}
+          retry={presentation.value === 'categoricals' ? retry : undefined}
+          demand={facetDemand.categorical}
+          resultKey={resultKey.rows}
+          onChangeValues={onChangeCategoricalValues}
+        />
+      )}
       <AttributesPanel hidden={waitingForFields} filters={filters} onChangeFilters={onChangeFilters} />
     </div>
   )

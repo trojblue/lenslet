@@ -26,7 +26,6 @@ import type {
   BrowseFacetsPayload,
   BrowseFacetFields,
   BrowseFieldCapabilitiesPayload,
-  BrowseFolderPayload,
   BrowseQueryPage,
   BrowseQueryRequest,
   BrowseQueryResponse,
@@ -37,16 +36,9 @@ import type {
 } from '../lib/types'
 import type { AnalysisOwnershipChannel, GetFolderOptions } from './client'
 
-export const DEFAULT_FOLDER_GC_TIME_MS = 5 * 60_000
-export const RECURSIVE_FOLDER_GC_TIME_MS = 60_000
-type RecursiveFolderQueryKey = readonly ['folder', string, 'recursive', number, number | null, 'items' | 'count']
-
-type FolderQueryOptions = {
-  recursive?: boolean
-  countOnly?: boolean
-  offset?: number
-  limit?: number
-}
+const DEFAULT_FOLDER_GC_TIME_MS = 5 * 60_000
+const RECURSIVE_FOLDER_GC_TIME_MS = 60_000
+type FolderQueryOptions = Omit<GetFolderOptions, 'signal' | 'priority'>
 
 export type BrowseQueryOptions = {
   path: string
@@ -109,10 +101,6 @@ export const folderQueryKey = (
       ? ['folder', path, 'count'] as const
       : ['folder', path] as const
 )
-
-export function normalizeBrowseQueryFilters(filters: FilterAST | null | undefined): FilterAST {
-  return normalizeFilterAst(filters) ?? { and: [] }
-}
 
 function normalizeUnsupportedToken(value: string | null | undefined): string | null {
   const token = value?.trim().replace(/\s+/g, ' ') ?? ''
@@ -177,7 +165,7 @@ export function buildBrowseQueryRequest(
     recursive: options.recursive ?? true,
     offset,
     limit,
-    filters: normalizeBrowseQueryFilters(options.filters),
+    filters: normalizeFilterAst(options.filters) ?? { and: [] },
     sort: options.sort,
     text_query: textQuery || null,
     random_seed: options.randomSeed ?? null,
@@ -285,28 +273,14 @@ export function resetSemanticQueryRevisionForTests(): void {
   semanticQueryRevisionByChannel.clear()
 }
 
-function parseRecursiveFolderQueryKey(queryKey: readonly unknown[]): RecursiveFolderQueryKey | null {
-  if (queryKey[0] !== 'folder' || queryKey[2] !== 'recursive') return null
-  if (typeof queryKey[1] !== 'string') return null
-  return queryKey as RecursiveFolderQueryKey
-}
-
-export function isRecursiveFolderQueryKey(queryKey: readonly unknown[]): boolean {
-  return parseRecursiveFolderQueryKey(queryKey) !== null
-}
-
 export function shouldRetainRecursiveFolderQuery(
   queryKey: readonly unknown[],
   currentPath: string,
   keepRoot = true,
 ): boolean {
-  if (!isRecursiveFolderQueryKey(queryKey)) return true
-  const recursiveKey = parseRecursiveFolderQueryKey(queryKey)
-  if (recursiveKey == null) return false
-  const [, keyPath] = recursiveKey
-  if (keyPath === currentPath) return true
-  if (keepRoot && keyPath === '/') return true
-  return false
+  const [kind, path, mode] = queryKey
+  if (kind !== 'folder' || mode !== 'recursive' || typeof path !== 'string') return true
+  return path === currentPath || (keepRoot && path === '/')
 }
 
 export function shouldRemoveRecursiveFolderQuery(
@@ -314,15 +288,21 @@ export function shouldRemoveRecursiveFolderQuery(
   currentPath: string,
   keepRoot = true,
 ): boolean {
-  if (!Array.isArray(queryKey)) return false
-  if (queryKey[0] !== 'folder') return false
-  return !shouldRetainRecursiveFolderQuery(queryKey, currentPath, keepRoot)
+  return Array.isArray(queryKey) && !shouldRetainRecursiveFolderQuery(queryKey, currentPath, keepRoot)
 }
 
 const FALLBACK_REFETCH_INTERVAL = 15_000
 
-function fetchFolder(path: string, options?: GetFolderOptions): Promise<BrowseFolderPayload> {
-  return api.getFolder(path, options)
+function folderReadOptions(pollingEnabled: boolean) {
+  return {
+    staleTime: 10_000,
+    gcTime: DEFAULT_FOLDER_GC_TIME_MS,
+    retry: retryImageRead(2),
+    retryDelay: (attempt: number) => Math.min(1000 * 2 ** attempt, 5000),
+    refetchOnWindowFocus: false,
+    refetchInterval: pollingEnabled ? FALLBACK_REFETCH_INTERVAL : false,
+    refetchIntervalInBackground: pollingEnabled,
+  } as const
 }
 
 class OrderChanged extends Error {
@@ -475,6 +455,7 @@ export function useBrowseQuery(options: BrowseQueryOptions & {
   const queryRevision = semanticQueryRevision(analysisQueryKey(options))
   const incoming = useMemo(() => new IncomingPages(), [JSON.stringify(queryKey)])
   const query = useInfiniteQuery<BrowseQueryPage, Error, BrowsePages, WindowRequestToken, BrowsePageParam>({
+    ...folderReadOptions(pollingEnabled),
     queryKey,
     meta: browseQueryMeta(options),
     structuralSharing: shareFieldData,
@@ -510,10 +491,6 @@ export function useBrowseQuery(options: BrowseQueryOptions & {
     staleTime: options.resumeWindow && queryClient.getQueryState(queryKey)?.dataUpdateCount ? Infinity : 0,
     gcTime: RECURSIVE_FOLDER_GC_TIME_MS,
     retry: (attempt, error) => !(error instanceof OrderChanged) && retryImageRead(1)(attempt, error),
-    retryDelay: (attempt) => Math.min(1000 * Math.pow(2, attempt), 5000),
-    refetchOnWindowFocus: false,
-    refetchInterval: pollingEnabled ? FALLBACK_REFETCH_INTERVAL : false,
-    refetchIntervalInBackground: pollingEnabled,
   })
 
   const { fetchPreviousPage, fetchNextPage, refetch } = query
@@ -560,25 +537,13 @@ type FolderObserverOptions = FolderQueryOptions & {
 }
 
 export function folderQueryOptions(path: string, pollingEnabled: boolean, options?: FolderObserverOptions) {
-  const folderOptions: GetFolderOptions = {
-    recursive: options?.recursive ?? false,
-    countOnly: options?.countOnly,
-    priority: options?.priority,
-    offset: options?.offset,
-    limit: options?.limit,
-  }
-  const recursiveQuery = !!folderOptions.recursive
+  const { enabled = true, ...folderOptions } = options ?? {}
   return queryOptions({
+    ...folderReadOptions(pollingEnabled),
     queryKey: folderQueryKey(path, folderOptions),
-    queryFn: () => fetchFolder(path, folderOptions),
-    enabled: options?.enabled ?? true,
-    staleTime: 10_000,
-    gcTime: recursiveQuery ? RECURSIVE_FOLDER_GC_TIME_MS : DEFAULT_FOLDER_GC_TIME_MS,
-    retry: retryImageRead(2),
-    retryDelay: (attempt) => Math.min(1000 * Math.pow(2, attempt), 5000),
-    refetchOnWindowFocus: false,
-    refetchInterval: pollingEnabled ? FALLBACK_REFETCH_INTERVAL : false,
-    refetchIntervalInBackground: pollingEnabled,
+    queryFn: () => api.getFolder(path, folderOptions),
+    enabled,
+    gcTime: folderOptions.recursive ? RECURSIVE_FOLDER_GC_TIME_MS : DEFAULT_FOLDER_GC_TIME_MS,
   })
 }
 
@@ -658,6 +623,7 @@ export function useFolderFacets(options: UseFolderFacetsOptions) {
   const queries = plan.map(({ source: facetFields, fields }): UseQueryOptions<BrowseFacetsPayload> => {
     const batchOptions = facetFields ? { ...queryOptions, facetFields } : queryOptions
     return {
+      ...folderReadOptions(pollingEnabled),
       queryKey: folderFacetsQueryKey(batchOptions),
       meta: browseQueryMeta(batchOptions),
       select: fields && fields !== facetFields ? data => selectFacetFields(data, fields) : undefined,
@@ -669,11 +635,6 @@ export function useFolderFacets(options: UseFolderFacetsOptions) {
       enabled,
       staleTime: analysisChannel === 'rating-options' ? 0 : 10_000,
       gcTime: RECURSIVE_FOLDER_GC_TIME_MS,
-      retry: retryImageRead(2),
-      retryDelay: (attempt: number) => Math.min(1000 * Math.pow(2, attempt), 5000),
-      refetchOnWindowFocus: false,
-      refetchInterval: pollingEnabled ? FALLBACK_REFETCH_INTERVAL : false,
-      refetchIntervalInBackground: pollingEnabled,
     }
   })
   const observers = useQueries({ queries })
@@ -839,66 +800,20 @@ export const folderCountQueryKey = (path: string) => ['folder-count', path] as c
 
 export function folderCountQueryOptions(path: string, pollingEnabled: boolean, options?: UseFolderCountOptions) {
   return queryOptions({
+    ...folderReadOptions(pollingEnabled),
     queryKey: folderCountQueryKey(path),
     queryFn: () => api.getFolderCount(path),
     enabled: options?.enabled ?? true,
-    staleTime: 10_000,
-    gcTime: DEFAULT_FOLDER_GC_TIME_MS,
-    retry: retryImageRead(2),
-    retryDelay: (attempt) => Math.min(1000 * Math.pow(2, attempt), 5000),
-    refetchOnWindowFocus: false,
-    refetchInterval: pollingEnabled ? FALLBACK_REFETCH_INTERVAL : false,
-    refetchIntervalInBackground: pollingEnabled,
   })
 }
 
 export function useFolderFields(path: string, options?: UseFolderCountOptions) {
   return useQuery<BrowseFieldCapabilitiesPayload>({
+    ...folderReadOptions(false),
     queryKey: ['folder-fields', normalizeSearchScopePath(path)] as const,
     structuralSharing: shareFieldData,
     queryFn: () => api.getFolderFields(path),
     enabled: options?.enabled ?? true,
     staleTime: 30_000,
-    gcTime: DEFAULT_FOLDER_GC_TIME_MS,
-    retry: retryImageRead(2),
-    retryDelay: (attempt) => Math.min(1000 * Math.pow(2, attempt), 5000),
-    refetchOnWindowFocus: false,
   })
-}
-
-export function usePrefetchFolder() {
-  const queryClient = useQueryClient()
-  
-  return (path: string, recursive = false) => {
-    const folderOptions: GetFolderOptions = { recursive }
-    queryClient.prefetchQuery({
-      queryKey: folderQueryKey(path, folderOptions),
-      queryFn: () => fetchFolder(path, folderOptions),
-      staleTime: 10_000,
-      gcTime: recursive ? RECURSIVE_FOLDER_GC_TIME_MS : DEFAULT_FOLDER_GC_TIME_MS,
-    })
-  }
-}
-
-export function useInvalidateFolder() {
-  const queryClient = useQueryClient()
-  
-  return (path: string, recursive = false) => {
-    queryClient.invalidateQueries({ queryKey: folderQueryKey(path, { recursive }) })
-  }
-}
-
-export function useOptimisticFolderUpdate() {
-  const queryClient = useQueryClient()
-  
-  return (
-    path: string,
-    updater: (old: BrowseFolderPayload | undefined) => BrowseFolderPayload | undefined,
-    recursive = false
-  ) => {
-    const key = folderQueryKey(path, { recursive })
-    const previous = queryClient.getQueryData<BrowseFolderPayload>(key)
-    queryClient.setQueryData<BrowseFolderPayload | undefined>(key, updater)
-    return () => queryClient.setQueryData(key, previous)
-  }
 }

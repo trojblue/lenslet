@@ -496,14 +496,8 @@ button.viewer-progress:has(small)::after { inset-block: -3px; }
 .sync-state-editing { color: var(--accent-hover); }
 
 .sync-indicator-card {
-  z-index: var(--z-menu);
   padding: 10px 12px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
   overflow-wrap: anywhere;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
   box-shadow: var(--shadow-md);
   user-select: text;
 }

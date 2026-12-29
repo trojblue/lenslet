@@ -35,27 +35,20 @@ type UseAppHashRoutingParams = {
   bumpRestoreGridToSelectionToken: () => void
 }
 
-export function useAppHashRouting({
-  current,
-  loaded,
-  setCurrent,
-  syncHistorySelection,
-  bumpRestoreGridToSelectionToken,
-}: UseAppHashRoutingParams): void {
-  const gallery = useLatestRef({ folder: current, loaded })
-  const syncHistorySelectionRef = useLatestRef(syncHistorySelection)
-  const bumpRestoreGridToSelectionTokenRef = useLatestRef(bumpRestoreGridToSelectionToken)
+export function useAppHashRouting(params: UseAppHashRoutingParams): void {
+  const gallery = useLatestRef(params)
 
   useLayoutEffect(() => {
     const applyHash = () => {
       const { folderTarget, imageTarget, directViewer } = readGalleryRoute()
-      syncHistorySelectionRef.current(imageTarget)
+      gallery.current.syncHistorySelection(imageTarget)
       // Forward can restore a viewer long after its page was discarded.
       // Reuse resident rows. A review of peer edits has its own order.
-      const changedFolder = gallery.current.folder !== folderTarget
+      const { current, loaded, setCurrent, bumpRestoreGridToSelectionToken } = gallery.current
+      const changedFolder = current !== folderTarget
       const anchorViewer = !!imageTarget && !window.history.state?.updates
-        && (directViewer || changedFolder || !gallery.current.loaded?.has(imageTarget))
-      if (anchorViewer && changedFolder) bumpRestoreGridToSelectionTokenRef.current()
+        && (directViewer || changedFolder || !loaded?.has(imageTarget))
+      if (anchorViewer && changedFolder) bumpRestoreGridToSelectionToken()
       setCurrent(folderTarget, anchorViewer)
     }
 
@@ -77,5 +70,5 @@ export function useAppHashRouting({
       window.removeEventListener('popstate', onPop)
       window.removeEventListener('hashchange', onHash)
     }
-  }, [bumpRestoreGridToSelectionTokenRef, gallery, setCurrent, syncHistorySelectionRef])
+  }, [gallery])
 }

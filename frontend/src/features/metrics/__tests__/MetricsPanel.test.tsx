@@ -5,6 +5,7 @@ import DerivedScorePanel from '../DerivedScorePanel'
 import { resolveScorePreviewState } from '../components/DerivedScoreCard'
 import ScoreFormula from '../components/ScoreFormula'
 import MetricsPanel from '../MetricsPanel'
+import { makeDerivedMetricSpec, makeItem } from '../../../lib/__tests__/fixtures'
 import type { BrowseFacetsPayload, BrowseItemPayload } from '../../../lib/types'
 import { evaluateBackendDerivedMetric, type DerivedMetricEvaluation } from '../model/derivedMetric'
 
@@ -23,18 +24,41 @@ function textContent(html: string): string {
   return html.replace(/<[^>]+>/g, '')
 }
 
-function makeItem(path: string, metrics?: BrowseItemPayload['metrics']): BrowseItemPayload {
-  return {
-    path,
-    name: path.split('/').pop() ?? path,
-    mime: 'image/jpeg',
-    width: 100,
-    height: 100,
-    size: 1,
-    has_thumbnail: true,
-    has_metadata: true,
-    metrics,
-  }
+type MetricsProps = ComponentProps<typeof MetricsPanel>
+type DerivedProps = ComponentProps<typeof DerivedScorePanel>
+const noop = () => {}
+
+function renderMetrics({ items, filteredItems = items ?? [], ...props }: Partial<MetricsProps> = {}) {
+  return renderToStaticMarkup(
+    <MetricsPanel
+      items={items ?? []}
+      filteredItems={filteredItems}
+      metricKeys={[]}
+      categoricalKeys={[]}
+      facetDemand={SINGLE_FIELD_DEMAND}
+      filters={{ and: [] }}
+      onSelectMetric={noop}
+      onFacetDemandAction={noop}
+      onChangeRange={noop}
+      onChangeCategoricalValues={noop}
+      onChangeFilters={noop}
+      {...props}
+    />,
+  )
+}
+
+function renderDerived(props: Partial<DerivedProps> = {}) {
+  return renderToStaticMarkup(
+    <DerivedScorePanel
+      items={[]}
+      metricKeys={[]}
+      categoricalKeys={[]}
+      derivedMetric={makeDerivedMetricEvaluation()}
+      onApplyDerivedMetric={noop}
+      onRankByDerivedMetric={noop}
+      {...props}
+    />,
+  )
 }
 
 function makeCategoricalFacets(key: string, values: string[]): BrowseFacetsPayload {
@@ -62,10 +86,7 @@ function makeCategoricalFacets(key: string, values: string[]): BrowseFacetsPaylo
 
 function makeScanPoisonItems(): BrowseItemPayload[] {
   return new Proxy(
-    [{
-      ...makeItem('/poison.jpg', { q1: 1 }),
-      categoricals: { group: 'poison' },
-    }],
+    [makeItem('/poison.jpg', { metrics: { q1: 1 }, categoricals: { group: 'poison' } })],
     {
       get(target, property, receiver) {
         if (property === Symbol.iterator) throw new Error('unexpected scan of item rows')
@@ -129,20 +150,20 @@ describe('MetricsPanel filtered counts', () => {
       { value: 'a', population_count: 800 },
     ] } },
   }
-  const render = (overrides: Partial<ComponentProps<typeof MetricsPanel>> = {}) => renderToStaticMarkup(
-    <MetricsPanel
-      items={makeScanPoisonItems()} filteredItems={makeScanPoisonItems()}
-      metricKeys={population.metric_keys} categoricalKeys={population.categorical_keys}
-      populationItemsComplete={false} filteredItemsComplete={false}
-      facets={population} filteredFacets={matches} facetDemand={SINGLE_FIELD_DEMAND}
-      filters={{ and: [] }} onSelectMetric={() => {}} onChangeRange={() => {}}
-      onChangeCategoricalValues={() => {}} onChangeFilters={() => {}} onFacetDemandAction={() => {}}
-      {...overrides}
-    />,
-  )
+  const render = (overrides: Partial<MetricsProps>) => renderMetrics({
+    items: makeScanPoisonItems(),
+    filteredItems: makeScanPoisonItems(),
+    metricKeys: population.metric_keys,
+    categoricalKeys: population.categorical_keys,
+    populationItemsComplete: false,
+    filteredItemsComplete: false,
+    facets: population,
+    filteredFacets: matches,
+    ...overrides,
+  })
 
   it('uses matching bins and valid counts for each field without scanning a partial page', () => {
-    const html = render({ selection: { items: [makeItem('/a.jpg', { score: 0.5 })] } })
+    const html = render({ selection: { items: [makeItem('/a.jpg', { metrics: { score: 0.5 } })] } })
     expect(html).toContain('Filtered: 1,120 of 2,600. Only images with a value for score are counted.')
     expect(html).toContain('Missing in 80 of 1,200 results.')
     expect(html).toContain('>80 missing</span>')
@@ -200,7 +221,7 @@ describe('MetricsPanel filtered counts', () => {
   })
 
   it('separates missing results, population and selected values for a category-only gallery', () => {
-    const items = [{ ...makeItem('/a.jpg'), categoricals: { run: 'a' } }, makeItem('/b.jpg')]
+    const items = [makeItem('/a.jpg', { categoricals: { run: 'a' } }), makeItem('/b.jpg')]
     const html = render({
       metricKeys: [], facets: { ...population, total_items: 2700 },
       filteredItemsComplete: true, filteredItems: items, selection: { items },
@@ -224,7 +245,7 @@ describe('MetricsPanel filtered counts', () => {
 
   it('keeps the selected category when a score is unavailable for this photo', () => {
     const key = '@derived/review'
-    const selected = { ...makeItem('/a.jpg'), categoricals: { run: 'a' } }
+    const selected = makeItem('/a.jpg', { categoricals: { run: 'a' } })
     const scored = { ...population, metric_keys: [key], metrics: { [key]: population.metrics.score } }
     const html = render({
       metricKeys: [key], selectedMetric: key, facets: scored, filteredFacets: scored,
@@ -241,7 +262,7 @@ describe('MetricsPanel filtered counts', () => {
       const html = render({
         selectedMetric: key, metricKeys: [key], categoricalKeys: [], validScoreKey: key,
         facetsState, facets: null, filteredFacets: null,
-        selection: { items: [makeItem('/a.jpg', { [key]: 99.53502278242395 })] },
+        selection: { items: [makeItem('/a.jpg', { metrics: { [key]: 99.53502278242395 } })] },
       })
       expect(html).toContain('Selected value: 99.53502278242395')
       expect(html).not.toContain('distribution from')
@@ -256,7 +277,7 @@ describe('MetricsPanel filtered counts', () => {
     expect(textContent(empty)).toContain('0 of 1,500')
     expect(render({ filteredFacets: null }).match(/Filtered: — of 2,600/g)).toHaveLength(2)
     const failed = render({
-      onRetry: () => {},
+      onRetry: noop,
       facetFieldStates: { metrics: { score: 'error' }, categoricals: { run: 'settled' } },
     })
     expect(failed).toContain('Filtered count unavailable. Population 2,600.')
@@ -273,7 +294,7 @@ describe('MetricsPanel filtered counts', () => {
     expect(render({ filteredFacets: population }).match(/Filtered: 2,600 of 2,600/g)).toHaveLength(2)
     const local = render({
       filteredItemsComplete: true,
-      filteredItems: [{ ...makeItem('/b.jpg', { score: 0.6 }), categoricals: { run: 'b' } }],
+      filteredItems: [makeItem('/b.jpg', { metrics: { score: 0.6 }, categoricals: { run: 'b' } })],
     })
     expect(local.match(/Filtered: 1 of 2,600/g)).toHaveLength(2)
     expect(textContent(local)).toContain('1 of 1,100')
@@ -282,70 +303,38 @@ describe('MetricsPanel filtered counts', () => {
 
 describe('MetricsPanel', () => {
   it('does not scan item rows while mounted inactive', () => {
-    const items = makeScanPoisonItems()
-    const demand = {
-      metric: { showAll: true, schemaRevision: 0, startIndex: 0, visibleKeys: ['q1'] },
+    const inactive = {
+      active: false,
+      items: makeScanPoisonItems(),
+      metricKeys: ['q1'],
+      categoricalKeys: ['group'],
+    }
+    const facetDemand = {
+      metric: { ...SINGLE_FIELD_DEMAND.metric, showAll: true, visibleKeys: ['q1'] },
       categorical: {
+        ...SINGLE_FIELD_DEMAND.categorical,
         showAll: true,
-        schemaRevision: 0,
-        startIndex: 0,
         selectedKey: 'group',
         visibleKeys: ['group'],
       },
     }
-
-    expect(() => renderToStaticMarkup(
-      <MetricsPanel
-        active={false}
-        items={items}
-        filteredItems={items}
-        metricKeys={['q1']}
-        categoricalKeys={['group']}
-        facetDemand={demand}
-        onSelectMetric={() => {}}
-        onFacetDemandAction={() => {}}
-        filters={{ and: [] }}
-        onChangeRange={() => {}}
-        onChangeCategoricalValues={() => {}}
-        onChangeFilters={() => {}}
-      />,
-    )).not.toThrow()
-
-    expect(() => renderToStaticMarkup(
-      <DerivedScorePanel
-        active={false}
-        items={items}
-        metricKeys={['q1']}
-        categoricalKeys={['group']}
-        derivedMetric={makeDerivedMetricEvaluation()}
-        onApplyDerivedMetric={() => {}}
-        onRankByDerivedMetric={() => {}}
-      />,
-    )).not.toThrow()
+    expect(() => renderMetrics({ ...inactive, facetDemand })).not.toThrow()
+    expect(() => renderDerived(inactive)).not.toThrow()
   })
 
-  it('renders metric filter options from the provided metric key schema', () => {
-    const items = [
-      makeItem('/a.jpg', { quality_score: 0.2 }),
-      makeItem('/b.jpg', { quality_score: 0.8 }),
+  function scoreItems(key: string, folder = '') {
+    return [
+      makeItem(folder + '/a.jpg', { metrics: { [key]: 0.2 } }),
+      makeItem(folder + '/b.jpg', { metrics: { [key]: 0.8 } }),
     ]
+  }
 
-    const html = renderToStaticMarkup(
-      <MetricsPanel
-        items={items}
-        filteredItems={items}
-        metricKeys={['quality_score']}
-        categoricalKeys={[]}
-        selectedMetric="quality_score"
-        facetDemand={SINGLE_FIELD_DEMAND}
-        onSelectMetric={() => {}}
-        onFacetDemandAction={() => {}}
-        filters={{ and: [] }}
-        onChangeRange={() => {}}
-        onChangeCategoricalValues={() => {}}
-        onChangeFilters={() => {}}
-      />,
-    )
+  it('renders metric filter options from the provided metric key schema', () => {
+    const html = renderMetrics({
+      items: scoreItems('quality_score'),
+      metricKeys: ['quality_score'],
+      selectedMetric: 'quality_score',
+    })
 
     expect(html).toContain('data-metric-selector')
     expect(html).not.toContain('data-categorical-selector')
@@ -356,25 +345,14 @@ describe('MetricsPanel', () => {
 
   it('renders categorical filter options when no numeric metrics are present', () => {
     const items = [
-      { ...makeItem('/a.jpg'), categoricals: { l0r_viewpoint_family: 'frontal' } },
-      { ...makeItem('/b.jpg'), categoricals: { l0r_viewpoint_family: 'profile' } },
+      makeItem('/a.jpg', { categoricals: { l0r_viewpoint_family: 'frontal' } }),
+      makeItem('/b.jpg', { categoricals: { l0r_viewpoint_family: 'profile' } }),
     ]
-
-    const html = renderToStaticMarkup(
-      <MetricsPanel
-        items={items}
-        filteredItems={items.slice(0, 1)}
-        metricKeys={[]}
-        categoricalKeys={['l0r_viewpoint_family']}
-        facetDemand={SINGLE_FIELD_DEMAND}
-        onSelectMetric={() => {}}
-        onFacetDemandAction={() => {}}
-        filters={{ and: [] }}
-        onChangeRange={() => {}}
-        onChangeCategoricalValues={() => {}}
-        onChangeFilters={() => {}}
-      />,
-    )
+    const html = renderMetrics({
+      items,
+      filteredItems: items.slice(0, 1),
+      categoricalKeys: ['l0r_viewpoint_family'],
+    })
 
     expect(html).toContain('data-categorical-selector')
     expect(html).not.toContain('data-metric-selector')
@@ -385,54 +363,21 @@ describe('MetricsPanel', () => {
     expect(html).toContain('Filtered: 1')
   })
 
-  it('renders categorical domains from facets instead of the loaded item page', () => {
-    const items = [
-      { ...makeItem('/a.jpg'), categoricals: { original_source: 'ptv03' } },
-      { ...makeItem('/b.jpg'), categoricals: { original_source: 'gt' } },
-    ]
+  const sourcePage = {
+    items: [
+      makeItem('/a.jpg', { categoricals: { original_source: 'ptv03' } }),
+      makeItem('/b.jpg', { categoricals: { original_source: 'gt' } }),
+    ],
+    categoricalKeys: ['original_source'],
+    populationItemsComplete: false,
+    filteredItemsComplete: false,
+  }
 
-    const html = renderToStaticMarkup(
-      <MetricsPanel
-        items={items}
-        filteredItems={items}
-        metricKeys={[]}
-        categoricalKeys={['original_source']}
-        facets={{
-          version: 1,
-          path: '/',
-          generated_at: 'test',
-          total_items: 4,
-          metric_keys: [],
-          categorical_keys: ['original_source'],
-          dependency_manifest: {
-            fields: [],
-            metric_keys: [],
-            categorical_keys: ['original_source'],
-            unknown: false,
-          },
-          metrics: {},
-          categoricals: {
-            original_source: {
-              values: [
-                { value: 'ptv03', population_count: 1 },
-                { value: 'gt', population_count: 1 },
-                { value: 'synthetic', population_count: 1 },
-                { value: 'rapidata', population_count: 1 },
-              ],
-            },
-          },
-        }}
-        populationItemsComplete={false}
-        filteredItemsComplete={false}
-        facetDemand={SINGLE_FIELD_DEMAND}
-        onSelectMetric={() => {}}
-        onFacetDemandAction={() => {}}
-        filters={{ and: [] }}
-        onChangeRange={() => {}}
-        onChangeCategoricalValues={() => {}}
-        onChangeFilters={() => {}}
-      />,
-    )
+  it('renders categorical domains from facets instead of the loaded item page', () => {
+    const html = renderMetrics({
+      ...sourcePage,
+      facets: makeCategoricalFacets('original_source', ['ptv03', 'gt', 'synthetic', 'rapidata']),
+    })
 
     expect(html).toContain('ptv03')
     expect(html).toContain('gt')
@@ -442,29 +387,11 @@ describe('MetricsPanel', () => {
   })
 
   it('does not use loaded-window categorical values when population is incomplete', () => {
-    const items = [
-      { ...makeItem('/a.jpg'), categoricals: { original_source: 'ptv03' } },
-      { ...makeItem('/b.jpg'), categoricals: { original_source: 'gt' } },
-    ]
-
-    const html = renderToStaticMarkup(
-      <MetricsPanel
-        items={items}
-        filteredItems={items.slice(0, 1)}
-        metricKeys={[]}
-        categoricalKeys={['original_source']}
-        facetsState="pending"
-        populationItemsComplete={false}
-        filteredItemsComplete={false}
-        facetDemand={SINGLE_FIELD_DEMAND}
-        onSelectMetric={() => {}}
-        onFacetDemandAction={() => {}}
-        filters={{ and: [] }}
-        onChangeRange={() => {}}
-        onChangeCategoricalValues={() => {}}
-        onChangeFilters={() => {}}
-      />,
-    )
+    const html = renderMetrics({
+      ...sourcePage,
+      filteredItems: sourcePage.items.slice(0, 1),
+      facetsState: 'pending',
+    })
 
     expect(html).not.toContain('ptv03')
     expect(html).not.toContain('title="gt"')
@@ -476,25 +403,9 @@ describe('MetricsPanel', () => {
   })
 
   it('distinguishes a pending, failed or empty field list and keeps ordinary filters usable', () => {
-    const render = (schemaRequest?: ComponentProps<typeof MetricsPanel>['schemaRequest']) => renderToStaticMarkup(
-      <MetricsPanel
-        items={[]}
-        filteredItems={[]}
-        metricKeys={[]}
-        categoricalKeys={[]}
-        schemaRequest={schemaRequest}
-        facetDemand={SINGLE_FIELD_DEMAND}
-        filters={{ and: [] }}
-        onSelectMetric={() => {}}
-        onFacetDemandAction={() => {}}
-        onChangeRange={() => {}}
-        onChangeCategoricalValues={() => {}}
-        onChangeFilters={() => {}}
-      />,
-    )
-    const pending = render({ state: 'pending' })
-    const failed = render({ state: 'error', retry: () => {}, retrying: false })
-    const empty = render()
+    const pending = renderMetrics({ schemaRequest: { state: 'pending' } })
+    const failed = renderMetrics({ schemaRequest: { state: 'error', retry: noop, retrying: false } })
+    const empty = renderMetrics()
     expect(pending).toMatch(/data-attributes-card[^>]*hidden/)
     expect(pending).not.toContain('No values found')
     expect(failed.match(/Retry loading fields/g)).toHaveLength(1)
@@ -507,25 +418,14 @@ describe('MetricsPanel', () => {
   })
 
   it('offers one retry at the first failed group unless local values are complete', () => {
-    const render = (metric: 'error' | 'settled', complete = false) => renderToStaticMarkup(
-      <MetricsPanel
-        items={[]}
-        filteredItems={[]}
-        metricKeys={['quality']}
-        categoricalKeys={['group']}
-        facetDemand={SINGLE_FIELD_DEMAND}
-        facetsState="error"
-        facetFieldStates={{ metrics: { quality: metric }, categoricals: { group: 'error' } }}
-        populationItemsComplete={complete}
-        onRetry={() => {}}
-        filters={{ and: [] }}
-        onSelectMetric={() => {}}
-        onFacetDemandAction={() => {}}
-        onChangeRange={() => {}}
-        onChangeCategoricalValues={() => {}}
-        onChangeFilters={() => {}}
-      />,
-    )
+    const render = (metric: 'error' | 'settled', complete = false) => renderMetrics({
+      metricKeys: ['quality'],
+      categoricalKeys: ['group'],
+      facetsState: 'error',
+      facetFieldStates: { metrics: { quality: metric }, categoricals: { group: 'error' } },
+      populationItemsComplete: complete,
+      onRetry: noop,
+    })
     const both = render('error')
     const categoryOnly = render('settled')
     expect(both.match(/Retry loading values/g)).toHaveLength(1)
@@ -536,77 +436,48 @@ describe('MetricsPanel', () => {
   })
 
   it('renders the derived score card even when no source inputs exist', () => {
-    const html = renderToStaticMarkup(
-      <DerivedScorePanel
-        items={[]}
-        metricKeys={[]}
-        categoricalKeys={[]}
-        derivedMetric={makeDerivedMetricEvaluation()}
-        onApplyDerivedMetric={() => {}}
-        onRankByDerivedMetric={() => {}}
-      />,
-    )
+    const html = renderDerived()
 
     expect(html).toContain('Derived Score')
     expect(html).toContain('No score inputs in this view.')
   })
 
   it('keeps selected values in reserved card regions instead of inserting a summary card', () => {
-    const items = [
-      makeItem('/Run 1/a.jpg', { quality_score: 0.2 }),
-      makeItem('/Run 1/b.jpg', { quality_score: 0.8 }),
-    ]
-    const render = (selectedItems: BrowseItemPayload[]) => renderToStaticMarkup(
-      <MetricsPanel
-        folder="/Run 1"
-        items={items}
-        filteredItems={items}
-        metricKeys={['quality_score']}
-        categoricalKeys={[]}
-        selection={{ items: selectedItems }}
-        selectedMetric="quality_score"
-        facetDemand={SINGLE_FIELD_DEMAND}
-        onSelectMetric={() => {}}
-        onFacetDemandAction={() => {}}
-        filters={{ and: [] }}
-        onChangeRange={() => {}}
-        onChangeCategoricalValues={() => {}}
-        onChangeFilters={() => {}}
-      />,
-    )
+    const items = scoreItems('quality_score', '/Run 1')
+    const render = (selected: BrowseItemPayload[]) => renderMetrics({
+      folder: '/Run 1',
+      items,
+      metricKeys: ['quality_score'],
+      selectedMetric: 'quality_score',
+      selection: { items: selected },
+    })
 
     const html = render(items)
     expect(html).not.toContain('Selected metrics')
     expect(html).toContain('2 selected')
     expect(html).toContain('data-metric-card-host="quality_score"')
     expect(render(items.slice(0, 1))).not.toContain('in Run 1')
-    const update = render([makeItem('/Run 10/a.jpg', { quality_score: 0.4 })])
+    const update = render([makeItem('/Run 10/a.jpg', { metrics: { quality_score: 0.4 } })])
     expect(update).toContain('in Run 1')
     expect(update).toContain('Selected value: 0.4')
   })
 
+  const scoreSpec = makeDerivedMetricSpec({ id: 'score_v1', name: 'new_score' })
+  const categoricalScore = {
+    items: [makeItem('/a.jpg', { categoricals: { dataset_from: 'partial-only' } })],
+    metricKeys: ['q1'],
+    categoricalKeys: ['dataset_from'],
+    populationItemsComplete: false,
+    derivedMetric: makeDerivedMetricEvaluation({
+      spec: {
+        ...scoreSpec,
+        categoricalTerms: [{ key: 'dataset_from', value: 'custom', weight: 1 }],
+      },
+    }),
+  }
+
   it('keeps the derived categorical value control app-owned across facet states', () => {
-    const html = renderToStaticMarkup(
-      <DerivedScorePanel
-        items={[{ ...makeItem('/a.jpg'), categoricals: { dataset_from: 'partial-only' } }]}
-        metricKeys={['q1']}
-        categoricalKeys={['dataset_from']}
-        facetsState="pending"
-        populationItemsComplete={false}
-        derivedMetric={makeDerivedMetricEvaluation({
-          spec: {
-            version: 1,
-            id: 'score_v1',
-            name: 'new_score',
-            intercept: 0,
-            numericTerms: [{ key: 'q1', weight: 1, missing: 'invalid', zNormalize: false }],
-            categoricalTerms: [{ key: 'dataset_from', value: 'custom', weight: 1 }],
-          },
-        })}
-        onApplyDerivedMetric={() => {}}
-        onRankByDerivedMetric={() => {}}
-      />,
-    )
+    const html = renderDerived({ ...categoricalScore, facetsState: 'pending' })
 
     expect(html).toContain('data-facet-state="pending"')
     expect(html).toContain('role="combobox"')
@@ -615,32 +486,11 @@ describe('MetricsPanel', () => {
   })
 
   it('distinguishes explicit empty Derived facets from partial local errors', () => {
-    const derivedMetric = makeDerivedMetricEvaluation({
-      spec: {
-        version: 1,
-        id: 'score_v1',
-        name: 'new_score',
-        intercept: 0,
-        numericTerms: [{ key: 'q1', weight: 1, missing: 'invalid', zNormalize: false }],
-        categoricalTerms: [{ key: 'dataset_from', value: 'custom', weight: 1 }],
-      },
+    const render = (props: Partial<DerivedProps>) => renderDerived({
+      ...categoricalScore,
+      onRetry: noop,
+      ...props,
     })
-    const render = (props: Partial<ComponentProps<typeof DerivedScorePanel>>) => (
-      renderToStaticMarkup(
-        <DerivedScorePanel
-          items={[{ ...makeItem('/a.jpg'), categoricals: { dataset_from: 'partial-only' } }]}
-          metricKeys={['q1']}
-          categoricalKeys={['dataset_from']}
-          populationItemsComplete={false}
-          derivedMetric={derivedMetric}
-          onRetry={() => {}}
-          onApplyDerivedMetric={() => {}}
-          onRankByDerivedMetric={() => {}}
-          {...props}
-        />,
-      )
-    )
-
     const empty = render({ facets: makeCategoricalFacets('dataset_from', []) })
     const error = render({ facetsState: 'error' })
 
@@ -658,27 +508,13 @@ describe('MetricsPanel', () => {
   })
 
   it('keeps Derived numeric histograms pending until population facets settle', () => {
-    const html = renderToStaticMarkup(
-      <DerivedScorePanel
-        items={[makeItem('/partial.jpg', { q1: 0.5 })]}
-        metricKeys={['q1']}
-        categoricalKeys={[]}
-        facetsState="pending"
-        populationItemsComplete={false}
-        derivedMetric={makeDerivedMetricEvaluation({
-          spec: {
-            version: 1,
-            id: 'score_v1',
-            name: 'new_score',
-            intercept: 0,
-            numericTerms: [{ key: 'q1', weight: 1, missing: 'invalid', zNormalize: false }],
-            categoricalTerms: [],
-          },
-        })}
-        onApplyDerivedMetric={() => {}}
-        onRankByDerivedMetric={() => {}}
-      />,
-    )
+    const html = renderDerived({
+      items: [makeItem('/partial.jpg', { metrics: { q1: 0.5 } })],
+      metricKeys: ['q1'],
+      facetsState: 'pending',
+      populationItemsComplete: false,
+      derivedMetric: makeDerivedMetricEvaluation({ spec: scoreSpec }),
+    })
 
     expect(html).toContain('data-derived-metric-histogram="q1" data-facet-state="pending"')
     expect(html).toContain('Loading values…')
@@ -699,8 +535,8 @@ describe('MetricsPanel', () => {
   it('plots the actual normalized scores for the loaded rows and reports full scoring coverage', () => {
     const key = '@derived/score'
     const items = [
-      makeItem('/a.jpg', { quality: 2, [key]: -1.25 }),
-      makeItem('/b.jpg', { quality: 3, [key]: -0.5 }),
+      makeItem('/a.jpg', { metrics: { quality: 2, [key]: -1.25 } }),
+      makeItem('/b.jpg', { metrics: { quality: 3, [key]: -0.5 } }),
     ]
     const score = evaluateBackendDerivedMetric({
       items, metricKeys: ['quality'], categoricalKeys: [],
@@ -716,62 +552,58 @@ describe('MetricsPanel', () => {
       },
     })
     const distribution = { min: -2, max: 2, bins: [300, 500], count: 800 }
-    const render = (
-      rows: BrowseItemPayload[], appliedScoreHistogram?: typeof distribution, applied = score,
-      facetsState: 'error' | 'settled' = 'settled',
-    ) => renderToStaticMarkup(
-      <DerivedScorePanel
-        items={rows}
-        metricKeys={score.metricKeys}
-        categoricalKeys={[]}
-        populationItemsComplete={false}
-        backendAuthoritative
-        derivedMetric={applied}
-        appliedScoreHistogram={appliedScoreHistogram}
-        facetsState={facetsState}
-        onRetry={() => {}}
-        onApplyDerivedMetric={() => {}}
-        onRankByDerivedMetric={() => {}}
-      />,
-    )
-    const html = render(items)
+    const render = (props: Partial<DerivedProps> = {}) => renderDerived({
+      items,
+      metricKeys: score.metricKeys,
+      populationItemsComplete: false,
+      backendAuthoritative: true,
+      derivedMetric: score,
+      facetsState: 'settled',
+      onRetry: noop,
+      ...props,
+    })
+    const html = render()
     expect(html).toContain('Contrast distribution from -1.25 to -0.5')
     expect(html).toContain('Scored 800 of 1,200.')
     expect(html).toContain('Preview of 2 loaded images')
-    const tail = render([makeItem('/unscored.jpg')])
+    const tail = render({ items: [makeItem('/unscored.jpg')] })
     expect(tail).toContain('No scores in loaded images')
     expect(tail).toContain('Preview of 1 loaded image')
     expect(tail).toContain('Scored 800 of 1,200.')
-    const draft = render([], undefined, { ...score, definitionIdentity: null })
+    const draft = render({ items: [], derivedMetric: { ...score, definitionIdentity: null } })
     expect(draft).toContain('No loaded images to preview')
     expect(draft).not.toContain('No matching images')
-    const empty = render([], undefined, { ...score, totalItems: 0 })
+    const empty = render({ items: [], derivedMetric: { ...score, totalItems: 0 } })
     expect(empty).toContain('No matching images')
     expect(empty).not.toContain('loaded images')
-    const missing = render([makeItem('/missing.jpg')], undefined, {
-      ...score, validCount: 0, invalidCount: 1200,
+    const missing = render({
+      items: [makeItem('/missing.jpg')],
+      derivedMetric: { ...score, validCount: 0, invalidCount: 1200 },
     })
     expect(missing).toContain('Scored 0 of 1,200.')
     expect(missing).toContain('No scores to preview')
 
-    const ranked = render([makeItem('/unscored.jpg')], distribution)
+    const ranked = render({ items: [makeItem('/unscored.jpg')], appliedScoreHistogram: distribution })
     expect(ranked).toContain('Contrast distribution from -2 to 2')
     expect(ranked).toContain('Scored 800 of 1,200.')
     expect(ranked).not.toContain('loaded image')
-    const filtered = render(items, { ...distribution, bins: [180, 60], count: 240 })
+    const filtered = render({ appliedScoreHistogram: { ...distribution, bins: [180, 60], count: 240 } })
     expect(filtered).toContain('240 matching scores')
     expect(filtered).toContain('Scored 800 of 1,200.')
 
     // A failed input request needs recovery even when the score chart
     // arrived independently. A partial local sample cannot stand in for it.
-    const inputError = render(items, distribution, score, 'error')
+    const inputError = render({ appliedScoreHistogram: distribution, facetsState: 'error' })
     expect(inputError).toContain('data-derived-metric-histogram="quality" data-facet-state="error"')
     expect(inputError).toContain('Contrast distribution from -2 to 2')
     expect(inputError.match(/Retry loading values/g)).toHaveLength(1)
-    expect(render(items, undefined, score, 'error')).not.toContain('Contrast distribution from')
+    expect(render({ facetsState: 'error' })).not.toContain('Contrast distribution from')
 
     // The key stays the same when a draft changes the definition.
-    const edited = render(items, distribution, { ...score, definitionIdentity: 'previous' })
+    const edited = render({
+      appliedScoreHistogram: distribution,
+      derivedMetric: { ...score, definitionIdentity: 'previous' },
+    })
     expect(edited).not.toContain('Contrast distribution from -2 to 2')
     expect(edited).toContain('Preview of 2 loaded images')
   })
@@ -794,19 +626,14 @@ describe('MetricsPanel', () => {
     })).toBe('empty')
   })
 
-  it('allows backend ranking without loading every source metric into card entities', () => {
-    const html = renderToStaticMarkup(
-      <DerivedScorePanel
-        items={[makeItem('/a.jpg')]}
-        metricKeys={['q1']}
-        categoricalKeys={[]}
-        derivedMetric={makeDerivedMetricEvaluation()}
-        backendAuthoritative
-        onApplyDerivedMetric={() => {}}
-        onRankByDerivedMetric={() => {}}
-      />,
-    )
+  const backendScore = {
+    items: [makeItem('/a.jpg')],
+    metricKeys: ['q1'],
+    backendAuthoritative: true,
+  }
 
+  it('allows backend ranking without loading every source metric into card entities', () => {
+    const html = renderDerived(backendScore)
     const rankButton = html.match(/<button[^>]*data-derived-score-rank[^>]*>/)?.[0]
     expect(rankButton).toBeDefined()
     expect(rankButton).not.toContain('disabled')
@@ -821,7 +648,7 @@ describe('MetricsPanel', () => {
       <ScoreFormula
         active code={code} termCount={termCount}
         editing={!updating} updating={updating} invalid={false}
-        onEdit={() => {}} onUpdate={() => {}} onRevert={() => {}}
+        onEdit={noop} onUpdate={noop} onRevert={noop}
       />,
     ).match(/<textarea[^>]*>/)?.[0]
 
@@ -833,28 +660,19 @@ describe('MetricsPanel', () => {
   })
 
   it('settles unavailable score inputs without waiting for nonexistent facet requests', () => {
-    const html = renderToStaticMarkup(
-      <DerivedScorePanel
-        items={[makeItem('/a.jpg')]}
-        metricKeys={['q1']}
-        categoricalKeys={[]}
-        populationItemsComplete={false}
-        facetFieldStates={{ metrics: {}, categoricals: {} }}
-        derivedMetric={makeDerivedMetricEvaluation({
-          spec: {
-            version: 1,
-            id: 'stale_score',
-            name: 'Stale score',
-            intercept: 0,
-            numericTerms: [{ key: 'q_old', weight: 1, missing: 'zero', zNormalize: false }],
-            categoricalTerms: [{ key: 'light', value: 'Dark', weight: 1 }],
-          },
-        })}
-        backendAuthoritative
-        onApplyDerivedMetric={() => {}}
-        onRankByDerivedMetric={() => {}}
-      />,
-    )
+    const html = renderDerived({
+      ...backendScore,
+      populationItemsComplete: false,
+      facetFieldStates: { metrics: {}, categoricals: {} },
+      derivedMetric: makeDerivedMetricEvaluation({
+        spec: makeDerivedMetricSpec({
+          id: 'stale_score',
+          name: 'Stale score',
+          numericTerms: [{ key: 'q_old', weight: 1, missing: 'zero', zNormalize: false }],
+          categoricalTerms: [{ key: 'light', value: 'Dark', weight: 1 }],
+        }),
+      }),
+    })
 
     const rankButton = html.match(/<button[^>]*data-derived-score-rank[^>]*>/)?.[0]
     expect(rankButton).toBeDefined()
@@ -867,28 +685,13 @@ describe('MetricsPanel', () => {
   })
 
   it('uses derived metric display names in primary metric labels', () => {
-    const items = [
-      makeItem('/a.jpg', { '@derived/rubric_1': 0.2 }),
-      makeItem('/b.jpg', { '@derived/rubric_1': 0.8 }),
-    ]
-
-    const html = renderToStaticMarkup(
-      <MetricsPanel
-        items={items}
-        filteredItems={items}
-        metricKeys={['@derived/rubric_1']}
-        categoricalKeys={[]}
-        metricDisplayNames={{ '@derived/rubric_1': 'Rubric score' }}
-        selectedMetric="@derived/rubric_1"
-        facetDemand={SINGLE_FIELD_DEMAND}
-        onSelectMetric={() => {}}
-        onFacetDemandAction={() => {}}
-        filters={{ and: [] }}
-        onChangeRange={() => {}}
-        onChangeCategoricalValues={() => {}}
-        onChangeFilters={() => {}}
-      />,
-    )
+    const key = '@derived/rubric_1'
+    const html = renderMetrics({
+      items: scoreItems(key),
+      metricKeys: [key],
+      metricDisplayNames: { [key]: 'Rubric score' },
+      selectedMetric: key,
+    })
 
     expect(html).toContain('Rubric score')
     expect(html).not.toContain('>@derived/rubric_1<')

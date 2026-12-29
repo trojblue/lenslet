@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from scripts.browser.gui_jitter.fixtures import METRICS_FIXTURE_ROW_COUNT
 from scripts.browser.gui_jitter.grid_dom import open_metrics_panel
@@ -10,12 +10,16 @@ from scripts.browser.gui_jitter.metrics_controls import (
     capture_dropdown_first_paint as _capture_dropdown_first_paint,
     collapse_left_panel_with_focus_check as _collapse_left_panel_with_focus_check,
     exercise_operator_dropdowns as _exercise_operator_dropdowns,
+    switch_left_tool,
+    wait_for_left_tool,
 )
 from scripts.browser.gui_jitter.metrics_controller import (
     configure_facets as _configure_facets,
+    facet_offsets,
     hold_facet,
     install_facet_controller as _install_controlled_facets,
     release_facet,
+    wait_for_facet_event,
 )
 from scripts.browser.gui_jitter.metrics_counts import exercise_filtered_counts
 from scripts.browser.gui_jitter.metrics_derived import (
@@ -32,16 +36,18 @@ from scripts.browser.gui_jitter.metrics_schema import (
     exercise_metric_schema_transitions,
     exercise_panel_projection,
     exercise_projection_retry,
+    wait_for_metric_range,
 )
 from scripts.browser.gui_jitter.metrics_trace import (
     requested_field_ownership_violations as _requested_field_ownership_violations,
     single_field_reset_summary as _single_field_reset_summary,
     summarize_trace as _summarize_trace,
-    target_field_trace_summary as _target_field_trace_summary,
+    target_field_trace_summary as _target_facet_trace_summary,
     virtual_card_continuity_violations as _virtual_card_continuity_violations,
     virtual_field_reset_summary as _virtual_field_reset_summary,
 )
 from scripts.browser.gui_jitter.painted_frames import (
+    index_painted_frames,
     mark_painted_frame_action,
     start_painted_frame_trace,
     stop_painted_frame_trace,
@@ -63,11 +69,6 @@ FACET_SELECTORS = {
     "categorical_clear": "[data-categorical-card] [data-card-action='clear']",
     "next_control": "[data-attributes-card]",
 }
-FACET_REQUIRED_SELECTORS = (
-    "categorical_card",
-    "categorical_selector",
-    "next_control",
-)
 METRIC_FACET_SELECTORS = {
     "metric_card": "[data-metric-card-host]",
     "metric_selector": "[data-metric-selector]",
@@ -77,11 +78,6 @@ METRIC_FACET_SELECTORS = {
     "metric_max": "[data-metric-card-host] input[aria-label$=' maximum']",
     "next_control": "[data-categorical-selector]",
 }
-METRIC_FACET_REQUIRED_SELECTORS = (
-    "metric_card",
-    "metric_selector",
-    "next_control",
-)
 SELECTION_SELECTORS = {
     "metric_card": "[data-metric-histogram-card]",
     "categorical_selector": "[data-categorical-selector]",
@@ -96,24 +92,22 @@ class MetricsProbeFailure(SmokeFailure):
         self.evidence = evidence
 
 
+_FIELD_TRIGGERS = {
+    "Metric": '[data-metric-selector] button[aria-haspopup="listbox"]',
+    "Categorical": '[data-categorical-selector] button[aria-haspopup="listbox"]',
+    "Categorical field 1": '[data-derived-categorical-key="0"] button[aria-haspopup="listbox"]',
+}
+
+
 def _wait_for_metrics_ready(page: Any, timeout_ms: float) -> None:
     page.wait_for_function(
-        """() => Boolean(
-          document.querySelector('[data-metric-selector] button[aria-haspopup="listbox"]')
-          && document.querySelector('[data-categorical-selector] button[aria-haspopup="listbox"]')
-        )""",
+        "selectors => selectors.every(selector => document.querySelector(selector))",
+        arg=[_FIELD_TRIGGERS["Metric"], _FIELD_TRIGGERS["Categorical"]],
         timeout=timeout_ms,
     )
-    metric_trigger = page.locator(
-        '[data-metric-selector] button[aria-haspopup="listbox"]'
-    ).first
-    if metric_trigger.inner_text().strip() != "quality_score":
-        _select_dropdown_option(page, '[data-metric-selector] button', "Metric", "quality_score")
-    categorical_trigger = page.locator(
-        '[data-categorical-selector] button[aria-haspopup="listbox"]'
-    ).first
-    if categorical_trigger.inner_text().strip() != "dataset_from":
-        _select_dropdown_option(page, '[data-categorical-selector] button', "Categorical", "dataset_from")
+    for label, field in (("Metric", "quality_score"), ("Categorical", "dataset_from")):
+        if page.locator(_FIELD_TRIGGERS[label]).first.inner_text().strip() != field:
+            _select_dropdown_option(page, label, field)
     page.wait_for_function(
         """(rowCount) => {
           const metric = document.querySelector('[data-metric-histogram-card="quality_score"]');
@@ -131,13 +125,12 @@ def _wait_for_metrics_ready(page: Any, timeout_ms: float) -> None:
 
 def _select_dropdown_option(
     page: Any,
-    trigger_selector: str,
     aria_label: str,
     value: str,
     *,
     action_id: str | None = None,
 ) -> None:
-    trigger = page.locator(trigger_selector).first
+    trigger = page.locator(_FIELD_TRIGGERS[aria_label]).first
     trigger.scroll_into_view_if_needed()
     trigger.click()
     panel = page.locator(f'[role="listbox"][aria-label="{aria_label}"]').first
@@ -154,135 +147,34 @@ def _select_dropdown_option(
     option.click()
 
 
-def _wait_for_categorical_state(
-    page: Any,
-    field: str,
-    state: str,
-    timeout_ms: float,
+def _wait_for_field_request(
+    page: Any, kind: Literal["metric", "categorical"], field: str, timeout_ms: float,
 ) -> None:
     page.wait_for_function(
-        """expected => {
-          const selector = document.querySelector('[data-categorical-selector] button');
-          const card = document.querySelector('[data-categorical-card]');
-          return selector instanceof HTMLButtonElement
-            && card instanceof HTMLElement
-            && (selector.textContent || '').trim() === expected.field
-            && card.getAttribute('data-categorical-card') === expected.field
-            && card.getAttribute('data-facet-state') === expected.state;
+        """([selector, field]) => {
+          const trigger = document.querySelector(selector);
+          return trigger instanceof HTMLElement && trigger.dataset.facetRequestedField === field;
         }""",
-        arg={"field": field, "state": state},
+        arg=[f"[data-{kind}-selector]", field],
         timeout=timeout_ms,
     )
 
 
-def _wait_for_categorical_request(page: Any, field: str, timeout_ms: float) -> None:
+def _wait_for_field_state(
+    page: Any, kind: Literal["metric", "categorical"], field: str, state: str, timeout_ms: float,
+) -> None:
+    attribute = "data-metric-card-host" if kind == "metric" else "data-categorical-card"
     page.wait_for_function(
-        """field => {
-          const selector = document.querySelector('[data-categorical-selector]');
-          return selector instanceof HTMLElement
-            && selector.getAttribute('data-facet-requested-field') === field;
+        """([trigger, attribute, field, state]) => {
+          const selector = document.querySelector(trigger);
+          const card = document.querySelector("[" + attribute + "]");
+          return selector instanceof HTMLButtonElement && card instanceof HTMLElement
+            && selector.textContent.trim() === field
+            && card.getAttribute(attribute) === field
+            && card.dataset.facetState === state;
         }""",
-        arg=field,
+        arg=[f"[data-{kind}-selector] button", attribute, field, state],
         timeout=timeout_ms,
-    )
-
-
-def _wait_for_categorical_network_request(page: Any, field: str, timeout_ms: float) -> None:
-    page.wait_for_function(
-        """field => window.__lensletFacetController?.requests?.some(
-          request => request.categoricalFields.includes(field),
-        )""",
-        arg=field,
-        timeout=timeout_ms,
-    )
-
-
-def _wait_for_categorical_network_completion(page: Any, field: str, timeout_ms: float) -> None:
-    page.wait_for_function(
-        """field => window.__lensletFacetController?.completions?.some(
-          request => request.categoricalFields.includes(field),
-        )""",
-        arg=field,
-        timeout=timeout_ms,
-    )
-
-
-def _wait_for_metric_state(page: Any, field: str, state: str, timeout_ms: float) -> None:
-    page.wait_for_function(
-        """expected => {
-          const selector = document.querySelector('[data-metric-selector] button');
-          const card = document.querySelector('[data-metric-card-host]');
-          return selector instanceof HTMLButtonElement
-            && card instanceof HTMLElement
-            && (selector.textContent || '').trim() === expected.field
-            && card.getAttribute('data-metric-card-host') === expected.field
-            && card.getAttribute('data-facet-state') === expected.state;
-        }""",
-        arg={"field": field, "state": state},
-        timeout=timeout_ms,
-    )
-
-
-def _wait_for_metric_request(page: Any, field: str, timeout_ms: float) -> None:
-    page.wait_for_function(
-        """field => document.querySelector('[data-metric-selector]')
-          ?.getAttribute('data-facet-requested-field') === field""",
-        arg=field,
-        timeout=timeout_ms,
-    )
-
-
-def _target_facet_trace_summary(
-    trace: dict[str, Any],
-    *,
-    previous_field: str,
-    field: str,
-    terminal_state: str,
-    forbidden_texts: tuple[str, ...],
-    expected_text: str,
-    max_delta_px: float,
-) -> dict[str, Any]:
-    return _target_field_trace_summary(
-        trace,
-        action_id=f"select-{field}",
-        anchor_names=("categorical_card", "next_control"),
-        card_attribute="data-categorical-card",
-        card_surface="categorical_card",
-        previous_field=previous_field,
-        field=field,
-        field_label=field,
-        required_names=FACET_REQUIRED_SELECTORS,
-        selector_surface="categorical_selector",
-        terminal_state=terminal_state,
-        forbidden_texts=forbidden_texts,
-        expected_text=expected_text,
-        max_delta_px=max_delta_px,
-    )
-
-
-def _target_metric_trace_summary(
-    trace: dict[str, Any],
-    *,
-    previous_field: str,
-    field: str,
-    max_delta_px: float,
-) -> dict[str, Any]:
-    return _target_field_trace_summary(
-        trace,
-        action_id=f"select-metric-{field}",
-        anchor_names=("metric_card", "next_control"),
-        card_attribute="data-metric-card-host",
-        card_surface="metric_card",
-        previous_field=previous_field,
-        field=field,
-        field_label=f"metric {field}",
-        required_names=METRIC_FACET_REQUIRED_SELECTORS,
-        selector_surface="metric_selector",
-        terminal_state="ready",
-        forbidden_texts=(),
-        expected_text=f"Population: {METRICS_FIXTURE_ROW_COUNT:,}",
-        metric_domains={previous_field: ("0", "1"), field: ("10", "20")},
-        max_delta_px=max_delta_px,
     )
 
 
@@ -339,31 +231,25 @@ def _exercise_metric_field_transition(
         phase="metric_contrast_score",
         selectors=METRIC_FACET_SELECTORS,
     )
-    _select_dropdown_option(
-        page,
-        "[data-metric-selector] button[aria-haspopup='listbox']",
-        "Metric",
-        "contrast_score",
-        action_id="select-metric-contrast_score",
-    )
-    _wait_for_metric_request(page, "contrast_score", timeout_ms)
-    _wait_for_metric_state(page, "contrast_score", "ready", timeout_ms)
+    _select_dropdown_option(page, "Metric", "contrast_score", action_id="select-metric-contrast_score")
+    _wait_for_field_request(page, "metric", "contrast_score", timeout_ms)
+    _wait_for_field_state(page, "metric", "contrast_score", "ready", timeout_ms)
     page.wait_for_timeout(80)
     trace = stop_painted_frame_trace(page)
     _configure_facets(page, delays={}, metricRanges={})
-    summary = _target_metric_trace_summary(
+    summary = _target_facet_trace_summary(
         trace,
+        kind="metric",
+        terminal_state="ready",
+        forbidden_texts=(),
+        expected_text=f"Population: {METRICS_FIXTURE_ROW_COUNT:,}",
+        metric_domains={"quality_score": ("0", "1"), "contrast_score": ("10", "20")},
         previous_field="quality_score",
         field="contrast_score",
         max_delta_px=max_delta_px,
     )
-    _select_dropdown_option(
-        page,
-        "[data-metric-selector] button[aria-haspopup='listbox']",
-        "Metric",
-        "quality_score",
-    )
-    _wait_for_metric_state(page, "quality_score", "ready", timeout_ms)
+    _select_dropdown_option(page, "Metric", "quality_score")
+    _wait_for_field_state(page, "metric", "quality_score", "ready", timeout_ms)
     return summary
 
 
@@ -389,15 +275,9 @@ def _exercise_facet_transitions(page: Any, max_delta_px: float, timeout_ms: floa
             phase=f"facet_{field}",
             selectors=FACET_SELECTORS,
         )
-        _select_dropdown_option(
-            page,
-            "[data-categorical-selector] button[aria-haspopup='listbox']",
-            "Categorical",
-            field,
-            action_id=f"select-{field}",
-        )
-        _wait_for_categorical_request(page, field, timeout_ms)
-        _wait_for_categorical_state(page, field, terminal_state, timeout_ms)
+        _select_dropdown_option(page, "Categorical", field, action_id=f"select-{field}")
+        _wait_for_field_request(page, "categorical", field, timeout_ms)
+        _wait_for_field_state(page, "categorical", field, terminal_state, timeout_ms)
         page.wait_for_timeout(80)
         trace = stop_painted_frame_trace(page)
         phases[field] = _target_facet_trace_summary(
@@ -425,26 +305,15 @@ def _exercise_facet_transitions(page: Any, max_delta_px: float, timeout_ms: floa
         phase="facet_rapid_abc",
         selectors=FACET_SELECTORS,
     )
-    _select_dropdown_option(
-        page,
-        "[data-categorical-selector] button[aria-haspopup='listbox']",
-        "Categorical",
-        "late_group",
-    )
-    _wait_for_categorical_request(page, "late_group", timeout_ms)
-    _wait_for_categorical_network_request(page, "late_group", timeout_ms)
-    _select_dropdown_option(
-        page,
-        "[data-categorical-selector] button[aria-haspopup='listbox']",
-        "Categorical",
-        "derived_group",
-        action_id="select-derived_group",
-    )
-    _wait_for_categorical_request(page, "derived_group", timeout_ms)
-    _wait_for_categorical_state(page, "derived_group", "ready", timeout_ms)
+    _select_dropdown_option(page, "Categorical", "late_group")
+    _wait_for_field_request(page, "categorical", "late_group", timeout_ms)
+    wait_for_facet_event(page, "requests", "categorical", "late_group", timeout_ms)
+    _select_dropdown_option(page, "Categorical", "derived_group", action_id="select-derived_group")
+    _wait_for_field_request(page, "categorical", "derived_group", timeout_ms)
+    _wait_for_field_state(page, "categorical", "derived_group", "ready", timeout_ms)
     release_facet(page)
-    _wait_for_categorical_network_completion(page, "late_group", timeout_ms)
-    _wait_for_categorical_state(page, "derived_group", "ready", timeout_ms)
+    wait_for_facet_event(page, "completions", "categorical", "late_group", timeout_ms)
+    _wait_for_field_state(page, "categorical", "derived_group", "ready", timeout_ms)
     network_supersession = page.evaluate(
         """() => {
           const controller = window.__lensletFacetController;
@@ -492,24 +361,14 @@ def _wait_for_selection_count(page: Any, count: int, timeout_ms: float) -> None:
     )
 
 
-def _exercise_selection_and_virtualization(
+def _exercise_metric_selection(
     page: Any,
     max_delta_px: float,
     timeout_ms: float,
 ) -> dict[str, Any]:
-    _select_dropdown_option(
-        page,
-        "[data-categorical-selector] button[aria-haspopup='listbox']",
-        "Categorical",
-        "review_group",
-    )
-    _wait_for_categorical_state(page, "review_group", "ready", timeout_ms)
-    _select_dropdown_option(
-        page,
-        "[data-metric-selector] button[aria-haspopup='listbox']",
-        "Metric",
-        "quality_score",
-    )
+    _select_dropdown_option(page, "Categorical", "review_group")
+    _wait_for_field_state(page, "categorical", "review_group", "ready", timeout_ms)
+    _select_dropdown_option(page, "Metric", "quality_score")
     metric_card = page.locator('[data-metric-histogram-card="quality_score"]').first
     metric_card.scroll_into_view_if_needed()
     start_painted_frame_trace(
@@ -561,20 +420,17 @@ def _exercise_selection_and_virtualization(
     if selection["selected_overlay_count"] == 0:
         selection["violations"].append("multi-selection did not stay in the histogram SVG overlay")
 
+    return selection
+
+
+def _exercise_categorical_list(page: Any, max_delta_px: float, timeout_ms: float) -> dict[str, Any]:
     _configure_facets(
         page,
         delays={"dataset_from": 450},
         emptyFields=["dataset_from"],
         categoryFields=[],
     )
-    categorical_request_count = page.evaluate(
-        """() => (window.__lensletFacetController?.requests || [])
-          .filter(request => request.categoricalFields.includes('dataset_from')).length"""
-    )
-    categorical_completion_count = page.evaluate(
-        """() => (window.__lensletFacetController?.completions || [])
-          .filter(request => request.categoricalFields.includes('dataset_from')).length"""
-    )
+    requests, completions = facet_offsets(page)
     categorical_virtual_selectors = {
         "metrics_panel": "[data-metrics-panel]",
         "categorical_virtual_list": '[data-virtual-field-list="categorical"]',
@@ -589,12 +445,7 @@ def _exercise_selection_and_virtualization(
     open_field_list(page, "categorical", "review_group")
     # Move back to the delayed first group and keep that position on reopen.
     page.locator('[data-virtual-field-list="categorical"]').press("Home")
-    page.wait_for_function(
-        """previous => (window.__lensletFacetController?.requests || [])
-          .filter(request => request.categoricalFields.includes('dataset_from')).length > previous""",
-        arg=categorical_request_count,
-        timeout=timeout_ms,
-    )
+    wait_for_facet_event(page, "requests", "categorical", "dataset_from", timeout_ms, since=requests)
     page.wait_for_function(
         """() => {
           const card = document.querySelector('[data-categorical-card="dataset_from"]');
@@ -607,12 +458,7 @@ def _exercise_selection_and_virtualization(
         }""",
         timeout=timeout_ms,
     )
-    page.wait_for_function(
-        """previous => (window.__lensletFacetController?.completions || [])
-          .filter(request => request.categoricalFields.includes('dataset_from')).length > previous""",
-        arg=categorical_completion_count,
-        timeout=timeout_ms,
-    )
+    wait_for_facet_event(page, "completions", "categorical", "dataset_from", timeout_ms, since=completions)
     page.wait_for_function(
         """() => {
           const card = document.querySelector('[data-categorical-card="dataset_from"]');
@@ -654,6 +500,10 @@ def _exercise_selection_and_virtualization(
     ))
     categorical_virtual["violations"] = list(dict.fromkeys(categorical_virtual["violations"]))
 
+    return categorical_virtual
+
+
+def _exercise_metric_list(page: Any, max_delta_px: float, timeout_ms: float) -> dict[str, Any]:
     _configure_facets(
         page,
         delays={"contrast_score": 450, "dataset_from": 450},
@@ -668,14 +518,7 @@ def _exercise_selection_and_virtualization(
         "categorical_virtual_list": '[data-virtual-field-list="categorical"]',
         "dataset_card": '[data-categorical-card="dataset_from"]',
     }
-    contrast_request_count = page.evaluate(
-        """() => (window.__lensletFacetController?.requests || [])
-          .filter(request => request.metricFields.includes('contrast_score')).length"""
-    )
-    contrast_completion_count = page.evaluate(
-        """() => (window.__lensletFacetController?.completions || [])
-          .filter(request => request.metricFields.includes('contrast_score')).length"""
-    )
+    requests, completions = facet_offsets(page)
     start_painted_frame_trace(
         page,
         page_id="metrics",
@@ -695,12 +538,7 @@ def _exercise_selection_and_virtualization(
           window.__lensletMetricCardHost = document.querySelector('[data-metric-card-host="contrast_score"]');
         }"""
     )
-    page.wait_for_function(
-        """previous => (window.__lensletFacetController?.requests || [])
-          .filter(request => request.metricFields.includes('contrast_score')).length > previous""",
-        arg=contrast_request_count,
-        timeout=timeout_ms,
-    )
+    wait_for_facet_event(page, "requests", "metric", "contrast_score", timeout_ms, since=requests)
     page.wait_for_function(
         """() => {
           const card = document.querySelector('[data-metric-card-host="contrast_score"]');
@@ -709,12 +547,7 @@ def _exercise_selection_and_virtualization(
         }""",
         timeout=timeout_ms,
     )
-    page.wait_for_function(
-        """previous => (window.__lensletFacetController?.completions || [])
-          .filter(request => request.metricFields.includes('contrast_score')).length > previous""",
-        arg=contrast_completion_count,
-        timeout=timeout_ms,
-    )
+    wait_for_facet_event(page, "completions", "metric", "contrast_score", timeout_ms, since=completions)
     page.wait_for_function(
         """() => document.querySelector('[data-metric-card-host="contrast_score"]')?.getAttribute('data-facet-state') === 'ready'
           && document.querySelector('[data-metric-card-host="contrast_score"] [data-metric-category-card="contrast_score"]')""",
@@ -737,95 +570,21 @@ def _exercise_selection_and_virtualization(
         }"""
     )
     boundary_field = "zz_probe_metric_29"
-    page.wait_for_function(
-        """field => {
-          const list = document.querySelector('[data-virtual-field-list="metric"]');
-          const panel = document.querySelector('[data-metrics-panel]');
-          if (!(list instanceof HTMLElement) || !(panel instanceof HTMLElement)) return false;
-          const rendered = JSON.parse(list.dataset.renderedFieldKeys || '[]');
-          const requested = JSON.parse(panel.dataset.requestedMetricFields || '[]');
-          return list.scrollTop > 0 && rendered.includes(field) && requested.includes(field);
-        }""",
-        arg=boundary_field,
-        timeout=timeout_ms,
-    )
-    bottom_before_toggle = page.evaluate(
-        """() => {
-          const list = document.querySelector('[data-virtual-field-list="metric"]');
-          const panel = document.querySelector('[data-metrics-panel]');
-          return {
-            scrollTop: list?.scrollTop || 0,
-            rendered: JSON.parse(list?.getAttribute('data-rendered-field-keys') || '[]'),
-            requested: JSON.parse(panel?.getAttribute('data-requested-metric-fields') || '[]'),
-          };
-        }"""
-    )
+    bottom_before_toggle = wait_for_metric_range(page, boundary_field, timeout_ms)
     mark_painted_frame_action(page, action_id="show-one-metrics", expected_path="metrics")
     page.locator("[data-metric-show-all]").click()
     page.locator('[data-virtual-field-list="metric"]').wait_for(state="hidden", timeout=timeout_ms)
     mark_painted_frame_action(page, action_id="show-all-metrics-reopen", expected_path="metrics")
     page.locator("[data-metric-show-all]").click()
     page.locator('[data-virtual-field-list="metric"]').wait_for(state="visible", timeout=timeout_ms)
-    page.wait_for_function(
-        """field => {
-          const list = document.querySelector('[data-virtual-field-list="metric"]');
-          const panel = document.querySelector('[data-metrics-panel]');
-          const rendered = JSON.parse(list?.getAttribute('data-rendered-field-keys') || '[]');
-          const requested = JSON.parse(panel?.getAttribute('data-requested-metric-fields') || '[]');
-          return (list?.scrollTop || 0) > 0 && rendered.includes(field) && requested.includes(field);
-        }""",
-        arg=boundary_field,
-        timeout=timeout_ms,
-    )
-    bottom_after_toggle = page.evaluate(
-        """() => {
-          const list = document.querySelector('[data-virtual-field-list="metric"]');
-          const panel = document.querySelector('[data-metrics-panel]');
-          return {
-            scrollTop: list?.scrollTop || 0,
-            rendered: JSON.parse(list?.getAttribute('data-rendered-field-keys') || '[]'),
-            requested: JSON.parse(panel?.getAttribute('data-requested-metric-fields') || '[]'),
-          };
-        }"""
-    )
+    bottom_after_toggle = wait_for_metric_range(page, boundary_field, timeout_ms)
     virtual_reset_key = page.locator("[data-metrics-panel]").get_attribute(
         "data-presentation-reset-key"
     )
     if not virtual_reset_key:
         raise SmokeFailure("Metrics Show-all trace did not expose its reset identity.")
 
-    settings_button = page.get_by_label("Settings").first
-    settings_button.click()
-    source_trigger = page.get_by_role("dialog", name="Settings").get_by_label("Image column")
-    source_trigger.wait_for(state="visible", timeout=timeout_ms)
-    current_source = page.evaluate(
-        """async () => {
-          const response = await fetch('/table/source-columns');
-          return (await response.json()).current;
-        }"""
-    )
-    next_source = "source_alt" if current_source != "source_alt" else "source"
-    mark_painted_frame_action(page, action_id="metric-source-reset", expected_path="metrics")
-    source_trigger.click()
-    source_panel = page.locator(
-        '.dropdown-panel[aria-label="Image column"]'
-    ).first
-    source_panel.wait_for(state="visible", timeout=timeout_ms)
-    source_panel.get_by_role("option", name=next_source, exact=True).click()
-    page.wait_for_function(
-        """async source => {
-          const response = await fetch('/table/source-columns');
-          return (await response.json()).current === source;
-        }""",
-        arg=next_source,
-        timeout=timeout_ms,
-    )
-    page.wait_for_function(
-        """previous => document.querySelector('[data-metrics-panel]')
-          ?.getAttribute('data-presentation-reset-key') !== previous""",
-        arg=virtual_reset_key,
-        timeout=timeout_ms,
-    )
+    _switch_metric_source(page, virtual_reset_key, timeout_ms, virtual=True)
     page.wait_for_function(
         """() => document.querySelector('[data-metric-card-host="contrast_score"]')
           ?.getAttribute('data-facet-state') === 'pending'
@@ -843,110 +602,13 @@ def _exercise_selection_and_virtualization(
             .includes('2 values')""",
         timeout=timeout_ms,
     )
-    page.wait_for_function(
-        """() => {
-          const list = document.querySelector('[data-virtual-field-list="metric"]');
-          const panel = document.querySelector('[data-metrics-panel]');
-          const rendered = JSON.parse(list?.getAttribute('data-rendered-field-keys') || '[]');
-          const requested = JSON.parse(panel?.getAttribute('data-requested-metric-fields') || '[]');
-          return (list?.scrollTop || 0) === 0
-            && rendered.length > 0
-            && rendered.includes('contrast_score')
-            && rendered.every(field => requested.includes(field));
-        }""",
-        timeout=timeout_ms,
-    )
-    hard_reset = page.evaluate(
-        """() => {
-          const list = document.querySelector('[data-virtual-field-list="metric"]');
-          const panel = document.querySelector('[data-metrics-panel]');
-          return {
-            scrollTop: list?.scrollTop || 0,
-            rendered: JSON.parse(list?.getAttribute('data-rendered-field-keys') || '[]'),
-            requested: JSON.parse(panel?.getAttribute('data-requested-metric-fields') || '[]'),
-          };
-        }"""
-    )
+    hard_reset = wait_for_metric_range(page, "contrast_score", timeout_ms, reset=True)
     page.wait_for_timeout(80)
     virtual_trace = stop_painted_frame_trace(page)
     schema_transitions = exercise_metric_schema_transitions(page, timeout_ms)
 
-    page.locator("[data-metric-show-all]").click()
-    page.locator("[data-categorical-show-all]").click()
-    _wait_for_metric_state(page, "quality_score", "ready", timeout_ms)
-    _wait_for_categorical_state(page, "review_group", "ready", timeout_ms)
-    previous_reset_key = page.locator("[data-metrics-panel]").get_attribute(
-        "data-presentation-reset-key"
-    )
-    if not previous_reset_key:
-        raise SmokeFailure("Metrics panel did not expose its presentation reset identity.")
-    _configure_facets(
-        page,
-        delays={"quality_score": 450, "review_group": 450},
-        emptyFields=["review_group"],
-        categoryFields=[],
-        metricRanges={"quality_score": [10, 20]},
-    )
-    reset_selectors = {
-        "metrics_panel": "[data-metrics-panel]",
-        "metric_selector": "[data-metric-selector]",
-        "metric_card": "[data-metric-card-host]",
-        "categorical_selector": "[data-categorical-selector]",
-        "categorical_card": "[data-categorical-card]",
-    }
-    start_painted_frame_trace(
-        page,
-        page_id="metrics",
-        phase="metric_single_field_hard_reset",
-        selectors=reset_selectors,
-    )
-    settings_button.click()
-    source_trigger = page.get_by_role("dialog", name="Settings").get_by_label("Image column")
-    source_trigger.wait_for(state="visible", timeout=timeout_ms)
-    current_source = page.evaluate(
-        """async () => {
-          const response = await fetch('/table/source-columns');
-          return (await response.json()).current;
-        }"""
-    )
-    next_source = "source_alt" if current_source != "source_alt" else "source"
-    source_trigger.click()
-    source_panel.wait_for(state="visible", timeout=timeout_ms)
-    mark_painted_frame_action(page, action_id="metric-single-source-reset", expected_path="metrics")
-    source_panel.get_by_role("option", name=next_source, exact=True).click()
-    page.wait_for_function(
-        """async source => {
-          const response = await fetch('/table/source-columns');
-          return (await response.json()).current === source;
-        }""",
-        arg=next_source,
-        timeout=timeout_ms,
-    )
-    page.wait_for_function(
-        """previous => document.querySelector('[data-metrics-panel]')
-          ?.getAttribute('data-presentation-reset-key') !== previous""",
-        arg=previous_reset_key,
-        timeout=timeout_ms,
-    )
-    _wait_for_metric_state(page, "quality_score", "pending", timeout_ms)
-    _wait_for_categorical_state(page, "review_group", "pending", timeout_ms)
-    _wait_for_metric_state(page, "quality_score", "ready", timeout_ms)
-    _wait_for_categorical_state(page, "review_group", "empty", timeout_ms)
-    page.wait_for_function(
-        """() => {
-          const card = document.querySelector('[data-metric-card-host="quality_score"]');
-          return card?.querySelector('svg[role=img]')?.getAttribute('aria-label') === 'quality_score distribution from 10 to 20'
-            && card.querySelector('input[aria-label$=" minimum"]')?.placeholder === '10'
-            && card.querySelector('input[aria-label$=" maximum"]')?.placeholder === '20';
-        }""",
-        timeout=timeout_ms,
-    )
-    page.wait_for_timeout(80)
-    single_reset_trace = stop_painted_frame_trace(page)
-    single_reset = _single_field_reset_summary(
-        single_reset_trace,
-        previous_reset_key=previous_reset_key,
-    )
+    single_reset = _exercise_single_reset(page, timeout_ms)
+
     hydration_frames = [
         frame
         for frame in virtual_trace.get("frames", [])
@@ -1038,16 +700,216 @@ def _exercise_selection_and_virtualization(
         categoryFields=[],
         metricRanges={},
     )
-    return {
-        "selection": selection,
-        "categorical_virtualization": categorical_virtual,
-        "virtualization": virtual,
+    return virtual
+
+
+def _switch_metric_source(page: Any, previous_key: str, timeout_ms: float, *, virtual: bool) -> None:
+    page.get_by_label("Settings").first.click()
+    source_trigger = page.get_by_role("dialog", name="Settings").get_by_label("Image column")
+    source_trigger.wait_for(state="visible", timeout=timeout_ms)
+    current_source = page.evaluate(
+        """async () => {
+          const response = await fetch('/table/source-columns');
+          return (await response.json()).current;
+        }"""
+    )
+    next_source = "source_alt" if current_source != "source_alt" else "source"
+    # Show-all covers opening the picker. The single-field trace starts at selection.
+    if virtual:
+        mark_painted_frame_action(page, action_id="metric-source-reset", expected_path="metrics")
+    source_trigger.click()
+    source_panel = page.locator(
+        '.dropdown-panel[aria-label="Image column"]'
+    ).first
+    source_panel.wait_for(state="visible", timeout=timeout_ms)
+    if not virtual:
+        mark_painted_frame_action(page, action_id="metric-single-source-reset", expected_path="metrics")
+    source_panel.get_by_role("option", name=next_source, exact=True).click()
+    page.wait_for_function(
+        """async source => {
+          const response = await fetch('/table/source-columns');
+          return (await response.json()).current === source;
+        }""",
+        arg=next_source,
+        timeout=timeout_ms,
+    )
+    page.wait_for_function(
+        """previous => document.querySelector('[data-metrics-panel]')
+          ?.getAttribute('data-presentation-reset-key') !== previous""",
+        arg=previous_key,
+        timeout=timeout_ms,
+    )
+
+
+def _exercise_single_reset(page: Any, timeout_ms: float) -> dict[str, Any]:
+    page.locator("[data-metric-show-all]").click()
+    page.locator("[data-categorical-show-all]").click()
+    _wait_for_field_state(page, "metric", "quality_score", "ready", timeout_ms)
+    _wait_for_field_state(page, "categorical", "review_group", "ready", timeout_ms)
+    previous_reset_key = page.locator("[data-metrics-panel]").get_attribute(
+        "data-presentation-reset-key"
+    )
+    if not previous_reset_key:
+        raise SmokeFailure("Metrics panel did not expose its presentation reset identity.")
+    _configure_facets(
+        page,
+        delays={"quality_score": 450, "review_group": 450},
+        emptyFields=["review_group"],
+        categoryFields=[],
+        metricRanges={"quality_score": [10, 20]},
+    )
+    reset_selectors = {
+        "metrics_panel": "[data-metrics-panel]",
+        "metric_selector": "[data-metric-selector]",
+        "metric_card": "[data-metric-card-host]",
+        "categorical_selector": "[data-categorical-selector]",
+        "categorical_card": "[data-categorical-card]",
+    }
+    start_painted_frame_trace(
+        page,
+        page_id="metrics",
+        phase="metric_single_field_hard_reset",
+        selectors=reset_selectors,
+    )
+    _switch_metric_source(page, previous_reset_key, timeout_ms, virtual=False)
+    _wait_for_field_state(page, "metric", "quality_score", "pending", timeout_ms)
+    _wait_for_field_state(page, "categorical", "review_group", "pending", timeout_ms)
+    _wait_for_field_state(page, "metric", "quality_score", "ready", timeout_ms)
+    _wait_for_field_state(page, "categorical", "review_group", "empty", timeout_ms)
+    page.wait_for_function(
+        """() => {
+          const card = document.querySelector('[data-metric-card-host="quality_score"]');
+          return card?.querySelector('svg[role=img]')?.getAttribute('aria-label') === 'quality_score distribution from 10 to 20'
+            && card.querySelector('input[aria-label$=" minimum"]')?.placeholder === '10'
+            && card.querySelector('input[aria-label$=" maximum"]')?.placeholder === '20';
+        }""",
+        timeout=timeout_ms,
+    )
+    page.wait_for_timeout(80)
+    return _single_field_reset_summary(
+        stop_painted_frame_trace(page),
+        previous_reset_key=previous_reset_key,
+    )
+
+
+def _exercise_derived_category(
+    page: Any, card: Any, max_delta_px: float, timeout_ms: float,
+) -> dict[str, Any]:
+    _configure_facets(page, delays={"derived_group": 450}, emptyFields=[], errorFields=[])
+    card.get_by_role("button", name="Add").nth(1).click()
+    value_control = card.locator('[data-derived-categorical-value="0"]')
+    value_input = value_control.get_by_role("combobox", name="Categorical value 1")
+    value_input.wait_for(state="visible", timeout=timeout_ms)
+    page.wait_for_function(
+        """() => document.querySelector('[data-derived-categorical-value="0"]')
+          ?.getAttribute('data-facet-state') !== 'pending'""",
+        timeout=timeout_ms,
+    )
+    value_selectors = {
+        "categorical_term": '[data-derived-categorical-term-slot="0"]',
+        "categorical_key": _FIELD_TRIGGERS["Categorical field 1"],
+        "value_control": '[data-derived-categorical-value="0"]',
+        "value_input": '[data-derived-categorical-value="0"] [role="combobox"]',
+        "weight": '[data-derived-categorical-weight="0"]',
     }
 
+    def wait_for_value(state: str) -> None:
+        page.wait_for_function(
+            """state => document.querySelector('[data-derived-categorical-value="0"]')
+              ?.dataset.facetState === state""",
+            arg=state,
+            timeout=timeout_ms,
+        )
 
-def _derived_value_state(page: Any) -> str | None:
-    value = page.locator('[data-derived-categorical-value="0"]').get_attribute("data-facet-state")
-    return value if isinstance(value, str) else None
+    def trace_term_change(phase: str, field: str, state: str) -> dict[str, Any]:
+        start_painted_frame_trace(page, page_id="metrics", phase=phase, selectors=value_selectors)
+        _select_dropdown_option(page, "Categorical field 1", field)
+        wait_for_retained_categorical_term(page, field, timeout_ms)
+        wait_for_value(state)
+        page.wait_for_timeout(80)
+        trace = stop_painted_frame_trace(page)
+        summary = _summarize_trace(
+            trace,
+            anchor_names=tuple(value_selectors),
+            required_names=tuple(value_selectors),
+            max_delta_px=max_delta_px,
+        )
+        summary["violations"].extend(categorical_term_identity_violations(trace, field, state))
+        return summary
+
+    summary = trace_term_change("derived_categorical_value", "derived_group", "ready")
+    summary["terminal_state"] = value_control.get_attribute("data-facet-state")
+    value_input.click()
+    page.keyboard.press("ArrowDown")
+    active_option = page.evaluate(
+        """() => {
+          const input = document.querySelector('[data-derived-categorical-value="0"] [role="combobox"]');
+          const activeId = input?.getAttribute('aria-activedescendant') || '';
+          const option = activeId ? document.getElementById(activeId) : null;
+          return { activeId, role: option?.getAttribute('role') || null };
+        }"""
+    )
+    summary["active_descendant"] = active_option
+    if not active_option.get("activeId") or active_option.get("role") != "option":
+        summary["violations"].append(
+            f"editable categorical value lost active-descendant semantics: {active_option!r}"
+        )
+    page.keyboard.press("Escape")
+    value_input.click()
+    value_panel = page.get_by_role("listbox", name="Categorical value 1")
+    value_panel.wait_for(state="visible", timeout=timeout_ms)
+    value_panel.get_by_role("option", name="derived-0", exact=True).click()
+    value_panel.wait_for(state="hidden", timeout=timeout_ms)
+    summary["pointer_selection"] = {
+        "value": value_input.input_value(),
+        "panel_visible": value_panel.is_visible(),
+    }
+    if value_input.input_value() != "derived-0" or value_panel.is_visible():
+        summary["violations"].append(
+            "pointer-selecting a known editable value reopened its panel"
+        )
+    exercise_bonus_case(card, value_input)
+    _configure_facets(
+        page,
+        delays={"explicit_empty_group": 180},
+        emptyFields=[],
+        explicitEmptyFields=["explicit_empty_group"],
+        errorFields=[],
+    )
+    _select_dropdown_option(page, "Categorical field 1", "explicit_empty_group")
+    wait_for_retained_categorical_term(page, "explicit_empty_group", timeout_ms)
+    wait_for_value("empty")
+    _configure_facets(
+        page,
+        delays={"error_group": 180},
+        emptyFields=[],
+        explicitEmptyFields=[],
+        errorFields=["error_group"],
+    )
+    error_summary = trace_term_change("derived_categorical_error", "error_group", "error")
+    summary["terminal_error_trace"] = error_summary
+    summary["violations"].extend(error_summary["violations"])
+    summary["partial_local_states"] = {
+        "explicit_empty": "empty",
+        "terminal_error": value_control.get_attribute("data-facet-state"),
+    }
+    _configure_facets(
+        page,
+        delays={},
+        emptyFields=[],
+        explicitEmptyFields=[],
+        errorFields=[],
+    )
+    _select_dropdown_option(page, "Categorical field 1", "derived_group")
+    wait_for_value("ready")
+    value_input.fill("freeform-value")
+    page.keyboard.press("Enter")
+    if value_input.input_value() != "freeform-value":
+        summary["violations"].append("freeform categorical value was not retained")
+    _select_dropdown_option(page, "Categorical field 1", "derived_group")
+    if value_input.input_value() != "freeform-value":
+        summary["violations"].append("choosing the same field discarded the custom bonus value")
+    return summary
 
 
 def _exercise_derived(
@@ -1131,172 +993,7 @@ def _exercise_derived(
         max_delta_px,
         timeout_ms,
     )
-    _configure_facets(page, delays={"derived_group": 450}, emptyFields=[], errorFields=[])
-    card.get_by_role("button", name="Add").nth(1).click()
-    value_control = card.locator('[data-derived-categorical-value="0"]')
-    value_input = value_control.get_by_role("combobox", name="Categorical value 1")
-    value_input.wait_for(state="visible", timeout=timeout_ms)
-    page.wait_for_function(
-        """() => document.querySelector('[data-derived-categorical-value="0"]')
-          ?.getAttribute('data-facet-state') !== 'pending'""",
-        timeout=timeout_ms,
-    )
-    value_selectors = {
-        "categorical_term": '[data-derived-categorical-term-slot="0"]',
-        "categorical_key": (
-            '[data-derived-categorical-key="0"] button[aria-haspopup="listbox"]'
-        ),
-        "value_control": '[data-derived-categorical-value="0"]',
-        "value_input": '[data-derived-categorical-value="0"] [role="combobox"]',
-        "weight": '[data-derived-categorical-weight="0"]',
-    }
-    start_painted_frame_trace(
-        page,
-        page_id="metrics",
-        phase="derived_categorical_value",
-        selectors=value_selectors,
-    )
-    _select_dropdown_option(
-        page,
-        '[data-derived-categorical-key="0"] button[aria-haspopup="listbox"]',
-        "Categorical field 1",
-        "derived_group",
-    )
-    wait_for_retained_categorical_term(page, "derived_group", timeout_ms)
-    page.wait_for_function(
-        """() => document.querySelector('[data-derived-categorical-value="0"]')?.getAttribute('data-facet-state') === 'ready'""",
-        timeout=timeout_ms,
-    )
-    page.wait_for_timeout(80)
-    value_trace = stop_painted_frame_trace(page)
-    value_control_summary = _summarize_trace(
-        value_trace,
-        anchor_names=tuple(value_selectors),
-        required_names=tuple(value_selectors),
-        max_delta_px=max_delta_px,
-    )
-    value_control_summary["violations"].extend(
-        categorical_term_identity_violations(value_trace, "derived_group", "ready")
-    )
-    value_control_summary["terminal_state"] = _derived_value_state(page)
-    value_input.click()
-    page.keyboard.press("ArrowDown")
-    active_option = page.evaluate(
-        """() => {
-          const input = document.querySelector('[data-derived-categorical-value="0"] [role="combobox"]');
-          const activeId = input?.getAttribute('aria-activedescendant') || '';
-          const option = activeId ? document.getElementById(activeId) : null;
-          return { activeId, role: option?.getAttribute('role') || null };
-        }"""
-    )
-    value_control_summary["active_descendant"] = active_option
-    if not active_option.get("activeId") or active_option.get("role") != "option":
-        value_control_summary["violations"].append(
-            f"editable categorical value lost active-descendant semantics: {active_option!r}"
-        )
-    page.keyboard.press("Escape")
-    value_input.click()
-    value_panel = page.get_by_role("listbox", name="Categorical value 1")
-    value_panel.wait_for(state="visible", timeout=timeout_ms)
-    value_panel.get_by_role("option", name="derived-0", exact=True).click()
-    value_panel.wait_for(state="hidden", timeout=timeout_ms)
-    value_control_summary["pointer_selection"] = {
-        "value": value_input.input_value(),
-        "panel_visible": value_panel.is_visible(),
-    }
-    if value_input.input_value() != "derived-0" or value_panel.is_visible():
-        value_control_summary["violations"].append(
-            "pointer-selecting a known editable value reopened its panel"
-        )
-    exercise_bonus_case(card, value_input)
-    _configure_facets(
-        page,
-        delays={"explicit_empty_group": 180},
-        emptyFields=[],
-        explicitEmptyFields=["explicit_empty_group"],
-        errorFields=[],
-    )
-    _select_dropdown_option(
-        page,
-        '[data-derived-categorical-key="0"] button[aria-haspopup="listbox"]',
-        "Categorical field 1",
-        "explicit_empty_group",
-    )
-    wait_for_retained_categorical_term(page, "explicit_empty_group", timeout_ms)
-    page.wait_for_function(
-        """() => document.querySelector('[data-derived-categorical-value="0"]')?.getAttribute('data-facet-state') === 'empty'""",
-        timeout=timeout_ms,
-    )
-    _configure_facets(
-        page,
-        delays={"error_group": 180},
-        emptyFields=[],
-        explicitEmptyFields=[],
-        errorFields=["error_group"],
-    )
-    start_painted_frame_trace(
-        page,
-        page_id="metrics",
-        phase="derived_categorical_error",
-        selectors=value_selectors,
-    )
-    _select_dropdown_option(
-        page,
-        '[data-derived-categorical-key="0"] button[aria-haspopup="listbox"]',
-        "Categorical field 1",
-        "error_group",
-    )
-    wait_for_retained_categorical_term(page, "error_group", timeout_ms)
-    page.wait_for_function(
-        """() => document.querySelector('[data-derived-categorical-value="0"]')?.getAttribute('data-facet-state') === 'error'""",
-        timeout=timeout_ms,
-    )
-    page.wait_for_timeout(80)
-    error_trace = stop_painted_frame_trace(page)
-    error_summary = _summarize_trace(
-        error_trace,
-        anchor_names=tuple(value_selectors),
-        required_names=tuple(value_selectors),
-        max_delta_px=max_delta_px,
-    )
-    error_summary["violations"].extend(
-        categorical_term_identity_violations(error_trace, "error_group", "error")
-    )
-    value_control_summary["terminal_error_trace"] = error_summary
-    value_control_summary["violations"].extend(error_summary["violations"])
-    value_control_summary["partial_local_states"] = {
-        "explicit_empty": "empty",
-        "terminal_error": _derived_value_state(page),
-    }
-    _configure_facets(
-        page,
-        delays={},
-        emptyFields=[],
-        explicitEmptyFields=[],
-        errorFields=[],
-    )
-    _select_dropdown_option(
-        page,
-        '[data-derived-categorical-key="0"] button[aria-haspopup="listbox"]',
-        "Categorical field 1",
-        "derived_group",
-    )
-    page.wait_for_function(
-        """() => document.querySelector('[data-derived-categorical-value="0"]')?.getAttribute('data-facet-state') === 'ready'""",
-        timeout=timeout_ms,
-    )
-    value_input.fill("freeform-value")
-    page.keyboard.press("Enter")
-    if value_input.input_value() != "freeform-value":
-        value_control_summary["violations"].append("freeform categorical value was not retained")
-    _select_dropdown_option(
-        page,
-        '[data-derived-categorical-key="0"] button[aria-haspopup="listbox"]',
-        "Categorical field 1",
-        "derived_group",
-    )
-    if value_input.input_value() != "freeform-value":
-        value_control_summary["violations"].append("choosing the same field discarded the custom bonus value")
+    value_control_summary = _exercise_derived_category(page, card, max_delta_px, timeout_ms)
 
     layout_selectors = {
         "card": "[data-derived-score-card]",
@@ -1395,26 +1092,6 @@ def _exercise_derived(
     }
 
 
-def _wait_for_left_tool(page: Any, tool: str, timeout_ms: float) -> None:
-    labels = {
-        "folders": "Folders",
-        "metrics": "Metrics and Filters",
-        "derived": "Derived Score",
-    }
-    page.wait_for_function(
-        """expected => {
-          const button = document.querySelector(`button[aria-label="${expected.label}"]`);
-          const panel = document.querySelector(`[data-left-tool-panel="${expected.tool}"]`);
-          return button?.getAttribute('aria-pressed') === 'true'
-            && panel instanceof HTMLElement
-            && !panel.hidden
-            && !panel.closest('[hidden]');
-        }""",
-        arg={"tool": tool, "label": labels[tool]},
-        timeout=timeout_ms,
-    )
-
-
 def _derived_draft_values(page: Any) -> dict[str, str]:
     return {
         "name": page.locator("[data-derived-score-name]").input_value(),
@@ -1423,169 +1100,60 @@ def _derived_draft_values(page: Any) -> dict[str, str]:
     }
 
 
-def _exercise_left_tool_continuity(
-    page: Any,
-    max_delta_px: float,
-    timeout_ms: float,
-) -> dict[str, Any]:
-    violations: list[str] = []
-    draft_before = _derived_draft_values(page)
-    page.evaluate(
-        """() => {
-          window.__lensletLeftToolNodes = Object.fromEntries(
-            ['folders', 'metrics', 'derived'].map(tool => [
-              tool,
-              document.querySelector(`[data-left-tool-panel="${tool}"]`),
-            ]),
-          );
-        }"""
-    )
-
-    page.get_by_role("button", name="Metrics and Filters", exact=True).click()
-    _wait_for_left_tool(page, "metrics", timeout_ms)
-    show_all_button = page.locator("[data-metric-show-all]").first
-    if show_all_button.inner_text().strip() == "Show all":
-        show_all_button.click()
-    page.locator('[data-virtual-field-list="metric"]').wait_for(state="visible", timeout=timeout_ms)
-    page.wait_for_function(
-        """() => {
-          const cards = Array.from(document.querySelectorAll(
-            '[data-virtual-field-list="metric"] [data-metric-card-host]',
-          ));
-          return cards.length > 0
-            && cards.every(card => card.getAttribute('data-facet-state') !== 'pending');
-        }""",
-        timeout=timeout_ms,
-    )
-    metrics_before = page.evaluate(
-        """() => {
+def _metrics_snapshot(page: Any, *, include_panel: bool = False) -> dict[str, Any]:
+    return page.evaluate(
+        """includePanel => {
           const panel = document.querySelector('[data-metrics-panel]');
-          const rect = panel?.getBoundingClientRect();
-          return {
+          const state = {
             categorical: document.querySelector('[data-categorical-selector]')?.getAttribute('data-facet-presented-field'),
             metricCards: Array.from(document.querySelectorAll('[data-metric-card-host]'))
               .map(card => card.getAttribute('data-metric-card-host')).filter(Boolean).sort(),
             showAll: (document.querySelector('[data-metric-show-all]')?.textContent || '').trim(),
+          };
+          if (!includePanel) return state;
+          const rect = panel?.getBoundingClientRect();
+          return {
+            ...state,
             requestedMetrics: panel?.getAttribute('data-requested-metric-fields'),
             requestedCategoricals: panel?.getAttribute('data-requested-categorical-fields'),
             rect: rect ? { top: rect.top, left: rect.left, width: rect.width, height: rect.height } : null,
           };
-        }"""
+        }""",
+        include_panel,
     )
 
-    page.get_by_role("button", name="Derived Score", exact=True).click()
-    _wait_for_left_tool(page, "derived", timeout_ms)
-    if _derived_draft_values(page) != draft_before:
-        violations.append("Metrics -> Derived reset the unsaved Derived draft")
-    page.get_by_role("button", name="Metrics and Filters", exact=True).click()
-    _wait_for_left_tool(page, "metrics", timeout_ms)
 
-    page.get_by_role("button", name="Folders", exact=True).click()
-    _wait_for_left_tool(page, "folders", timeout_ms)
-    hidden_facet_count_before = page.evaluate(
-        "() => window.__lensletFacetController?.requests?.length || 0"
-    )
+def _tool_request_window(page: Any) -> list[dict[str, int]]:
+    read = """() => {
+      const controller = window.__lensletFacetController;
+      return {facets: controller.requests.length, folders: controller.folderRequests.length};
+    }"""
+    before = page.evaluate(read)
     page.wait_for_timeout(120)
-    hidden_facet_count_after = page.evaluate(
-        "() => window.__lensletFacetController?.requests?.length || 0"
-    )
-    if hidden_facet_count_after != hidden_facet_count_before:
-        violations.append(
-            "hidden Metrics tool started a facet request while Folders was active"
-        )
-    start_painted_frame_trace(
-        page,
-        page_id="metrics",
-        phase="folders_to_metrics",
-        selectors={
-            "metrics_panel": "[data-metrics-panel]",
-            "metric_card": "[data-metric-card-host]",
-            "categorical_card": "[data-categorical-card]",
-            "metric_virtual_list": '[data-virtual-field-list="metric"]',
-            "categorical_virtual_list": '[data-virtual-field-list="categorical"]',
-            "metric_selector": "[data-metric-selector]",
-            "categorical_selector": "[data-categorical-selector]",
-        },
-    )
-    mark_painted_frame_action(
-        page,
-        action_id="folders-to-metrics",
-        expected_path="metrics",
-    )
-    page.get_by_role("button", name="Metrics and Filters", exact=True).click()
-    _wait_for_left_tool(page, "metrics", timeout_ms)
-    page.wait_for_timeout(100)
-    trace = stop_painted_frame_trace(page)
-    visible_frames: list[dict[str, Any]] = []
-    for frame in trace.get("frames", []):
-        marker = frame.get("marker") if isinstance(frame, dict) else None
-        surfaces = frame.get("surfaces") if isinstance(frame, dict) else None
-        panel = surfaces.get("metrics_panel") if isinstance(surfaces, dict) else None
-        if (
-            isinstance(marker, dict)
-            and marker.get("actionId") == "folders-to-metrics"
-            and isinstance(panel, dict)
-            and panel.get("visible") is True
-        ):
-            visible_frames.append(frame)
-    first_visible = visible_frames[0] if visible_frames else None
-    if first_visible is None:
-        violations.append("Folders -> Metrics had no earliest visible Metrics frame")
-    for frame in visible_frames:
-        surfaces = frame["surfaces"]
-        text = " ".join(str(surface.get("text") or "") for surface in surfaces.values() if isinstance(surface, dict))
-        panel_data = surfaces["metrics_panel"].get("attrs", {}).get("data", {})
-        if "Loading values" in text:
-            violations.append("Folders -> Metrics painted a loading field body")
-        if panel_data.get("data-requested-metric-fields") in {None, "[]"}:
-            violations.append("Folders -> Metrics painted without metric query ownership")
-        if panel_data.get("data-requested-categorical-fields") in {None, "[]"}:
-            violations.append("Folders -> Metrics painted without categorical query ownership")
-        violations.extend(_requested_field_ownership_violations(surfaces))
-    request_count_after = page.evaluate(
-        "() => window.__lensletFacetController?.requests?.length || 0"
-    )
-    hidden_folder_count_before = page.evaluate(
-        "() => window.__lensletFacetController?.folderRequests?.length || 0"
-    )
-    page.wait_for_timeout(120)
-    hidden_folder_count_after = page.evaluate(
-        "() => window.__lensletFacetController?.folderRequests?.length || 0"
-    )
-    if hidden_folder_count_after != hidden_folder_count_before:
-        violations.append("hidden FolderTree started a folder request while Metrics was active")
+    return [before, page.evaluate(read)]
 
-    collapsed_focus = _collapse_left_panel_with_focus_check(page, timeout_ms)
-    violations.extend(collapsed_focus["violations"])
-    collapsed_counts_before = page.evaluate(
-        """() => ({
-          facets: window.__lensletFacetController?.requests?.length || 0,
-          folders: window.__lensletFacetController?.folderRequests?.length || 0,
-        })"""
-    )
-    page.wait_for_timeout(120)
-    collapsed_counts_after = page.evaluate(
-        """() => ({
-          facets: window.__lensletFacetController?.requests?.length || 0,
-          folders: window.__lensletFacetController?.folderRequests?.length || 0,
-        })"""
-    )
-    if collapsed_counts_after != collapsed_counts_before:
-        violations.append(
-            f"collapsed left tools started background requests: "
-            f"{collapsed_counts_before!r} -> {collapsed_counts_after!r}"
-        )
-    page.get_by_role("button", name="Metrics and Filters", exact=True).click()
-    _wait_for_left_tool(page, "metrics", timeout_ms)
 
-    categorical_trigger = page.locator(
-        '[data-categorical-selector] button[aria-haspopup="listbox"]'
-    ).first
+def _closed_portal(page: Any, selector: str, timeout_ms: float) -> dict[str, bool]:
+    page.locator(selector).wait_for(state="detached", timeout=timeout_ms)
+    return page.evaluate(
+        """selector => {
+          const active = document.activeElement;
+          const sidebar = document.querySelector('.app-left-panel');
+          return {
+            panelPresent: Boolean(document.querySelector(selector)),
+            activeInPortal: Boolean(active?.closest?.('[role="listbox"], .theme-settings-menu-panel')),
+            activeInHiddenSidebar: Boolean(sidebar && active && sidebar.contains(active)),
+          };
+        }""",
+        selector,
+    )
+
+
+def _exercise_responsive_tools(page: Any, timeout_ms: float, violations: list[str]) -> dict[str, Any]:
+    categorical_trigger = page.locator(_FIELD_TRIGGERS["Categorical"]).first
     categorical_trigger.click()
-    page.locator('[role="listbox"][aria-label="Categorical"]').wait_for(
-        state="visible",
-        timeout=timeout_ms,
-    )
+    categorical_panel = '[role="listbox"][aria-label="Categorical"]'
+    page.locator(categorical_panel).wait_for(state="visible", timeout=timeout_ms)
     page.set_viewport_size({"width": 390, "height": 844})
     # A focused list belongs to its opener, even when rendered in a portal.
     # It must stay usable until the user closes the temporary pane.
@@ -1611,28 +1179,11 @@ def _exercise_left_tool_continuity(
     responsive_facet_observer_disabled = page.locator(
         "[data-metrics-facet-observer-enabled]"
     ).get_attribute("data-metrics-facet-observer-enabled") == "false"
-    page.wait_for_function(
-        "() => !document.querySelector('[role=\"listbox\"][aria-label=\"Categorical\"]')",
-        timeout=timeout_ms,
-    )
-    dropdown_portal_closed = page.evaluate(
-        """() => {
-          const active = document.activeElement;
-          const sidebar = document.querySelector('.app-left-panel');
-          return {
-            panelPresent: Boolean(document.querySelector('[role="listbox"][aria-label="Categorical"]')),
-            activeInPortal: Boolean(active?.closest?.('[role="listbox"], .theme-settings-menu-panel')),
-            activeInHiddenSidebar: Boolean(sidebar && active && sidebar.contains(active)),
-          };
-        }"""
-    )
-    if any(dropdown_portal_closed.values()):
-        violations.append(
-            f"responsive suppression retained a categorical portal/focus target: "
-            f"{dropdown_portal_closed!r}"
-        )
+    dropdown = _closed_portal(page, categorical_panel, timeout_ms)
+    if any(dropdown.values()):
+        violations.append(f"responsive suppression retained a categorical portal/focus target: {dropdown!r}")
     page.set_viewport_size({"width": 1_440, "height": 920})
-    _wait_for_left_tool(page, "metrics", timeout_ms)
+    wait_for_left_tool(page, "metrics", timeout_ms)
 
     settings_trigger = page.locator(".theme-settings-menu-trigger-sidebar").first
     settings_trigger.click()
@@ -1642,51 +1193,139 @@ def _exercise_left_tool_continuity(
         "() => document.querySelector('.app-left-panel')?.hidden === true",
         timeout=timeout_ms,
     )
-    page.wait_for_function(
-        "() => !document.querySelector('.theme-settings-menu-panel')",
-        timeout=timeout_ms,
-    )
-    settings_portal_closed = page.evaluate(
-        """() => {
-          const active = document.activeElement;
-          const sidebar = document.querySelector('.app-left-panel');
-          return {
-            panelPresent: Boolean(document.querySelector('.theme-settings-menu-panel')),
-            activeInPortal: Boolean(active?.closest?.('[role="listbox"], .theme-settings-menu-panel')),
-            activeInHiddenSidebar: Boolean(sidebar && active && sidebar.contains(active)),
-          };
-        }"""
-    )
-    if any(settings_portal_closed.values()):
-        violations.append(
-            f"responsive suppression retained a settings portal/focus target: "
-            f"{settings_portal_closed!r}"
-        )
-    responsive_counts_before = page.evaluate(
-        """() => ({
-          facets: window.__lensletFacetController?.requests?.length || 0,
-          folders: window.__lensletFacetController?.folderRequests?.length || 0,
-        })"""
-    )
-    page.wait_for_timeout(120)
-    responsive_counts_after = page.evaluate(
-        """() => ({
-          facets: window.__lensletFacetController?.requests?.length || 0,
-          folders: window.__lensletFacetController?.folderRequests?.length || 0,
-        })"""
-    )
-    if responsive_counts_after != responsive_counts_before:
-        violations.append(
-            f"responsive suppression started background requests: "
-            f"{responsive_counts_before!r} -> {responsive_counts_after!r}"
-        )
+    settings = _closed_portal(page, ".theme-settings-menu-panel", timeout_ms)
+    if any(settings.values()):
+        violations.append(f"responsive suppression retained a settings portal/focus target: {settings!r}")
+    counts = _tool_request_window(page)
+    if counts[0] != counts[1]:
+        violations.append(f"responsive suppression started background requests: {counts[0]!r} -> {counts[1]!r}")
     page.set_viewport_size({"width": 1_440, "height": 920})
-    _wait_for_left_tool(page, "metrics", timeout_ms)
+    wait_for_left_tool(page, "metrics", timeout_ms)
     page.wait_for_function(
         "() => document.querySelector('[data-metrics-facet-observer-enabled]')"
         "?.getAttribute('data-metrics-facet-observer-enabled') === 'true'",
         timeout=timeout_ms,
     )
+    return {
+        "responsive_request_counts": counts,
+        "responsive_facet_observer_disabled": responsive_facet_observer_disabled,
+        "dropdown_portal_closed": dropdown,
+        "settings_portal_closed": settings,
+    }
+
+
+def _metrics_return_frames(
+    trace: dict[str, Any], violations: list[str],
+) -> tuple[dict[str, Any] | None, int]:
+    frames = trace.get("frames", [])
+    first = None
+    count = 0
+    for index in index_painted_frames(frames).get("folders-to-metrics", []):
+        surfaces = frames[index].get("surfaces")
+        panel = surfaces.get("metrics_panel") if isinstance(surfaces, dict) else None
+        if not isinstance(panel, dict) or panel.get("visible") is not True:
+            continue
+        count += 1
+        if first is None:
+            first = {
+                name: {"text": surface.get("text"), "attrs": surface.get("attrs")}
+                for name, surface in surfaces.items()
+                if isinstance(surface, dict)
+            }
+        text = " ".join(
+            str(surface.get("text") or "") for surface in surfaces.values() if isinstance(surface, dict)
+        )
+        panel_data = panel.get("attrs", {}).get("data", {})
+        if "Loading values" in text:
+            violations.append("Folders -> Metrics painted a loading field body")
+        if panel_data.get("data-requested-metric-fields") in {None, "[]"}:
+            violations.append("Folders -> Metrics painted without metric query ownership")
+        if panel_data.get("data-requested-categorical-fields") in {None, "[]"}:
+            violations.append("Folders -> Metrics painted without categorical query ownership")
+        violations.extend(_requested_field_ownership_violations(surfaces))
+    if first is None:
+        violations.append("Folders -> Metrics had no earliest visible Metrics frame")
+    return first, count
+
+
+def _exercise_left_tool_continuity(
+    page: Any,
+    max_delta_px: float,
+    timeout_ms: float,
+) -> dict[str, Any]:
+    violations: list[str] = []
+    draft_before = _derived_draft_values(page)
+    page.evaluate(
+        """() => {
+          window.__lensletLeftToolNodes = Object.fromEntries(
+            ['folders', 'metrics', 'derived'].map(tool => [
+              tool,
+              document.querySelector(`[data-left-tool-panel="${tool}"]`),
+            ]),
+          );
+        }"""
+    )
+
+    switch_left_tool(page, "metrics", timeout_ms)
+    show_all_button = page.locator("[data-metric-show-all]").first
+    if show_all_button.inner_text().strip() == "Show all":
+        show_all_button.click()
+    page.locator('[data-virtual-field-list="metric"]').wait_for(state="visible", timeout=timeout_ms)
+    page.wait_for_function(
+        """() => {
+          const cards = Array.from(document.querySelectorAll(
+            '[data-virtual-field-list="metric"] [data-metric-card-host]',
+          ));
+          return cards.length > 0
+            && cards.every(card => card.getAttribute('data-facet-state') !== 'pending');
+        }""",
+        timeout=timeout_ms,
+    )
+    metrics_before = _metrics_snapshot(page, include_panel=True)
+
+    switch_left_tool(page, "derived", timeout_ms)
+    if _derived_draft_values(page) != draft_before:
+        violations.append("Metrics -> Derived reset the unsaved Derived draft")
+    switch_left_tool(page, "metrics", timeout_ms)
+
+    switch_left_tool(page, "folders", timeout_ms)
+    hidden_facets = _tool_request_window(page)
+    if hidden_facets[0]["facets"] != hidden_facets[1]["facets"]:
+        violations.append("hidden Metrics tool started a facet request while Folders was active")
+
+    start_painted_frame_trace(
+        page,
+        page_id="metrics",
+        phase="folders_to_metrics",
+        selectors={
+            "metrics_panel": "[data-metrics-panel]",
+            "metric_card": "[data-metric-card-host]",
+            "categorical_card": "[data-categorical-card]",
+            "metric_virtual_list": '[data-virtual-field-list="metric"]',
+            "categorical_virtual_list": '[data-virtual-field-list="categorical"]',
+            "metric_selector": "[data-metric-selector]",
+            "categorical_selector": "[data-categorical-selector]",
+        },
+    )
+    mark_painted_frame_action(
+        page,
+        action_id="folders-to-metrics",
+        expected_path="metrics",
+    )
+    switch_left_tool(page, "metrics", timeout_ms)
+    page.wait_for_timeout(100)
+    first_visible_state, visible_count = _metrics_return_frames(stop_painted_frame_trace(page), violations)
+    hidden_folders = _tool_request_window(page)
+    if hidden_folders[0]["folders"] != hidden_folders[1]["folders"]:
+        violations.append("hidden FolderTree started a folder request while Metrics was active")
+
+    collapsed_focus = _collapse_left_panel_with_focus_check(page, timeout_ms)
+    violations.extend(collapsed_focus["violations"])
+    collapsed = _tool_request_window(page)
+    if collapsed[0] != collapsed[1]:
+        violations.append(f"collapsed left tools started background requests: {collapsed[0]!r} -> {collapsed[1]!r}")
+    switch_left_tool(page, "metrics", timeout_ms)
+    responsive = _exercise_responsive_tools(page, timeout_ms, violations)
 
     node_identity = page.evaluate(
         """() => ({
@@ -1703,14 +1342,7 @@ def _exercise_left_tool_continuity(
     if not all(node_identity.values()):
         violations.append(f"left-tool lifecycle or inertness changed across visibility: {node_identity!r}")
 
-    metrics_after = page.evaluate(
-        """() => ({
-          categorical: document.querySelector('[data-categorical-selector]')?.getAttribute('data-facet-presented-field'),
-          metricCards: Array.from(document.querySelectorAll('[data-metric-card-host]'))
-            .map(card => card.getAttribute('data-metric-card-host')).filter(Boolean).sort(),
-          showAll: (document.querySelector('[data-metric-show-all]')?.textContent || '').trim(),
-        })"""
-    )
+    metrics_after = _metrics_snapshot(page)
     if metrics_after.get("metricCards") != metrics_before.get("metricCards"):
         violations.append(f"metric Show-all cards changed across visibility: {metrics_before!r} -> {metrics_after!r}")
     if metrics_after.get("categorical") != metrics_before.get("categorical"):
@@ -1719,7 +1351,7 @@ def _exercise_left_tool_continuity(
         violations.append(f"metric Show-all state changed across visibility: {metrics_before!r} -> {metrics_after!r}")
 
     show_all_button.click()
-    _wait_for_metric_state(page, "quality_score", "ready", timeout_ms)
+    _wait_for_field_state(page, "metric", "quality_score", "ready", timeout_ms)
     selected_metric_after = page.locator(
         "[data-metric-selector]"
     ).get_attribute("data-facet-presented-field")
@@ -1728,41 +1360,26 @@ def _exercise_left_tool_continuity(
             f"metric selection changed behind Show-all across visibility: {selected_metric_after!r}"
         )
 
-    page.get_by_role("button", name="Derived Score", exact=True).click()
-    _wait_for_left_tool(page, "derived", timeout_ms)
+    switch_left_tool(page, "derived", timeout_ms)
     draft_after = _derived_draft_values(page)
     if draft_after != draft_before:
         violations.append(f"Derived draft changed across visibility: {draft_before!r} -> {draft_after!r}")
 
-    first_visible_state = None
-    if isinstance(first_visible, dict):
-        surfaces = first_visible.get("surfaces", {})
-        first_visible_state = {
-            name: {
-                "text": surface.get("text"),
-                "attrs": surface.get("attrs"),
-            }
-            for name, surface in surfaces.items()
-            if isinstance(surface, dict)
-        }
     return {
         "draft_before": draft_before,
         "draft_after": draft_after,
         "metrics_before": metrics_before,
         "metrics_after": metrics_after,
         "node_identity": node_identity,
-        "hidden_facet_counts": [hidden_facet_count_before, hidden_facet_count_after],
-        "request_count_after": request_count_after,
-        "hidden_folder_counts": [hidden_folder_count_before, hidden_folder_count_after],
-        "collapsed_request_counts": [collapsed_counts_before, collapsed_counts_after],
+        "hidden_facet_counts": [sample["facets"] for sample in hidden_facets],
+        "request_count_after": hidden_folders[0]["facets"],
+        "hidden_folder_counts": [sample["folders"] for sample in hidden_folders],
+        "collapsed_request_counts": collapsed,
         "collapsed_focus": collapsed_focus,
-        "responsive_request_counts": [responsive_counts_before, responsive_counts_after],
-        "responsive_facet_observer_disabled": responsive_facet_observer_disabled,
-        "dropdown_portal_closed": dropdown_portal_closed,
-        "settings_portal_closed": settings_portal_closed,
+        **responsive,
         "selected_metric_after_show_all": selected_metric_after,
         "first_visible_metrics_frame": first_visible_state,
-        "visible_frame_count": len(visible_frames),
+        "visible_frame_count": visible_count,
         "max_delta_px": max_delta_px,
         "violations": list(dict.fromkeys(violations)),
     }
@@ -1820,11 +1437,11 @@ def run_metrics_probe(
             categorical = _exercise_categorical(page, max_delta_px, browser_timeout_ms)
             histogram = exercise_histogram(page, max_delta_px, browser_timeout_ms)
             facet_transitions = _exercise_facet_transitions(page, max_delta_px, browser_timeout_ms)
-            selection_virtualization = _exercise_selection_and_virtualization(
-                page,
-                max_delta_px,
-                browser_timeout_ms,
-            )
+            selection_virtualization = {
+                "selection": _exercise_metric_selection(page, max_delta_px, browser_timeout_ms),
+                "categorical_virtualization": _exercise_categorical_list(page, max_delta_px, browser_timeout_ms),
+                "virtualization": _exercise_metric_list(page, max_delta_px, browser_timeout_ms),
+            }
             operator_dropdowns = _exercise_operator_dropdowns(page, browser_timeout_ms)
             derived = _exercise_derived(page, max_delta_px, browser_timeout_ms)
             left_tool_continuity = _exercise_left_tool_continuity(

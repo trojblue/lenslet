@@ -24,19 +24,10 @@ export function resolveLeftToolToggle({
   activeTool: LeftTool
   contentOpen: boolean
   clickedTool: LeftTool
-}): {
-  nextTool: LeftTool
-  contentOpen: boolean
-} {
-  if (clickedTool === activeTool) {
-    return {
-      nextTool: activeTool,
-      contentOpen: toggleLeftPanelContent(contentOpen),
-    }
-  }
+}) {
   return {
     nextTool: clickedTool,
-    contentOpen: true,
+    contentOpen: clickedTool !== activeTool || !contentOpen,
   }
 }
 
@@ -48,18 +39,8 @@ export function resolveSidebarHotkeyToggle({
   leftContentOpen: boolean
   rightOpen: boolean
   altKey: boolean
-}): {
-  leftContentOpen: boolean
-  rightOpen: boolean
-} {
-  if (altKey) {
-    return {
-      leftContentOpen,
-      rightOpen: !rightOpen,
-    }
-  }
-  return {
-    leftContentOpen: toggleLeftPanelContent(leftContentOpen),
-    rightOpen,
-  }
+}) {
+  return altKey
+    ? { leftContentOpen, rightOpen: !rightOpen }
+    : { leftContentOpen: toggleLeftPanelContent(leftContentOpen), rightOpen }
 }

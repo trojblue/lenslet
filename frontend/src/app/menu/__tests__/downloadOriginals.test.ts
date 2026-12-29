@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mockAbortableFetch } from '../../../api/__tests__/browser'
 import { api } from '../../../api/client'
 import * as files from '../../../lib/download'
 import { FetchError } from '../../../lib/fetcher'
@@ -75,10 +76,7 @@ describe('original image downloads', () => {
 
   it('aborts the archive request when dismissed', async () => {
     const save = vi.spyOn(files, 'downloadBlob').mockImplementation(() => {})
-    vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) =>
-      new Promise<Response>((_resolve, reject) => {
-        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
-      }))
+    mockAbortableFetch()
     const controller = new AbortController()
     const pending = downloadOriginals(items, controller.signal)
     controller.abort()

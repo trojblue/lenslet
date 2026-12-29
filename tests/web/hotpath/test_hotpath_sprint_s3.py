@@ -1,12 +1,14 @@
 import asyncio
 import sys
 import threading
-import time
 import types
+from concurrent.futures import Future
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import Mock
 
+import pytest
 from fastapi.testclient import TestClient
-from PIL import Image
 
 from lenslet.server import create_app
 from lenslet.storage.dataset import DatasetStorage
@@ -16,6 +18,8 @@ from lenslet.storage.table import TableStorage, TableStorageOptions
 from lenslet.web.hotpath import HotpathTelemetry
 from lenslet.web.media import thumb_response_async
 from lenslet.web.thumbs import ThumbnailScheduler
+from tests.helpers import make_image
+from tests.web.thumbnail_helpers import ThumbnailRequest
 
 
 def _install_fake_boto(monkeypatch):
@@ -31,15 +35,16 @@ def _install_fake_boto(monkeypatch):
             return f"https://example.invalid/{Params['Bucket']}/{Params['Key']}?exp={ExpiresIn}"
 
     class FakeSession:
+        def __init__(self) -> None:
+            counts["session"] += 1
+
         def client(self, name: str):
             assert name == "s3"
             counts["client"] += 1
             return FakeS3Client()
 
     fake_boto3 = types.ModuleType("boto3")
-    fake_boto3.session = types.SimpleNamespace(
-        Session=lambda: _session_factory(counts, FakeSession),
-    )
+    fake_boto3.session = types.SimpleNamespace(Session=FakeSession)
 
     # Client creation imports boto3 lazily. The exception types have already
     # been resolved when the storage module was imported, even without [s3].
@@ -48,231 +53,132 @@ def _install_fake_boto(monkeypatch):
     return counts
 
 
-def _session_factory(counts, session_cls):
-    counts["session"] += 1
-    return session_cls()
-
-
-def _make_image(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (16, 12), color=(40, 90, 140)).save(path, format="JPEG")
-
-
-def test_dataset_storage_reuses_s3_client_per_instance(monkeypatch) -> None:
+@pytest.mark.parametrize(("kind", "keys"), [
+    ("dataset", ["a.jpg", "b.jpg"]),
+    ("table", ["c.jpg", "d.jpg"]),
+])
+def test_storage_reuses_s3_client_per_instance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, keys: list[str],
+) -> None:
     counts = _install_fake_boto(monkeypatch)
-    storage = DatasetStorage({"demo": []})
+    if kind == "dataset":
+        storage = DatasetStorage({"demo": []})
+    else:
+        seed = tmp_path / "seed.jpg"
+        make_image(seed, (16, 12), (40, 90, 140))
+        storage = TableStorage([{"source": str(seed)}], options=TableStorageOptions(root=None))
 
-    first = storage.remote_access_url("s3://bucket/a.jpg")
-    second = storage.remote_access_url("s3://bucket/b.jpg")
-
-    assert "bucket/a.jpg" in first
-    assert "bucket/b.jpg" in second
-    assert counts["session"] == 1
-    assert counts["client"] == 1
-    assert counts["presign"] == 2
+    for key in keys:
+        assert f"bucket/{key}" in storage.remote_access_url(f"s3://bucket/{key}")
+    assert counts == {"session": 1, "client": 1, "presign": 2}
     assert storage.s3_client_creations() == 1
     assert HotpathTelemetry().snapshot(storage).counters["s3_client_create_total"] == 1
 
 
-def test_table_storage_reuses_s3_client_per_instance(tmp_path: Path, monkeypatch) -> None:
-    counts = _install_fake_boto(monkeypatch)
-    local_image = tmp_path / "seed.jpg"
-    _make_image(local_image)
+def _occupy_worker(queue: ThumbnailScheduler, release: threading.Event) -> Future[bytes]:
+    started = threading.Event()
 
-    storage = TableStorage([{"source": str(local_image)}], options=TableStorageOptions(root=None))
-    first = storage.remote_access_url("s3://bucket/c.jpg")
-    second = storage.remote_access_url("s3://bucket/d.jpg")
+    def block() -> bytes:
+        started.set()
+        release.wait(timeout=2.0)
+        return b"block"
 
-    assert "bucket/c.jpg" in first
-    assert "bucket/d.jpg" in second
-    assert counts["session"] == 1
-    assert counts["client"] == 1
-    assert counts["presign"] == 2
-    assert storage.s3_client_creations() == 1
-    assert HotpathTelemetry().snapshot(storage).counters["s3_client_create_total"] == 1
+    future = queue.submit("__block__", block)
+    assert started.wait(timeout=1.0)
+    return future
 
 
-def test_thumb_disconnect_cancels_queued_work_and_updates_metrics() -> None:
-    queue: ThumbnailScheduler[bytes | None] = ThumbnailScheduler(max_workers=1)
-    try:
-        started = threading.Event()
-        release = threading.Event()
-        metrics = HotpathTelemetry()
+async def _wait_for_waiters(queue: ThumbnailScheduler, count: int) -> None:
+    for _ in range(100):
+        if queue.stats()["waiters"] == count:
+            break
+        await asyncio.sleep(0.01)
+    assert queue.stats()["waiters"] == count
 
-        def _block_worker():
-            started.set()
-            release.wait(timeout=2.0)
-            return b"block"
 
-        block_future = queue.submit("__block__", _block_worker)
-        assert started.wait(timeout=1.0)
-
-        class Request:
-            async def is_disconnected(self) -> bool:
-                return True
-
-        class Storage:
-            def __init__(self):
-                self.calls = 0
-
-            def get_or_build_thumbnail(self, _path: str) -> bytes:
-                self.calls += 1
-                return b"thumb"
-
-        storage = Storage()
-        response = asyncio.run(
-            thumb_response_async(
-                storage,
-                "/queued.jpg",
-                Request(),
-                queue,
-                hotpath_metrics=metrics,
-            )
+@pytest.mark.anyio
+async def test_thumb_disconnect_cancels_queued_work_and_updates_metrics() -> None:
+    release, disconnected = threading.Event(), threading.Event()
+    disconnected.set()
+    metrics = HotpathTelemetry()
+    storage = types.SimpleNamespace(get_or_build_thumbnail=Mock(return_value=b"thumb"))
+    with closing(ThumbnailScheduler(max_workers=1)) as queue:
+        blocked = _occupy_worker(queue, release)
+        response = await thumb_response_async(
+            storage, "/queued.jpg", ThumbnailRequest(disconnected), queue, hotpath_metrics=metrics,
         )
-
         release.set()
-        assert block_future.result(timeout=1.0) == b"block"
+        assert blocked.result(timeout=1.0) == b"block"
         assert response.status_code == 204
-        assert storage.calls == 0
+        storage.get_or_build_thumbnail.assert_not_called()
         counters = metrics.snapshot().counters
         assert counters["thumb_disconnect_cancel_total"] == 1
         assert counters["thumb_disconnect_cancel_queued_total"] == 1
         assert queue.stats()["inflight"] == 0
-    finally:
-        queue.close()
 
 
-def test_thumb_disconnect_keeps_shared_generation_for_connected_waiter() -> None:
-    queue: ThumbnailScheduler[bytes | None] = ThumbnailScheduler(max_workers=1)
-    try:
-        started = threading.Event()
-        release = threading.Event()
-        disconnect_now = threading.Event()
-        metrics = HotpathTelemetry()
+@pytest.mark.anyio
+async def test_thumb_disconnect_keeps_shared_generation_for_connected_waiter() -> None:
+    release, disconnect = threading.Event(), threading.Event()
+    metrics = HotpathTelemetry()
+    storage = types.SimpleNamespace(get_or_build_thumbnail=Mock(return_value=b"thumb"))
+    with closing(ThumbnailScheduler(max_workers=1)) as queue:
+        blocked = _occupy_worker(queue, release)
 
-        def _block_worker():
-            started.set()
-            release.wait(timeout=2.0)
-            return b"block"
+        def request(tab: ThumbnailRequest) -> asyncio.Task:
+            return asyncio.create_task(thumb_response_async(
+                storage, "/shared.jpg", tab, queue, hotpath_metrics=metrics,
+            ))
 
-        block_future = queue.submit("__block__", _block_worker)
-        assert started.wait(timeout=1.0)
+        first = request(ThumbnailRequest(disconnect))
+        second = request(ThumbnailRequest())
+        await _wait_for_waiters(queue, 3)
+        disconnect.set()
+        await _wait_for_waiters(queue, 2)
+        release.set()
+        disconnected, connected = await asyncio.gather(first, second)
 
-        class DisconnectingRequest:
-            async def is_disconnected(self) -> bool:
-                return disconnect_now.is_set()
-
-        class ConnectedRequest:
-            async def is_disconnected(self) -> bool:
-                return False
-
-        class Storage:
-            def __init__(self):
-                self.calls = 0
-
-            def get_or_build_thumbnail(self, _path: str) -> bytes:
-                self.calls += 1
-                return b"thumb"
-
-        async def _run_waiters(storage: Storage):
-            disconnected = asyncio.create_task(
-                thumb_response_async(
-                    storage,
-                    "/shared.jpg",
-                    DisconnectingRequest(),
-                    queue,
-                    hotpath_metrics=metrics,
-                )
-            )
-            connected = asyncio.create_task(
-                thumb_response_async(
-                    storage,
-                    "/shared.jpg",
-                    ConnectedRequest(),
-                    queue,
-                    hotpath_metrics=metrics,
-                )
-            )
-            for _ in range(100):
-                if queue.stats()["waiters"] == 3:
-                    break
-                await asyncio.sleep(0.01)
-            assert queue.stats()["waiters"] == 3
-            disconnect_now.set()
-            for _ in range(100):
-                if queue.stats()["waiters"] == 2:
-                    break
-                await asyncio.sleep(0.01)
-            assert queue.stats()["waiters"] == 2
-            release.set()
-            return await asyncio.gather(disconnected, connected)
-
-        storage = Storage()
-        disconnected_response, connected_response = asyncio.run(_run_waiters(storage))
-
-        assert block_future.result(timeout=1.0) == b"block"
-        assert disconnected_response.status_code == 204
-        assert connected_response.status_code == 200
-        assert connected_response.body == b"thumb"
-        assert storage.calls == 1
+        assert blocked.result(timeout=1.0) == b"block"
+        assert disconnected.status_code == 204
+        assert connected.status_code == 200
+        assert connected.body == b"thumb"
+        storage.get_or_build_thumbnail.assert_called_once_with("/shared.jpg")
         counters = metrics.snapshot().counters
         assert counters["thumb_disconnect_cancel_total"] == 1
         assert counters.get("thumb_disconnect_cancel_queued_total", 0) == 0
         assert counters.get("thumb_disconnect_cancel_inflight_total", 0) == 0
         assert queue.stats()["inflight"] == 0
-    finally:
-        queue.close()
 
 
-def test_thumb_disconnect_cancels_inflight_work_and_worker_stays_healthy() -> None:
-    queue: ThumbnailScheduler[bytes | None] = ThumbnailScheduler(max_workers=1)
-    try:
-        started = threading.Event()
-        release = threading.Event()
-        metrics = HotpathTelemetry()
+@pytest.mark.anyio
+async def test_thumb_disconnect_cancels_inflight_work_and_worker_stays_healthy() -> None:
+    started, release = threading.Event(), threading.Event()
+    metrics = HotpathTelemetry()
 
-        class Request:
-            async def is_disconnected(self) -> bool:
-                return started.is_set()
+    def generate(_path: str) -> bytes:
+        started.set()
+        release.wait(timeout=2.0)
+        return b"thumb"
 
-        class Storage:
-            def __init__(self):
-                self.calls = 0
-
-            def get_or_build_thumbnail(self, _path: str) -> bytes:
-                self.calls += 1
-                started.set()
-                release.wait(timeout=2.0)
-                return b"thumb"
-
-        storage = Storage()
-        response = asyncio.run(
-            thumb_response_async(
-                storage,
-                "/inflight.jpg",
-                Request(),
-                queue,
-                hotpath_metrics=metrics,
-            )
+    storage = types.SimpleNamespace(get_or_build_thumbnail=Mock(side_effect=generate))
+    with closing(ThumbnailScheduler(max_workers=1)) as queue:
+        response = await thumb_response_async(
+            storage, "/inflight.jpg", ThumbnailRequest(started), queue, hotpath_metrics=metrics,
         )
         assert response.status_code == 204
         release.set()
-        time.sleep(0.05)
-
+        await asyncio.sleep(0.05)
         probe = queue.submit("__probe__", lambda: b"ok")
         assert probe.result(timeout=1.0) == b"ok"
-        assert storage.calls == 1
+        storage.get_or_build_thumbnail.assert_called_once_with("/inflight.jpg")
         counters = metrics.snapshot().counters
         assert counters["thumb_disconnect_cancel_total"] == 1
         assert counters["thumb_disconnect_cancel_inflight_total"] == 1
         assert queue.stats()["inflight"] == 0
-    finally:
-        queue.close()
 
 
 def test_health_exposes_hotpath_metrics(tmp_path: Path) -> None:
-    image_path = tmp_path / "sample.jpg"
-    _make_image(image_path)
+    make_image(tmp_path / "sample.jpg", (16, 12), (40, 90, 140))
     app = create_app(str(tmp_path))
     client = TestClient(app)
 
@@ -303,7 +209,7 @@ def test_health_exposes_hotpath_metrics(tmp_path: Path) -> None:
 
 
 def test_memory_storage_omits_s3_metric_from_hotpath_snapshot(tmp_path: Path) -> None:
-    _make_image(tmp_path / "sample.jpg")
+    make_image(tmp_path / "sample.jpg", (16, 12), (40, 90, 140))
     storage = MemoryStorage(str(tmp_path))
 
     assert "s3_client_create_total" not in HotpathTelemetry().snapshot(storage).counters

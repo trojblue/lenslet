@@ -87,9 +87,9 @@ def _matches_gallery_root(path: str, root: str) -> bool:
 def _gallery_path(table: TableIndexData, value: str, *, explicit: bool) -> str:
     if not value:
         return ""
-    if is_http_url(value):
-        return http_gallery_path(value)
-    if not explicit or is_s3_uri(value):
+    if not explicit or is_remote_source(value):
+        if is_http_url(value):
+            return http_gallery_path(value)
         value = derive_logical_path(
             value,
             root=table.root,

@@ -19,10 +19,7 @@ import {
   hasPilInfoMetadata,
   normalizeMetadataRecord,
 } from './model/metadataCompare'
-import {
-  isInspectorWidgetId,
-  sanitizeInspectorWidgetOrder,
-} from './model/inspectorWidgetOrder'
+import { isInspectorWidgetId, type InspectorWidgetId } from './model/inspectorWidgetOrder'
 import {
   buildQuickViewRows,
   shouldShowQuickViewSection,
@@ -32,7 +29,12 @@ import { EmptyInspector } from './sections/EmptyInspector'
 import { InspectorCopyFallback } from './sections/InspectorCopyFallback'
 import { InspectorFilename } from './sections/InspectorFilename'
 import './inspector.css'
-import { INSPECTOR_WIDGETS, type InspectorWidgetContext } from './inspectorWidgets'
+import { BasicsSection } from './sections/BasicsSection'
+import { CompareMetadataSection } from './sections/CompareMetadataSection'
+import { MetadataSection } from './sections/MetadataSection'
+import { NotesSection } from './sections/NotesSection'
+import { OverviewSection } from './sections/OverviewSection'
+import { QuickViewSection } from './sections/QuickViewSection'
 import { resolveCompareMetadataTargets } from './hooks/metadataRequestGuards'
 import { NeighborDetails } from './NeighborDetails'
 import { useInspectorCompareExport } from './hooks/useInspectorCompareExport'
@@ -78,7 +80,7 @@ interface InspectorProps extends InspectorPresentationProps {
   visible?: boolean
   canWrite?: boolean
   ratingTarget: React.Ref<InspectorRatingTarget | null>
-  onRate: InspectorWidgetContext['basicsProps']['onSelectStar']
+  onRate: React.ComponentProps<typeof BasicsSection>['onSelectStar']
   reviewPath: string | null
   onReviewed: () => void
   sortSpec?: SortSpec
@@ -94,9 +96,6 @@ interface InspectorProps extends InspectorPresentationProps {
 const METRICS_PREVIEW_LIMIT = 12
 const COMPARE_MATRIX_MAX_DEPTH = 8
 const COMPARE_MATRIX_MAX_ARRAY = 80
-const INSPECTOR_WIDGET_MAP = new Map(
-  INSPECTOR_WIDGETS.map((widget) => [widget.id, widget] as const),
-)
 
 export default function Inspector({
   path,
@@ -183,7 +182,6 @@ export default function Inspector({
   )
   const itemStarFromList = presentedRow?.star
 
-
   const compareTargets = useMemo(
     () => resolveCompareMetadataTargets(selectedCount >= 2, presentedComparePaths),
     [selectedCount, comparisonPathsKey],
@@ -194,12 +192,7 @@ export default function Inspector({
     reorderSectionOrder,
     metadataCompareReady,
     openSections,
-    toggleQuickViewSection,
-    toggleOverviewSection,
-    toggleCompareSection,
-    toggleBasicsSection,
-    toggleMetadataSection,
-    toggleNotesSection,
+    toggles,
     quickViewCustomPaths,
     quickViewCustomPathsDraft,
     quickViewCustomPathsError,
@@ -216,7 +209,6 @@ export default function Inspector({
     metaValueCopiedPath,
     markMetadataValueCopied,
   } = useInspectorUiState({
-    path: presentedPath,
     canWrite,
     feedbackContextKey: presentation
       ? `${presentationResetKey}\n${presentation.identity}`
@@ -267,20 +259,7 @@ export default function Inspector({
     enabled: visible,
   })
 
-  const {
-    compareExportLabelsText,
-    compareExportEmbedMetadata,
-    compareExportReverseOrder,
-    compareExportHighQualityGif,
-    compareExportMode,
-    compareExportError,
-    compareExportBusy,
-    handleCompareExportLabelsTextChange,
-    handleCompareExportEmbedMetadataChange,
-    handleCompareExportReverseOrderChange,
-    handleCompareExportHighQualityGifChange,
-    runComparisonExport,
-  } = useInspectorCompareExport({
+  const exportControls = useInspectorCompareExport({
     selectedPaths: presentedComparePaths,
     gallerySelection,
     scopeKey: presentationScopeKey,
@@ -304,10 +283,7 @@ export default function Inspector({
     if (!presentation?.item) return presentedRow ?? null
     return withAppliedScore(presentation.item, presentedRow, scoreKey)
   }, [presentation?.item, presentedRow, scoreKey])
-  const sourceValue = useMemo(() => {
-    if (!presentedPath) return ''
-    return currentItem?.source ?? presentedPath
-  }, [currentItem, presentedPath])
+  const sourceValue = presentedPath ? currentItem?.source ?? presentedPath : ''
 
   const metaRawText = useMemo(() => {
     if (!metaRaw) return ''
@@ -447,9 +423,6 @@ export default function Inspector({
   const handleToggleCompareIncludePilInfo = useCallback(() => {
     setCompareIncludePilInfo((prev) => !prev)
   }, [setCompareIncludePilInfo])
-  const handleComparisonExport = useCallback((outputFormat: 'png' | 'gif') => {
-    void runComparisonExport(outputFormat)
-  }, [runComparisonExport])
   const sectionOrderSensors = useSensors(
     useSensor(PointerSensor, {
       activationConstraint: { distance: 6 },
@@ -464,156 +437,129 @@ export default function Inspector({
     reorderSectionOrder(activeId, overId)
   }, [reorderSectionOrder])
 
-  const widgetContext: InspectorWidgetContext = {
-    multi,
-    metadataCompareAvailable,
-    quickViewVisible,
-    quickViewReserved,
-    quickViewProps: {
-      open: openSections.quickView,
-      onToggle: toggleQuickViewSection,
-      sortableId: 'quickView',
-      sortableEnabled: true,
-      rows: quickViewRows,
-      quickViewCopiedRowId,
-      onCopyQuickViewValue: handleCopyQuickViewValue,
-      quickViewCustomPathsDraft,
-      onQuickViewCustomPathsDraftChange: setQuickViewCustomPathsDraft,
-      onSaveQuickViewCustomPaths: quickViewCustomPathsDraft !== quickViewCustomPaths.join('\n')
-        ? saveQuickViewCustomPaths : undefined,
-      quickViewCustomPathsError,
-      statusMessage: metaState === 'error' ? (metaError ?? 'Metadata unavailable.') : null,
-    },
-    overviewProps: {
-      open: openSections.overview,
-      onToggle: toggleOverviewSection,
-      sortableId: 'overview',
-      sortableEnabled: true,
-      selectedCount,
-      totalSize,
-      compareExportLabelsText,
-      onCompareExportLabelsTextChange: handleCompareExportLabelsTextChange,
-      compareExportEmbedMetadata,
-      onCompareExportEmbedMetadataChange: handleCompareExportEmbedMetadataChange,
-      compareExportReverseOrder,
-      onCompareExportReverseOrderChange: handleCompareExportReverseOrderChange,
-      compareExportHighQualityGif,
-      onCompareExportHighQualityGifChange: handleCompareExportHighQualityGifChange,
-      compareExportBusy,
-      compareExportMode,
-      onComparisonExport: handleComparisonExport,
-      compareExportError,
-    },
-    compareMetadataProps: {
-      open: openSections.compare,
-      onToggle: toggleCompareSection,
-      sortableId: 'compareMetadata',
-      sortableEnabled: true,
-      compareMetaState,
-      compareMetaPending,
-      showCompareLoadingCopy,
-      compareMetaError,
-      compareColumns,
-      hasPilInfo: compareColumns.some(({ path }) => hasPilInfoMetadata(compareMetaByPath[path] ?? null)),
-      compareIncludePilInfo,
-      onToggleCompareIncludePilInfo: handleToggleCompareIncludePilInfo,
-      onReload: reloadCompareMetadata,
-      compareCopiedPath: metaValueCopiedPath,
-      onCopyCompareValue: copyMetadataValue,
-      compareMatrix,
-      compareSelectionTruncatedCount: presentedCompareTargets.truncatedCount,
-    },
-    basicsProps: {
-      open: openSections.basics,
-      onToggle: toggleBasicsSection,
-      sortableId: 'basics',
-      sortableEnabled: true,
-      multi,
-      star: mixedRatings ? null : star,
-      mixedRatings,
-      ratingUnavailable: !multi && !!presentation?.sidecarError && itemStarFromList === undefined,
-      onSelectStar: onRate,
-      readDecision: () => [star, ...notesState.readDecision()],
-      ratingReview,
-      onReviewEdits: notesState.showConflictBanner ? () => setInlineReviewPath(presentedPath) : undefined,
-      onApplyConflict: retry,
-      onKeepTheirs: discard,
-      currentItem,
-      sourceValue,
-      imageColumn,
-      similarityScore: presentation?.similarityScore,
-      // Only the presented projection can confirm that a score is missing.
-      // An unprojected key or a detail response alone cannot.
-      activeMetric: sortSpec?.kind === 'metric' ? {
-        key: sortSpec.key,
-        missing: presentedRow?.metrics?.[sortSpec.key] === null,
-      } : undefined,
-      scoreProjection: scoreKey && projectionStatus && presentedPath === path
-        ? { key: scoreKey, status: projectionStatus }
-        : undefined,
-      metricDisplayNames,
-      copiedField,
-      onCopyInfo: copyInfo,
-      metricsExpanded,
-      onToggleMetricsExpanded: toggleMetricsExpanded,
-      metricsPreviewLimit: METRICS_PREVIEW_LIMIT,
-      tableFields: data?.table_fields ?? null,
-      statusMessage: presentation?.itemError ?? null,
-      controlsDisabled: transitioning,
-      onFindSimilar,
-      canWrite,
-      canFindSimilar: embeddingsAvailable && selectedCount === 1,
-    },
-    metadataProps: {
-      open: openSections.metadata,
-      onToggle: toggleMetadataSection,
-      sortableId: 'metadata',
-      sortableEnabled: true,
-      metadataLoading,
-      metadataActionLabel,
-      metadataActionAriaLabel,
-      onMetadataAction: handleMetadataAction,
-      metadataActionDisabled: !presentedPath || transitioning,
-      hasPilInfo,
-      showPilInfo,
-      onToggleShowPilInfo: handleToggleShowPilInfo,
-      metaValueCopiedPath,
-      metaHeightClass,
-      metaLoaded,
-      metaDisplayNode,
-      metaContent,
-      metaError,
-      onMetaPathCopy: handleMetaPathCopy,
-    },
-    notesProps: {
-      ...notesState,
-      onEditorRemoved,
-      open: openSections.notes,
-      onToggle: toggleNotesSection,
-      sortableId: 'notes',
-      sortableEnabled: true,
-      multi,
-      onApplyConflict: retry,
-      onKeepTheirs: discard,
-      readOnly: !canWrite,
-      copiedField,
-      onCopyInfo: copyInfo,
-      disabled: transitioning || !!presentation?.sidecarError,
-      retryingLoad: sidecarRetrying,
-      statusMessage: presentation?.sidecarError ?? null,
-    },
+  function sectionProps(id: InspectorWidgetId) {
+    const key = id === 'compareMetadata' ? 'compare' : id
+    return { open: openSections[key], onToggle: toggles[key], sortableId: id, sortableEnabled: true }
   }
-  const orderedVisibleWidgets = useMemo(() => {
-    const orderedIds = sanitizeInspectorWidgetOrder(sectionOrder)
-    return orderedIds
-      .map((widgetId) => INSPECTOR_WIDGET_MAP.get(widgetId))
-      .filter((widget): widget is (typeof INSPECTOR_WIDGETS)[number] => !!widget)
-      .filter((widget) => widget.isVisible(widgetContext))
-  }, [sectionOrder, widgetContext])
-  const visibleWidgetIds = useMemo(
-    () => orderedVisibleWidgets.map((widget) => widget.id),
-    [orderedVisibleWidgets],
-  )
+
+  const sections: Record<InspectorWidgetId, React.ReactElement | false> = {
+    quickView: (quickViewVisible || quickViewReserved) && (
+      <QuickViewSection
+        {...sectionProps('quickView')}
+        rows={quickViewRows}
+        quickViewCopiedRowId={quickViewCopiedRowId}
+        onCopyQuickViewValue={handleCopyQuickViewValue}
+        quickViewCustomPathsDraft={quickViewCustomPathsDraft}
+        onQuickViewCustomPathsDraftChange={setQuickViewCustomPathsDraft}
+        onSaveQuickViewCustomPaths={quickViewCustomPathsDraft !== quickViewCustomPaths.join('\n')
+          ? saveQuickViewCustomPaths : undefined}
+        quickViewCustomPathsError={quickViewCustomPathsError}
+        statusMessage={metaState === 'error' ? (metaError ?? 'Metadata unavailable.') : null}
+      />
+    ),
+    overview: multi && (
+      <OverviewSection
+        {...sectionProps('overview')}
+        {...exportControls}
+        selectedCount={selectedCount}
+        totalSize={totalSize}
+      />
+    ),
+    compareMetadata: metadataCompareAvailable && (
+      <CompareMetadataSection
+        {...sectionProps('compareMetadata')}
+        compareMetaState={compareMetaState}
+        compareMetaPending={compareMetaPending}
+        showCompareLoadingCopy={showCompareLoadingCopy}
+        compareMetaError={compareMetaError}
+        compareColumns={compareColumns}
+        hasPilInfo={compareColumns.some(({ path }) => hasPilInfoMetadata(compareMetaByPath[path] ?? null))}
+        compareIncludePilInfo={compareIncludePilInfo}
+        onToggleCompareIncludePilInfo={handleToggleCompareIncludePilInfo}
+        onReload={reloadCompareMetadata}
+        compareCopiedPath={metaValueCopiedPath}
+        onCopyCompareValue={copyMetadataValue}
+        compareMatrix={compareMatrix}
+        compareSelectionTruncatedCount={presentedCompareTargets.truncatedCount}
+      />
+    ),
+    basics: (
+      <BasicsSection
+        {...sectionProps('basics')}
+        multi={multi}
+        star={mixedRatings ? null : star}
+        mixedRatings={mixedRatings}
+        ratingUnavailable={!multi && !!presentation?.sidecarError && itemStarFromList === undefined}
+        onSelectStar={onRate}
+        readDecision={() => [star, ...notesState.readDecision()]}
+        ratingReview={ratingReview}
+        onReviewEdits={notesState.showConflictBanner ? () => setInlineReviewPath(presentedPath) : undefined}
+        onApplyConflict={retry}
+        onKeepTheirs={discard}
+        currentItem={currentItem}
+        sourceValue={sourceValue}
+        imageColumn={imageColumn}
+        similarityScore={presentation?.similarityScore}
+        // Only the presented projection can confirm that a score is missing.
+        activeMetric={sortSpec?.kind === 'metric' ? {
+          key: sortSpec.key,
+          missing: presentedRow?.metrics?.[sortSpec.key] === null,
+        } : undefined}
+        scoreProjection={scoreKey && projectionStatus && presentedPath === path
+          ? { key: scoreKey, status: projectionStatus }
+          : undefined}
+        metricDisplayNames={metricDisplayNames}
+        copiedField={copiedField}
+        onCopyInfo={copyInfo}
+        metricsExpanded={metricsExpanded}
+        onToggleMetricsExpanded={toggleMetricsExpanded}
+        metricsPreviewLimit={METRICS_PREVIEW_LIMIT}
+        tableFields={data?.table_fields ?? null}
+        statusMessage={presentation?.itemError ?? null}
+        controlsDisabled={transitioning}
+        onFindSimilar={onFindSimilar}
+        canWrite={canWrite}
+        canFindSimilar={embeddingsAvailable && selectedCount === 1}
+      />
+    ),
+    metadata: !multi && (
+      <MetadataSection
+        {...sectionProps('metadata')}
+        metadataLoading={metadataLoading}
+        metadataActionLabel={metadataActionLabel}
+        metadataActionAriaLabel={metadataActionAriaLabel}
+        onMetadataAction={handleMetadataAction}
+        metadataActionDisabled={!presentedPath || transitioning}
+        hasPilInfo={hasPilInfo}
+        showPilInfo={showPilInfo}
+        onToggleShowPilInfo={handleToggleShowPilInfo}
+        metaValueCopiedPath={metaValueCopiedPath}
+        metaHeightClass={metaHeightClass}
+        metaLoaded={metaLoaded}
+        metaDisplayNode={metaDisplayNode}
+        metaContent={metaContent}
+        metaError={metaError}
+        onMetaPathCopy={handleMetaPathCopy}
+      />
+    ),
+    notes: (
+      <NotesSection
+        {...sectionProps('notes')}
+        {...notesState}
+        onEditorRemoved={onEditorRemoved}
+        multi={multi}
+        onApplyConflict={retry}
+        onKeepTheirs={discard}
+        readOnly={!canWrite}
+        copiedField={copiedField}
+        onCopyInfo={copyInfo}
+        disabled={transitioning || !!presentation?.sidecarError}
+        retryingLoad={sidecarRetrying}
+        statusMessage={presentation?.sidecarError ?? null}
+      />
+    ),
+  }
+  const visibleWidgetIds = sectionOrder.filter(id => sections[id])
 
   const panelRef = useInspectorScroll(
     visible, path && !columnIssue ? presentationScopeKey : null, presentedPath, presentedViewer !== undefined,
@@ -656,8 +602,8 @@ export default function Inspector({
     if (!target || !visible || transitioning) return
     if (presentedSelectedPaths.includes(target)) {
       const notes = notesState.showConflictBanner
-      if (notes && !openSections.notes) return toggleNotesSection()
-      if (ratingReview && !openSections.basics) return toggleBasicsSection()
+      if (notes && !openSections.notes) return toggles.notes()
+      if (ratingReview && !openSections.basics) return toggles.basics()
       // Focusing just the values can strand both decisions below the fold.
       const controls = panelRef.current?.querySelector(notes ? '.notes-conflict' : '.rating-conflict')
       controls?.scrollIntoView({ block: 'center', inline: 'nearest' })
@@ -667,7 +613,7 @@ export default function Inspector({
     if (inlineReviewPath) setInlineReviewPath(null)
     if (reviewPath) onReviewed()
   }, [reviewPath, inlineReviewPath, visible, transitioning, presentedSelectedPaths, notesState.showConflictBanner,
-    ratingReview, openSections, toggleNotesSection, toggleBasicsSection, onReviewed, compareMetaPending])
+    ratingReview, openSections, toggles, onReviewed, compareMetaPending])
 
   useLayoutEffect(() => {
     if (compareMetaPending) return
@@ -710,8 +656,8 @@ export default function Inspector({
     'data-inspector-sidecar-state': presentation?.sidecarError ? 'error' : 'ready',
     'data-inspector-section-order': JSON.stringify(sectionOrder),
     'data-inspector-quick-view-paths': JSON.stringify(quickViewCustomPaths),
-    'data-inspector-export-reverse': compareExportReverseOrder ? 'true' : 'false',
-    'data-inspector-export-high-quality': compareExportHighQualityGif ? 'true' : 'false',
+    'data-inspector-export-reverse': exportControls.compareExportReverseOrder ? 'true' : 'false',
+    'data-inspector-export-high-quality': exportControls.compareExportHighQualityGif ? 'true' : 'false',
   } as const
 
   const panel = (
@@ -796,8 +742,8 @@ export default function Inspector({
           onDragEnd={handleSectionDragEnd}
         >
           <SortableContext items={visibleWidgetIds} strategy={verticalListSortingStrategy}>
-            {orderedVisibleWidgets.map((widget) => (
-              <Fragment key={widget.id}>{widget.render(widgetContext)}</Fragment>
+            {visibleWidgetIds.map(id => (
+              <Fragment key={id}>{sections[id]}</Fragment>
             ))}
           </SortableContext>
         </DndContext>

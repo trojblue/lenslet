@@ -1,4 +1,5 @@
 import type { PendingSidecarEdit } from '../../../api/items'
+import { tagsEqual } from '../../../lib/tags'
 import type { BrowseItemPayload, Sidecar } from '../../../lib/types'
 
 export type SidecarDraft = {
@@ -134,14 +135,6 @@ export function mergeAuthoritativeSidecarDraft(
     notes: dirty.notes ? current.notes : authoritative.notes,
     tags: dirty.tags ? current.tags : authoritative.tags,
   }
-}
-
-function tagsEqual(a: string[], b: string[]): boolean {
-  if (a.length !== b.length) return false
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false
-  }
-  return true
 }
 
 export function hasSemanticNotesChange(currentNotes: string, baselineNotes: string): boolean {

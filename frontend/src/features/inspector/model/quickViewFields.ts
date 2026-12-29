@@ -1,6 +1,6 @@
 import { formatCopyValue, getValueAtPath } from './metadataCompare'
 
-export type QuickViewPathSegment = string | number
+type QuickViewPathSegment = string | number
 
 export interface QuickViewRow {
   id: string

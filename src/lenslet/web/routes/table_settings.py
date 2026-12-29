@@ -5,41 +5,11 @@ from threading import Lock
 from fastapi import FastAPI, HTTPException, Request
 
 from ...media_errors import RemoteMediaReadError
-from ...storage.table.storage import TableSourceColumnState, TableStorage
+from ...storage.table.storage import TableStorage
 from ..auth import request_can_switch_table_source
 from ..context import get_request_context
 from ..media import media_failure_to_http_error
-from ..models import (
-    TableSourceColumnOptionPayload,
-    TableSourceColumnSwitchRequest,
-    TableSourceColumnsPayload,
-)
-
-
-def _payload_from_state(state: TableSourceColumnState) -> TableSourceColumnsPayload:
-    return TableSourceColumnsPayload(
-        enabled=state.enabled,
-        current=state.current,
-        source_column_id=state.source_column_id,
-        source_publication=state.source_publication,
-        warning=state.warning,
-        columns=[
-            TableSourceColumnOptionPayload(
-                name=column.name,
-                selected=column.selected,
-                sample_total=column.sample_total,
-                sample_loadable=column.sample_loadable,
-                sample_usable=column.sample_usable,
-                warning=column.warning,
-            )
-            for column in state.columns
-        ],
-    )
-
-
-def _table_storage_from_request(request: Request) -> TableStorage | None:
-    storage = get_request_context(request).storage
-    return storage if isinstance(storage, TableStorage) else None
+from ..models import TableSourceColumnSwitchRequest, TableSourceColumnsPayload
 
 
 def register_table_settings_routes(app: FastAPI) -> None:
@@ -48,11 +18,11 @@ def register_table_settings_routes(app: FastAPI) -> None:
 
     @app.get("/table/source-columns", response_model=TableSourceColumnsPayload)
     def get_table_source_columns(request: Request) -> TableSourceColumnsPayload:
-        storage = _table_storage_from_request(request)
-        if storage is None:
+        storage = get_request_context(request).storage
+        if not isinstance(storage, TableStorage):
             return TableSourceColumnsPayload(enabled=False)
         with column_lock:
-            return _payload_from_state(storage.table_source_column_state())
+            return TableSourceColumnsPayload.model_validate(storage.table_source_column_state(), from_attributes=True)
 
     @app.post("/table/source-column", response_model=TableSourceColumnsPayload)
     def switch_table_source_column(
@@ -79,4 +49,4 @@ def register_table_settings_routes(app: FastAPI) -> None:
                 if context.recursive_browse_cache is not None:
                     context.recursive_browse_cache.invalidate_path("/")
                 context.runtime.broker.publish("table-source", {"state": "current"})
-        return _payload_from_state(state)
+        return TableSourceColumnsPayload.model_validate(state, from_attributes=True)

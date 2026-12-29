@@ -1,25 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Generic, Protocol, TypeVar
+from typing import Generic, TypeVar
 
-from ..image_media import ImageMime
-
-
-class SourceBackedItem(Protocol):
-    path: str
-    name: str
-    mime: ImageMime
-    width: int
-    height: int
-    size: int
-    mtime: float
-    url: str | None
-    source: str | None
-    metrics: dict[str, float]
+from ..base import BrowseItem
 
 
-ItemT = TypeVar("ItemT", bound=SourceBackedItem)
+ItemT = TypeVar("ItemT", bound=BrowseItem)
 
 
 @dataclass

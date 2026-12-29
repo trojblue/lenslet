@@ -125,7 +125,7 @@ function FilterButton({ chip, fields }: { chip: FilterChip; fields: ReturnType<t
   )
 }
 
-export type GridTopSimilarity = {
+type GridTopSimilarity = {
   embedding: string
   minScore: number | null
   topK: number

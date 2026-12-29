@@ -1,56 +1,13 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   buildWorkspaceThemeStorageKey,
   loadWorkspaceThemePreset,
   readStoredThemePreset,
   writeStoredThemePreset,
 } from '../storage'
+import { installThemeWindow } from './fixtures'
 
-class MemoryStorage implements Storage {
-  private store = new Map<string, string>()
-
-  get length(): number {
-    return this.store.size
-  }
-
-  clear(): void {
-    this.store.clear()
-  }
-
-  getItem(key: string): string | null {
-    return this.store.get(key) ?? null
-  }
-
-  key(index: number): string | null {
-    return Array.from(this.store.keys())[index] ?? null
-  }
-
-  removeItem(key: string): void {
-    this.store.delete(key)
-  }
-
-  setItem(key: string, value: string): void {
-    this.store.set(key, value)
-  }
-}
-
-function installWindow(localStorage: Storage): void {
-  Object.defineProperty(globalThis, 'window', {
-    configurable: true,
-    writable: true,
-    value: {
-      localStorage,
-      location: {
-        origin: 'http://127.0.0.1:7070',
-        pathname: '/',
-      },
-    },
-  })
-}
-
-afterEach(() => {
-  delete (globalThis as { window?: unknown }).window
-})
+afterEach(() => vi.unstubAllGlobals())
 
 describe('workspace theme storage keys', () => {
   it('uses hashed workspace key shape with no raw path leakage', () => {
@@ -78,8 +35,7 @@ describe('workspace theme storage keys', () => {
 
 describe('workspace theme storage read/write', () => {
   it('stores and reads preset per workspace key', () => {
-    const storage = new MemoryStorage()
-    installWindow(storage)
+    installThemeWindow()
 
     writeStoredThemePreset('workspace-alpha', 'memory', 'teal')
     expect(readStoredThemePreset('workspace-alpha', 'memory')).toBe('teal')
@@ -87,7 +43,7 @@ describe('workspace theme storage read/write', () => {
   })
 
   it('defaults to default preset when no value is persisted', () => {
-    installWindow(new MemoryStorage())
+    installThemeWindow()
     expect(loadWorkspaceThemePreset('workspace-alpha', 'memory')).toBe('default')
   })
 })

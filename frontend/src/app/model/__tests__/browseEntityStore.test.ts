@@ -1,19 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
+import { makeItem } from '../../../lib/__tests__/fixtures'
 import type { BrowseItemPayload } from '../../../lib/types'
 import { BrowseEntityStore } from '../browseEntityStore'
 
-function item(path: string, star: BrowseItemPayload['star'] = null): BrowseItemPayload {
-  return {
-    path,
-    name: path,
-    mime: 'image/jpeg',
-    width: 8,
-    height: 6,
-    size: 1,
-    has_thumbnail: true,
-    has_metadata: true,
-    star,
-  }
+function item(path: string, star: BrowseItemPayload['star'] = null) {
+  return makeItem(path, { name: path, width: 8, height: 6, star })
 }
 
 describe('BrowseEntityStore', () => {

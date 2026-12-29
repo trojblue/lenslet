@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { makeItem } from '../../../../lib/__tests__/fixtures'
 import type { BrowseItemPayload } from '../../../../lib/types'
 import { computeAdaptiveRows, type AdaptiveRow } from '../adaptive'
 
@@ -9,20 +10,6 @@ const CAPTION_HEIGHT = 28
 const MIN_IMAGE_HEIGHT = TARGET_HEIGHT * 0.65
 const MAX_IMAGE_HEIGHT = TARGET_HEIGHT * 1.35
 const WIDTH_TOLERANCE = 0.5
-
-function makeItem(path: string, width: number, height: number): BrowseItemPayload {
-  const name = path.split('/').pop() ?? path
-  return {
-    path,
-    name,
-    mime: 'image/jpeg',
-    width,
-    height,
-    size: 1,
-    has_thumbnail: true,
-    has_metadata: true,
-  }
-}
 
 function compute(items: BrowseItemPayload[]): AdaptiveRow[] {
   return computeAdaptiveRows({
@@ -53,7 +40,7 @@ function expectBoundedNonLastRows(rows: AdaptiveRow[]): void {
 
 describe('computeAdaptiveRows', () => {
   it('uses the existing fallback aspect ratio for missing dimensions', () => {
-    const [row] = compute([makeItem('/missing-size.jpg', 0, 0)])
+    const [row] = compute([makeItem('/missing-size.jpg', { width: 0, height: 0 })])
 
     expect(row.items).toHaveLength(1)
     expect(row.imageH).toBe(TARGET_HEIGHT)
@@ -64,9 +51,9 @@ describe('computeAdaptiveRows', () => {
 
   it('isolates panorama outliers as contained full-row cards instead of tiny strips', () => {
     const rows = compute([
-      makeItem('/panorama-10x1.jpg', 1000, 100),
-      makeItem('/normal.jpg', 100, 100),
-      makeItem('/panorama-6x1.jpg', 600, 100),
+      makeItem('/panorama-10x1.jpg', { width: 1000, height: 100 }),
+      makeItem('/normal.jpg', { width: 100, height: 100 }),
+      makeItem('/panorama-6x1.jpg', { width: 600, height: 100 }),
     ])
 
     expect(rows[0].items).toHaveLength(1)
@@ -87,9 +74,9 @@ describe('computeAdaptiveRows', () => {
 
   it('isolates very tall images as contained full-row cards', () => {
     const rows = compute([
-      makeItem('/tall-1x8.jpg', 100, 800),
-      makeItem('/normal-a.jpg', 100, 100),
-      makeItem('/normal-b.jpg', 100, 100),
+      makeItem('/tall-1x8.jpg', { width: 100, height: 800 }),
+      makeItem('/normal-a.jpg', { width: 100, height: 100 }),
+      makeItem('/normal-b.jpg', { width: 100, height: 100 }),
     ])
 
     expect(rows[0].items).toHaveLength(1)
@@ -104,7 +91,7 @@ describe('computeAdaptiveRows', () => {
   })
 
   it('keeps one-image rows within the container when target height would overflow', () => {
-    const [row] = compute([makeItem('/wide-but-not-contained.jpg', 400, 100)])
+    const [row] = compute([makeItem('/wide-but-not-contained.jpg', { width: 400, height: 100 })])
 
     expect(row.items).toHaveLength(1)
     expect(row.imageH).toBeGreaterThanOrEqual(MIN_IMAGE_HEIGHT)
@@ -115,12 +102,12 @@ describe('computeAdaptiveRows', () => {
 
   it('chooses bounded rows for mixed screenshots and last-row leftovers', () => {
     const rows = compute([
-      makeItem('/square-0.jpg', 100, 100),
-      makeItem('/square-1.jpg', 100, 100),
-      makeItem('/square-2.jpg', 100, 100),
-      makeItem('/wide-leftover.jpg', 400, 100),
-      makeItem('/portrait.jpg', 80, 160),
-      makeItem('/unknown.jpg', 0, 0),
+      makeItem('/square-0.jpg', { width: 100, height: 100 }),
+      makeItem('/square-1.jpg', { width: 100, height: 100 }),
+      makeItem('/square-2.jpg', { width: 100, height: 100 }),
+      makeItem('/wide-leftover.jpg', { width: 400, height: 100 }),
+      makeItem('/portrait.jpg', { width: 80, height: 160 }),
+      makeItem('/unknown.jpg', { width: 0, height: 0 }),
     ])
 
     expect(rows.map((row) => row.items.map((entry) => entry.originalIndex))).toEqual([

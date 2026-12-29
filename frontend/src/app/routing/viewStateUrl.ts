@@ -376,14 +376,3 @@ function parseDerivedMetricParam(raw: string | null): DerivedMetricViewSpec | un
 function isDefaultSort(sort: SortSpec): boolean {
   return sort.kind === 'builtin' && sort.key === 'added' && sort.dir === 'desc'
 }
-
-export function hasSharedViewStateSearchParams(search: string): boolean {
-  const params = parseSearchParams(search)
-  return params.has(SORT_PARAM)
-    || params.has(FILTERS_PARAM)
-    || params.has(DERIVED_METRIC_PARAM)
-    || params.has(METRIC_PARAM)
-    || params.has(QUERY_PARAM)
-    || params.has(RANDOM_SEED_PARAM)
-    || params.has(UNSUPPORTED_METRIC_INTENT_PARAM)
-}

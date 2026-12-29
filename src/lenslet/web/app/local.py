@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +15,6 @@ from pyarrow.lib import ArrowException
 from ...degraded import report_degraded_feature
 from ...embeddings.config import EmbeddingConfig
 from ...embeddings.detect import EmbeddingDetection
-from ...embeddings.index import EmbeddingManager
 from ...indexing_status import IndexingLifecycle
 from ...storage.local.preindex import (
     PREINDEX_PATH_COLUMN,
@@ -33,42 +32,26 @@ from ...storage.memory.storage import MemoryStorage
 from ...storage.table.storage import TableStorage, TableStorageOptions
 from ...storage.table.launch import TableLaunchRequest, TableLaunchResult, prepare_table_launch
 from ...workspace import Workspace
-from ..auth import set_mutation_policy
 from ..browse import build_browse_item
 from ..context import AppContext, get_app_context, get_request_context, set_app_context
 from ..lifecycle import register_lifecycle_handlers
-from ..models import ErrorResponse, HealthResponse, RefreshResponse
+from ..models import ErrorResponse, RefreshResponse
 from ..permissions import deny_if_mutation_forbidden
-from ..record_update import RecordUpdateFn
 from ..paths import canonical_path
 from ..runtime import AppRuntime
 from ..sync.labels import LabelPersistenceError
-from .base import browse_workspace_id, create_api_app
-from .builder import (
-    BrowseAppAdapters,
-    BrowseAppAssembly,
-    BrowseAppContextInputs,
-    build_runtime_context,
-    finalize_browse_app,
-    set_runtime_context,
-)
-from .health import (
-    REFRESH_NOTE_TABLE_STATIC,
-    _base_health_payload,
-    _indexing_health_payload,
-)
+from .builder import BrowseAppContextInputs, build_runtime_context, finalize_browse_app
+from .health import REFRESH_NOTE_TABLE_STATIC, build_health_payload
 from .options import BrowseAppOptions, EmbeddingAppOptions, LocalAppOptions, StorageMode
 from .shared import (
     build_embedding_manager,
-    build_record_update,
-    embedding_cache_from_workspace,
-    initialize_runtime,
+    create_browse_app,
     mutation_policy_for_workspace,
+    refresh_subtree,
     runtime_for_workspace,
 )
 
 IndexWarmupErrors = tuple[type[Exception], ...]
-LocalPreindexRefreshFn = Callable[..., dict[str, bool]]
 _PREINDEX_SIGNATURE_ERRORS = (OSError, RuntimeError, ValueError)
 _PREINDEX_BUILD_ERRORS = (ArrowException, ImportError, OSError, RuntimeError, TypeError, ValueError)
 _TABLE_STORAGE_ERRORS = (ArrowException, ImportError, OSError, TypeError, ValueError)
@@ -317,10 +300,10 @@ def refresh_preindex_storage(
     *,
     path: str,
     root_path: str,
-    browse_options: BrowseAppOptions,
     options: LocalAppOptions,
 ) -> dict[str, bool]:
     current_storage = context.storage
+    browse_options = options.browse
     try:
         preindex_storage, updated_workspace, _signature = ensure_preindex_storage(
             root_path,
@@ -409,29 +392,6 @@ def refresh_preindex_storage(
     return {"ok": True}
 
 
-def _build_local_embedding_manager(
-    startup: LocalStartupState,
-    storage: BrowseAppStorage,
-    workspace: Workspace,
-    embedding_options: EmbeddingAppOptions,
-) -> EmbeddingManager | None:
-    if startup.storage_mode != "table" or not startup.table_parquet_path or not isinstance(storage, TableStorage):
-        return None
-
-    embedding_cache_store = embedding_cache_from_workspace(
-        workspace,
-        enabled=embedding_options.cache,
-        cache_dir=embedding_options.cache_dir,
-    )
-    return build_embedding_manager(
-        startup.table_parquet_path,
-        storage,
-        startup.embedding_detection,
-        cache=embedding_cache_store,
-        preload=embedding_options.preload,
-    )
-
-
 def create_local_app(
     root_path: str,
     *,
@@ -454,81 +414,48 @@ def create_local_app(
     )
     storage = startup.storage
     workspace = startup.workspace
-    app = create_api_app(
+    app, runtime = create_browse_app(
+        storage,
+        workspace,
+        browse_options,
         description="Lightweight image gallery server",
-        workspace_id=browse_workspace_id(storage if startup.storage_origin == "parquet" else root_path, workspace),
-    )
-    # A temporary indexing workspace must not grant writes to a read-only launch.
-    set_mutation_policy(
-        app,
-        mutation_policy_for_workspace(
+        root_path=None if startup.storage_origin == "parquet" else root_path,
+        # A temporary indexing workspace must not grant writes to a read-only launch.
+        mutation_policy=mutation_policy_for_workspace(
             requested_workspace,
             trusted_write_origins=options.trusted_write_origins,
             allow_remote_writes=options.allow_remote_writes,
         ),
     )
-
-    runtime = initialize_runtime(
-        app,
-        storage=storage,
-        workspace=workspace,
-        thumb_cache_mib=browse_options.thumb_cache_mib,
-        presence_view_ttl=browse_options.presence_view_ttl,
-        presence_edit_ttl=browse_options.presence_edit_ttl,
-        presence_prune_interval=browse_options.presence_prune_interval,
+    manager = build_embedding_manager(
+        startup.table_parquet_path, storage, workspace, embedding_options, startup.embedding_detection,
     )
-
-    embedding_manager = _build_local_embedding_manager(startup, storage, workspace, embedding_options)
-    indexing = initialize_local_indexing(
-        storage,
-        browse_options,
-    )
-    install_local_indexing_lifecycle(app, storage, indexing, warmup_errors=_INDEX_WARMUP_ERRORS)
-    adapters = build_local_browse_adapters(
-        app,
-        root_path=root_path,
-        browse_options=browse_options,
-        options=options,
-        record_update=build_record_update(app),
-        refresh_preindex_storage=refresh_preindex_storage,
-    )
-
     return finalize_browse_app(
         app,
-        BrowseAppAssembly(
-            context=BrowseAppContextInputs(
-                storage=storage,
-                workspace=workspace,
-                runtime=runtime,
-                indexing=indexing,
-                storage_mode=startup.storage_mode,
-                storage_origin=startup.storage_origin,
-                og_preview=options.og_preview,
-            ),
-            adapters=adapters,
-            embedding_manager=embedding_manager,
+        BrowseAppContextInputs(
+            storage=storage,
+            workspace=workspace,
+            runtime=runtime,
+            indexing=initialize_local_indexing(app, storage, browse_options),
+            storage_mode=startup.storage_mode,
+            storage_origin=startup.storage_origin,
+            og_preview=options.og_preview,
         ),
+        to_item=build_browse_item,
+        health_payload=partial(build_health_payload, root=root_path, launch_session=options.launch_session),
+        register_refresh=partial(register_local_refresh_route, root_path=root_path, options=options),
+        embedding_manager=manager,
     )
 
 
 def initialize_local_indexing(
+    app: FastAPI,
     storage: BrowseAppStorage,
     browse_options: BrowseAppOptions,
 ) -> IndexingLifecycle:
-    _ = storage
     indexing = IndexingLifecycle(scope="/")
     if browse_options.indexing_listener is not None:
         indexing.subscribe(browse_options.indexing_listener)
-    return indexing
-
-
-def install_local_indexing_lifecycle(
-    app: FastAPI,
-    storage: BrowseAppStorage,
-    indexing: IndexingLifecycle,
-    *,
-    warmup_errors: IndexWarmupErrors,
-) -> None:
     started = False
 
     def _start_indexing() -> None:
@@ -537,9 +464,10 @@ def install_local_indexing_lifecycle(
             return
         started = True
         indexing.start(scope="/")
-        _start_index_warmup(storage, indexing, warmup_errors=warmup_errors)
+        _start_index_warmup(storage, indexing, warmup_errors=_INDEX_WARMUP_ERRORS)
 
     register_lifecycle_handlers(app, startup=_start_indexing)
+    return indexing
 
 
 def _start_index_warmup(
@@ -559,74 +487,21 @@ def _start_index_warmup(
     threading.Thread(target=_warm_index, daemon=True).start()
 
 
-def build_local_browse_adapters(
-    app: FastAPI,
-    *,
-    root_path: str,
-    browse_options: BrowseAppOptions,
-    options: LocalAppOptions,
-    record_update: RecordUpdateFn,
-    refresh_preindex_storage: LocalPreindexRefreshFn,
-) -> BrowseAppAdapters:
-    def _health_payload(request: Request) -> HealthResponse:
-        context = get_app_context(app)
-        return _base_health_payload(
-            request=request,
-            mode=context.storage_mode,
-            workspace_id=app.state.workspace_id,
-            storage_origin=context.storage_origin,
-            storage=context.storage,
-            workspace=context.workspace,
-            runtime=context.runtime,
-            recursive_browse_cache=context.recursive_browse_cache,
-            launch_session=options.launch_session,
-        ).model_copy(
-            update={
-                "root": root_path,
-                "indexing": _indexing_health_payload(context.indexing, context.storage),
-            }
-        )
-
-    def _register_refresh_routes(target_app: FastAPI) -> None:
-        @target_app.post(
-            "/refresh",
-            response_model=RefreshResponse,
-            response_model_exclude_none=True,
-            responses={403: {"model": ErrorResponse}},
-        )
-        def refresh(request: Request, path: str = "/") -> dict[str, Any] | RefreshResponse | JSONResponse:
-            context = get_request_context(request)
-            if denied := deny_if_mutation_forbidden(request, writes_enabled=context.workspace.can_write):
-                return denied
-            if context.storage_mode == "table" and context.storage_origin != "preindex":
-                return RefreshResponse(ok=True, note=REFRESH_NOTE_TABLE_STATIC)
-
-            path = canonical_path(path)
-
-            if context.storage_mode == "table":
-                return refresh_preindex_storage(
-                    target_app,
-                    context,
-                    path=path,
-                    root_path=root_path,
-                    browse_options=browse_options,
-                    options=options,
-                )
-
-            try:
-                context.storage.refresh_subtree(path, preserve_sidecars=True)
-            except ValueError as exc:
-                raise HTTPException(400, "invalid path") from exc
-            except FileNotFoundError as exc:
-                raise HTTPException(404, "folder not found") from exc
-            if context.recursive_browse_cache is not None:
-                context.recursive_browse_cache.invalidate_path(path)
-            return RefreshResponse(ok=True)
-
-    return BrowseAppAdapters(
-        include_index_routes=True,
-        to_item=build_browse_item,
-        record_update=record_update,
-        health_payload=_health_payload,
-        register_refresh_routes=_register_refresh_routes,
+def register_local_refresh_route(app: FastAPI, *, root_path: str, options: LocalAppOptions) -> None:
+    @app.post(
+        "/refresh",
+        response_model=RefreshResponse,
+        response_model_exclude_none=True,
+        responses={403: {"model": ErrorResponse}},
     )
+    def refresh(request: Request, path: str = "/") -> dict[str, Any] | RefreshResponse | JSONResponse:
+        context = get_request_context(request)
+        if denied := deny_if_mutation_forbidden(request, writes_enabled=context.workspace.can_write):
+            return denied
+        if context.storage_mode != "table":
+            return refresh_subtree(context, canonical_path(path))
+        if context.storage_origin != "preindex":
+            return RefreshResponse(ok=True, note=REFRESH_NOTE_TABLE_STATIC)
+        return refresh_preindex_storage(
+            app, context, path=canonical_path(path), root_path=root_path, options=options,
+        )

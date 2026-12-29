@@ -15,7 +15,7 @@ import { useBrowseEntityVersion } from './useBrowseEntities'
 export const GRID_PRESENTATION_GRACE_MS = 800
 const EMPTY_ORDER = createGridOrder([])
 
-export type GridPresentationPhase = 'steady' | 'grace' | 'loading'
+type GridPresentationPhase = 'steady' | 'grace' | 'loading'
 
 // Keep gallery controls and selection on the same identity as the rows.
 // Only the rendered value is retained. Requests still follow the target.
@@ -27,17 +27,10 @@ export function usePresentedValue<T>(current: T, retained: boolean): T {
   return retained ? last.current : current
 }
 
-export type PresentedBrowseSnapshot = {
-  targetKey: string | null
-  requestedTargetKey: string
+type BrowseWindow = {
   resetKey: string
-  epoch: number
   membershipPaths: string[]
   ratingPaths: string[]
-  items: BrowseItemPayload[]
-  ratingItems: BrowseItemPayload[]
-  filteredCount: number | null
-  scopeTotal: number | null
   windowOffset: number
   metricsPopulationItemsComplete: boolean
   metricsFilteredItemsComplete: boolean
@@ -45,34 +38,33 @@ export type PresentedBrowseSnapshot = {
   metricRailHistogram: MetricRailHistogram | null
   metricRailKey: string | null
   metricRailSortDir: 'asc' | 'desc'
-  phase: GridPresentationPhase
-  retained: boolean
 }
 
-export type BrowseSnapshotTarget = {
+export type BrowseSnapshotTarget = BrowseWindow & {
   targetKey: string
-  resetKey: string
-  membershipPaths: string[]
-  ratingPaths: string[]
   filteredCount: number
   scopeTotal: number
-  windowOffset: number
-  metricsPopulationItemsComplete: boolean
-  metricsFilteredItemsComplete: boolean
-  metricRailState: MetricRailState
-  metricRailHistogram: MetricRailHistogram | null
-  metricRailKey: string | null
-  metricRailSortDir: 'asc' | 'desc'
   settled: boolean
   statusKind: GridStatus['kind']
 }
 
-export type CommittedBrowseSnapshot = Omit<
-  PresentedBrowseSnapshot,
-  'requestedTargetKey' | 'items' | 'ratingItems' | 'phase' | 'retained'
->
+export type CommittedBrowseSnapshot = BrowseWindow & {
+  targetKey: string | null
+  filteredCount: number | null
+  scopeTotal: number | null
+  epoch: number
+}
 
-type ResolvedBrowseSnapshot = Omit<PresentedBrowseSnapshot, 'items' | 'ratingItems'>
+type ResolvedBrowseSnapshot = CommittedBrowseSnapshot & {
+  requestedTargetKey: string
+  phase: GridPresentationPhase
+  retained: boolean
+}
+
+export type PresentedBrowseSnapshot = ResolvedBrowseSnapshot & {
+  items: BrowseItemPayload[]
+  ratingItems: BrowseItemPayload[]
+}
 
 type PageDirection = 'before' | 'after'
 
@@ -167,25 +159,6 @@ export function resolvePresentedBrowseSnapshot({
   }
 }
 
-function committedSnapshot(snapshot: ResolvedBrowseSnapshot): CommittedBrowseSnapshot {
-  return {
-    targetKey: snapshot.targetKey,
-    resetKey: snapshot.resetKey,
-    epoch: snapshot.epoch,
-    membershipPaths: snapshot.membershipPaths,
-    ratingPaths: snapshot.ratingPaths,
-    filteredCount: snapshot.filteredCount,
-    scopeTotal: snapshot.scopeTotal,
-    windowOffset: snapshot.windowOffset,
-    metricsPopulationItemsComplete: snapshot.metricsPopulationItemsComplete,
-    metricsFilteredItemsComplete: snapshot.metricsFilteredItemsComplete,
-    metricRailState: snapshot.metricRailState,
-    metricRailHistogram: snapshot.metricRailHistogram,
-    metricRailKey: snapshot.metricRailKey,
-    metricRailSortDir: snapshot.metricRailSortDir,
-  }
-}
-
 export function overlayLiveBrowseEntity(
   base: BrowseItemPayload | undefined,
   live: BrowseItemPayload | undefined,
@@ -242,47 +215,25 @@ function useLivePresentedItems(
   ])
 }
 
-export function useGridPresentation({
-  targetKey,
-  resetKey,
-  targetItems,
-  targetRatingItems,
-  targetFilteredCount,
-  targetScopeTotal,
-  targetWindowOffset,
-  targetMetricsPopulationItemsComplete,
-  targetMetricsFilteredItemsComplete,
-  targetMetricRailState,
-  targetMetricRailHistogram,
-  targetMetricRailKey,
-  targetMetricRailSortDir,
-  targetSettled: dataSettled,
-  waitForDetails,
-  prepareOnEntry,
-  jumping,
-  searchPending,
-  targetStatus,
-}: {
-  targetKey: string
-  resetKey: string
-  targetItems: BrowseItemPayload[]
-  targetRatingItems: BrowseItemPayload[]
-  targetFilteredCount: number
-  targetScopeTotal: number
-  targetWindowOffset: number
-  targetMetricsPopulationItemsComplete: boolean
-  targetMetricsFilteredItemsComplete: boolean
-  targetMetricRailState: MetricRailState
-  targetMetricRailHistogram: MetricRailHistogram | null
-  targetMetricRailKey: string | null
-  targetMetricRailSortDir: 'asc' | 'desc'
-  targetSettled: boolean
+type GridTarget = Omit<BrowseSnapshotTarget, 'membershipPaths' | 'ratingPaths'> & {
+  items: BrowseItemPayload[]
+  ratingItems: BrowseItemPayload[]
   waitForDetails: boolean
   prepareOnEntry: boolean
   jumping: 'grid' | 'viewer' | null
   searchPending: boolean
-  targetStatus: GridStatus
-}): PresentedBrowseSnapshot & { order: GridOrder; media: GridMedia; preparingPage: PageDirection | null } {
+}
+
+export function useGridPresentation({
+  items: targetItems,
+  ratingItems: targetRatingItems,
+  waitForDetails,
+  prepareOnEntry,
+  jumping,
+  searchPending,
+  ...target
+}: GridTarget): PresentedBrowseSnapshot & { order: GridOrder; media: GridMedia; preparingPage: PageDirection | null } {
+  const { targetKey, resetKey, windowOffset, filteredCount, scopeTotal } = target
   // Browse rows are already in membership order. Only similarity needs a
   // path lookup to merge its wider rating pool with the displayed projection.
   const targetRows = useMemo(
@@ -304,8 +255,8 @@ export function useGridPresentation({
   // including an empty result or a request that ends in an error.
   const previous = committed.current?.snapshot ?? null
   const superseded = searchPending && (previous?.targetKey !== targetKey || previous.resetKey !== resetKey)
-  const targetSettled = dataSettled && !superseded
-  const statusKind = superseded ? 'loading' : targetStatus.kind
+  const targetSettled = target.settled && !superseded
+  const statusKind = superseded ? 'loading' : target.statusKind
   // Browse pages share one ordered set. Similarity keeps a wider population
   // for rating filters even when only a subset is shown in the gallery.
   const membershipPaths = targetOrder.paths
@@ -313,56 +264,29 @@ export function useGridPresentation({
     () => targetRatingItems === targetItems ? membershipPaths : targetRatingItems.map(item => item.path),
     [membershipPaths, targetItems, targetRatingItems],
   )
-  const target = useMemo<BrowseSnapshotTarget>(() => ({
-    targetKey,
-    resetKey,
-    membershipPaths,
-    ratingPaths,
-    filteredCount: targetFilteredCount,
-    scopeTotal: targetScopeTotal,
-    windowOffset: targetWindowOffset,
-    metricsPopulationItemsComplete: targetMetricsPopulationItemsComplete,
-    metricsFilteredItemsComplete: targetMetricsFilteredItemsComplete,
-    metricRailState: targetMetricRailState,
-    metricRailHistogram: targetMetricRailHistogram,
-    metricRailKey: targetMetricRailKey,
-    metricRailSortDir: targetMetricRailSortDir,
-    settled: targetSettled,
-    statusKind,
-  }), [
-    resetKey,
-    targetScopeTotal,
-    targetWindowOffset,
-    targetFilteredCount,
-    membershipPaths,
-    targetKey,
-    targetMetricRailState,
-    targetMetricRailHistogram,
-    targetMetricRailKey,
-    targetMetricRailSortDir,
-    targetMetricsPopulationItemsComplete,
-    targetMetricsFilteredItemsComplete,
-    ratingPaths,
-    targetSettled,
-    statusKind,
-  ])
   const sameQuery = previous?.resetKey === resetKey && previous.targetKey === targetKey
-  const change = sameQuery ? galleryWindowChange(previous, membershipPaths, targetWindowOffset) : 'replace'
+  const change = sameQuery ? galleryWindowChange(previous, membershipPaths, windowOffset) : 'replace'
   // A covered seek needs the destination's image. Let the viewer own its
   // decode instead of waiting for a screenful of unrelated thumbnails.
   const needsWindow = jumping ? jumping === 'grid'
     : previous?.resetKey === resetKey ? change !== 'same' : prepareOnEntry
   const prepare = needsWindow && targetSettled && targetItems.length > 0
     && statusKind !== 'failed' && statusKind !== 'unsupported'
-  const media = useGridMedia(targetKey, resetKey, targetOrder, targetWindowOffset, prepare, waitForDetails)
+  const media = useGridMedia(targetKey, resetKey, targetOrder, windowOffset, prepare, waitForDetails)
   const preparingPage = media.candidate && !jumping && !waitForDetails && (change === 'before' || change === 'after')
-    && previous?.filteredCount === targetFilteredCount && previous.scopeTotal === targetScopeTotal ? change : null
+    && previous?.filteredCount === filteredCount && previous.scopeTotal === scopeTotal ? change : null
   // An edit beyond the loaded page can change the total without changing
   // a single visible path. Its chart still belongs to the same promotion.
   const awaitingCounts = waitForDetails && (jumping === 'viewer' || (previous?.resetKey === resetKey
-    && (previous.filteredCount !== targetFilteredCount || previous.scopeTotal !== targetScopeTotal)))
+    && (previous.filteredCount !== filteredCount || previous.scopeTotal !== scopeTotal)))
   const resolved = resolvePresentedBrowseSnapshot({
-    target: media.candidate || awaitingCounts ? { ...target, settled: false } : target,
+    target: {
+      ...target,
+      membershipPaths,
+      ratingPaths,
+      statusKind,
+      settled: targetSettled && !media.candidate && !awaitingCounts,
+    },
     previous,
     expiredTargetKey,
   })
@@ -385,7 +309,7 @@ export function useGridPresentation({
     if (resolved.phase !== 'steady') return
     if (latestTargetKeyRef.current !== targetKey) return
     if (expiredTargetKey === targetKey) setExpiredTargetKey(null)
-    committed.current = { snapshot: committedSnapshot(resolved), rows: targetRows, order: targetOrder }
+    committed.current = { snapshot: resolved, rows: targetRows, order: targetOrder }
   }, [expiredTargetKey, resolved, targetRows, targetOrder, targetKey])
 
   return {

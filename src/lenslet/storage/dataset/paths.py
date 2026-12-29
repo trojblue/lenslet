@@ -8,7 +8,8 @@ from os import PathLike
 from urllib.parse import urlparse
 
 from ..source.paths import (
-    extract_name,
+    common_prefix_parts,
+    extract_remote_name,
     http_host_label,
     is_http_url,
     is_s3_uri,
@@ -39,45 +40,59 @@ def clean_dataset_sources(raw_paths: Iterable[object]) -> list[str]:
     return sources
 
 
+def _remote_prefixes(sources: Iterable[str]) -> dict[str, str]:
+    groups: dict[str, list[str]] = {}
+    for source in sources:
+        parsed = urlparse(source)
+        host = parsed.netloc
+        path = parsed.path.lstrip("/")
+        if not host or not path:
+            continue
+        parts = [part for part in posixpath.dirname(path).split("/") if part and part != "."]
+        common = groups.get(host)
+        groups[host] = parts if common is None else common_prefix_parts(common, parts)
+    return {host: "/".join(parts) + "/" if parts else "" for host, parts in groups.items()}
+
+
 def dataset_source_prefixes(paths: list[str]) -> DatasetSourcePrefixes:
-    s3_prefixes, s3_use_bucket = _compute_remote_prefixes(paths, predicate=is_s3_uri)
-    http_prefixes, http_use_host = _compute_remote_prefixes(paths, predicate=is_http_url)
+    s3 = _remote_prefixes(filter(is_s3_uri, paths))
+    http = _remote_prefixes(filter(is_http_url, paths))
+    local_dirs = [
+        os.path.dirname(os.path.abspath(source))
+        for source in paths
+        if not is_s3_uri(source) and not is_http_url(source)
+    ]
+    try:
+        local_prefix = os.path.commonpath(local_dirs) if local_dirs else None
+    except ValueError:
+        local_prefix = None
+
     return DatasetSourcePrefixes(
-        local_prefix=_compute_local_prefix(paths),
-        s3_prefixes=s3_prefixes,
-        s3_use_bucket=s3_use_bucket,
-        http_prefixes=http_prefixes,
-        http_use_host=http_use_host,
+        local_prefix=local_prefix,
+        s3_prefixes=s3,
+        s3_use_bucket=len(s3) > 1,
+        http_prefixes=http,
+        http_use_host=len(http) > 1,
     )
 
 
 def dataset_relative_path(source: str, prefixes: DatasetSourcePrefixes) -> str:
-    if is_s3_uri(source):
-        return _s3_relative_path(source, prefixes)
-    if is_http_url(source):
-        return _http_relative_path(source, prefixes)
-    return _local_relative_path(source, prefixes.local_prefix)
+    s3 = is_s3_uri(source)
+    if s3:
+        remote_prefixes, include_host = prefixes.s3_prefixes, prefixes.s3_use_bucket
+    elif is_http_url(source):
+        remote_prefixes, include_host = prefixes.http_prefixes, prefixes.http_use_host
+    else:
+        return _local_relative_path(source, prefixes.local_prefix)
 
-
-def _s3_relative_path(source: str, prefixes: DatasetSourcePrefixes) -> str:
     parsed = urlparse(source)
-    bucket = parsed.netloc
-    key = parsed.path.lstrip(posixpath.sep)
-    trimmed = _trim_prefix(key, prefixes.s3_prefixes.get(bucket, ""))
-    if prefixes.s3_use_bucket and bucket:
-        return posixpath.join(bucket, trimmed) if trimmed else bucket
-    return trimmed or extract_name(source)
-
-
-def _http_relative_path(source: str, prefixes: DatasetSourcePrefixes) -> str:
-    parsed = urlparse(source)
-    host = parsed.netloc
-    path = parsed.path.lstrip(posixpath.sep)
-    trimmed = _trim_prefix(path, prefixes.http_prefixes.get(host, ""))
-    if prefixes.http_use_host and host:
-        label = http_host_label(host)
+    path = parsed.path.lstrip("/")
+    prefix = remote_prefixes.get(parsed.netloc, "")
+    trimmed = path.removeprefix(prefix).lstrip("/")
+    if include_host and parsed.netloc:
+        label = parsed.netloc if s3 else http_host_label(parsed.netloc)
         return posixpath.join(label, trimmed) if trimmed else label
-    return trimmed or extract_name(source)
+    return trimmed or extract_remote_name(source)
 
 
 def _local_relative_path(source: str, local_prefix: str | None) -> str:
@@ -102,64 +117,3 @@ def dataset_folder_norm(logical_path: str) -> str:
 
 def _relative_path_escapes(relative: str) -> bool:
     return relative == os.pardir or relative.startswith(os.pardir + os.sep)
-
-
-def _common_parts(groups: list[list[str]]) -> list[str]:
-    if not groups:
-        return []
-    common = list(groups[0])
-    for parts in groups[1:]:
-        limit = min(len(common), len(parts))
-        idx = 0
-        while idx < limit and common[idx] == parts[idx]:
-            idx += 1
-        common = common[:idx]
-        if not common:
-            break
-    return common
-
-
-def _compute_local_prefix(paths: list[str]) -> str | None:
-    local_dirs: list[str] = []
-    for source in paths:
-        if is_s3_uri(source) or is_http_url(source):
-            continue
-        local_dirs.append(os.path.dirname(os.path.abspath(source)))
-    if not local_dirs:
-        return None
-    try:
-        return os.path.commonpath(local_dirs)
-    except ValueError:
-        return None
-
-
-def _compute_remote_prefixes(
-    paths: list[str],
-    *,
-    predicate,
-) -> tuple[dict[str, str], bool]:
-    groups_by_host: dict[str, list[list[str]]] = {}
-    for source in paths:
-        if not predicate(source):
-            continue
-        parsed = urlparse(source)
-        host = parsed.netloc
-        path = parsed.path.lstrip(posixpath.sep)
-        if not host or not path:
-            continue
-        directory = posixpath.dirname(path)
-        parts = [part for part in directory.split(posixpath.sep) if part and part != "."]
-        groups_by_host.setdefault(host, []).append(parts)
-
-    prefixes: dict[str, str] = {}
-    for host, groups in groups_by_host.items():
-        prefix_parts = _common_parts(groups)
-        prefix = posixpath.join(*prefix_parts) if prefix_parts else ""
-        prefixes[host] = f"{prefix}{posixpath.sep}" if prefix else ""
-    return prefixes, len(prefixes) > 1
-
-
-def _trim_prefix(path: str, prefix: str) -> str:
-    if prefix and path.startswith(prefix):
-        return path[len(prefix) :].lstrip(posixpath.sep)
-    return path.lstrip(posixpath.sep)

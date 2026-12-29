@@ -1,33 +1,19 @@
 import { workspaceId } from '../lib/workspace'
 
-export function computeApiBase(): string {
-  const envBase = import.meta.env.VITE_API_BASE
-  const inBrowser = typeof window !== 'undefined'
-  const pageOrigin = inBrowser ? window.location.origin : 'http://localhost'
-  const pageHost = inBrowser ? window.location.hostname : 'localhost'
-
-  const isLocalHostName = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|.+\.localhost)$/i.test(pageHost)
-
-  if (!envBase) return '' // default to same-origin (single-port)
-
-  // Normalize envBase against page origin if it's a relative path
-  let envUrl: URL
-  try { envUrl = new URL(envBase, pageOrigin) } catch { return '' }
-
-  const envIsLocal = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])$/i.test(envUrl.hostname)
-
-  // In local dev, allow explicit override (e.g., Vite on 5173 -> API on 8000)
-  if (isLocalHostName) return envUrl.origin
-
-  // In production/tunnel, ignore localhost overrides to keep same-origin
-  if (envIsLocal) return ''
-
-  // Otherwise honor explicit non-local origin (e.g., separate API domain)
-  return envUrl.origin
-}
+const LOCAL_HOST = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])$/i
 
 export function apiBase(): string {
-  return computeApiBase()
+  const envBase = import.meta.env.VITE_API_BASE
+  if (!envBase) return ''
+  const location = typeof window === 'undefined' ? new URL('http://localhost') : window.location
+  try {
+    const target = new URL(envBase, location.origin)
+    // A shared link must never redirect its visitors to the developer's localhost.
+    const localPage = LOCAL_HOST.test(location.hostname) || /.+\.localhost$/i.test(location.hostname)
+    return !localPage && LOCAL_HOST.test(target.hostname) ? '' : target.origin
+  } catch {
+    return ''
+  }
 }
 
 export function apiUrl(path: string): string {

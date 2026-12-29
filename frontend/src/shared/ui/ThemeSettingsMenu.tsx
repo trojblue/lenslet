@@ -43,6 +43,10 @@ export type GallerySettings = {
   onCompactCaptionsChange?: (enabled: boolean) => void
   showMagnifier?: boolean
   onShowMagnifierChange?: (enabled: boolean) => void
+  compressedPreviews?: boolean
+  onCompressedPreviewsChange?: (enabled: boolean) => void
+  preloadThumbnails?: boolean
+  onPreloadThumbnailsChange?: (enabled: boolean) => void
   autoloadImageMetadata?: boolean
   onAutoloadImageMetadataChange?: (enabled: boolean) => void
   compareOrderMode?: CompareOrderMode
@@ -240,6 +244,10 @@ export default function ThemeSettingsMenu({
   onCompactCaptionsChange,
   showMagnifier = true,
   onShowMagnifierChange,
+  compressedPreviews = false,
+  onCompressedPreviewsChange,
+  preloadThumbnails = false,
+  onPreloadThumbnailsChange,
   autoloadImageMetadata = true,
   onAutoloadImageMetadataChange,
   compareOrderMode = 'selection',
@@ -263,9 +271,11 @@ export default function ThemeSettingsMenu({
   const selectedTheme = THEME_PRESETS[selectedThemeId]
   const panelId = useId()
   const trigger = useRef<HTMLButtonElement>(null)
-  const allowProxy = originalMediaAllowsDirect(tableLaunchStatus?.original_media_policy)
   const sourceColumnState = resolveSourceColumnMenuState(sourceColumns)
   const { selectedSourceColumn, selectedSourceStatus } = sourceColumnState
+  const activeColumn = selectedSourceColumn || tableLaunchStatus?.source_column
+  const allowProxy = activeColumn === tableLaunchStatus?.source_column
+    && originalMediaAllowsDirect(tableLaunchStatus?.original_media_policy)
 
   useIsomorphicLayoutEffect(() => {
     if (!rootRef.current?.closest('[hidden], [inert]')) return
@@ -378,6 +388,12 @@ export default function ThemeSettingsMenu({
       {onShowMagnifierChange && (
         <SettingSwitch label="Show magnifier" checked={showMagnifier} onChange={onShowMagnifierChange} />
       )}
+      {onPreloadThumbnailsChange && (
+        <SettingSwitch label="Preload local thumbnails" checked={preloadThumbnails} onChange={onPreloadThumbnailsChange} />
+      )}
+      {onCompressedPreviewsChange && (
+        <SettingSwitch label="Use compressed previews" checked={compressedPreviews} onChange={onCompressedPreviewsChange} />
+      )}
       {onAutoloadImageMetadataChange && (
         <SettingSwitch label="Load metadata automatically" checked={autoloadImageMetadata} onChange={onAutoloadImageMetadataChange} />
       )}
@@ -405,7 +421,12 @@ export default function ThemeSettingsMenu({
           }}
         />
       )}
-      <SettingsSource launchSession={launchSession} status={tableLaunchStatus} column={selectedSourceStatus} />
+      <SettingsSource
+        launchSession={launchSession}
+        status={tableLaunchStatus}
+        column={selectedSourceStatus}
+        activeColumn={activeColumn}
+      />
       <SettingsDetails label="Keyboard shortcuts">
         <GalleryShortcuts canWrite={canWrite} />
       </SettingsDetails>

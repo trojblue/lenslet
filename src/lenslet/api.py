@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 import multiprocessing as mp
 
@@ -21,6 +21,8 @@ BannerPrinter = Callable[[int | None], None]
 
 @dataclass(frozen=True, slots=True)
 class LaunchOptions:
+    """Set probe_remote_dimensions to measure remote images before the gallery opens."""
+
     blocking: bool = False
     port: int = 7070
     host: str = "127.0.0.1"
@@ -28,6 +30,7 @@ class LaunchOptions:
     thumb_quality: int = DEFAULT_THUMB_QUALITY
     show_source: bool = True
     verbose: bool = False
+    probe_remote_dimensions: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +61,11 @@ def launch(
         build_app=partial(
             server_api.create_app_from_datasets,
             datasets,
-            options=server_api.DatasetAppOptions(browse=app_options, show_source=options.show_source),
+            options=server_api.DatasetAppOptions(
+                browse=app_options,
+                show_source=options.show_source,
+                probe_remote_dimensions=options.probe_remote_dimensions,
+            ),
         ),
         announce=lambda pid: _print_dataset_launch_banner(
             datasets=datasets, host=options.host, port=options.port, process_id=pid,
@@ -90,6 +97,7 @@ def launch_table(
                 source_column=options.source_column,
                 path_column=options.path_column,
                 show_source=options.show_source,
+                probe_remote_dimensions=options.probe_remote_dimensions,
                 trusted_write_origins=trusted_write_origins_for_host(options.host, options.port),
             ),
         ),

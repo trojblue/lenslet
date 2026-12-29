@@ -1,22 +1,21 @@
 from __future__ import annotations
 
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import copy
 import gc
 import hashlib
 import logging
 import os
-import stat
-import time
 from datetime import datetime, timezone
 from dataclasses import dataclass, field, replace
-from functools import cached_property
+from functools import cached_property, partial
 from io import BytesIO
-from threading import Lock
-from typing import Any, Callable
+from threading import RLock
+from typing import Any, Callable, TypeVar
 from urllib.parse import urlparse
+from uuid import UUID, uuid4
 
 logger = logging.getLogger(__name__)
 
@@ -25,25 +24,21 @@ from ...browse.query import (
     BrowseQueryResult,
     BrowseQuerySpec,
 )
-from ...media_errors import (
-    MediaDecodeError,
-    MediaReadError,
-    RemoteMediaNotFoundError,
-    RemoteMediaReadError,
-)
+from ...media_errors import MediaDecodeError, MediaReadError
 from ...media_policy import OriginalMediaPolicy, build_original_media_policy
 from ...metrics import coerce_finite_metric_value, histogram_summary
 from ..base import SidecarState, join_storage_path
 from ..progress import ProgressBar
 from ..sidecar_state import default_sidecar_state
 from ..source.backed import SourceBackedConfig, SourceBackedServices, SourceBackedStorageBase
+from ..source.probe import RemoteDimensionTask, probe_remote_sources
 from ..source.state import SourceBackedIndexState, SourceRowIndexState
 from .categoricals import infer_categorical_columns, normalize_categorical_value
 from .dimension_cache import InspectedDimensions, local_dimension_key
-from .display import is_internal_metric_key
 from .index import (
     build_index_columns,
     extract_row_display_fields,
+    metric_map_values,
 )
 from .index_types import (
     TableCachedRowDimensions,
@@ -63,14 +58,13 @@ from .input import (
     table_to_columns,
     validate_table_input,
 )
-from ..thumbnail_cache import ThumbnailMemoryCache, local_thumbnail_cache_key
+from ..thumbnail_cache import ThumbnailMemoryCache
 from ..image_media import (
     DEFAULT_THUMB_QUALITY,
     DEFAULT_THUMB_SIZE,
     ImageMime,
     guess_image_mime,
     image_display_dimensions,
-    make_webp_thumbnail,
     read_dimensions_from_bytes,
 )
 from ..source.paths import (
@@ -88,8 +82,10 @@ from ..source.paths import (
 from .row_paths import has_image_references, http_path_alias, path_prefixes, source_kind, source_path_order
 from .row_scan import IndexColumns
 from .schema import (
+    coerce_dimension,
     coerce_int,
     iter_sample,
+    resolve_metrics_column,
     resolve_named_column,
     resolve_column,
     resolve_path_column,
@@ -113,7 +109,6 @@ from .query_engine import (
     TableQueryEngine,
 )
 from .row_store import (
-    TableRowRemoteDimensionTask,
     TableRowStore,
     TableRowStoreBuildResult,
     TableRowViewItem,
@@ -125,6 +120,7 @@ from ..search_text import normalize_search_path
 TABLE_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 GC_DISABLE_ROW_THRESHOLD = 100_000
 SOURCE_COLUMN_SAMPLE_SIZE = 100
+_Item = TypeVar("_Item")
 
 def _table_field_provider_errors() -> tuple[type[BaseException], ...]:
     return pyarrow_exception_types() + (
@@ -152,11 +148,15 @@ class TableBrowseIndex:
     """In-memory cached folder index."""
     path: str
     generated_at: str
-    dirs: list[str] = field(default_factory=list)
+    folder_entries: tuple[BrowseQueryFolderEntry, ...] = ()
     total_items: int = 0
     _item_rows: tuple[int, ...] = ()
     _item_loader: Callable[[tuple[int, ...]], list[TableRowViewItem]] | None = field(default=None, repr=False)
     _items: list[TableRowViewItem] | None = field(default=None, repr=False)
+
+    @property
+    def dirs(self) -> list[str]:
+        return [entry.name for entry in self.folder_entries]
 
     @property
     def items(self) -> list[TableRowViewItem]:
@@ -194,6 +194,8 @@ class TableStorageOptions:
     launch_warnings: tuple[str, ...] = ()
     source_refresh_tracker: TableSourceRefreshTracker | None = None
     show_source: bool = True
+    probe_remote_dimensions: bool = True
+    allow_remote_source_probe: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,6 +221,7 @@ class TableSourceColumnState:
     columns: tuple[TableSourceColumnStatus, ...]
     warning: str | None = None
     source_column_id: str | None = None
+    source_publication: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,14 +269,7 @@ class TableLaunchStatus:
     warnings: tuple[str, ...]
     source_refresh: TableSourceRefreshStatus | None = None
     source_column_id: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _RowRemoteProbeResult:
-    row_idx: int
-    path: str
-    dims: tuple[int, int] | None
-    total_size: int | None
+    source_publication: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,7 +280,9 @@ class _TableMedia:
     row_store: TableRowStore
     query_engine: TableQueryEngine
     thumbnails: ThumbnailMemoryCache
-    generation: object = field(default_factory=object)
+    # Unlike the stable column ID used for links, this changes each time
+    # a source is published, including when switching back or restarting.
+    generation: UUID = field(default_factory=uuid4)
 
 
 def _is_supported_table_image(name: str) -> bool:
@@ -350,6 +348,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         table: TableInput,
         *,
         options: TableStorageOptions | None = None,
+        _scanned_paths: tuple[str | None, ...] | None = None,
     ):
         options = options or TableStorageOptions()
         self.root = os.path.abspath(options.root) if options.root else None
@@ -377,7 +376,9 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         )
         self.sample_size = options.sample_size
         self.loadable_threshold = options.loadable_threshold
-        self._skip_dimension_probe = options.skip_dimension_probe
+        self._probe_local_dimensions = not options.skip_dimension_probe
+        self._probe_remote_headers = not options.skip_dimension_probe and options.probe_remote_dimensions
+        self._allow_remote_source_probe = options.allow_remote_source_probe
         self._row_field_provider = options.row_field_provider
         self._row_field_provider_error_logged = False
         self._table_field_columns = tuple(options.table_field_columns)
@@ -403,7 +404,10 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
 
         validated_table = validate_table_input(table)
         initial_columns = table_input_columns(validated_table)
-        python_columns = self._startup_python_columns(initial_columns, options)
+        # Every projected preindex column is required at startup.
+        python_columns = (
+            None if _scanned_paths is not None else self._startup_python_columns(initial_columns, options)
+        )
         columns, data, row_count = table_to_columns(validated_table, python_columns=python_columns)
         if row_count == 0:
             raise ValueError("table is empty")
@@ -414,7 +418,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         self._configured_path_column = options.path_column
         self._configured_categorical_columns = tuple(options.categorical_columns)
         self._source_column_warning: str | None = None
-        self._source_lock = Lock()
+        self._source_lock = RLock()
         self._resolve_table_fields()
 
         source_column = resolve_source_column(
@@ -437,7 +441,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         self._metadata_source_column = source_column
         self.show_source = options.show_source
         self._hidden_source_columns = frozenset() if options.show_source else self._image_columns()
-        initial = self._rebuild_for_source_column(source_column)
+        initial = self._rebuild_for_source_column(source_column, scanned_paths=_scanned_paths)
         self._launch_dimension_keys = initial.local_dimension_keys
 
     def _resolve_table_fields(self) -> None:
@@ -462,16 +466,18 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         ):
             if column:
                 self._ensure_python_column(column)
-        self._metrics_column = next((col for col in self._columns if col.lower() == "metrics"), None)
+        self._metrics_column = resolve_metrics_column(self._columns)
 
-    def _rebuild_for_source_column(self, source_column: str) -> TableRowStoreBuildResult:
+    def _rebuild_for_source_column(
+        self, source_column: str, *, scanned_paths: tuple[str | None, ...] | None = None,
+    ) -> TableRowStoreBuildResult:
         # A denied remote probe must leave the entire previous table usable.
         # Build rows, metadata and the query engine before publishing any of them.
         context = self._build_index_context(source_column)
         columns = build_index_columns(context, metadata_source_column=self._metadata_source_column)
-        categories = context.table.categorical_columns
         with _bulk_table_gc_pause(self._row_count):
-            result = build_table_row_store(context, columns=columns)
+            # Keep scan-time paths out of the live index and all later media reads.
+            result = build_table_row_store(replace(context, scanned_paths=scanned_paths), columns=columns)
         if result.remote_tasks:
             self._probe_row_remote_dimensions(result.store, result.remote_tasks)
         metric_keys = self._compute_metric_keys(columns, result.store)
@@ -490,7 +496,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
                 self._hidden_source_columns |= {source_column}
             self._source_kind = context.table.source_kind
             self._path_column_aliases_source = self._path_column is not None and context.table.path_column is None
-            self._categorical_columns = categories
+            self._categorical_columns = tuple(engine.columns.categoricals)
             self._index_context = context
             self._index_columns = columns
             self._metric_keys = metric_keys
@@ -499,6 +505,8 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             self._table_query_engine = engine
             self._generated_at = datetime.now(timezone.utc).isoformat()
             self._build_path_index()
+            if self._row_store is not None:
+                self._media_reads = self._media_reads.for_new_generation()
             self._apply_row_store_result(result)
             self._thumbnails = ThumbnailMemoryCache()
             self._media = _TableMedia(source_column, self._source_kind, result.store, engine, self._thumbnails)
@@ -514,7 +522,12 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             metric_keys=metric_keys,
             categorical_keys=table.categorical_columns,
             metrics_for_row=lambda row: self._metrics_for_row(row, columns),
-            categoricals_for_row=lambda row: self._query_categoricals_for_row(row, table.categorical_columns),
+            metric_columns=dict(columns.metric_columns) if table.metrics_column is None else None,
+            categoricals_for_row=(
+                self._categorical_row_provider
+                if self._categorical_row_provider is not None
+                else lambda row: self._categoricals_for_row(row, table.categorical_columns)
+            ),
             include_source_in_search=self._include_source_in_search,
             show_source=self.show_source,
         )
@@ -528,16 +541,24 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         view.show_source = False
         view._include_source_in_search = False
         view._hidden_source_columns = view._image_columns() | {view._source_column}
-        view._categorical_columns = view._source_categories(view._source_column)
-        table = replace(view._index_context.table, categorical_columns=view._categorical_columns)
+        table = replace(view._index_context.table, categorical_columns=view._source_categories(view._source_column))
         view._index_context = replace(view._index_context, table=table)
         engine = view._build_query_engine(table, view._index_columns, view._media.row_store, view._metric_keys)
         if view._sidecars:
             engine.replace_sidecars(view._sidecars)
         view._table_query_engine = engine
+        view._categorical_columns = tuple(engine.columns.categoricals)
         view._browse_signature = engine.columns.source_generation
-        view._media = replace(view._media, query_engine=engine, generation=object())
+        view._media_reads = view._media_reads.for_new_generation()
+        view._media = replace(view._media, query_engine=engine, generation=uuid4())
         return view
+
+    @contextmanager
+    def pin_source_for_edit(self) -> Iterator[None]:
+        # Validate and commit against one source. set_sidecar re-enters
+        # this lock, and building the next index remains independent.
+        with self._source_lock:
+            yield
 
     def query_snapshot(self) -> TableStorage:
         # An async query may yield between filtering, ordering and projection.
@@ -714,15 +735,17 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         ))
 
     def table_source_column_state(self) -> TableSourceColumnState:
-        statuses = self._source_column_statuses(selected=self._source_column)
+        media = self._media
+        statuses = self._source_column_statuses(selected=media.source_column)
         warning = self._source_column_warning
         if warning is None:
             selected_status = next((status for status in statuses if status.selected), None)
             warning = selected_status.warning if selected_status is not None else None
         return TableSourceColumnState(
             enabled=True,
-            current=self._source_column,
-            source_column_id=self._source_column_id(self._source_column),
+            current=media.source_column,
+            source_column_id=self._source_column_id(media.source_column),
+            source_publication=media.generation.hex,
             columns=statuses,
             warning=warning,
         )
@@ -760,11 +783,8 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             resolve_named_column(columns, self.HEIGHT_COLUMNS),
             resolve_named_column(columns, self.SIZE_COLUMNS),
             resolve_named_column(columns, self.MTIME_COLUMNS),
+            resolve_metrics_column(columns),
         }
-        for column in columns:
-            if column.lower() == "metrics":
-                selected.add(column)
-                break
         return {column for column in selected if column}
 
     def _preceding_source_columns(self, selected: str) -> tuple[str, ...]:
@@ -829,6 +849,10 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         for column in preceding:
             self._ensure_python_column(column)
         scope = self._selected_extensionless_source_trust_scope(source_column)
+        # Only the launch column populates the requested cache. Workspace
+        # caching can inspect local files without fetching an entire remote
+        # collection. An explicit Parquet write needs all missing sizes.
+        launch_cache = self._dimension_cache_policy if self._row_store is None else "none"
         return TableIndexInput(
             table=TableIndexData(
                 root=self.root,
@@ -857,7 +881,8 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             ),
             policy=TableIndexPolicy(
                 allow_local=self._allow_local,
-                skip_dimension_probe=self._skip_dimension_probe,
+                probe_local_dimensions=self._probe_local_dimensions or launch_cache != "none",
+                probe_remote_dimensions=self._probe_remote_headers or launch_cache == "source",
                 skip_local_realpath_validation=self._skip_local_realpath_validation,
             ),
             source_resolver=TableSourceResolver(
@@ -935,56 +960,13 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         return self._row_store
 
     def _probe_row_remote_dimensions(
-        self, row_store: TableRowStore, tasks: list[TableRowRemoteDimensionTask],
+        self, row_store: TableRowStore, tasks: list[RemoteDimensionTask],
     ) -> None:
-        total = len(tasks)
-        if total == 0:
-            return
-        workers = self._effective_remote_workers(total)
-        if workers <= 0:
-            return
-        first, *remaining = tasks
-        self._apply_row_remote_probe_result(row_store, self._probe_row_remote_dimension(first))
-        done = 1
-        last_print = 0.0
-        self._progress(done, total, "remote headers")
-        if not remaining:
-            return
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [executor.submit(self._probe_row_remote_dimension, task) for task in remaining]
-            for future in as_completed(futures):
-                self._apply_row_remote_probe_result(row_store, future.result())
-                done += 1
-                now = time.monotonic()
-                if now - last_print > 0.1 or done == total:
-                    self._progress(done, total, "remote headers")
-                    last_print = now
-
-    def _probe_row_remote_dimension(self, task: TableRowRemoteDimensionTask) -> _RowRemoteProbeResult:
-        source = task.source
-        if is_s3_uri(source):
-            try:
-                dims, total_size = self._media_reads.remote_header_info(
-                    source,
-                    task.name,
-                    path=task.path,
-                )
-            except RemoteMediaReadError as exc:
-                if exc.category == "permission":
-                    raise
-                return _RowRemoteProbeResult(task.row_idx, task.path, None, None)
-            except RemoteMediaNotFoundError:
-                return _RowRemoteProbeResult(task.row_idx, task.path, None, None)
-            return _RowRemoteProbeResult(task.row_idx, task.path, dims, total_size)
-        dims, total_size = self._get_remote_header_info(source, task.name)
-        return _RowRemoteProbeResult(task.row_idx, task.path, dims, total_size)
-
-    @staticmethod
-    def _apply_row_remote_probe_result(row_store: TableRowStore, result: _RowRemoteProbeResult) -> None:
-        if result.dims:
-            row_store.update_dimensions(result.path, result.dims, size=result.total_size)
-        elif result.total_size:
-            row_store.update_size(result.path, result.total_size)
+        for result in probe_remote_sources(self._remote_dimension_probe_context(), tasks):
+            if result.dims:
+                row_store.update_dimensions(result.path, result.dims, size=result.total_size)
+            elif result.total_size:
+                row_store.update_size(result.path, result.total_size)
 
     def _metrics_for_row(self, row_idx: int, columns: IndexColumns | None = None) -> dict[str, float]:
         columns = columns or self._index_columns
@@ -993,46 +975,9 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             num = coerce_finite_metric_value(values[row_idx])
             if num is not None:
                 metrics[column] = num
-        if self._metrics_column is None:
-            return metrics
-        raw_metrics = columns.metrics_values[row_idx]
-        if not isinstance(raw_metrics, dict):
-            return metrics
-        for raw_key, raw_value in raw_metrics.items():
-            if is_internal_metric_key(raw_key) or str(raw_key) in columns.exact_metric_keys:
-                continue
-            num = coerce_finite_metric_value(raw_value)
-            if num is not None:
-                metrics[str(raw_key)] = num
+        if self._metrics_column is not None:
+            metrics.update(metric_map_values(columns.metrics_values[row_idx], columns.nested_metric_keys))
         return metrics
-
-    @staticmethod
-    def _signature_value(value: Any) -> Any:
-        if hasattr(value, "as_py"):
-            try:
-                return value.as_py()
-            except Exception:
-                return value
-        return value
-
-    def _signature_metric_items(self, row_idx: int, columns: IndexColumns) -> list[tuple[str, float]]:
-        metrics: list[tuple[str, float]] = []
-        for column, values in columns.metric_columns:
-            num = coerce_finite_metric_value(self._signature_value(values[row_idx]))
-            if num is not None:
-                metrics.append((column, num))
-        if self._metrics_column is None:
-            return metrics
-        raw_metrics = self._signature_value(columns.metrics_values[row_idx])
-        if not isinstance(raw_metrics, dict):
-            return metrics
-        for raw_key, raw_value in raw_metrics.items():
-            if is_internal_metric_key(raw_key) or str(raw_key) in columns.exact_metric_keys:
-                continue
-            num = coerce_finite_metric_value(self._signature_value(raw_value))
-            if num is not None:
-                metrics.append((str(raw_key), num))
-        return sorted(metrics)
 
     def _compute_metric_keys(self, columns: IndexColumns, row_store: TableRowStore) -> tuple[str, ...]:
         keys = {column for column, _ in columns.metric_columns}
@@ -1041,19 +986,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         for row_idx, path in enumerate(row_store.row_to_path):
             if path is None:
                 continue
-            raw_metrics = columns.metrics_values[row_idx]
-            metrics = self._signature_value(raw_metrics)
-            if not isinstance(metrics, dict):
-                continue
-            for raw_key, raw_value in metrics.items():
-                if is_internal_metric_key(raw_key) or str(raw_key) in columns.exact_metric_keys:
-                    continue
-                key = str(raw_key).strip()
-                if not key:
-                    continue
-                value = self._signature_value(raw_value)
-                if coerce_finite_metric_value(value) is not None:
-                    keys.add(key)
+            keys.update(metric_map_values(columns.metrics_values[row_idx], columns.nested_metric_keys))
         return tuple(sorted(keys))
 
     def _compute_browse_signature(
@@ -1098,7 +1031,8 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
                 continue
             for value in row_store.item_fields_for_row(row_idx):
                 digest.update(repr(value).encode("utf-8"))
-            for key, value in self._signature_metric_items(row_idx, columns):
+            metrics = self._metrics_for_row(row_idx, columns).items()
+            for key, value in sorted(metrics) if self._metrics_column else metrics:
                 digest.update(repr((key, value)).encode("utf-8"))
             if self._categorical_row_provider is None:
                 for key, value in sorted(self._categoricals_for_row(row_idx, table.categorical_columns).items()):
@@ -1129,6 +1063,13 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         for source in iter_sample(self._data.get(source_column, [])):
             if _is_supported_table_image(extract_name(source)):
                 continue
+            if not self._allow_remote_source_probe and is_remote_source(source):
+                # Skipping the probe can silently change which rows are in an
+                # ordered window. The sample may be outside that window.
+                raise ValueError(
+                    "An extensionless remote source needs a header check to determine gallery order. "
+                    "Use a column with image file extensions or prepare thumbnails on a running server."
+                )
             if self._source_header_is_image(source):
                 return self._extensionless_source_scope(source)
             return None
@@ -1242,33 +1183,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         self, row_idx: int, keys: tuple[str, ...] | None = None,
     ) -> dict[str, str]:
         columns = self._categorical_columns if keys is None else keys
-        if self._categorical_row_provider is not None:
-            return self._extract_categoricals_from_row(
-                self._categorical_row_provider(row_idx), columns,
-            )
-        return self._categoricals_for_row(row_idx, columns)
-
-    def _query_rows_for_scope(
-        self,
-        row_store: TableRowStore,
-        path: str,
-        *,
-        recursive: bool,
-    ) -> tuple[int, ...]:
-        return row_store.rows_in_scope(path) if recursive else row_store.direct_rows(path)
-
-    def _query_folder_entries(
-        self,
-        row_store: TableRowStore,
-        path: str,
-    ) -> tuple[BrowseQueryFolderEntry, ...]:
-        return tuple(
-            BrowseQueryFolderEntry(
-                name=name,
-                kind="leaf" if self.is_known_leaf_folder(self.join(path, name)) else "branch",
-            )
-            for name in row_store.folder_dirs(path)
-        )
+        return self._table_query_engine.project_categoricals(row_idx, columns)
 
     def table_filter_key(self, spec: BrowseQuerySpec) -> TableFilterKey:
         return query_execution.filter_key(self, spec)
@@ -1312,9 +1227,11 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         spec: BrowseQuerySpec,
         analysis: TableFilterAnalysis,
         ordered: TableOrderAnalysis,
-    ) -> BrowseQueryResult[TableRowViewItem]:
+        *,
+        convert: Callable[[TableRowViewItem], _Item] | None = None,
+    ) -> BrowseQueryResult[TableRowViewItem | _Item]:
         return query_execution.query_scope_from_analysis(
-            self, spec, analysis, ordered,
+            self, spec, analysis, ordered, convert=convert,
         )
 
     def _source_search_covered_by_path(self) -> bool:
@@ -1346,25 +1263,17 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         metric_keys: tuple[str, ...],
         categorical_keys: tuple[str, ...],
     ) -> TableRowViewItem:
+        engine = self._table_query_engine
+        metrics, mutable_keys = engine.project_metrics(analysis, row_idx, metric_keys)
         item = self._require_row_store().materialize_item(
             row_idx,
-            dimensions=self._table_query_engine.project_dimensions(analysis, row_idx),
-            sidecar_snapshot=self._table_query_engine.project_sidecar(analysis, row_idx),
-            mutable_metric_keys=self._table_query_engine.project_mutable_metric_keys(
-                analysis,
-                row_idx,
-                metric_keys,
-            ),
+            dimensions=engine.project_dimensions(analysis, row_idx),
+            sidecar_snapshot=engine.project_sidecar(analysis, row_idx),
+            mutable_metric_keys=mutable_keys,
         )
-        item.metrics = self._table_query_engine.project_metrics(
-            analysis,
-            row_idx,
-            metric_keys,
-        )
-        item.categoricals = self._table_query_engine.project_categoricals(
-            row_idx,
-            categorical_keys,
-        )
+        item.metrics = metrics
+        if categorical_keys:
+            item.categoricals = engine.project_categoricals(row_idx, categorical_keys)
         return item
 
     def _lookup_item(self, norm: str) -> TableRowViewItem | None:
@@ -1477,31 +1386,13 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
     def guess_mime(self, path: str) -> ImageMime:
         return self._media.row_store.mime_for_path(path) or guess_image_mime(path)
 
-    def read_bytes(self, path: str) -> bytes:
-        source = self.get_source_path(path)
-        return self._media_reads.read_bytes(path, source)
-
-    def open_remote_media_stream(self, path: str, *, range_header: str | None = None) -> Any:
-        source = self.get_source_path(path)
-        return self._media_reads.open_remote_stream(path, source, range_header=range_header)
-
     @property
     def source_column_id(self) -> str | None:
         return self._source_column_id(self._media.source_column)
 
     @property
-    def source_generation(self) -> object:
+    def source_generation(self) -> UUID:
         return self._media.generation
-
-    def _local_image_file(self, source: str) -> tuple[str, os.stat_result] | None:
-        if self._source_is_s3_uri(source) or self._source_is_http_url(source):
-            return None
-        try:
-            resolved = self._resolve_local_source(source)
-            info = os.stat(resolved)
-        except (ValueError, OSError):
-            return None
-        return (resolved, info) if stat.S_ISREG(info.st_mode) else None
 
     def inspect_local_dimensions(
         self, path: str, local_file: tuple[str, os.stat_result] | None = None,
@@ -1516,41 +1407,24 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         if dims:
             self._update_dimensions(norm, dims, size=local_file[1].st_size, media=media)
 
-    def get_or_build_thumbnail(self, path: str) -> bytes:
-        norm = normalize_item_path(path)
-        media = self._media
-        source = media.row_store.source_for_path(norm)
-        local_file = self._local_image_file(source)
-        identity = (
-            local_thumbnail_cache_key(local_file[0], self.thumb_size, self.thumb_quality, file_stat=local_file[1])
-            if local_file else self._thumbnail_cache_key_for_source(source)
-        )
-        cached = media.thumbnails.get(norm, lambda _: identity)
-        if cached is not None:
-            return cached
+    def remember_image_dimensions(
+        self,
+        path: str,
+        dimensions: tuple[int, int],
+        *,
+        size: int,
+        local_file: tuple[str, os.stat_result] | None = None,
+        media: _TableMedia | None = None,
+    ) -> None:
+        """Publish the original size measured while generating a reduced image."""
+        if local_file:
+            self._inspected_dimensions.remember(local_dimension_key(*local_file), dimensions)
+        self._update_dimensions(normalize_item_path(path), dimensions, size=size, media=media)
 
-        try:
-            raw = self._media_reads.read_bytes(norm, source)
-        except FileNotFoundError:
-            raise
-        except MediaReadError:
-            raise
-        except Exception as exc:
-            raise MediaReadError.from_exception(path, exc) from exc
-        try:
-            thumb, dims = make_webp_thumbnail(
-                raw,
-                thumb_size=self.thumb_size,
-                thumb_quality=self.thumb_quality,
-            )
-        except Exception as exc:
-            raise MediaDecodeError.from_exception(path, exc) from exc
-        if dims:
-            if local_file:
-                self._inspected_dimensions.remember(local_dimension_key(*local_file), dims)
-            self._update_dimensions(norm, dims, size=len(raw), media=media)
-        media.thumbnails.put(norm, identity, thumb)
-        return thumb
+    def _thumbnail_source(self, path: str) -> tuple[str, ThumbnailMemoryCache, Callable[..., None]]:
+        media = self._media
+        remember = partial(self.remember_image_dimensions, media=media)
+        return media.row_store.source_for_path(path), media.thumbnails, remember
 
     def get_dimensions(self, path: str) -> tuple[int, int]:
         return self._media.row_store.dimensions_for_path(path)
@@ -1632,19 +1506,19 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
 
     def is_known_leaf_folder(self, path: str) -> bool:
         row_store = self._require_row_store()
-        return bool(row_store.direct_rows(path)) and not row_store.folder_dirs(path)
+        return bool(row_store.direct_rows(path)) and not row_store.folder_entries(path)
 
     def load_index(self, path: str) -> TableBrowseIndex | None:
         norm = normalize_path(path)
         row_store = self._require_row_store()
         rows = row_store.direct_rows(norm)
-        dirs = list(row_store.folder_dirs(norm))
-        if not rows and not dirs and norm:
+        folders = row_store.folder_entries(norm)
+        if not rows and not folders and norm:
             return None
         return TableBrowseIndex(
             path="/" + norm if norm else "/",
             generated_at=self._generated_at,
-            dirs=dirs,
+            folder_entries=folders,
             total_items=len(rows),
             _item_rows=rows,
             _item_loader=self._materialize_rows,
@@ -1747,9 +1621,10 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         analysis: TableFilterAnalysis,
         *,
         bins: int = 40,
+        cancel: CancellationProbe | None = None,
     ) -> dict[str, Any]:
         return query_execution.facets_from_analysis(
-            self, spec, analysis, bins=bins,
+            self, spec, analysis, bins=bins, cancel=cancel,
         )
 
     def categorical_keys(self) -> list[str]:
@@ -1763,17 +1638,6 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         if row_idx is None:
             return {}
         return self._query_categoricals_for_row(row_idx)
-
-    @staticmethod
-    def _extract_categoricals_from_row(
-        row_values: dict[str, Any], columns: tuple[str, ...],
-    ) -> dict[str, str]:
-        categoricals: dict[str, str] = {}
-        for column in columns:
-            value = normalize_categorical_value(row_values.get(column))
-            if value is not None:
-                categoricals[column] = value
-        return categoricals
 
     def _categoricals_for_row(self, row_idx: int, columns: tuple[str, ...]) -> dict[str, str]:
         categoricals: dict[str, str] = {}
@@ -1794,8 +1658,12 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         row_store = self._require_row_store()
         local_keys, self._launch_dimension_keys = self._launch_dimension_keys, None
         rows: list[tuple[int, TableCachedRowDimensions]] = []
+        columns = self._index_columns
         for row_idx, dims in enumerate(row_store.row_dimensions):
             if dims is None or dims[0] <= 0 or dims[1] <= 0:
+                continue
+            # Embedded dimensions are authoritative and never consult the cache.
+            if coerce_dimension(columns.width_values[row_idx]) and coerce_dimension(columns.height_values[row_idx]):
                 continue
             path = row_store.path_for_row_index(row_idx)
             if path is None:
@@ -1864,6 +1732,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         return TableLaunchStatus(
             source_column=media.source_column,
             source_column_id=self._source_column_id(media.source_column),
+            source_publication=media.generation.hex,
             path_column=self._path_column,
             path_mode=path_mode,
             root_policy=root_policy,

@@ -55,7 +55,8 @@ class TableIndexPolicy:
     """Table index switches that affect source validation and dimension probing."""
 
     allow_local: bool
-    skip_dimension_probe: bool
+    probe_local_dimensions: bool
+    probe_remote_dimensions: bool
     skip_local_realpath_validation: bool
 
 
@@ -77,3 +78,4 @@ class TableIndexInput:
     policy: TableIndexPolicy
     source_resolver: TableSourceResolver
     progress: ProgressCallback
+    scanned_paths: tuple[str | None, ...] | None = None

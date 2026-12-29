@@ -16,7 +16,7 @@ export type ImageTransform = {
 }
 
 export type ImageTransformClampOptions = {
-  panSlack?: boolean
+  panSlack?: 'always' | 'zoomed'
   maxScale?: number
 }
 
@@ -37,6 +37,12 @@ export function viewerZoom(base: number, scale: number, actual = false): ViewerZ
 
 function isUnity(scale: number): boolean {
   return Math.abs(scale - 1) < 1e-10
+}
+
+// A wheel, pinch or key step can land back at 1:1. A small image that
+// already fits at native size should still follow the window when resized.
+export function zoomedToActualSize({ base, scale }: ImageTransform): boolean {
+  return scale > 1 && isUnity(base * scale)
 }
 
 // At actual size a half-pixel translation blends adjacent source pixels.
@@ -75,20 +81,19 @@ function clampImageOffset(
   containerSize: number,
   renderedSize: number,
   offset: number,
-  options?: ImageTransformClampOptions,
+  scale: number,
+  panSlack: ImageTransformClampOptions['panSlack'],
 ): number {
-  if (renderedSize <= containerSize) {
-    const centered = (containerSize - renderedSize) / 2
-    if (!options?.panSlack) return centered
-    const slack = computeImagePanSlack(containerSize, renderedSize)
-    return clamp(offset, centered - slack, centered + slack)
+  const centered = (containerSize - renderedSize) / 2
+  let slack = panSlack ? computeImagePanSlack(containerSize, renderedSize) : 0
+  if (panSlack === 'zoomed') {
+    // Each edge can move as far as it has grown from fit. This brings the
+    // image back to center continuously, even for fractional wheel steps.
+    const growth = renderedSize - renderedSize / scale
+    slack = Math.min(slack, Math.max(0, growth / 2))
   }
-
-  const strictMin = containerSize - renderedSize
-  const strictMax = 0
-  if (!options?.panSlack) return clamp(offset, strictMin, strictMax)
-  const slack = computeImagePanSlack(containerSize, renderedSize)
-  return clamp(offset, strictMin - slack, strictMax + slack)
+  const limit = Math.max(0, -centered) + slack
+  return clamp(offset, centered - limit, centered + limit)
 }
 
 export function fitImageToContainer(container: Size, image: Size): ImageTransform {
@@ -134,8 +139,8 @@ export function clampImageTransform(
     return { base, scale, tx: transform.tx, ty: transform.ty }
   }
 
-  const tx = clampImageOffset(container.width, renderedWidth, transform.tx, options)
-  const ty = clampImageOffset(container.height, renderedHeight, transform.ty, options)
+  const tx = clampImageOffset(container.width, renderedWidth, transform.tx, scale, options?.panSlack)
+  const ty = clampImageOffset(container.height, renderedHeight, transform.ty, scale, options?.panSlack)
 
   return { base, scale, tx, ty }
 }

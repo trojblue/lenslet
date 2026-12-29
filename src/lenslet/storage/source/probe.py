@@ -2,46 +2,45 @@ from __future__ import annotations
 
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import defaultdict
+from collections.abc import Iterator
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any, Callable, TypeAlias
 
 from ...media_errors import RemoteMediaNotFoundError, RemoteMediaReadError
 from .state import SourceBackedIndexState, SourceRowIndexState
-from .probe_headers import (
-    get_remote_header_bytes,
-    get_remote_header_info,
-    get_safe_remote_header_info,
-    parse_content_range,
-)
 
 
-RemoteDimensionTask: TypeAlias = tuple[str, Any, str, str]
+_Header: TypeAlias = tuple[tuple[int, int] | None, int | None]
 
 __all__ = [
     "RemoteDimensionProbeContext",
     "RemoteDimensionTask",
     "effective_remote_workers",
-    "get_remote_header_bytes",
-    "get_remote_header_info",
-    "get_safe_remote_header_info",
-    "parse_content_range",
     "probe_remote_dimensions",
+    "probe_remote_sources",
 ]
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, slots=True)
 class RemoteDimensionProbeContext:
     effective_remote_workers: Callable[[int], int]
-    is_s3_uri: Callable[[str], bool]
-    get_remote_header_info: Callable[[str, str], tuple[tuple[int, int] | None, int | None]]
-    get_s3_header_info: Callable[[str, str, str], tuple[tuple[int, int] | None, int | None]]
+    get_header_info: Callable[[RemoteDimensionTask], _Header]
     progress: Callable[[int, int, str], None]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class RemoteDimensionTask:
+    path: str
+    source: str
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
 class RemoteProbeResult:
-    logical_path: str
-    item: Any
+    path: str
     dims: tuple[int, int] | None
     total_size: int | None
 
@@ -67,52 +66,81 @@ def probe_remote_dimensions(
     row_index_state: SourceRowIndexState | None,
     tasks: list[RemoteDimensionTask],
 ) -> None:
-    total = len(tasks)
-    if total == 0:
-        return
+    for result in probe_remote_sources(context, tasks):
+        _apply_remote_probe_result(index_state, row_index_state, result)
 
-    workers = context.effective_remote_workers(total)
+
+def probe_remote_sources(
+    context: RemoteDimensionProbeContext,
+    tasks: list[RemoteDimensionTask],
+) -> Iterator[RemoteProbeResult]:
+    # Only share an exact URL (including the query) or S3 key within this
+    # index build. Each row still receives its own update and progress credit.
+    total = len(tasks)
+    groups: dict[str, list[RemoteDimensionTask]] = defaultdict(list)
+    for task in tasks:
+        groups[task.source].append(task)
+    if not groups:
+        return
+    workers = context.effective_remote_workers(len(groups))
     if workers <= 0:
         return
 
-    first, *remaining = tasks
-    _apply_remote_probe_result(
-        index_state,
-        row_index_state,
-        _probe_remote_task(context, first),
-    )
-    done = 1
+    done = 0
     last_print = 0.0
-    progress_label = "remote headers"
-    last_print = _maybe_emit_probe_progress(context, done, total, progress_label, last_print)
-    if not remaining:
+    for group, (dims, size) in _probe_groups(context, groups, workers):
+        for task in group:
+            yield RemoteProbeResult(task.path, dims, size)
+            done += 1
+            now = time.monotonic()
+            if done == 1 or done == total or now - last_print > 0.1:
+                context.progress(done, total, "remote headers")
+                last_print = now
+
+
+def _probe_groups(
+    context: RemoteDimensionProbeContext,
+    groups: dict[str, list[RemoteDimensionTask]],
+    workers: int,
+) -> Iterator[tuple[list[RemoteDimensionTask], _Header]]:
+    remaining = iter(groups.values())
+    first = next(remaining)
+    # Fail fast on missing credentials before scheduling more remote work.
+    yield first, _probe_remote_task(context, first[0])
+    if len(groups) <= 2 or workers == 1:
+        for group in remaining:
+            yield group, _probe_remote_task(context, group[0])
         return
 
+    # Limit outstanding futures even on tables with millions of unique URLs.
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [executor.submit(_probe_remote_task, context, task) for task in remaining]
-        for future in as_completed(futures):
-            _apply_remote_probe_result(index_state, row_index_state, future.result())
-            done += 1
-            last_print = _maybe_emit_probe_progress(context, done, total, progress_label, last_print)
+        pending: dict[Future[_Header], list[RemoteDimensionTask]] = {}
+        try:
+            while True:
+                for group in islice(remaining, 2 * workers - len(pending)):
+                    pending[executor.submit(_probe_remote_task, context, group[0])] = group
+                if not pending:
+                    return
+                completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    yield pending.pop(future), future.result()
+        finally:
+            for future in pending:
+                future.cancel()
 
 
 def _probe_remote_task(
     context: RemoteDimensionProbeContext,
     task: RemoteDimensionTask,
-) -> RemoteProbeResult:
-    logical_path, item, source_path, name = task
-    if context.is_s3_uri(source_path):
-        try:
-            dims, total_size = context.get_s3_header_info(logical_path, source_path, name)
-        except RemoteMediaReadError as exc:
-            if exc.category == "permission":
-                raise
-            dims, total_size = None, None
-        except RemoteMediaNotFoundError:
-            dims, total_size = None, None
-    else:
-        dims, total_size = context.get_remote_header_info(source_path, name)
-    return RemoteProbeResult(logical_path, item, dims, total_size)
+) -> _Header:
+    try:
+        return context.get_header_info(task)
+    except RemoteMediaReadError as exc:
+        if exc.category == "permission":
+            raise
+        return None, None
+    except RemoteMediaNotFoundError:
+        return None, None
 
 
 def _apply_remote_probe_result(
@@ -120,27 +148,14 @@ def _apply_remote_probe_result(
     row_index_state: SourceRowIndexState | None,
     result: RemoteProbeResult,
 ) -> None:
+    item = index_state.items[result.path]
     if result.dims:
-        index_state.dimensions[result.logical_path] = result.dims
-        result.item.width, result.item.height = result.dims
+        index_state.dimensions[result.path] = result.dims
+        item.width, item.height = result.dims
     if result.total_size:
-        result.item.size = result.total_size
+        item.size = result.total_size
     if row_index_state is None:
         return
-    row_idx = row_index_state.path_to_row.get(result.logical_path)
+    row_idx = row_index_state.path_to_row.get(result.path)
     if row_idx is not None:
-        row_index_state.row_dimensions[row_idx] = (result.item.width, result.item.height)
-
-
-def _maybe_emit_probe_progress(
-    context: RemoteDimensionProbeContext,
-    done: int,
-    total: int,
-    label: str,
-    last_print: float,
-) -> float:
-    now = time.monotonic()
-    if now - last_print > 0.1 or done == total:
-        context.progress(done, total, label)
-        return now
-    return last_print
+        row_index_state.row_dimensions[row_idx] = (item.width, item.height)

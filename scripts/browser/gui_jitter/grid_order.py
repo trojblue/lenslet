@@ -48,6 +48,11 @@ _WATCH = """(button, { first, selected = [], metric, visit, trigger = 'click' })
   if (visit) watch.released = true;
   const sample = """ + _SAMPLE + """;
   const before = sample();
+  // Closing the viewer releases its tab stop while the retained grid is inert.
+  const closingViewer = !!document.querySelector('.toolbar-shell-viewer');
+  const retained = frame => closingViewer && grid.inert
+    ? JSON.stringify(frame, (key, value) => key === 'tabIndex' ? undefined : value)
+    : JSON.stringify(frame);
   const paint = () => {
     const now = sample();
     const phase = grid.dataset.gridPresentationPhase;
@@ -56,7 +61,7 @@ _WATCH = """(button, { first, selected = [], metric, visit, trigger = 'click' })
       note.getBoundingClientRect().bottom <= innerHeight && note.offsetHeight;
     const loading = phase === 'loading';
     if (phase !== 'steady' && !watch.promoted && grid.inert && grid.ariaBusy === 'true' &&
-        JSON.stringify(now) === JSON.stringify(before) && loading === Boolean(visibleNote)) {
+        retained(now) === retained(before) && loading === Boolean(visibleNote)) {
       watch.held++;
       if (loading) watch.notified = true;
     } else if (watch.released && phase === 'steady' && !grid.inert && !visibleNote &&
@@ -65,10 +70,11 @@ _WATCH = """(button, { first, selected = [], metric, visit, trigger = 'click' })
         (!metric || (now.label === metric && now.sort === 'Sort by ' + metric &&
           now.direction === 'desc' && now.images[0].score === metric + ' 1' &&
           now.images.every(img => img.score?.startsWith(metric + ' ')))) &&
-        (!before.recovery || document.querySelector('.toolbar-count')?.title === '1,585 items') &&
+        (!before.recovery || document.querySelector('.toolbar-count')?.textContent === '1,585 items') &&
         (visit
           ? Math.abs(now.top - visit.top) <= 1 && now.images.length === visit.images.length &&
-            now.images.every((img, i) => img.name === visit.images[i].name && img.selected !== 'true')
+            now.images.every((img, i) => img.name === visit.images[i].name &&
+              img.selected === String(selected.includes(img.name)))
           : watch.seek
           ? now.images.some(img => img.name === watch.seek && img.selected === 'true' &&
               img.score === watch.score && img.tabIndex === 0) &&
@@ -233,7 +239,7 @@ def _open_filtered_metrics(context: Any, base_url: str) -> dict[str, Any]:
           const initial = sample();
           const before = JSON.stringify(initial);
           const sources = new Set(initial.images.map(img => img.src));
-          const check = window.metricsCheck = { frames: 0, extraDecodes: 0 };
+          const check = window.metricsCheck = { frames: 0, ready: 0, extraDecodes: 0 };
           const decode = HTMLImageElement.prototype.decode;
           HTMLImageElement.prototype.decode = function() {
             if (!this.isConnected && sources.has(this.src)) check.extraDecodes++;
@@ -241,7 +247,17 @@ def _open_filtered_metrics(context: Any, base_url: str) -> dict[str, Any]:
           };
           const paint = () => {
             check.frames++;
-            if (JSON.stringify(sample()) !== before) check.failure = check.frames;
+            const card = document.querySelector('[data-metric-histogram-card="quality_score"]');
+            const minimum = card?.querySelector('input[aria-label="quality_score minimum"]');
+            const state = card?.dataset.facetState;
+            if (JSON.stringify(sample()) !== before) check.failure = 'photos';
+            else if (!minimum?.getClientRects().length || minimum.value !== '0.25') check.failure = 'minimum';
+            else if (state === 'ready' && !minimum.disabled) {
+              const counts = card.querySelector('.facet-counts')?.title;
+              const expected = 'Filtered: ' + (1189).toLocaleString() + ' of ' + (1585).toLocaleString() + '.';
+              if (!counts?.startsWith(expected)) check.failure = 'counts';
+              check.ready++;
+            } else if (state !== 'pending' || !minimum.disabled || check.ready) check.failure = 'readiness';
             if (!check.done && !check.failure) requestAnimationFrame(paint);
           };
           button.addEventListener('click', () => requestAnimationFrame(paint), { once: true, capture: true });
@@ -250,14 +266,15 @@ def _open_filtered_metrics(context: Any, base_url: str) -> dict[str, Any]:
             tab.click()
         page.wait_for_function("metricsCheck.frames >= 3 || metricsCheck.failure")
         held.pop().continue_()
+        # The grid can stay steady throughout a cold chart request.
+        page.wait_for_function("metricsCheck.ready >= 3 || metricsCheck.failure")
+        result = page.evaluate("() => { metricsCheck.done = true; return metricsCheck }")
+        if result.get("failure") or result["extraDecodes"]:
+            raise SmokeFailure(f"Cold filtered Metrics changed the visible result: {result}")
         page.wait_for_selector('[data-grid-presentation-phase="steady"]')
         minimum = page.get_by_role("spinbutton", name="quality_score minimum", exact=True)
-        minimum.wait_for()
-        result = page.evaluate("() => { metricsCheck.done = true; return metricsCheck }")
         if not minimum.is_enabled() or minimum.input_value() != "0.25":
             raise SmokeFailure("Filtered Metrics did not restore the selected minimum")
-        if result.get("failure") or result["extraDecodes"]:
-            raise SmokeFailure(f"Loading metric counts replaced or decoded the same photos again: {result}")
         return result
     finally:
         page.close()
@@ -369,7 +386,7 @@ def _linked_score(browser: Any, base_url: str) -> dict[str, Any]:
         page.add_init_script("""(() => {
           localStorage.setItem('viewMode', 'grid');
           localStorage.setItem('gridItemSize', '80');
-          const trace = window.scoreCheck = { frames: 0, photos: 0 };
+          const trace = window.scoreCheck = { frames: 0, photos: 0, empty: 0 };
           function paint() {
             const chips = [...document.querySelectorAll('.filter-chip')].map(el => el.ariaLabel);
             const field = document.querySelector('[data-metric-card-host] input[aria-label$=" minimum"]');
@@ -388,6 +405,8 @@ def _linked_score(browser: Any, base_url: str) -> dict[str, Any]:
             }
             if (chips.length && (!chips.includes('Clear filter Derived quality_score >= 1')
                 || !chips.includes('Clear filter quality_score >= 0.5'))) trace.badChips = chips;
+            if (chips.includes('Clear filter 1 star') &&
+                document.querySelector('.toolbar-count')?.title === '0 / 1,585 items') trace.empty++;
             if (field) {
               trace.frames++;
               if (field.ariaLabel !== 'Derived quality_score minimum' || field.value !== '1') {
@@ -403,6 +422,10 @@ def _linked_score(browser: Any, base_url: str) -> dict[str, Any]:
         page.get_by_role("button", name="Metric Derived quality_score", exact=True).wait_for()
         page.get_by_role("button", name="Sort by Derived quality_score", exact=True).wait_for()
         page.wait_for_function("() => scoreCheck.photos >= 3")
+        page.get_by_role("button", name="Include 1 star", exact=True).click()
+        page.wait_for_function("() => scoreCheck.empty >= 3")
+        page.get_by_role("button", name="Clear filter 1 star", exact=True).press("Enter")
+        _wait_for_photos(page, "item_0792.jpg")
         trace = page.evaluate("() => { scoreCheck.done = true; return scoreCheck }")
         if not trace["frames"] or "badField" in trace or "badChips" in trace or "badPhoto" in trace:
             raise SmokeFailure(f"Linked score and source field were confused: {trace}")
@@ -418,6 +441,30 @@ def _check_visit(frames: list[dict[str, Any]], visit: dict[str, Any]) -> None:
                 or [image["name"] for image in frame["images"]] != names
                 or any(not image["src"] or image["selected"] == "true" for image in frame["images"])):
             raise SmokeFailure(f"Reload or Back lost the visible row or restored a selection: {frame!r}")
+
+
+def _reload_history_entry(page: Any) -> list[dict[str, Any]]:
+    # Playwright's page.reload() can create a fresh entry in Firefox and discard history.state.
+    with page.expect_event("domcontentloaded"):
+        page.evaluate("location.reload()")
+    page.wait_for_function("resumeFrames.length >= 5")
+    return page.evaluate("resumeFrames")
+
+
+def _reload_viewer_return(page: Any, visit: dict[str, Any]) -> None:
+    """Switching tools in the viewer keeps both the search row and its origin."""
+    visible = visit["images"]
+    name = visible[len(visible) // 2]["name"]
+    page.locator(f'.gallery-cell[id$="{name}"]').press("Enter")
+    page.locator(f'img[data-viewer-image][data-current-path="/metrics/{name}"]').wait_for()
+    page.get_by_role("button", name="Derived Score", exact=True).click()
+    page.locator('[data-derived-score-rank]:enabled:not([aria-disabled="true"])').wait_for()
+    page.locator('.gallery-grid[data-grid-presentation-phase="steady"]').wait_for(state="attached")
+    page.get_by_role("button", name="Back to grid", exact=True).click()
+    page.locator(f'.gallery-cell:focus[aria-selected="true"][id$="{name}"]').wait_for()
+    if page.evaluate("history.state?.gridPosition?.path") != f"/metrics/{visible[0]['name']}":
+        raise SmokeFailure("The viewer returned to a deep row without recording it for Back and Forward.")
+    _check_visit(_reload_history_entry(page), visit)
 
 
 def _reload_gallery(page: Any, before: dict[str, Any]) -> int:
@@ -441,9 +488,7 @@ def _reload_gallery(page: Any, before: dict[str, Any]) -> int:
       }
       requestAnimationFrame(paint);
     })()""")
-    page.reload(wait_until="domcontentloaded")
-    page.wait_for_function("resumeFrames.length >= 5")
-    frames = page.evaluate("resumeFrames")
+    frames = _reload_history_entry(page)
     _check_visit(frames, latest)
     if page.url != address:
         raise SmokeFailure("Reload changed the gallery link")
@@ -463,6 +508,14 @@ def _reload_gallery(page: Any, before: dict[str, Any]) -> int:
     return len(frames)
 
 
+def _history_frames(page: Any) -> int:
+    page.wait_for_function("orderCheck.failure || orderCheck.promoted >= 5")
+    result = page.evaluate("orderCheck")
+    if result.get("failure"):
+        raise SmokeFailure(f"History lost a gallery or search position: {result!r}")
+    return result["promoted"]
+
+
 def _history_positions(page: Any) -> list[int]:
     """One folder can have separate positions in its gallery and its search."""
     page.wait_for_function("history.state?.gridPosition?.index > 1200")
@@ -470,6 +523,8 @@ def _history_positions(page: Any) -> list[int]:
     page.keyboard.press("/")
     field = page.get_by_role("textbox", name="Search filename, tags, notes")
     field.fill("item_00")
+    if page.evaluate("Boolean(history.state?.gridPosition)"):
+        raise SmokeFailure("The pending search inherited a row from the unfiltered gallery.")
     field.press("Enter")
     _wait_for_photos(page, "item_0000.jpg")
     if not page.locator('.gallery-cell:focus[id$="item_0000.jpg"][aria-selected="false"]').count():
@@ -488,11 +543,7 @@ def _history_positions(page: Any) -> list[int]:
     def traverse(target: Any, action: Any, visit: dict[str, Any]) -> None:
         target.evaluate(_WATCH, {"visit": visit, "trigger": "click" if target is clear else "popstate"})
         action()
-        page.wait_for_function("orderCheck.failure || orderCheck.promoted >= 5")
-        result = page.evaluate("orderCheck")
-        if result.get("failure"):
-            raise SmokeFailure(f"History lost a gallery or search position: {result!r}")
-        frames.append(result["promoted"])
+        frames.append(_history_frames(page))
 
     traverse(grid, page.go_back, gallery)
     traverse(grid, page.go_forward, search)
@@ -500,9 +551,7 @@ def _history_positions(page: Any) -> list[int]:
     traverse(grid, page.go_back, search)
     traverse(clear, clear.click, gallery)
     traverse(grid, page.go_back, search)
-    page.reload(wait_until="domcontentloaded")
-    page.wait_for_function("resumeFrames.length >= 5")
-    _check_visit(page.evaluate("resumeFrames"), search)
+    _reload_viewer_return(page, search)
     traverse(clear, clear.click, gallery)
 
     # A delayed search must not take focus or undo the next keystroke.
@@ -529,18 +578,61 @@ def _history_positions(page: Any) -> list[int]:
     return frames
 
 
-def _return_to_folder(page: Any, base_url: str) -> dict[str, Any]:
+def _open_second_page(page: Any, base_url: str) -> tuple[Any, dict[str, Any]]:
     page.goto(f"{base_url}?sort=builtin%3Aname%3Aasc#/metrics", wait_until="domcontentloaded")
     _wait_for_photos(page, "item_0000.jpg")
     grid = page.locator(".gallery-grid")
     grid.evaluate("el => el.scrollTop = el.scrollHeight")
-    page.locator('[data-grid-loaded-count="1585"]').wait_for()
+    page.locator(f'[data-grid-loaded-count="{METRICS_FIXTURE_ROW_COUNT}"]').wait_for()
     grid.evaluate("el => el.scrollTop = el.scrollHeight * 0.85")
     page.wait_for_function("""() => {
       const {images} = (""" + _SAMPLE + """)();
       return images[0]?.name > 'item_1200.jpg' && images.every(item => item.src);
     }""")
-    before = page.evaluate(_SAMPLE)
+    return grid, page.evaluate(_SAMPLE)
+
+
+def _revisit_sort(page: Any, base_url: str) -> dict[str, Any]:
+    """Keep the active pages on cancellation. A later visit starts at the first row."""
+    grid, before = _open_second_page(page, base_url)
+    reverse = page.get_by_label("Toggle sort direction", exact=True)
+    offsets: list[int] = []
+
+    def record(request: Any) -> None:
+        if urlsplit(request.url).path == "/folders/query":
+            offsets.append(request.post_data_json["offset"])
+
+    page.on("request", record)
+    # The new order has arrived, but its first photo is still cold.
+    first = f"item_{METRICS_FIXTURE_ROW_COUNT - 1:04d}.jpg"
+    pattern = f"**/thumb?*{first}*"
+    held: list[Any] = []
+    page.route(pattern, lambda route: held.append(route), times=1)
+    reverse.evaluate(_WATCH, {"visit": before})
+    with page.expect_request(pattern):
+        reverse.click()
+    page.wait_for_function("orderCheck.held >= 3 || orderCheck.failure")
+    if len(held) != 1 or page.evaluate("orderCheck.failure"):
+        raise SmokeFailure(f"Sorting replaced the active window too soon: {page.evaluate('orderCheck')!r}")
+    page.evaluate("orderCheck.cancelled = true")
+    reverse.click()
+    held.pop().continue_()
+    page.wait_for_function("orderCheck.failure || orderCheck.promoted >= 5")
+    cancelled = page.evaluate("orderCheck")
+    loaded = grid.get_attribute("data-grid-loaded-count")
+    if cancelled.get("failure") or offsets != [0] or loaded != str(METRICS_FIXTURE_ROW_COUNT):
+        raise SmokeFailure(f"Cancelling the sort lost or reloaded the active pages: {cancelled!r} {offsets!r}")
+
+    retried = _transition(page, reverse, first=first)
+    offsets.clear()
+    result = _transition(page, reverse, first="item_0000.jpg")
+    if offsets != [0] or grid.get_attribute("data-grid-loaded-count") != "1000":
+        raise SmokeFailure(f"Revisiting a sort replayed an earlier window: {offsets!r}")
+    return {"cancelled": cancelled, "retried": retried, "reopened": result, "offsets": offsets}
+
+
+def _return_to_folder(page: Any, base_url: str) -> dict[str, Any]:
+    grid, before = _open_second_page(page, base_url)
     page.locator('[role="treeitem"][data-path="/"]').click()
     _wait_for_photos(page, "item_0000.jpg")
     if grid.evaluate("el => el.scrollTop") != 0:
@@ -660,6 +752,46 @@ def _keyboard_pair(browser: Any, base_url: str) -> dict[str, Any]:
         page.close()
 
 
+def _smart_folder_picks(browser: Any, base_url: str, index: int = 1300) -> list[int]:
+    """Reapplying a smart folder keeps the picks and each order's own row."""
+    with browser.new_page(viewport={"width": 1130, "height": 680}) as page:
+        view = {
+            "id": "saved", "name": "Saved order", "pool": {"kind": "folder", "path": "/metrics"},
+            "view": {"sort": {"kind": "builtin", "key": "name", "dir": "desc"}, "filters": {"and": []}},
+        }
+        page.route("**/views", lambda route: route.fulfill(json={"version": 1, "views": [view]}))
+        page.add_init_script("Object.assign(localStorage, {leftOpen:'1', rightOpen:'0', viewMode:'grid'})")
+        page.goto(f"{base_url}?sort=builtin:name:asc#/metrics", wait_until="domcontentloaded")
+        _wait_for_photos(page, "item_0000.jpg")
+        page.locator(".toolbar-count").click()
+        field = page.get_by_role("textbox", name="Go to position")
+        field.fill(str(index + 1))
+        field.press("Enter")
+        names = (f"item_{index:04d}.jpg", f"item_{index + 1:04d}.jpg")
+        page.locator(f'.gallery-cell:focus[id$="{names[0]}"]').press("ControlOrMeta+ArrowRight")
+        page.keyboard.press("Space")
+        page.get_by_role("button", name="Compare selection", exact=True).wait_for()
+        original = page.evaluate(_SAMPLE)
+        folder = page.get_by_role("button", name=view["name"], exact=True)
+        _transition(page, folder, selected=names)
+        saved = page.evaluate(_SAMPLE)
+        if saved["direction"] != "desc" or folder.get_attribute("aria-pressed") != "true":
+            raise SmokeFailure("The smart folder did not apply its saved order.")
+        frames = []
+        for action, visit, trigger in (
+            (folder.click, saved, "click"), (page.go_back, original, "popstate"), (page.go_forward, saved, "popstate"),
+        ):
+            folder.evaluate(_WATCH, {"visit": visit, "selected": names, "trigger": trigger})
+            action()
+            frames.append(_history_frames(page))
+            picks = json.loads(page.locator("[data-browse-shell]").get_attribute("data-selected-paths"))
+            if (picks != [f"/metrics/{name}" for name in names]
+                    or not page.locator(f'.gallery-cell[tabindex="0"][id$="{names[1]}"]').count()
+                    or not page.get_by_role("button", name="Clear selection, 2 selected").is_visible()):
+                raise SmokeFailure("Reopening the smart folder lost a pick or the keyboard target.")
+        return frames
+
+
 def _focused_thumbnail(browser: Any, base_url: str) -> str:
     """Promote an already queued photo while every download slot is busy."""
     with browser.new_page(viewport={"width": 1366, "height": 768}) as page:
@@ -743,6 +875,244 @@ def _held_arrow(browser: Any, base_url: str) -> dict[str, Any]:
         return {**trace, "requests": len(reads)}
 
 
+def _jump_in_loaded_window(page: Any, field: Any) -> dict[str, Any]:
+    """A cached page of paths can still require an entirely cold viewport of pixels."""
+    page.keyboard.press("g")
+    field.fill("778")
+    held: list[Any] = []
+    pattern = "**/thumb?*item_0777.jpg*"
+    page.route(pattern, lambda route: held.append(route), times=1)
+    page.locator(".position-dialog form").evaluate(_WATCH, {"trigger": "submit"})
+    with page.expect_request(pattern):
+        field.press("Enter")
+    page.wait_for_function("orderCheck.held >= 3 || orderCheck.failure")
+    if len(held) != 1 or page.evaluate("orderCheck.failure"):
+        raise SmokeFailure(f"Seeking within a page cleared visible thumbnails: {page.evaluate('orderCheck')}")
+    page.evaluate("Object.assign(orderCheck, { released: true, seek: 'item_0777.jpg', score: null })")
+    held.pop().continue_()
+    page.wait_for_function("orderCheck.promoted >= 5 || orderCheck.failure")
+    result = page.evaluate("orderCheck")
+    if result.get("failure"):
+        raise SmokeFailure(f"An in-page jump promoted incomplete images: {result!r}")
+    return result
+
+
+def _position_jump(browser: Any, base_url: str) -> dict[str, Any]:
+    """Seek in the current order, preserving the last decoded page until the destination is ready."""
+    with browser.new_page(viewport={"width": 640, "height": 420}) as page:
+        page.goto(f"{base_url}?sort=builtin:name:asc#/metrics", wait_until="domcontentloaded")
+        _wait_for_photos(page, "item_0000.jpg")
+        count = page.locator(".toolbar-count")
+        count.click()
+        field = page.get_by_role("textbox", name="Go to position")
+        initial = field.bounding_box()
+        field.fill("0")
+        field.press("Enter")
+        page.locator('.position-dialog [role="alert"]').wait_for()
+        if initial != field.bounding_box():
+            raise SmokeFailure("The position validation message moved the input.")
+        field.press("Escape")
+        page.wait_for_function("document.activeElement.matches('.toolbar-count')")
+
+        first = page.locator(".gallery-cell").first
+        first.click()
+        local = _jump_in_loaded_window(page, field)
+        page.keyboard.press("g")
+        field.fill("1,501")
+        held: list[Any] = []
+        page.route("**/folders/query", lambda route: held.append(route))
+        page.locator(".position-dialog form").evaluate(_WATCH, {"trigger": "submit"})
+        field.press("Enter")
+        page.wait_for_function("orderCheck.held >= 3 || orderCheck.failure")
+        if len(held) != 1 or page.evaluate("orderCheck.failure"):
+            raise SmokeFailure(f"Position jump disrupted the prior window: {page.evaluate('orderCheck')}")
+        request = held.pop()
+        body = request.request.post_data_json
+        if not body["offset"] <= 1500 < body["offset"] + body["limit"] or body["limit"] > 1000:
+            raise SmokeFailure(f"Position jump did not request a single destination page: {body!r}")
+        page.evaluate("Object.assign(orderCheck, { released: true, seek: 'item_1500.jpg', score: null })")
+        request.continue_()
+        page.wait_for_function("orderCheck.promoted >= 5 || orderCheck.failure")
+        result = page.evaluate("orderCheck")
+        if held or result.get("failure"):
+            raise SmokeFailure(f"Position jump repeated or lost its selected image: {result!r}")
+        page.unroute("**/folders/query")
+        page.keyboard.press("g")
+        if field.input_value() != "1501":
+            raise SmokeFailure("The next jump did not start at the current global position.")
+        field.press("Escape")
+        # One pick in Select mode belongs to the export, not to the jump.
+        # Choose an interior row so the fallback tab stop is a different photo.
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.get_by_role("button", name="Select", exact=True).click()
+        page.locator('.gallery-cell[aria-selected="true"]').first.focus()
+        page.keyboard.press("g")
+        field.fill("124")
+        field.press("Enter")
+        page.locator('.gallery-cell:focus img[alt="item_0123.jpg"][data-thumbnail-reveal="decoded"]').wait_for()
+        picks = json.loads(page.locator("[data-browse-shell]").get_attribute("data-selected-paths"))
+        if picks != ["/metrics/item_1500.jpg"]:
+            raise SmokeFailure(f"Jumping in Select mode changed the pick: {picks!r}")
+        return {"within_page": local, "across_pages": result}
+
+
+def _forward_to_viewer(page: Any) -> int:
+    """A photo may decode before its position is known. Its arrows need the matching page."""
+    page.evaluate("""() => {
+      const check = window.viewerReturn = {frames: 0};
+      function paint() {
+        const img = document.querySelector('img[data-viewer-image="full"]');
+        const progress = document.querySelector('.viewer-progress')?.textContent;
+        if (img || progress || check.frames) {
+          const ready = document.querySelector('.gallery-grid').dataset.gridPresentationPhase === 'steady';
+          const name = document.querySelector('.viewer-filename [title]')?.title;
+          const arrows = ['Previous image', 'Next image'].every(label =>
+            document.querySelector('button[aria-label="' + label + '"][aria-disabled="false"]'));
+          if (name !== '/metrics/item_1494.jpg' || img?.dataset.currentPath !== name ||
+              !img.currentSrc || !img.complete || !img.naturalWidth || getComputedStyle(img).opacity !== '1' ||
+              ((ready || progress) && (progress !== 'Image 1,495 of 1,585' || !arrows))) {
+            check.failure = {path: img?.dataset.currentPath, name, progress, arrows, ready};
+            return;
+          }
+          if (ready) check.frames++;
+        }
+        if (check.frames < 4) requestAnimationFrame(paint);
+      }
+      window.addEventListener('popstate', () => requestAnimationFrame(paint), {once: true, capture: true});
+    }""")
+    page.go_forward()
+    page.wait_for_function("viewerReturn.failure || viewerReturn.frames >= 4")
+    viewer = page.evaluate("viewerReturn")
+    if viewer.get("failure"):
+        raise SmokeFailure(f"Forward lost the restored photo or viewer navigation: {viewer!r}")
+    page.keyboard.press("ArrowRight")
+    page.locator('img[data-viewer-image="full"][data-current-path="/metrics/item_1495.jpg"]').wait_for()
+    return viewer["frames"]
+
+
+def _viewer_history(browser: Any, base_url: str) -> dict[str, int]:
+    """Keep the row reached on Escape and the later picks made before revisiting the viewer."""
+    with browser.new_page(viewport={"width": 1120, "height": 590}) as page:
+        page.add_init_script("Object.assign(localStorage, {leftOpen:'1', rightOpen:'0', viewMode:'grid'})")
+        page.goto(f"{base_url}?sort=metric:asc:quality_score", wait_until="domcontentloaded")
+        _wait_for_photos(page, "item_0000.jpg")
+        page.locator('[role="treeitem"][data-path="/metrics"]').click()
+        page.locator('[role="treeitem"][data-path="/metrics"][aria-selected="true"]').wait_for()
+        page.locator(".toolbar-count").click()
+        field = page.get_by_role("textbox", name="Go to position")
+        field.fill("1501")
+        field.press("Enter")
+        page.locator('.gallery-cell:focus[id$="item_1500.jpg"]').press("Enter")
+        for index in range(1500, 1493, -1):
+            if index < 1500:
+                page.keyboard.press("ArrowLeft")
+            page.locator(f'img[data-viewer-image="full"][data-current-path="/metrics/item_{index}.jpg"]').wait_for()
+        # An extra press before popstate must neither skip the gallery
+        # nor move the image that Forward will revisit.
+        page.evaluate("""() => window.addEventListener('keydown', () => {
+          for (const key of ['Escape', 'ArrowLeft']) {
+            document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key, bubbles:true, cancelable:true}));
+          }
+        }, {once:true})""")
+        page.keyboard.press("Escape")
+        page.wait_for_function("""() => {
+          const {images} = (""" + _SAMPLE + """)();
+          return location.hash === '#/metrics' && images.every(i => i.src)
+            && images.some(i => i.name === 'item_1494.jpg' && i.selected === 'true' && i.tabIndex === 0);
+        }""")
+        visit = page.evaluate(_SAMPLE)
+        page.go_back()
+        _wait_for_photos(page, "item_0000.jpg")
+        grid = page.locator(".gallery-grid")
+        grid.evaluate(_WATCH, {"visit": visit, "trigger": "popstate"})
+        page.go_forward()
+        gallery_frames = _history_frames(page)
+
+        # Discard the viewer's page without pushing another history entry.
+        page.get_by_role("button", name="Go to start", exact=True).click()
+        _wait_for_photos(page, "item_0000.jpg")
+        page.locator(".gallery-cell").first.click()
+        page.keyboard.press("ControlOrMeta+ArrowRight")
+        page.keyboard.press("Space")
+        page.get_by_role("button", name="Compare selection", exact=True).wait_for()
+        picks = page.evaluate(_SAMPLE)
+        viewer_frames = _forward_to_viewer(page)
+        grid.evaluate(_WATCH, {"visit": picks, "selected": ["item_0000.jpg", "item_0001.jpg"], "trigger": "popstate"})
+        page.go_back()
+        pick_frames = _history_frames(page)
+        page.locator('.gallery-cell:focus[id$="item_0001.jpg"][aria-selected="true"]').wait_for()
+        page.keyboard.press("Space")
+        if json.loads(page.locator("[data-browse-shell]").get_attribute("data-selected-paths")) != ["/metrics/item_0000.jpg"]:
+            raise SmokeFailure("Space did not toggle the focused pick after Back from the viewer.")
+        return {"gallery": gallery_frames, "viewer": viewer_frames, "picks": pick_frames}
+
+
+def _viewer_page_step(browser: Any, base_url: str, *, fail: bool = False) -> dict[str, Any]:
+    """An arrow press at the end of a loaded page survives the wait for its sorted neighbor."""
+    with browser.new_page(viewport={"width": 960, "height": 580}) as page:
+        page.add_init_script("localStorage.setItem('rightOpen', '0')")
+        page.goto(f"{base_url}?sort=metric:desc:quality_score#/metrics", wait_until="domcontentloaded")
+        _wait_for_photos(page, "item_1584.jpg")
+        held: list[Any] = []
+        page.route("**/folders/query", lambda route: held.append(route))
+        page.keyboard.press("g")
+        field = page.get_by_role("textbox", name="Go to position")
+        field.fill("1000")
+        field.press("Enter")
+        page.locator('.gallery-cell:focus img[alt="item_0585.jpg"][data-thumbnail-reveal="decoded"]').wait_for()
+        page.keyboard.press("Enter")
+        page.locator('img[data-viewer-image="full"][data-current-path="/metrics/item_0585.jpg"]').wait_for()
+        actual = page.get_by_role("button", name="1:1 actual size", exact=True)
+        actual.focus()
+        actual.press("Enter")
+        page.evaluate("""() => {
+          const check = window.pageStep = {held: 0, promoted: 0};
+          const source = document.querySelector('img[data-viewer-image="full"]').currentSrc;
+          const sample = () => {
+            const root = document.querySelector('[aria-label="Image viewer"]');
+            const img = root?.querySelector('img[data-viewer-image="full"]');
+            const name = document.querySelector('.viewer-filename [title]')?.title;
+            const progress = document.querySelector('.viewer-progress')?.textContent;
+            const path = img?.dataset.currentPath;
+            const old = !check.promoted && path === '/metrics/item_0585.jpg';
+            if ((!old && (!check.released || path !== '/metrics/item_0584.jpg')) ||
+                progress !== (old ? 'Image 1,000 of 1,585' : 'Image 1,001 of 1,585') ||
+                name !== path || !img?.currentSrc || (img.currentSrc === source) !== old ||
+                !img.complete || !img.naturalWidth || getComputedStyle(img).opacity !== '1' ||
+                !document.querySelector('button[aria-label="Next image"][aria-disabled="false"]')) {
+              check.failure = {path, name, progress, requested: root?.dataset.currentPath};
+              return;
+            }
+            if (!check.released && root.ariaBusy === 'true') check.held++;
+            if (!old) check.promoted++;
+            if (check.promoted < 4) requestAnimationFrame(sample);
+          };
+          window.addEventListener('keydown', () => requestAnimationFrame(sample), {once: true, capture: true});
+        }""")
+        page.keyboard.press("ArrowRight")
+        page.keyboard.press("ArrowRight")
+        page.wait_for_function("pageStep.failure || pageStep.held >= 4")
+        if len(held) != 1 or held[0].request.post_data_json["offset"] != 1000 or page.evaluate("pageStep.failure"):
+            raise SmokeFailure(f"Invalid viewer step at the page boundary: {page.evaluate('pageStep')!r}")
+        if fail:
+            held.pop().fulfill(status=422, json={"detail": "Unavailable page"})
+            alert = page.get_by_role("dialog", name="Image viewer").get_by_role("alert")
+            alert.filter(has_text="Try Next image again").wait_for()
+            page.unroute("**/folders/query")
+        page.evaluate("pageStep.released = true")
+        if fail:
+            page.keyboard.press("ArrowRight")
+        else:
+            held.pop().continue_()
+        page.wait_for_function("pageStep.failure || pageStep.promoted >= 4")
+        result = page.evaluate("pageStep")
+        if held or result.get("failure"):
+            raise SmokeFailure(f"The viewer lost its sorted order on the next page: {result!r}")
+        if not page.locator('[data-toolbar-control="next-image"]:focus').count():
+            raise SmokeFailure("The delayed page step left rating keys on the zoom tool.")
+        return result
+
+
 def _metric_jump(browser: Any, base_url: str) -> dict[str, Any]:
     """A distant score should replace the old window once, with its entire visible row decoded."""
     with browser.new_page(has_touch=True, is_mobile=True, viewport={"width": 640, "height": 545}) as page:
@@ -820,14 +1190,23 @@ def exercise_grid_order(page: Any, base_url: str) -> dict[str, Any]:
     # This item moves much further than the virtualizer's overscan.
     page.locator(".gallery-cell").first.click()
     selected = _transition(page, reverse, selected=("item_0099.jpg",))
+    with page.context.new_page() as ordered:
+        revisited = _revisit_sort(ordered, base_url)
     with page.context.new_page() as review:
         folder_return = _return_to_folder(review, base_url)
     return {
         "first": first,
         "selected": selected,
+        "revisited": revisited,
         "keyboard_pair": _keyboard_pair(page.context.browser, base_url),
+        "smart_folder_picks": _smart_folder_picks(page.context.browser, base_url),
+        "same_row_picks": _smart_folder_picks(page.context.browser, base_url, index=790),
         "focused_thumbnail": _focused_thumbnail(page.context.browser, base_url),
         "held_arrow": _held_arrow(page.context.browser, base_url),
+        "position_jump": _position_jump(page.context.browser, base_url),
+        "viewer_history": _viewer_history(page.context.browser, base_url),
+        "viewer_page_step": _viewer_page_step(page.context.browser, base_url),
+        "viewer_page_retry": _viewer_page_step(page.context.browser, base_url, fail=True),
         "metric_jump": _metric_jump(page.context.browser, base_url),
         "change_metric": _change_metric(page.context, base_url),
         "change_touch_metric": _change_metric(page.context, base_url, touch=True),

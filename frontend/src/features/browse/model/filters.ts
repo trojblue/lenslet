@@ -1,5 +1,5 @@
-import type { FilterAST, FilterClause, BrowseItemPayload, MetricBounds, RatingClause } from '../../../lib/types'
-import { finiteMetricValue, normalizeMetricBounds, withinMetricBounds } from '../../../lib/metrics'
+import type { FilterAST, FilterClause, BrowseItemPayload, MetricBounds, MetricFilter, RatingClause } from '../../../lib/types'
+import { finiteMetricValue, isDerivedMetricKey, normalizeMetricBounds, withinMetricBounds } from '../../../lib/metrics'
 import { getImageLabel } from '../../../lib/paths'
 
 type CompareOp = '<' | '<=' | '>' | '>='
@@ -8,8 +8,19 @@ const STAR_VALUES = new Set([0, 1, 2, 3, 4, 5])
 const COMPARE_OPS = new Set<CompareOp>(['<', '<=', '>', '>='])
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/
 
-export function applyFilterAst(items: BrowseItemPayload[], filters: FilterAST | null): BrowseItemPayload[] {
+export function applyFilterAst(
+  items: BrowseItemPayload[], filters: FilterAST | null, metricKeys?: readonly string[],
+): BrowseItemPayload[] {
   if (!filters || !filters.and.length) return items
+  // A missing value is meaningful only for a known field. A valid score
+  // can be absent on every row, so use the evaluator's schema when supplied.
+  for (const clause of filters.and) {
+    if (!('metricMissing' in clause)) continue
+    const { key } = clause.metricMissing
+    const known = metricKeys ? metricKeys.includes(key)
+      : !isDerivedMetricKey(key) && items.some(item => item.metrics && Object.prototype.hasOwnProperty.call(item.metrics, key))
+    if (!known) return []
+  }
   return items.filter((it) => matchesAll(it, filters.and))
 }
 
@@ -101,6 +112,9 @@ function matchesClause(item: BrowseItemPayload, clause: FilterClause): boolean {
   if ('metricRange' in clause) {
     const value = finiteMetricValue(item.metrics?.[clause.metricRange.key])
     return value != null && withinMetricBounds(value, clause.metricRange)
+  }
+  if ('metricMissing' in clause) {
+    return finiteMetricValue(item.metrics?.[clause.metricMissing.key]) === null
   }
   if ('categoricalIn' in clause) {
     const { key, values } = clause.categoricalIn
@@ -279,6 +293,19 @@ export function setHeightCompareFilter(
   return { and: [{ heightCompare: { op: compare.op, value: compare.value } }, ...rest] }
 }
 
+export function metricFilterKey(clause: FilterClause): string | undefined {
+  if ('metricRange' in clause) return clause.metricRange.key
+  if ('metricMissing' in clause) return clause.metricMissing.key
+}
+
+export function isScoreFilter(clause: FilterClause): boolean {
+  return isDerivedMetricKey(metricFilterKey(clause))
+}
+
+export function getMetricMissingFilter(filters: FilterAST, key: string): boolean {
+  return filters.and.some(clause => 'metricMissing' in clause && clause.metricMissing.key === key)
+}
+
 export function getMetricRangeFilter(filters: FilterAST, key: string): MetricBounds | null {
   for (const clause of filters.and) {
     if ('metricRange' in clause && clause.metricRange.key === key) return clause.metricRange
@@ -289,9 +316,10 @@ export function getMetricRangeFilter(filters: FilterAST, key: string): MetricBou
 export function setMetricRangeFilter(
   filters: FilterAST,
   key: string,
-  range: MetricBounds | null
+  range: MetricFilter,
 ): FilterAST {
-  const rest = filters.and.filter((c) => !('metricRange' in c && c.metricRange.key === key))
+  const rest = filters.and.filter(clause => metricFilterKey(clause) !== key)
+  if (range === 'missing') return { and: [{ metricMissing: { key } }, ...rest] }
   const bounds = range && normalizeMetricBounds(range.min, range.max)
   return { and: bounds ? [{ metricRange: { key, ...bounds } }, ...rest] : rest }
 }
@@ -321,6 +349,13 @@ export function countActiveFilters(filters: FilterAST): number {
 
 function normalizeClause(clause: unknown): FilterClause | null {
   if (!clause || typeof clause !== 'object') return null
+  if ('metricMissing' in clause) {
+    const raw = clause.metricMissing
+    if (!raw || typeof raw !== 'object' || !('key' in raw)
+      || Object.keys(clause).length !== 1 || Object.keys(raw).length !== 1) return null
+    const key = typeof raw.key === 'string' ? raw.key.trim() : ''
+    return key ? { metricMissing: { key } } : null
+  }
   if ('starsIn' in clause) {
     const values = normalizeStarValues((clause as { starsIn?: { values?: unknown } }).starsIn?.values)
     if (!values.length) return null

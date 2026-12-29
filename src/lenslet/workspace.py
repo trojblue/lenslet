@@ -1,20 +1,43 @@
 from __future__ import annotations
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import json
 import os
 import tempfile
 from dataclasses import dataclass
 import hashlib
+from itertools import islice
 from pathlib import Path
 from threading import Lock
 from typing import Any, BinaryIO, Generic, TypeVar
 
-from .atomic_write import atomic_write_json, atomic_write_text
+from .atomic_write import atomic_write_json, atomic_write_path
 
 
 T = TypeVar("T")
 _VIEWS_FALLBACK_LOCK = Lock()
+
+
+def acquire_workspace_lock(path: Path, *, busy_message: str) -> BinaryIO:
+    """Lock a stable workspace file without waiting. Closing the handle releases it."""
+    handle = path.open("a+b")
+    try:
+        if os.name == "nt":  # pragma: no cover - Windows
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError) as exc:
+        handle.close()
+        raise RuntimeError(busy_message) from exc
+    except BaseException:
+        handle.close()
+        raise
+    return handle
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,21 +265,34 @@ class Workspace:
             return None
         return self.root / "og-cache"
 
-    def labels_log_path(self) -> Path | None:
+    def _labels_path(self, suffix: str) -> Path | None:
         if self.views_override is not None:
             base = self.views_override.stem
-            return self.views_override.with_name(f"{base}.labels.log.jsonl")
+            return self.views_override.with_name(f"{base}.labels.{suffix}")
         if self.root is None:
             return None
-        return self.root / "labels.log.jsonl"
+        return self.root / f"labels.{suffix}"
+
+    def labels_log_path(self) -> Path | None:
+        return self._labels_path("log.jsonl")
 
     def labels_snapshot_path(self) -> Path | None:
-        if self.views_override is not None:
-            base = self.views_override.stem
-            return self.views_override.with_name(f"{base}.labels.snapshot.json")
-        if self.root is None:
-            return None
-        return self.root / "labels.snapshot.json"
+        return self._labels_path("snapshot.json")
+
+    def acquire_labels_lock(self) -> BinaryIO:
+        """Hold one annotation writer from initial replay until final flush."""
+        self.ensure_writable()
+        path = self._labels_path("lock")
+        if path is None:
+            raise PermissionError("workspace has no annotation storage")
+        self.ensure()
+        return acquire_workspace_lock(
+            path,
+            busy_message=(
+                "Another Lenslet server is editing this workspace. "
+                "Use that server to collaborate or stop it before starting a new one."
+            ),
+        )
 
     def read_labels_snapshot(self) -> dict[str, Any] | None:
         result = self.read_labels_snapshot_result()
@@ -325,32 +361,26 @@ class Workspace:
         if path is None:
             raise PermissionError("workspace is read-only")
         self.ensure()
-        atomic_write_json(path, payload, indent=2, sort_keys=True)
+
+        def write(tmp: Path) -> None:
+            with tmp.open("w", encoding="utf-8") as stream:
+                stream.writelines(_labels_snapshot_chunks(payload))
+
+        atomic_write_path(path, write)
 
     def append_labels_log(self, payload: dict[str, Any]) -> None:
         self.append_labels_log_batch([payload])
 
     def append_labels_log_batch(self, payloads: list[dict[str, Any]]) -> None:
-        path = self.labels_log_path()
         self.ensure_writable()
-        if path is None:
-            raise PermissionError("workspace is read-only")
         if not payloads:
             return
-        self.ensure()
-        lines = [
-            (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
-            for payload in payloads
-        ]
-        with path.open("a+b") as handle:
-            boundary = _truncate_partial_labels_log_tail(handle)
-            matching_prefix = _matching_labels_log_batch_prefix(
-                handle,
-                boundary,
-                payloads,
-                lines,
-            )
-            _append_and_sync(handle, b"".join(lines[matching_prefix:]))
+        log = LabelLog(self)
+        try:
+            log.append([(event, encode_label_event(event)) for event in payloads])
+            log.sync()
+        finally:
+            log.close()
 
     def compact_labels_log(self, last_event_id: int, max_bytes: int = 5_000_000) -> bool:
         path = self.labels_log_path()
@@ -362,7 +392,7 @@ class Workspace:
         except Exception:
             return False
 
-        keep: list[str] = []
+        keep: list[bytes] = []
         try:
             with path.open("r", encoding="utf-8") as handle:
                 for line in handle:
@@ -375,16 +405,13 @@ class Workspace:
                     event_id = data.get("id")
                     if isinstance(event_id, int) and event_id <= last_event_id:
                         continue
-                    keep.append(json.dumps(data, separators=(",", ":")))
+                    keep.append(encode_label_event(data))
         except Exception as exc:
             print(f"[lenslet] Warning: failed to compact labels log: {exc}")
             return False
 
-        payload = "\n".join(keep)
-        if payload:
-            payload += "\n"
         try:
-            atomic_write_text(path, payload)
+            _replace_label_log(path, keep)
         except Exception as exc:
             print(f"[lenslet] Warning: failed to write compacted labels log: {exc}")
             return False
@@ -452,11 +479,119 @@ class Workspace:
         print(f"[lenslet] Warning: failed to read {label} at {location}: {detail}")
 
 
-def _append_and_sync(handle: BinaryIO, payload: bytes) -> None:
-    if payload:
-        handle.write(payload)
-    handle.flush()
-    os.fsync(handle.fileno())
+def _labels_snapshot_chunks(payload: dict[str, Any]) -> Iterator[str]:
+    # A single json.dumps of a large gallery holds the GIL for hundreds of
+    # milliseconds. Bound each encode and keep mutations in eviction order.
+    encode = json.JSONEncoder(separators=(",", ":")).encode
+    yield "{"
+    for index, (name, value) in enumerate(payload.items()):
+        if index:
+            yield ","
+        yield encode(name) + ":"
+        if not isinstance(value, dict):
+            yield encode(value)
+            continue
+        yield "{"
+        records = iter(value.items())
+        separator = ""
+        while batch := dict(islice(records, 1024)):
+            # Join object members inside the single enclosing JSON object.
+            yield separator + encode(batch)[1:-1]
+            separator = ","
+        yield "}"
+    yield "}"
+
+
+def encode_label_event(event: dict[str, Any]) -> bytes:
+    return (json.dumps(event, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _replace_label_log(path: Path, lines: list[bytes]) -> None:
+    def write(tmp: Path) -> None:
+        with tmp.open("wb") as stream:
+            stream.writelines(lines)
+
+    atomic_write_path(path, write)
+
+
+class LabelLog:
+    """One append handle for the lifetime of a workspace writer.
+
+    The writer holds append_lock from choosing the next prefix through
+    recording it as appended. Its single flush worker owns sync and
+    compaction, so later appends can continue during a slow fsync.
+    """
+
+    def __init__(self, workspace: Workspace) -> None:
+        self.append_lock = Lock()
+        self._workspace = workspace
+        self._handle: BinaryIO | None = None
+        self._check_tail = True
+
+    def _open(self) -> BinaryIO:
+        if self._handle is None:
+            self._workspace.ensure_writable()
+            path = self._workspace.labels_log_path()
+            if path is None:
+                raise PermissionError("workspace has no annotation storage")
+            self._workspace.ensure()
+            # Return from write only after the OS has received the bytes.
+            self._handle = path.open("a+b", buffering=0)
+            self._check_tail = True
+        return self._handle
+
+    def append(self, entries: list[tuple[dict[str, Any], bytes]]) -> None:
+        handle = self._open()
+        lines = [line for _, line in entries]
+        start = 0
+        if self._check_tail:
+            boundary = _truncate_partial_labels_log_tail(handle)
+            start = _matching_labels_log_batch_prefix(
+                handle, boundary, [event for event, _ in entries], lines,
+            )
+        # A failed write can leave some complete lines and a partial last
+        # one. Only recheck the tail on open and after such a failure.
+        self._check_tail = True
+        _append_label_bytes(handle, b"".join(lines[start:]))
+        self._check_tail = False
+
+    def sync(self) -> None:
+        with self.append_lock:
+            handle = self._open()
+        os.fsync(handle.fileno())
+
+    def sync_recovered(self) -> None:
+        # A previous server may have stopped after append but before fsync.
+        path = self._workspace.labels_log_path()
+        if path is not None and path.exists():
+            self.sync()
+
+    def compact(self, max_bytes: int, pending_lines: Callable[[], list[bytes] | None]) -> None:
+        with self.append_lock:
+            if self._handle is None or os.fstat(self._handle.fileno()).st_size < max_bytes:
+                return
+            # The exclusive writer already holds the exact bytes after the
+            # snapshot. Keep the old file if an append is in doubt.
+            lines = pending_lines()
+            if lines is None:
+                return
+            path = Path(self._handle.name)
+            self._close_handle()
+            _replace_label_log(path, lines)
+
+    def _close_handle(self) -> None:
+        handle, self._handle = self._handle, None
+        if handle is not None:
+            handle.close()
+
+    def close(self) -> None:
+        with self.append_lock:
+            self._close_handle()
+
+
+def _append_label_bytes(handle: BinaryIO, payload: bytes) -> None:
+    if payload and handle.write(payload) != len(payload):
+        raise OSError("incomplete annotation log write")
 
 
 def _truncate_partial_labels_log_tail(handle: BinaryIO) -> int:
@@ -504,6 +639,10 @@ def _matching_labels_log_batch_prefix(
     expected_lines = [line.removesuffix(b"\n") for line in encoded_lines]
     max_prefix = min(len(payloads), len(tail_lines))
     for prefix_length in range(max_prefix, 0, -1):
+        # Each event has a unique ID. Skip non-matches before copying
+        # thousands of lines for every possible overlap on a fresh batch.
+        if tail_lines[-prefix_length] != expected_lines[0]:
+            continue
         if tail_lines[-prefix_length:] == expected_lines[:prefix_length]:
             _validate_labels_log_retry_identities(
                 tail_lines,

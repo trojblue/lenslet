@@ -19,7 +19,7 @@
 }
 .inspector-copy-fallback .dropdown-panel {
   inset-inline: 6px;
-  max-height: calc(100dvh - var(--toolbar-h) - 60px - env(safe-area-inset-bottom, 0px));
+  max-height: calc(100dvh - var(--toolbar-h) - var(--drawer-heading, 44px) - 16px - env(safe-area-inset-bottom, 0px));
   padding: 10px;
 }
 .inspector-copy-fallback textarea { min-height: 70px; }
@@ -187,7 +187,7 @@
 /* Keep the presented name accessible when editing far down the Inspector. */
 .app-shell[data-overlay-mode="viewer"] .sidebar-pane[data-temporary="false"] .inspector-panel,
 .sidebar-pane[data-temporary="true"] .inspector-panel:has(.inspector-preview-shell:not([hidden])) {
-  scroll-padding-top: 54px;
+  scroll-padding-top: calc(var(--drawer-heading, 44px) + 10px);
   .inspector-filename-row:not([data-expanded]) .inspector-filename-copy {
     min-height: var(--row-height);
   }
@@ -212,38 +212,62 @@
   .inspector-preview-card { display: none; flex: 0 0 48px; height: 36px; }
 }
 
-/* Keep the only available photo if the original is still loading or failed. */
-.app-shell[data-overlay-mode="viewer"]:not(:has([data-viewer-image="full"]))
+/* Keep the only available photo while the viewer is loading or has failed. */
+.app-shell[data-overlay-mode="viewer"]:not(:has([data-viewer-image]:not([aria-hidden])))
   .sidebar-pane[data-temporary="false"] .inspector-preview-card[data-preview-state="ready"] {
   display: block;
 }
 
-/* Use the drawer's existing header space for the name. The full preview
-   scrolls with the details, while the title and dismiss button stay put. */
+/* Use the drawer's heading for the filename and Close. */
 .sidebar-pane[data-temporary="true"]:has(.inspector-preview-shell:not([hidden])) {
+  --drawer-heading: 44px;
   .sidebar-heading {
     position: absolute;
     z-index: 2;
-    top: 0;
+    top: calc((var(--drawer-heading) - 44px) / 2);
     right: 10px;
     padding: 0;
     border: 0;
   }
   .sidebar-heading h2 { display: none; }
   .inspector-preview-shell { display: contents; }
-  .inspector-preview-title {
+  .inspector-preview-title, .inspector-preview-shell:not([hidden]) {
     position: sticky;
     top: 0;
     z-index: 1;
     padding: 2px 60px 2px 12px;
-    min-height: 45px;
-    display: grid;
     align-items: center;
     background: var(--panel);
     border-bottom: 1px solid var(--border);
   }
+  .inspector-preview-title { display: grid; min-height: 45px; }
+  :is(.inspector-filename-copy, .inspector-filename-toggle):focus-visible { outline-offset: 0; }
   .inspector-preview-card { margin: 8px 12px; }
-  .inspector-copy-fallback { top: 50px; }
+  .inspector-copy-fallback { top: calc(var(--drawer-heading) + 6px); }
+
+  /* In landscape, keep the photo beside the name while editing. Leave
+     room for a two-line preview error and its touch-sized Retry button. */
+  @media (min-width: 360px) and (min-height: 320px) and (max-height: 559px) {
+    --drawer-heading: 76px;
+    .inspector-preview-shell:not([hidden]) {
+      display: grid;
+      padding-block: 0;
+    }
+    .inspector-preview-title {
+      position: static;
+      padding: 0;
+      border: 0;
+    }
+    .inspector-preview-card { margin: 0; background: transparent; }
+    .inspector-preview-image {
+      height: calc(100% - 12px);
+      margin-block: 6px;
+      background: var(--surface-inset);
+      border-radius: var(--radius);
+    }
+    .inspector-filename-row[data-expanded] .inspector-filename-copy { max-height: 4lh; }
+    .inspector-filename-toggle { height: 100%; }
+  }
 }
 
 .inspector-preview-image {
@@ -324,9 +348,11 @@
 }
 
 @media (hover: hover) and (pointer: fine) and (forced-colors: none) {
-  .inspector-section[data-dragging="false"] .inspector-section-header:not(:hover, :focus-within) .inspector-grip {
+  .inspector-section[data-dragging="false"] .inspector-grip {
     color: color-mix(in srgb, var(--muted) 70%, var(--panel));
   }
+  .inspector-section-header:hover .inspector-grip,
+  .inspector-section-header:focus-within .inspector-grip { color: var(--muted); }
 }
 
 .inspector-grip:active { cursor: grabbing; }
@@ -412,7 +438,6 @@
   scrollbar-width: thin;
 }
 
-.inspector-progress,
 .inspector-panel .metadata-feedback,
 .inspector-panel .ui-json-key-toast {
   z-index: 11;
@@ -434,29 +459,68 @@
   inset: 4px 8px auto auto;
 }
 
+/* Keep a removed editor's keyboard focus clear of the remaining controls. */
+.inspector-edit-notice {
+  grid-area: 2 / 3;
+  align-self: end;
+  flex: none;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 0 12px;
+  font-size: 12px;
+  background: var(--surface);
+  outline-offset: -2px;
+}
+
+.inspector-edit-notice span + span { color: var(--text-secondary); }
+.inspector-edit-notice kbd { font: inherit; color: var(--text); }
+.sidebar-pane[data-temporary="true"] .inspector-edit-notice { align-self: stretch; }
+.sidebar-pane[data-temporary="false"] .inspector-panel:has(~ .inspector-edit-notice) { margin-bottom: 36px; }
+
+/* A footer keeps progress clear of the photo and its sticky filename. */
 .inspector-progress {
   grid-area: 2 / 3;
-  place-self: start end;
-  margin: 8px 16px;
+  align-self: end;
+  z-index: 1;
+  padding-inline: 12px;
+  font-size: 12px;
+  line-height: 28px;
+  color: var(--text);
+  background: var(--surface);
+  pointer-events: none;
 }
 
 .sidebar-pane[data-temporary="true"] .inspector-progress {
   position: absolute;
-  inset: 50px 12px auto auto;
-  margin: 0;
+  inset: auto 0 env(safe-area-inset-bottom, 0px);
 }
 
-.sidebar-pane[data-temporary="true"]:not(:has(.inspector-preview-shell:not([hidden]))) .inspector-progress {
+/* Show progress on the surface in front. Errors and retries stay with their owner. */
+.app-shell:has([data-viewer-loader="neutral"]) .sidebar-pane[data-temporary="false"] .inspector-progress,
+.app-shell:has(.sidebar-pane[data-side="right"][data-temporary="true"]) [data-viewer-loader="neutral"] {
+  display: none;
+}
+
+.inspector-progress:has(+ .inspector-edit-notice) { margin-bottom: 36px; }
+
+/* A first load has no retained content. Keep its status by the heading. */
+.inspector-panel[data-inspector-presented-path=""] ~ .inspector-progress {
+  align-self: start;
+  background: transparent;
+  color: var(--text-secondary);
+}
+.sidebar-pane[data-temporary="true"] .inspector-panel[data-inspector-presented-path=""] ~ .inspector-progress {
   inset: 0 52px auto auto;
   align-content: center;
   max-width: calc(100% - 176px);
   height: 44px;
+  line-height: 18px;
   padding: 0;
-  background: transparent;
-  color: var(--text-secondary);
 }
 
-.inspector-progress:empty,
 .metadata-feedback:empty,
 .inspector-panel .ui-json-key-toast:empty { opacity: 0; }
 
@@ -559,7 +623,7 @@
 }
 
 .inspector-field-list .inspector-copy-row { --row-height: 24px; }
-.inspector-field-list .inspector-copy-value { padding-block: 3px; }
+.inspector-field-list :is(.inspector-copy-value, .inspector-static-value) { padding-block: 3px; }
 .inspector-copy-value:disabled { cursor: default; opacity: 1; }
 .inspector-copy-value:is(:hover, :focus-visible):not(:disabled) { background: var(--surface); }
 .inspector-copy-row:not([data-expanded]) .inspector-copy-value:is(:hover, :focus-visible):not(:disabled) .ui-kv-value {
@@ -587,7 +651,7 @@
 .inspector-expand-value:hover { background: var(--surface-hover); color: var(--text); }
 .inspector-expand-value:focus-visible { outline-offset: -2px; }
 .inspector-copy-row[data-expanded] .inspector-expand-value { height: var(--row-height); }
-.inspector-copy-row[data-expanded] .inspector-copy-value {
+.inspector-copy-row[data-expanded] :is(.inspector-copy-value, .inspector-static-value) {
   max-height: calc(168px + var(--row-height));
   overflow: auto;
   scrollbar-width: thin;
@@ -710,7 +774,7 @@
 /* With large text in a narrow panel, give each score the full line instead
    of requiring a separate disclosure for almost every value. */
 @container (width < 32ch) {
-  .inspector-panel .inspector-copy-row:not([data-expanded]) .inspector-copy-value:has([data-kind="score"]) {
+  .inspector-panel .inspector-copy-row:not([data-expanded]) .ui-kv-row:has([data-kind="score"]) {
     grid-template-columns: minmax(0, 1fr);
     padding-inline-end: calc(16px + var(--disclosure-width));
     row-gap: 0;
@@ -824,6 +888,10 @@
   min-height: calc(2lh + 14px);
 }
 
+@media (min-height: 720px) {
+  .notes-slot textarea { height: calc(3lh + 14px); }
+}
+
 .notes-conflict,
 .notes-slot .inspector-error {
   position: absolute;
@@ -837,9 +905,15 @@
 
 /* Both owners stay visible while reading the ends of long annotations. */
 .notes-conflict {
-  --review-heading: 26px;
+  --review-heading: 1lh;
   /* Preserve the section's bottom inset when scrolling to a review. */
   scroll-margin-block-end: 6px;
+}
+.notes-conflict:has(.notes-context) { --review-heading: 26px; }
+.notes-review-scope {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
 }
 .notes-review-heading, .notes-compare dt {
   position: sticky;
@@ -856,7 +930,15 @@
   color: var(--danger);
 }
 
+.rating-conflict[role="status"],
+.notes-conflict [role="status"] { color: var(--text); }
+
 .notes-context { min-width: 8em; }
+.notes-review-heading[data-group-preview] .notes-context {
+  min-width: 0;
+  padding-inline: 5px;
+}
+.notes-review-heading[data-group-preview] .notes-context[aria-label] { color: var(--accent); }
 .notes-context:focus-visible { outline-offset: -2px; }
 .notes-compare dt { top: var(--review-heading); }
 
@@ -933,8 +1015,10 @@
 }
 
 .export-gif-hint { display: none; }
-.selection-export:has(.export-quality:is(:hover, :focus-within), [data-format="gif"]:is(:hover, :focus-visible))
-  .export-gif-hint:not([hidden]) {
+.selection-export:has(
+  .export-quality:hover, .export-quality:focus-within,
+  [data-format="gif"]:hover, [data-format="gif"]:focus-visible
+) .export-gif-hint:not([hidden]) {
   display: block;
 }
 
@@ -956,6 +1040,7 @@
 }
 
 @media (pointer: coarse) {
+  .inspector-edit-notice span + span { display: none; }
   .inspector-section-header { min-height: 44px; }
   .metadata-actions .btn-icon, .metadata-column-nav .btn { width: 40px; }
   .inspector-filename-row, .inspector-panel .inspector-copy-row { --row-action: 40px; --row-height: 40px; }
@@ -965,7 +1050,7 @@
   .inspector-compare-hint { display: none; }
   .inspector-annotations { min-height: 84px; }
   .inspector-annotations .inspector-static-value { --row-height: 40px; }
-  .notes-conflict { --review-heading: 40px; }
+  .notes-conflict:has(.notes-context) { --review-heading: 40px; }
   .inspector-section-title, .inspector-star-button, .inspector-grip, .inspector-clear,
   .inspector-panel .btn, .inspector-subtoggle, .export-option, .inspector-panel .inspector-copy-row {
     min-height: 40px;

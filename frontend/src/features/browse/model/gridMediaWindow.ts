@@ -1,4 +1,5 @@
 import type { BrowseItemPayload } from '../../../lib/types'
+import { gridScrollTop } from './gridScroll'
 import {
   buildVirtualGridLayout,
   getAdaptiveRowMetrics,
@@ -22,7 +23,7 @@ import {
 
 export type GridRestoreRequest = Omit<ResolveRestoreDecisionParams, 'hasPath' | 'topAnchorPath'> & {
   orderChanged: boolean
-  metricTarget?: string | null
+  jumpTarget?: string | null
   visibleSelection?: VisibleSelection
   anchor: GridScrollAnchor | null
   caption: number
@@ -36,6 +37,28 @@ export type GridGeometry = {
   layout: VirtualGridLayout
   adaptiveRowMeta: AdaptiveRowMetric[] | null
 }
+
+// An immutable result order owns one path index and its latest layout.
+// Preparing the visible photos and mounting them use identical measurements.
+// New panel widths and view settings replace the old layout.
+export function createGridOrder(items: BrowseItemPayload[]) {
+  const paths: string[] = []
+  const pathToIndex = new Map<string, number>()
+  for (const { path } of items) {
+    pathToIndex.set(path, paths.length)
+    paths.push(path)
+  }
+  let last: GridGeometry | undefined
+  function measure(width: number, options: GridOptions): GridGeometry {
+    if (last && last.width === width && last.options === options) return last
+    const layout = buildVirtualGridLayout(width, items, options)
+    last = { items, pathToIndex, width, options, layout, adaptiveRowMeta: getAdaptiveRowMetrics(layout) }
+    return last
+  }
+  return { paths, pathToIndex, measure }
+}
+
+export type GridOrder = ReturnType<typeof createGridOrder>
 
 export type ReorderTop = (grid: HTMLElement, next: GridGeometry, height: number) => number | null
 
@@ -80,10 +103,10 @@ export function getGridRestoreTop(
   adaptiveRowMeta: AdaptiveRowMetric[] | null,
   viewportHeight = grid.clientHeight,
 ): number | null {
-  if (request.metricTarget) {
-    const row = getGridRowForPath({ path: request.metricTarget, pathToIndex, layout, adaptiveRowMeta })
+  if (request.jumpTarget) {
+    const row = getGridRowForPath({ path: request.jumpTarget, pathToIndex, layout, adaptiveRowMeta })
     if (row) {
-      // A score is most useful with its neighbors on both sides.
+      // Show the requested photo with its neighbors on both sides.
       const height = getRevealViewport(grid, viewportHeight).clientHeight
       return Math.max(0, row.start - Math.max(0, height - row.height) / 2)
     }
@@ -123,13 +146,12 @@ export function getGridMediaWindow(
   grid: HTMLElement,
   width: number,
   options: GridOptions,
-  { items, offset }: { items: BrowseItemPayload[]; offset: number },
+  { order, offset }: { order: GridOrder; offset: number },
   restore: GridRestoreRequest,
   reorderTop: ReorderTop,
-): { paths: string[]; range: GridMediaRange | null } {
-  const layout = buildVirtualGridLayout(width, items, options)
-  const metrics = getAdaptiveRowMetrics(layout)
-  const indices = new Map(items.map(({ path }, i) => [path, i]))
+): { paths: string[]; range: GridMediaRange | null; geometry: GridGeometry } {
+  const geometry = order.measure(width, options)
+  const { items, layout, adaptiveRowMeta: metrics, pathToIndex: indices } = geometry
   // A deep jump can add the range line. Loading the prefix can remove
   // it again. Both change which partial rows the first frame will reveal.
   const stack = grid.closest('[data-browse-shell]')?.querySelector<HTMLElement>('[data-grid-top-stack]')
@@ -137,19 +159,21 @@ export function getGridMediaWindow(
   if (stack?.hidden && offset > 0) viewportHeight -= parseFloat(getComputedStyle(stack).height) || 0
   if (stack?.hasAttribute('data-range-only') && !offset) viewportHeight += stack.offsetHeight
   const requestedTop = getGridRestoreTop(grid, restore, indices, layout, metrics, viewportHeight)
-    ?? reorderTop(grid, { width, options, items, layout, adaptiveRowMeta: metrics, pathToIndex: indices }, viewportHeight)
+    ?? reorderTop(grid, geometry, viewportHeight)
   const style = getComputedStyle(grid)
   const paddingTop = parseFloat(style.paddingTop) || 0
   const paddingBottom = parseFloat(style.paddingBottom) || 0
   const height = getGridHeight(layout, metrics)
   const maxTop = Math.max(0, height + paddingTop + paddingBottom - viewportHeight)
-  const top = Math.min(maxTop, requestedTop ?? grid.scrollTop) - paddingTop
+  const top = Math.min(maxTop, requestedTop ?? gridScrollTop(grid)) - paddingTop
   const { rows, range } = getGridWindow(layout, metrics, top, viewportHeight)
   // At a restored row boundary, the gutter (including the focus outline
   // inset) can intersect the previous row without revealing its content.
   const gutter = Math.max(options.gap, paddingTop)
-  return {
-    paths: getDemandThumbPaths(rows, layout, items, top + gutter, viewportHeight - gutter),
-    range,
+  const paths = getDemandThumbPaths(rows, layout, items, top + gutter, viewportHeight - gutter)
+  if (restore.jumpTarget) {
+    const index = paths.indexOf(restore.jumpTarget)
+    if (index > 0) paths.unshift(...paths.splice(index, 1))
   }
+  return { paths, geometry, range }
 }

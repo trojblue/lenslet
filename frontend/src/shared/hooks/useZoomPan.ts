@@ -6,13 +6,14 @@ import {
   captureNormalizedImageCenter,
   fitImageToContainer,
   restoreImageTransformForCenter,
+  zoomedToActualSize,
   zoomImageTransformAroundPoint,
 } from '../../lib/imageTransform'
 import {
   type ImageGesture, readElementSize, transformForGesture, useImageGestures, useImageStageResize,
 } from './useImageGestures'
 
-const PAN_SLACK = { panSlack: true }
+const PAN_SLACK = { panSlack: 'always' } as const
 // A small image may fit at 100% without the user asking to stay at 1:1.
 type View = ImageTransform & { actual?: boolean }
 const IDENTITY_TRANSFORM: View = { base: 1, scale: 1, tx: 0, ty: 0 }
@@ -30,10 +31,11 @@ export function useZoomPan() {
     if (!image) return null
     const next = transformForGesture(transform, image, gesture, PAN_SLACK)
     center.current = captureNormalizedImageCenter({ container: gesture.container, image, transform: next })
-    return transform.actual && next.scale === transform.scale ? { ...next, actual: true } : next
+    const actual = next.scale === transform.scale ? transform.actual : zoomedToActualSize(next)
+    return actual ? { ...next, actual } : next
   }, [])
   const {
-    transform, transformRef, commit, cancelGesture, containerRef, dragging, handleImageKey: handleKey,
+    transform, transformRef, commit, cancelGesture, containerRef, dragging, zoomBy, handleImageKey: handleKey,
     handlePointerDown: beginGesture, handlePointerMove, handlePointerUp, handlePointerCancel,
     shouldSuppressSurfaceClick,
   } = useImageGestures(IDENTITY_TRANSFORM, move)
@@ -99,7 +101,7 @@ export function useZoomPan() {
 
   return {
     ...transform, dragging, containerRef, imgRef,
-    resetView, prepareImagePromotion, zoomToPercent, toggleActualSize, handleImageKey,
+    resetView, prepareImagePromotion, zoomBy, zoomToPercent, toggleActualSize, handleImageKey,
     handlePointerDown, handlePointerMove, handlePointerUp, handlePointerCancel, shouldSuppressSurfaceClick,
   }
 }

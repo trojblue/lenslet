@@ -1,5 +1,6 @@
 import { api } from '../../../api/client'
 import { FetchError } from '../../../lib/fetcher'
+import { mediaErrorFromUnknown, mediaErrorSummary } from '../../../lib/mediaResourceState'
 import type { ImageMetadataResponse } from '../../../lib/types'
 import { buildDisplayMetadataFromNormalized, normalizeMetadataRecord } from '../model/metadataCompare'
 
@@ -46,6 +47,7 @@ export function metadataErrorMessage(error: unknown): string {
     if (error.status === 415) return 'Metadata is available for PNG, JPEG and WebP images only.'
     if (error.status === 401 || error.status === 403) return 'You don’t have permission to read this image.'
     if (!error.body || typeof error.body !== 'object') return fallback
+    return mediaErrorSummary(mediaErrorFromUnknown(error)) || fallback
   }
   if (error instanceof TypeError) return 'Could not reach the server.'
   return error instanceof Error && error.message ? error.message : fallback

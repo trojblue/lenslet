@@ -39,7 +39,7 @@ def source_kind(values: Iterable[object]) -> str | None:
 def path_prefixes(
     values: list[Any], *, kind: str | None, allow_local: bool,
 ) -> tuple[str | None, dict[str, str], bool]:
-    prefixes, use_bucket = ({}, False) if kind == "http" else compute_s3_prefixes(values)
+    prefixes, use_bucket = ({}, False) if kind in ("http", "local") else compute_s3_prefixes(values)
     local = compute_local_prefix(values) if allow_local and kind not in ("http", "s3") else None
     return local, prefixes, use_bucket
 
@@ -76,6 +76,14 @@ def http_path_alias(sources: Iterable[object], paths: Iterable[object]) -> bool:
     return True
 
 
+def _matches_gallery_root(path: str, root: str) -> bool:
+    # Display names only. Avoid splitting each virtual POSIX path into
+    # components. Keep commonpath for alternate spellings and drives.
+    if os.name == "posix" and "//" not in path and "/./" not in path:
+        return root == "/" or path == root or path.startswith(root + "/")
+    return os.path.commonpath((path, root)) == root
+
+
 def _gallery_path(table: TableIndexData, value: str, *, explicit: bool) -> str:
     if not value:
         return ""
@@ -92,7 +100,7 @@ def _gallery_path(table: TableIndexData, value: str, *, explicit: bool) -> str:
     elif table.local_prefix and os.path.isabs(value):
         try:
             # A rooted gallery name outside the media directory is virtual.
-            if not table.root or os.path.commonpath((value, table.root)) == table.root:
+            if not table.root or _matches_gallery_root(value, table.root):
                 value = os.path.relpath(value, table.local_prefix)
         except ValueError:
             pass

@@ -8,11 +8,13 @@ from typing import Any
 from urllib.parse import quote
 
 from scripts.browser.gui_jitter.painted_frames import (
+    arm_painted_frame_click_action,
     mark_painted_frame_action,
     start_painted_frame_trace,
     stop_painted_frame_trace,
+    summarize_painted_frame_trace,
 )
-from scripts.browser.gui_jitter.shared import require_dict_snapshot, wait_for_selectable_cell
+from scripts.browser.gui_jitter.shared import require_dict_snapshot, wait_for_grid, wait_for_selectable_cell
 from scripts.smoke_harness import SmokeFailure
 
 _COMMON_ACTIONS = (
@@ -171,6 +173,28 @@ def snapshot_quick_view_section(page: Any) -> dict[str, Any]:
         }"""
     )
     return require_dict_snapshot(snapshot, "Failed to capture Quick View snapshot.")
+
+
+def select_grid_path(page: Any, path: str, browser_timeout_ms: float) -> None:
+    selector = f'[id="cell-{quote(path, safe="")}"]'
+    cell = page.locator(selector).first
+    if cell.count() == 0:
+        visible_ids = page.locator('[role="gridcell"][id^="cell-"]').evaluate_all(
+            "nodes => nodes.map((node) => node.id)"
+        )
+        raise SmokeFailure(f"Grid cell for {path} not found; mounted IDs={visible_ids!r}.")
+    wait_for_selectable_cell(cell)
+    cell.click()
+    page.wait_for_function(
+        """(targetPath) => {
+          const panel = document.querySelector('.app-right-panel');
+          if (!(panel instanceof HTMLElement)) return false;
+          const filename = targetPath.split('/').filter(Boolean).pop() || targetPath;
+          return (panel.textContent || '').includes(filename);
+        }""",
+        arg=path,
+        timeout=browser_timeout_ms,
+    )
 
 
 def toggle_hidden_comparison_image(page: Any, path: str, expected_paths: list[str]) -> None:
@@ -354,6 +378,69 @@ def _rgb_matches(actual: Any, expected: tuple[int, int, int], tolerance: int = 4
         return False
 
 
+def exercise_sparse_sort(
+    browser: Any, base_url: str, max_delta_px: float, browser_timeout_ms: float,
+) -> dict[str, Any]:
+    zero, missing = "/sample_000.jpg", "/sample_001.jpg"
+    active = '[data-inspector-row-id="metric:probe_sparse"][data-highlighted="true"]:first-child'
+    with browser.new_page(viewport={"width": 1366, "height": 960}) as page:
+        page.set_default_timeout(browser_timeout_ms)
+        page.add_init_script("localStorage.setItem('rightOpen', '1')")
+        page.goto(f"{base_url}?sort=metric:asc:probe_sparse", wait_until="domcontentloaded")
+        wait_for_grid(page, browser_timeout_ms)
+        select_grid_path(page, zero, browser_timeout_ms)
+        start_painted_frame_trace(page, page_id="inspector", phase="sparse_sort", selectors={
+            "panel": "[data-inspector-panel]",
+            "preview_card": ".inspector-preview-card",
+            "filename": ".inspector-preview-title [title]",
+            "active": active,
+            "copy": f'{active} button[aria-label="Copy probe_sparse"]',
+            "following": f'{active} + [data-inspector-row-id="metric:probe_rank"]',
+        })
+        for path in (missing, zero):
+            arm_painted_frame_click_action(page, action_id=path, expected_path=path)
+            select_grid_path(page, path, browser_timeout_ms)
+            page.wait_for_function(
+                "path => window.__lensletPaintedFrameTrace.frames.at(-1)?.surfaces.preview_card?.image?.path === path",
+                arg=path,
+            )
+        return summarize_sparse_sort(stop_painted_frame_trace(page), max_delta_px)
+
+
+def summarize_sparse_sort(trace: dict[str, Any], max_delta_px: float) -> dict[str, Any]:
+    expected = {
+        "/sample_000.jpg": ("0", "4", (32, 72, 144)),
+        "/sample_001.jpg": ("Missing", "5", (44, 77, 140)),
+    }
+    summary = summarize_painted_frame_trace(
+        trace,
+        required_surfaces=("panel", "preview_card", "active", "following"),
+        sentinels_by_path={},
+        max_delta_px=max_delta_px,
+        allow_retained_complete=True,
+    )
+    for index, frame in enumerate(trace["frames"]):
+        surfaces = frame["surfaces"]
+        path = _data_attribute(_surface(surfaces, "panel"), "data-inspector-presented-path")
+        active = _surface(surfaces, "active")
+        copy = _surface(surfaces, "copy")
+        image = _surface(surfaces, "preview_card").get("image") or {}
+        if path in expected:
+            value, rank, rgb = expected[path]
+            if (
+                active.get("text") == f"probe_sparse {value}"
+                and _surface(surfaces, "following").get("text") == f"probe_rank {rank}"
+                and (copy.get("visible") and not copy["attrs"]["disabled"] if value == "0" else not copy)
+                and image.get("path") == path and image.get("opacity") == "1"
+                and _rgb_matches(image.get("rgb"), rgb)
+            ):
+                continue
+        summary["violations"].append(f"frame {index}: inconsistent sparse value, copy action or preview for {path}")
+        summary["failing_frames"].append({"frame_index": index, "frame": frame})
+        break
+    return summary
+
+
 def summarize_inspector_hard_reset_trace(
     trace: dict[str, Any],
     *,
@@ -438,7 +525,8 @@ def summarize_inspector_hard_reset_trace(
 
 
 def _switch_image_column(page: Any, column: str) -> str:
-    page.locator('button[aria-label^="Settings ("]').click()
+    # The closed mobile drawer can still be mounted as the rail returns.
+    page.get_by_role("button", name="Settings (").click()
     picker = page.get_by_role("dialog", name="Settings").get_by_label("Image column")
     previous = picker.get_attribute("title")
     if not previous:

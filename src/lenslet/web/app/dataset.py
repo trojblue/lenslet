@@ -46,6 +46,7 @@ def create_dataset_app(
         thumb_size=browse_options.thumb_size,
         thumb_quality=browse_options.thumb_quality,
         show_source=options.show_source,
+        probe_remote_dimensions=options.probe_remote_dimensions,
     )
     workspace = Workspace.for_dataset(None, can_write=False)
     app = create_api_app(
@@ -57,7 +58,7 @@ def create_dataset_app(
         app,
         storage=storage,
         workspace=workspace,
-        thumb_cache=browse_options.thumb_cache,
+        thumb_cache_mib=browse_options.thumb_cache_mib,
         presence_view_ttl=browse_options.presence_view_ttl,
         presence_edit_ttl=browse_options.presence_edit_ttl,
         presence_prune_interval=browse_options.presence_prune_interval,

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  INVALID_SORT_ORDER,
   buildGalleryLink,
   buildSharedViewStateSearch,
   buildViewLink,
@@ -32,6 +33,7 @@ describe('copying a gallery view', () => {
 
   it('shares open bounds as omitted fields with the exact threshold and search', () => {
     const filters = { and: [
+      { metricMissing: { key: 'partial' } },
       { metricRange: { key: 'confidence', max: 0.3 } },
       { metricRange: { key: 'quality', min: 0 } },
       { metricRange: { key: 'loss', max: 1.23456789e-12 } },
@@ -76,6 +78,7 @@ describe('copying a gallery view', () => {
       expect(buildViewLink(address, path, { ...view, query })).toBeNull()
     }
     const privateViews: ViewState[] = [
+      { ...DEFAULT_VIEW_STATE, filters: { and: [{ metricMissing: { key: '/private/key' } }] } },
       { ...DEFAULT_VIEW_STATE, filters: { and: [{ starsIn: { values: [5] } }, { notesContains: { value: 'note' } }] } },
       { ...DEFAULT_VIEW_STATE, filters: { and: [{ urlContains: { value: 'source' } }] } },
       { ...DEFAULT_VIEW_STATE, filters: { and: [{ categoricalIn: { key: '/private/key', values: ['tag'] } }] } },
@@ -84,11 +87,14 @@ describe('copying a gallery view', () => {
     for (const viewState of privateViews) expect(buildViewLink(address, path, { ...view, viewState })).toBeNull()
   })
 
-  it('includes exactly the score required by the filter and refuses an unresolved or private formula', () => {
+  it.each([
+    { metricRange: { key: '@derived/score_v1', min: 0.25, max: 0.5 } },
+    { metricMissing: { key: '@derived/score_v1' } },
+  ])('includes the score required by %o and refuses an unresolved or private formula', (clause) => {
     const score = makeDerivedMetric()
     const viewState: ViewState = {
       ...DEFAULT_VIEW_STATE, derivedMetric: score,
-      filters: { and: [{ metricRange: { key: '@derived/score_v1', min: 0.25, max: 0.5 } }] },
+      filters: { and: [clause] },
     }
     const link = () => buildViewLink(address, path, { ...view, viewState })
     expect(readSharedViewStateFromSearch(new URL(link()!).search).viewState).toEqual(viewState)
@@ -118,6 +124,86 @@ describe('copying a gallery view', () => {
 })
 
 describe('shared view-state URL params', () => {
+  const fields = ['builtin:rating:desc', 'metric:asc:noise:α + β', 'metric:desc:@derived/score_v1', 'metric:asc:rating']
+  const ordered: ViewState = {
+    filters: { and: [] },
+    sort: {
+      kind: 'builtin', key: 'rating', dir: 'desc',
+      thenBy: [
+        { kind: 'metric', key: 'noise:α + β', dir: 'asc' },
+        { kind: 'metric', key: '@derived/score_v1', dir: 'desc' },
+        { kind: 'metric', key: 'rating', dir: 'asc' },
+      ],
+    },
+    derivedMetric: makeDerivedMetric(),
+  }
+
+  it('keeps all four fields and a secondary score across scoped image, folder and filtered view links', () => {
+    const source = 'https://example.org/'
+    const imagePath = '/Run/Day/photo #1.jpg'
+    const view = { viewState: ordered, query: 'photo', imagePath, randomSeed: 3, similarityActive: false }
+    const link = new URL(buildViewLink(source, '/Run', view)!)
+    expect(link.searchParams.getAll('sort')).toEqual(fields)
+    expect(link.hash).toBe('#!1/Run/Day/photo%20%231.jpg')
+    expect(readSharedViewStateFromSearch(link.search)).toMatchObject({ viewState: ordered, query: 'photo' })
+    for (const type of ['image', 'folder'] as const) {
+      const copy = new URL(buildGalleryLink(link.href, type === 'image' ? imagePath : '/Run', type))
+      expect(copy.searchParams.getAll('sort')).toEqual(fields)
+      expect(readSharedViewStateFromSearch(copy.search)).toMatchObject({ viewState: ordered, query: '' })
+      expect(copy.hash).toBe(type === 'image' ? link.hash : '#/Run')
+    }
+    expect(buildViewLink(source, '/Run', { ...view, viewState: { ...ordered, derivedMetric: null } })).toBeNull()
+  })
+
+  it('writes once, removes stale fields on replacement and keeps order independent of other query params', () => {
+    const viewState: ViewState = { ...ordered, filters: { and: [{ starsIn: { values: [5] } }] } }
+    const link = buildSharedViewStateSearch('?random_seed=5&ref=tag', viewState)
+    expect(buildSharedViewStateSearch(link, viewState)).toBe(link)
+    expect(new URLSearchParams(link).getAll('sort')).toEqual(fields)
+    const table: ViewState = { filters: { and: [] }, sort: { kind: 'builtin', key: 'row', dir: 'asc' } }
+    expect(buildSharedViewStateSearch(link, table)).toBe('?ref=tag&sort=builtin%3Arow%3Aasc')
+    expect(buildSharedViewStateSearch(link, DEFAULT_VIEW_STATE)).toBe('?ref=tag')
+  })
+
+  it('does not salvage a prefix or restore local preferences from a malformed order', () => {
+    for (const order of [
+      ['bad-sort'], ['metric:asc:'], ['builtin:rating:up'], [''],
+      ['builtin:rating:desc', 'metric:asc:'], ['oops', 'metric:asc:x'],
+      ['metric:asc:x', 'metric:desc:x'], ['metric:asc:x', 'metric:asc: name'],
+      ['metric:asc:x', 'builtin:row:asc'], ['builtin:random:desc', 'metric:asc:x'],
+      ['metric:asc:x', ''], ['metric:asc:x', 'metric:up:y'], [...fields, 'metric:asc:extra'],
+    ]) {
+      const search = new URLSearchParams(order.map(value => ['sort', value])).toString()
+      expect(readSharedViewStateFromSearch(search, ordered)).toMatchObject({
+        viewState: DEFAULT_VIEW_STATE, unsupportedMetricIntent: INVALID_SORT_ORDER,
+      })
+    }
+  })
+
+  it('removes the entire order if any field or required formula is private', () => {
+    const source = 'https://example.org/'
+    const view = { viewState: ordered, query: '', randomSeed: 7, similarityActive: false }
+    const publicLink = buildSharedViewStateSearch('', ordered)
+    const privateScore = { ...makeDerivedMetric(), categoricalTerms: [{ key: 'type', value: '/private/tag', weight: 2 }] }
+    const raw = new URLSearchParams(publicLink)
+    raw.set('derived_metric', JSON.stringify(privateScore))
+    for (const suffix of [raw.toString(), 'sort=builtin:rating:desc&sort=metric:asc:api_key=private']) {
+      const url = new URL(source + '?' + suffix + '#/Run')
+      const state = readSharedViewStateFromSearch(url.search).viewState
+      expect(buildSharedViewStateSearch(publicLink, state)).toBe('')
+      expect(buildViewLink(url.href, '/Run', { ...view, viewState: state })).toBeNull()
+      expect(buildGalleryLink(url.href, '/Run', 'folder')).toBe(source + '#/Run')
+      expect(buildGalleryLink(url.href, '/Run/a.jpg', 'image')).toBe(source + '#!/Run/a.jpg')
+    }
+    // A safe score has no purpose in a plain folder link once a different
+    // field in the order makes the order itself private.
+    const mixed = new URL(source + publicLink)
+    mixed.searchParams.delete('sort')
+    mixed.searchParams.append('sort', 'metric:asc:@derived/score_v1')
+    mixed.searchParams.append('sort', 'metric:asc:/private/path')
+    expect(buildGalleryLink(mixed.href, '/Run', 'folder')).toBe(source + '#/Run')
+  })
+
   it('copies only the recursive scope and order, even from a private filtered gallery', () => {
     const order = 'sort=builtin%3Arandom%3Aasc&random_seed=731'
     const address = `https://example.org/?${order}&q=private&filters=secret&token=abc`

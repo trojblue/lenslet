@@ -879,6 +879,12 @@ def _capture_folder_and_context_surfaces(page: Any, timeout_ms: float) -> dict[s
     page.keyboard.press("Escape")
     if not child.evaluate("row => document.activeElement === row") or child_menu.get_attribute("aria-expanded") != "false":
         raise SmokeFailure("Dismissing folder actions did not restore the focused row.")
+    child_menu.click()
+    page.locator(".context-menu-panel").wait_for(state="visible", timeout=timeout_ms)
+    child_menu.click()
+    page.locator(".context-menu-panel").wait_for(state="detached", timeout=timeout_ms)
+    if child_menu.get_attribute("aria-expanded") != "false" or not child_menu.evaluate("el => document.activeElement === el"):
+        raise SmokeFailure("Pressing folder actions again did not close the menu at its button.")
     terminal = {
         "label": label.evaluate("node => { const r = node.getBoundingClientRect(); return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height}; }"),
         "count": count.evaluate("node => { const r = node.getBoundingClientRect(); return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height}; }"),

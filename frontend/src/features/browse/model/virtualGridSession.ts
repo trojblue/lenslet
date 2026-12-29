@@ -9,15 +9,10 @@ type GridLayoutLike = {
 }
 
 type AdaptiveLayoutRowLike = {
-  items: Array<{
-    item: {
-      path: string
-    }
-    originalIndex: number
-  }>
+  items: Array<{ originalIndex: number }>
 }
 
-type AdaptiveLayoutLike = {
+export type AdaptiveLayoutLike = {
   mode: 'adaptive'
   rows: AdaptiveLayoutRowLike[]
 }
@@ -112,7 +107,7 @@ export function collectVisiblePaths(
       const rowData = layout.rows[row.index]
       if (!rowData) continue
       for (const rowItem of rowData.items) {
-        next.add(rowItem.item.path)
+        next.add(items[rowItem.originalIndex].path)
       }
       continue
     }
@@ -126,8 +121,32 @@ export function collectVisiblePaths(
   return next
 }
 
+// Use the same device-pixel boundary for the translated row and its
+// visibility. A fractional offset can round an entire row below the fold.
+export function paintedRowStart(start: number) {
+  const ratio = typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1
+  return Math.round(start * ratio) / ratio
+}
+
 // Mounted rows include overscan. Only count photos intersecting the scrollport,
 // skipping the caption and gap at the bottom of each virtual row.
+export function visiblePhotoBounds(
+  rows: readonly { start: number; end: number }[],
+  top: number,
+  height: number,
+  footer: number,
+) {
+  let from = 0
+  let to = height > 0 ? rows.length : 0
+  while (from < to) {
+    const row = rows[from]
+    if (paintedRowStart(row.start) + (row.end - row.start) > top + footer) break
+    from++
+  }
+  while (to > from && paintedRowStart(rows[to - 1].start) >= top + height) to--
+  return { from, to }
+}
+
 export function trackViewportPhotos(
   items: BrowseItemPayload[],
   layout: VirtualGridLayoutLike,
@@ -138,10 +157,7 @@ export function trackViewportPhotos(
   let first = -1
   let end = -1
   return (top: number, height: number) => {
-    let from = 0
-    let to = height > 0 ? rows.length : 0
-    while (from < to && rows[from].end <= top + footer) from++
-    while (to > from && rows[to - 1].start >= top + height) to--
+    const { from, to } = visiblePhotoBounds(rows, top, height, footer)
     // Scroll events inside the same rows need no new sets or React updates.
     if (from === first && to === end) return
     first = from
@@ -159,12 +175,10 @@ export function getTopAnchorPathForVisibleRows(
   const topRow = resolveTopVisibleRow(virtualRows, scrollTop)
   if (!topRow) return null
 
-  if (layout.mode === 'adaptive') {
-    return layout.rows[topRow.index]?.items[0]?.item.path ?? null
-  }
-
-  const itemIndex = topRow.index * layout.columns
-  return items[itemIndex]?.path ?? null
+  const itemIndex = layout.mode === 'adaptive'
+    ? layout.rows[topRow.index]?.items[0]?.originalIndex
+    : topRow.index * layout.columns
+  return itemIndex === undefined ? null : items[itemIndex]?.path ?? null
 }
 
 export function getTopAnchorPathForVisibleCells(

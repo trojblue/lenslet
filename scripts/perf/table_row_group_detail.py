@@ -41,6 +41,10 @@ class _CountingParquetFile:
         self.calls.append(row_group)
         return self._inner.read_row_group(row_group, columns=columns)
 
+    def iter_batches(self, *, row_groups: list[int], **kwargs: Any):
+        self.calls.extend(row_groups)
+        return self._inner.iter_batches(row_groups=row_groups, **kwargs)
+
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -87,7 +91,7 @@ def run_probe(
         app = create_app_from_storage(
             launch.storage,
             options=StorageAppOptions(
-                browse=BrowseAppOptions(thumb_cache=False),
+                browse=BrowseAppOptions(thumb_cache_mib=0),
                 workspace=Workspace.for_dataset(None, can_write=False),
                 storage_mode="table",
                 storage_origin="parquet",
@@ -108,7 +112,7 @@ def run_probe(
                     latencies.append((perf_counter() - start) * 1_000)
                     row_index = int(path.rsplit("item_", 1)[1].split(".", 1)[0])
                     table_fields = response.json().get("table_fields") or {}
-                    if response.status_code != 200 or table_fields.get("field_0") != f"value-0-{row_index}":
+                    if response.status_code != 200 or table_fields.get("field_0_text") != f"value-0-{row_index}":
                         raise RuntimeError(f"unexpected detail response for {path}")
 
         return {
@@ -154,7 +158,8 @@ def _write_fixture(parquet_path: Path, *, row_count: int, row_group_size: int) -
         ],
     }
     for field_index in range(12):
-        columns[f"field_{field_index}"] = [
+        # Keep these fields lazy even in tiny fixtures with fewer than 60 rows.
+        columns[f"field_{field_index}_text"] = [
             f"value-{field_index}-{row_index}"
             for row_index in range(row_count)
         ]

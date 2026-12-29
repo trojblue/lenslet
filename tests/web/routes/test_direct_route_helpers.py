@@ -48,19 +48,19 @@ def test_common_route_helpers_copy_and_update_sidecar_state() -> None:
     assert updated["updated_by"] == "tester"
 
 
-def test_common_route_helpers_resolve_patch_expected_version() -> None:
-    assert item_routes._resolve_patch_expected_version(SidecarPatch(base_version=2), None) == (2, None)
-    assert item_routes._resolve_patch_expected_version(SidecarPatch(), 'W/"3"') == (3, None)
+def test_common_route_helpers_resolve_item_version() -> None:
+    assert item_routes._resolve_item_version(SidecarPatch(base_version=2), None) == (2, None)
+    assert item_routes._resolve_item_version(SidecarPatch(), 'W/"3"') == (3, None)
 
-    assert item_routes._resolve_patch_expected_version(SidecarPatch(base_version=2), "bad") == (
+    assert item_routes._resolve_item_version(SidecarPatch(base_version=2), "bad") == (
         None,
         (400, {"error": "invalid_if_match", "message": "If-Match must be an integer version"}),
     )
-    assert item_routes._resolve_patch_expected_version(SidecarPatch(base_version=2), "3") == (
+    assert item_routes._resolve_item_version(SidecarPatch(base_version=2), "3") == (
         None,
         (400, {"error": "version_mismatch", "message": "If-Match and base_version disagree"}),
     )
-    assert item_routes._resolve_patch_expected_version(SidecarPatch(), None) == (
+    assert item_routes._resolve_item_version(SidecarPatch(), None) == (
         None,
         (400, {"error": "missing_base_version", "message": "base_version or If-Match is required"}),
     )
@@ -90,10 +90,11 @@ def test_common_route_helpers_apply_sidecar_patch() -> None:
         commit,
         *,
         mutation_id: str | None = None,
+        mutation_fingerprint: str | None = None,
         changed_fields: tuple[str, ...] = (),
         mutation_sidecar_payload: dict | None = None,
     ):
-        _ = mutation_sidecar_payload
+        _ = mutation_sidecar_payload, mutation_fingerprint
         commit()
         commits.append((event, sidecar_state["version"], mutation_id, changed_fields))
         return SimpleNamespace(event_id=7)

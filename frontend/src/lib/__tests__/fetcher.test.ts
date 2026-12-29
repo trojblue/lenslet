@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { FetchError, fetchBlob, fetchJSON, retryImageRead } from '../fetcher'
-import { bindWorkspace, confirmImageColumn, rejectedImageColumn, subscribeColumnRejection } from '../workspace'
+import {
+  bindWorkspace, confirmImageColumn, rejectedImageColumn, setImagePublication, subscribeColumnRejection,
+} from '../workspace'
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -24,6 +26,57 @@ async function expectFetchError(promise: Promise<unknown>): Promise<FetchError> 
 }
 
 describe('fetcher error messages', () => {
+  it('discards retired responses even when the body reader ignores cancellation', async () => {
+    const changed = vi.fn()
+    const unbind = bindWorkspace('photos', 'http://gallery.test', changed)
+    vi.stubGlobal('window', { location: new URL('http://gallery.test') })
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ notes: 'stale' }, 200))
+      .mockResolvedValueOnce(new Response('stale image'))
+      .mockResolvedValueOnce(jsonResponse({ error: 'workspace_changed' }, 409)))
+    try {
+      for (const load of [() => fetchJSON('/item'), () => fetchBlob('/file'), () => fetchBlob('/thumb')]) {
+        const request = load()
+        request.abort()
+        await expect(request.promise).rejects.toMatchObject({ name: 'AbortError' })
+      }
+      expect(changed).not.toHaveBeenCalled()
+    } finally {
+      unbind()
+    }
+  })
+
+  it('keeps a failed read distinct from a rejected write or an intentional empty response', async () => {
+    const rejected = new Response(null, { status: 403 })
+    vi.spyOn(rejected, 'text').mockRejectedValue(new TypeError('Connection lost'))
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(new Response('{"notes":'))
+      .mockResolvedValueOnce(rejected)
+      .mockResolvedValueOnce(new Response(null, { status: 204 })))
+
+    await expect(fetchJSON('/item').promise).rejects.toThrow('The server sent an invalid response.')
+    await expect(fetchJSON('/item', { method: 'PATCH' }).promise).rejects.toMatchObject({ status: 403 })
+    await expect(fetchJSON('/folders/query').promise).resolves.toBeNull()
+  })
+
+  it.each([
+    [503, null, 'Try again in a moment.'],
+    [503, '<html>Proxy failed for /private/photo.jpg</html>', 'Try again in a moment.'],
+    [503, { detail: ' ' }, 'Try again in a moment.'],
+    [503, { detail: 'Storage is offline.' }, 'Storage is offline.'],
+    [403, 'No access to /private/photo.jpg', 'You don’t have permission.'],
+    [500, { path: '/private/photo.jpg' }, 'The server could not complete the request.'],
+  ] as const)('keeps diagnostics out of displayed errors for %i with %j', async (status, body, message) => {
+    const url = '/file?path=%2Fprivate%2Fphoto.jpg'
+    vi.stubGlobal('fetch', vi.fn(async () => typeof body === 'string' || body === null
+      ? new Response(body, { status })
+      : jsonResponse(body, status)))
+
+    const error = await expectFetchError(fetchBlob(url).promise)
+
+    expect(error).toMatchObject({ status, url, body, message })
+  })
+
   it('uses FastAPI string detail for JSON failures', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ detail: 'file not found' }, 404)))
 
@@ -115,6 +168,33 @@ describe('workspace preconditions', () => {
       expect(change).toHaveBeenCalledTimes(2)
     } finally {
       unsubscribe()
+      unbind()
+    }
+  })
+
+  it('ignores delayed rejections after the same image column is published again', async () => {
+    vi.stubGlobal('window', { location: new URL('http://gallery.test') })
+    const send = vi.fn<typeof globalThis.fetch>().mockImplementation(async () => (
+      jsonResponse({ detail: 'image_column_changed' }, 409)
+    ))
+    vi.stubGlobal('fetch', send)
+    const unbind = bindWorkspace('gallery', 'http://gallery.test', vi.fn(), () => 'same', 'first')
+    const item = (method: string, headers?: HeadersInit) => expectFetchError(
+      fetchJSON('/item', { method, scope: 'image-column', headers }).promise,
+    )
+    try {
+      const early = [item('GET'), item('PATCH')]
+      setImagePublication('returned')
+      const retry = item('PATCH', { 'X-Lenslet-Image-Publication': 'first' })
+      await Promise.all([...early, retry])
+      expect(rejectedImageColumn()).toBeNull()
+      await item('PUT')
+      expect(rejectedImageColumn()).toBe('same')
+      const publications = send.mock.calls.map(([, request]) => (
+        new Headers(request?.headers).get('X-Lenslet-Image-Publication')
+      ))
+      expect(publications).toEqual([null, 'first', 'first', 'returned'])
+    } finally {
       unbind()
     }
   })

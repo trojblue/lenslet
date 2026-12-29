@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ImageOff, RotateCw } from 'lucide-react'
 import { thumbCache } from '../../../lib/blobCache'
 import { markFirstThumbnailRendered } from '../../../lib/browseHotpath'
 import type { ImageDimensions } from '../../../lib/fetcher'
-import { browserDecodeMediaError, mediaErrorSummary, type MediaResourceError } from '../../../lib/mediaResourceState'
-import { useThumbnailResource } from '../hooks/useThumbnailResource'
+import { mediaErrorSummary, type MediaResourceError } from '../../../lib/mediaResourceState'
+import { ThumbnailPriorityContext, useThumbnailResource } from '../hooks/useThumbnailResource'
+import type { ThumbnailSize } from '../model/thumbnailSize'
 import { thumbnailObjectUrlCache } from '../model/thumbnailObjectUrlCache'
-import type { ThumbnailPriority } from '../model/virtualGridPrefetch'
 import MediaErrorMessage from '../../../shared/ui/MediaErrorMessage'
 import ThumbnailImage from '../../../shared/ui/ThumbnailImage'
 
@@ -22,9 +22,10 @@ interface ThumbCardProps {
   onReveal: (size?: ImageDimensions) => void
   displayW?: number
   displayH?: number
+  size: ThumbnailSize
   fit?: 'contain'
   paused: boolean
-  priority?: ThumbnailPriority
+  demand: boolean
 }
 
 export default function ThumbCard({
@@ -39,18 +40,20 @@ export default function ThumbCard({
   onReveal,
   displayW,
   displayH,
+  size,
   fit,
   paused,
-  priority,
+  demand,
 }: ThumbCardProps) {
   const hostRef = useRef<HTMLDivElement>(null)
-  const [failedUrl, setFailedUrl] = useState<string | null>(null)
   const [retryError, setRetryError] = useState<MediaResourceError | null>(null)
   const retryFocused = useRef(false)
   const retryClick = useRef(false)
 
   // Retain settled pixels while the incoming result owns the network slots.
-  const resource = useThumbnailResource(path, paused ? undefined : priority)
+  const rowPriority = useContext(ThumbnailPriorityContext)
+  const priority = demand ? 'demand' : rowPriority
+  const { resource, markFailed } = useThumbnailResource(path, paused ? undefined : priority, size)
   const url = resource.status === 'ready' ? resource.url : null
   // A cached blob URL can outlive its decoded <img>. A newly mounted node
   // must finish its own decode before the filename and actions appear.
@@ -61,8 +64,7 @@ export default function ThumbCard({
   const reveal = useCallback(() => {
     if (url) setPhoto({ url, size: thumbnailObjectUrlCache.peekDimensions(path, url) })
   }, [path, url])
-  const error = resource.status === 'error' ? resource.error
-    : url && failedUrl === url ? browserDecodeMediaError() : null
+  const error = resource.status === 'error' ? resource.error : null
   const retrying = !!retryError && !error && !decoded
   const visibleError = retrying ? retryError : error
   const errorMessage = visibleError ? mediaErrorSummary(visibleError) : ''
@@ -98,8 +100,6 @@ export default function ThumbCard({
     if (event.detail < 2) retryClick.current = false
     else if (retryClick.current) event.stopPropagation()
   }
-
-  const markFailed = useCallback(() => setFailedUrl(url), [url])
 
   useEffect(() => {
     if (decoded) markFirstThumbnailRendered(path)

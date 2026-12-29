@@ -1,4 +1,5 @@
 export type BrowseEndpoint = 'folders' | 'thumb' | 'file'
+export type RequestPriority = 'demand' | 'visible' | 'incoming' | 'prefetch'
 
 type EndpointCounts = Record<BrowseEndpoint, number>
 

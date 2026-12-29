@@ -46,25 +46,42 @@ describe('ThemeSettingsMenu selection model', () => {
     expect(state.selectedSourceStatus?.sample_usable).toBe(0)
   })
 
-  it('formats current and restart-required table source state', () => {
-    const base: TableLaunchStatusPayload = {
-      path_mode: 'explicit',
-      root_policy: 'none',
-      source_table_rows: 1,
-      gallery_rows: 1,
-      skipped_rows: { total: 0 },
-      media_source_kind: 'http',
-      dimension_coverage: { known: 0, missing: 1, total: 1 },
-      dimension_cache_policy: 'none',
-      dimension_write_policy: 'none',
-      original_media_policy: {
-        mode: 'backend_proxy_required',
-        source_kind: 'http',
-        proxy_available: true,
-      },
-      warnings: [],
-    }
+  const base: TableLaunchStatusPayload = {
+    can_switch_source: true,
+    source_column: 'original',
+    path_mode: 'explicit',
+    root_policy: 'none',
+    source_table_rows: 1,
+    gallery_rows: 1,
+    skipped_rows: { total: 0 },
+    media_source_kind: 'http',
+    dimension_coverage: { known: 0, missing: 1, total: 1 },
+    dimension_cache_policy: 'none',
+    dimension_write_policy: 'none',
+    original_media_policy: {
+      mode: 'backend_proxy_required',
+      source_kind: 'http',
+      proxy_available: true,
+    },
+    warnings: [],
+  }
 
+  it('keeps the read-only column visible while its table statistics refresh', () => {
+    const status = { ...base, can_switch_source: false, warnings: ['Only applies to original'] }
+    const owner = renderToStaticMarkup(<SettingsSource status={base} />)
+    const reader = renderToStaticMarkup(<SettingsSource status={status} />)
+    const pending = renderToStaticMarkup(<SettingsSource status={status} activeColumn="alternate" />)
+    expect(owner).not.toContain('Image column')
+    expect(reader).toContain('<dt>Image column</dt><dd>original</dd>')
+    expect(pending).toContain('<dt>Image column</dt><dd>alternate</dd>')
+    expect(pending).toContain('Table rows')
+    expect(pending).toContain('aria-busy="true"')
+    expect(pending).not.toContain('0 of 1')
+    expect(pending).not.toContain('Only applies to original')
+    expect(pending).not.toContain('Via Lenslet')
+  })
+
+  it('formats current and restart-required table source state', () => {
     expect(formatSourceRefresh({
       ...base,
       source_refresh: { state: 'current', generation: 'generation-a' },

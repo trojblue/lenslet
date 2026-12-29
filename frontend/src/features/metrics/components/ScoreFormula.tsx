@@ -1,7 +1,11 @@
-import { useRef } from 'react'
+import { Check, Undo2 } from 'lucide-react'
+import type { PointerEvent } from 'react'
+import { useMetricPanelScroll } from '../hooks/useMetricPanelScroll'
 
 interface ScoreFormulaProps {
+  active: boolean
   code: string
+  termCount: number
   editing: boolean
   updating: boolean
   invalid: boolean
@@ -11,9 +15,18 @@ interface ScoreFormulaProps {
 }
 
 export default function ScoreFormula({
-  code, editing, updating, invalid, onEdit, onUpdate, onRevert,
+  active, code, termCount, editing, updating, invalid, onEdit, onUpdate, onRevert,
 }: ScoreFormulaProps) {
-  const input = useRef<HTMLTextAreaElement>(null)
+  const input = useMetricPanelScroll<HTMLTextAreaElement>(active, code)
+  // Reserve a line for the name and intercept, then one per displayed term.
+  // Typing and validation must leave the preview and actions in place.
+  const rows = Math.min(5, Math.max(3, termCount + 1))
+  // Both actions disappear on success. Keep focus out of them while waiting.
+  const pendingAction = updating ? {
+    'aria-disabled': true,
+    tabIndex: -1,
+    onPointerDown: (event: PointerEvent) => event.preventDefault(),
+  } : {}
   const update = () => {
     if (!editing || !code.trim()) return
     input.current?.focus({ preventScroll: true })
@@ -37,6 +50,9 @@ export default function ScoreFormula({
         aria-invalid={invalid || undefined}
         aria-busy={updating || undefined}
         value={code}
+        rows={rows}
+        autoCapitalize="none"
+        autoCorrect="off"
         spellCheck={false}
         onChange={(event) => onEdit(event.currentTarget.value)}
         onKeyDown={(event) => {
@@ -55,22 +71,29 @@ export default function ScoreFormula({
             className="btn btn-xs"
             data-derived-formula-apply
             disabled={!code.trim()}
+            aria-label={updating ? 'Updating terms' : 'Update terms'}
+            title="Update terms"
             aria-busy={updating || undefined}
-            aria-disabled={updating || undefined}
             aria-keyshortcuts="Control+Enter Meta+Enter"
+            {...pendingAction}
             onClick={update}
           >
-            {updating ? 'Updating…' : 'Update terms'}
+            <Check size={16} aria-hidden />
+            <span className={updating ? 'invisible' : undefined}>Update<span className="score-action-object"> terms</span></span>
+            <span className={updating ? undefined : 'invisible'}>Updating…</span>
           </button>
           <button
             type="button"
             className="btn btn-xs btn-ghost"
             data-derived-formula-use-current
-            aria-disabled={updating || undefined}
+            aria-label="Revert"
+            title="Revert"
             aria-keyshortcuts="Escape"
+            {...pendingAction}
             onClick={revert}
           >
-            Revert
+            <Undo2 size={16} aria-hidden />
+            <span>Revert</span>
           </button>
         </>
       )}

@@ -4,6 +4,7 @@ import {
   collectMetricCategoriesByKey,
   collectMetricValuesByKey,
   getMetricCategories,
+  withMetricSelection,
   getMetricValues,
 } from '../metricValues'
 
@@ -83,14 +84,16 @@ describe('metrics value map utilities', () => {
         makeItem({ style: 0 }, { style: 'anime' }),
         makeItem({ style: Number.NaN }, { style: 'invalid' }),
       ],
-      [
-        makeItem({ style: 1 }, { style: 'photographic' }),
-        makeItem({ style: Number.NEGATIVE_INFINITY }, { style: 'invalid' }),
-      ],
       ['style'],
     )
 
-    expect(getMetricCategories(categoriesByKey, 'style')).toEqual([
+    const distribution = getMetricCategories(categoriesByKey, 'style')
+    const selection = withMetricSelection(distribution, 'style', [
+      makeItem({ style: 1 }, { style: 'photographic' }),
+      makeItem({ style: Number.NEGATIVE_INFINITY }, { style: 'invalid' }),
+    ])
+    expect(distribution.map(bucket => bucket.selectedCount)).toEqual([0, 0])
+    expect(selection).toEqual([
       { code: 0, label: 'anime', populationCount: 2, filteredCount: 1, selectedCount: 0 },
       { code: 1, label: 'photographic', populationCount: 1, filteredCount: 0, selectedCount: 1 },
     ])

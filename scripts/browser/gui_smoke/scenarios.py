@@ -1022,7 +1022,7 @@ def run_compare_export_scenario(page: Page, timeout_ms: float) -> None:
     other_id = next(cell_id for cell_id in visible if cell_id not in {first_cell_id, second_cell_id})
     other = page.locator(f"[id='{other_id}'][aria-selected=false]").get_by_role("button", name="Open actions for")
     other.click()
-    page.get_by_role("menuitem", name="Download", exact=True, disabled=False).wait_for()
+    page.get_by_role("menuitem", name="Download original", exact=True, disabled=False).wait_for()
     page.keyboard.press("Escape")
     if not other.evaluate("button => button === document.activeElement") or not labels.is_visible():
         raise SmokeFailure("Dismissing another photo's menu lost focus or cleared the comparison.")

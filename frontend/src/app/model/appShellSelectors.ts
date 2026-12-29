@@ -8,13 +8,14 @@ import type {
   ViewState,
 } from '../../lib/types'
 import { BUILTIN_SORTS } from '../../lib/builtinSort'
-import { finiteMetricValue } from '../../lib/metrics'
-import { getMetricRangeFilter } from '../../features/browse/model/filters'
+import { finiteMetricValue, isDerivedMetricKey } from '../../lib/metrics'
+import { metricSortKeys, sortFromTerms, sortTerms } from '../../lib/sort'
+import { applyFilterAst, getMetricMissingFilter, isScoreFilter, metricFilterKey } from '../../features/browse/model/filters'
 import {
   derivedMetricKey,
-  isDerivedMetricKey,
+  evaluateDerivedMetric,
+  normalizeDerivedMetricSpec,
   type DerivedMetricEvaluation,
-  type DerivedMetricStatus,
 } from '../../features/metrics/model/derivedMetric'
 
 export function hasMetricSortValues(items: readonly BrowseItemPayload[], metricSortKey: string | null): boolean {
@@ -79,7 +80,8 @@ export function resolvePanelMetricKeys(score: DerivedMetricEvaluation, view: Vie
   // A linked score can be the requested field before the server has scored
   // any photos. Hold its place so the panel never requests a different field.
   const key = pendingScoreKey(score)
-  if (key && (view.selectedMetric === key || getMetricRangeFilter(view.filters, key))) {
+  if (key && (view.selectedMetric === key || view.filters.and.some(clause => metricFilterKey(clause) === key)
+    || metricSortKeys(view.sort).includes(key))) {
     return [...score.metricKeys, key]
   }
   return score.metricKeys
@@ -89,51 +91,40 @@ export function resolveSelectedMetricKey(
   selectedMetric: string | undefined,
   metricKeys: readonly string[],
   derivedMetricKey: string | null = null,
+  sort?: SortSpec,
 ): string | undefined {
   if (selectedMetric && (metricKeys.includes(selectedMetric) || selectedMetric === derivedMetricKey)) {
     return selectedMetric
   }
+  // A first visit from the sorted grid should describe its scores. An
+  // explicit field or a filter being edited still owns the panel.
+  if (sort) {
+    const first = metricSortKeys(sort).find(key => metricKeys.includes(key))
+    if (first) return first
+  }
   return metricKeys[0]
 }
 
-export function shouldResetUnavailableMetricSort(
-  sort: SortSpec,
-  metricKeys: readonly string[],
-  similarityActive: boolean,
-  derivedMetricKey: string | null = null,
-  _derivedMetricStatus: DerivedMetricStatus = 'none',
-): boolean {
-  if (similarityActive) return false
-  if (sort.kind !== 'metric') return false
-  if (metricKeys.includes(sort.key)) return false
-  if (isDerivedMetricKey(sort.key)) {
-    return derivedMetricKey !== sort.key
-  }
-  return true
+function hasOnlyUnscoredImages(score: DerivedMetricEvaluation): boolean {
+  // Other filters can leave no images to score. The formula is still usable.
+  return score.validCount === 0 && score.invalidCount > 0
 }
 
-function derivedMetricKeyIsUsable(
-  key: string,
-  derivedMetric: DerivedMetricEvaluation,
-): boolean {
-  return derivedMetric.key === key
-    && derivedMetric.status === 'valid'
-    && derivedMetric.validCount > 0
-}
-
-export function getUnavailableDerivedMetricFilterKeys(
+export function getUnavailableMetricFilterKeys(
   filters: FilterAST,
   derivedMetric: DerivedMetricEvaluation,
+  sourceKeys?: readonly string[],
 ): string[] {
+  const availableKey = derivedMetric.status === 'valid'
+    ? derivedMetric.key
+    : pendingScoreKey(derivedMetric)
   const keys = new Set<string>()
   for (const clause of filters.and) {
-    if (!('metricRange' in clause)) continue
-    const key = clause.metricRange.key
-    if (!isDerivedMetricKey(key)) continue
-    if (key === pendingScoreKey(derivedMetric)) continue
-    if (!derivedMetricKeyIsUsable(key, derivedMetric)) {
-      keys.add(key)
-    }
+    const key = metricFilterKey(clause)
+    if (!key) continue
+    if (isDerivedMetricKey(key)) {
+      if (key !== availableKey || ('metricRange' in clause && hasOnlyUnscoredImages(derivedMetric))) keys.add(key)
+    } else if (sourceKeys && !sourceKeys.includes(key)) keys.add(key)
   }
   return Array.from(keys).sort()
 }
@@ -147,9 +138,9 @@ export function buildDerivedMetricWarning(
   filters: FilterAST,
   derivedMetric: DerivedMetricEvaluation,
 ): string | null {
-  const sortKey = sort.kind === 'metric' && isDerivedMetricKey(sort.key) ? sort.key : null
-  const unavailableFilterKeys = getUnavailableDerivedMetricFilterKeys(filters, derivedMetric)
-  const referencesDerivedMetric = sortKey !== null || unavailableFilterKeys.length > 0
+  const sortKey = metricSortKeys(sort).find(isDerivedMetricKey)
+  const unavailableFilterKeys = getUnavailableMetricFilterKeys(filters, derivedMetric)
+  const referencesDerivedMetric = !!sortKey || unavailableFilterKeys.length > 0
   if (!referencesDerivedMetric) return null
 
   const referencedKeys = new Set(unavailableFilterKeys)
@@ -172,7 +163,8 @@ export function buildDerivedMetricWarning(
     return `Derived score inputs unavailable in this view: ${formatInputList(missing)}.`
   }
 
-  if (derivedMetric.status === 'valid' && derivedMetric.validCount === 0) {
+  if (derivedMetric.status === 'valid' && hasOnlyUnscoredImages(derivedMetric)
+    && !(derivedMetric.key && getMetricMissingFilter(filters, derivedMetric.key))) {
     return 'Derived score has no valid values in this view.'
   }
 
@@ -184,14 +176,19 @@ export function buildDerivedMetricWarning(
   return null
 }
 
-export function getBackendBrowseDerivedMetricUnsupportedReason(
+export function sortUnavailableReason(
   sort: SortSpec,
-  filters: FilterAST,
-  similarityActive: boolean,
+  score: ViewState['derivedMetric'],
+  metricKeys: readonly string[] | undefined,
 ): string | null {
-  void sort
-  void filters
-  void similarityActive
+  for (const key of metricSortKeys(sort)) {
+    if (isDerivedMetricKey(key)) {
+      const formula = normalizeDerivedMetricSpec(score)
+      if (!formula || key !== derivedMetricKey(formula)) return 'This order uses a derived score that is no longer available.'
+    } else if (metricKeys && !metricKeys.includes(key)) {
+      return 'A field in this sort is unavailable in this folder.'
+    }
+  }
   return null
 }
 
@@ -202,6 +199,27 @@ export function resolveCategoricalKeys(
 ): string[] {
   if (!similarityActive) return folderCategoricalKeys ? [...folderCategoricalKeys] : []
   return collectSimilarityKeys(similarityItems, 'categoricals')
+}
+
+// Similarity is a bounded, already ranked result. Use its full schema but
+// normalize the score over the same source-filtered rows as a folder query.
+export function evaluateSimilarityView(
+  pool: BrowseItemPayload[],
+  filters: FilterAST,
+  spec: ViewState['derivedMetric'],
+  population?: DerivedMetricEvaluation,
+) {
+  const metricKeys = population?.metricKeys ?? resolveMetricKeys(undefined, true, pool)
+  const categoricalKeys = population?.categoricalKeys ?? resolveCategoricalKeys(undefined, true, pool)
+  const source = applyFilterAst(pool, { and: filters.and.filter(clause => !isScoreFilter(clause)) }, metricKeys)
+  const derivedMetric = source === pool && population ? population : evaluateDerivedMetric({
+    items: source, metricKeys, categoricalKeys, spec, totalItems: source.length,
+  })
+  const scoreFilters = { and: filters.and.filter(isScoreFilter) }
+  return {
+    derivedMetric,
+    items: applyFilterAst(derivedMetric.items, scoreFilters, derivedMetric.metricKeys),
+  }
 }
 
 export function resolveDerivedMetricTotalItems(
@@ -227,13 +245,12 @@ export function applyDerivedMetricToViewState(
 ): ViewState {
   if (spec) return { ...viewState, derivedMetric: spec }
   const filters = {
-    and: viewState.filters.and.filter((clause) => (
-      !('metricRange' in clause && isDerivedMetricKey(clause.metricRange.key))
-    )),
+    and: viewState.filters.and.filter(clause => !isScoreFilter(clause)),
   }
   const next: ViewState = { ...viewState, filters, derivedMetric: null }
-  if (viewState.sort.kind === 'metric' && isDerivedMetricKey(viewState.sort.key)) {
-    next.sort = { kind: 'builtin', key: 'added', dir: viewState.sort.dir }
+  if (metricSortKeys(viewState.sort).some(isDerivedMetricKey)) {
+    const remaining = sortTerms(viewState.sort).filter(term => term.kind !== 'metric' || !isDerivedMetricKey(term.key))
+    next.sort = sortFromTerms(remaining) ?? { kind: 'builtin', key: 'added', dir: viewState.sort.dir }
   }
   if (viewState.selectedMetric && isDerivedMetricKey(viewState.selectedMetric)) {
     delete next.selectedMetric

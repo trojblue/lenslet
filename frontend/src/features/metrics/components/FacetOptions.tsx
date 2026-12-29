@@ -1,9 +1,10 @@
 import { Check, Images } from 'lucide-react'
-import { useRef, useState, type KeyboardEvent } from 'react'
+import { useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { CompactLabel, compactLabelParts } from '../../../shared/ui/CompactLabel'
 import { usePrepaintEffect, type FacetFieldState, type FacetSelectionSize } from '../model/facetPresentation'
 import { fieldKeyboardTarget } from '../model/fieldNavigation'
 import { FacetSummary } from './FacetSummary'
-import type { FilteredCountState } from '../model/metricValues'
+import type { FacetScope } from '../model/metricValues'
 
 type Counts = {
   populationCount: number
@@ -26,14 +27,14 @@ interface FacetOptionsProps<T extends Counts> {
   toggle: (option: T) => void
   clear: () => void
   active: boolean
-  filteredState: FilteredCountState
+  scope?: FacetScope
   state: FacetFieldState
   subject: 'field' | 'metric'
 }
 
 export function FacetOptions<T extends Counts>({
   fieldName, fieldKey = fieldName, positions, options, label, identifier, selected, toggle, clear,
-  active, filteredState, selectionSize, state, subject,
+  active, scope, selectionSize, state, subject,
 }: FacetOptionsProps<T>): JSX.Element {
   const [lastFocus, setLastFocus] = useState<{ fieldKey: string; id: OptionId } | null>(null)
   const focused = lastFocus?.fieldKey === fieldKey ? lastFocus.id : positions?.get(fieldKey)?.focused ?? null
@@ -43,6 +44,13 @@ export function FacetOptions<T extends Counts>({
   const tabStop = previous >= 0 ? previous : Math.max(0, options.findIndex(selected))
   const total = (key: keyof Counts) => options.reduce((sum, option) => sum + option[key], 0)
   const ready = state === 'ready'
+  const parts = useMemo(() => compactLabelParts(options.map(label)), [options, label])
+  const selectionCount = total('selectedCount')
+  // The selected photo's row may be outside the scrolled list. Show its
+  // value in the same reserved line used for a single numeric selection.
+  const single = (selectionSize ?? selectionCount) === 1
+    ? options.find(option => option.selectedCount === 1) : null
+  const singleLabel = single && label(single)
 
   // Returning from another tool or a virtual scroll remounts the options.
   // Keep the last row visible when Show all changes the list height.
@@ -83,9 +91,11 @@ export function FacetOptions<T extends Counts>({
         controlRef={controlRef}
         state={state}
         population={total('populationCount')}
-        filtered={filteredState === 'ready' ? total('filteredCount') : filteredState}
+        scope={scope}
+        filtered={total('filteredCount')}
         selectionSize={selectionSize}
-        selected={total('selectedCount')}
+        selected={selectionCount}
+        selectionValue={singleLabel ? { text: singleLabel, parts: parts.get(singleLabel) } : null}
         values={options.length}
         classes={subject === 'metric'}
         active={active}
@@ -108,7 +118,7 @@ export function FacetOptions<T extends Counts>({
           const name = label(option)
           const id = identifier(option)
           const { selectedCount, populationCount, filteredCount } = option
-          const showFiltered = filteredState === 'ready' && filteredCount !== populationCount
+          const showFiltered = typeof scope?.filtered !== 'string' && filteredCount !== populationCount
           const population = populationCount.toLocaleString()
           return (
             <button
@@ -127,7 +137,9 @@ export function FacetOptions<T extends Counts>({
               onClick={() => toggle(option)}
             >
               <Check size={14} aria-hidden />
-              <span className="truncate" dir={name.includes('/') ? 'rtl' : 'auto'}><bdi>{name}</bdi></span>
+              <span className="truncate" dir={/[\\/]/.test(name) && !parts.has(name) ? 'rtl' : 'auto'}>
+                <bdi><CompactLabel text={name} parts={parts.get(name)} /></bdi>
+              </span>
               <span
                 className="facet-selection"
                 data-count-role="row-selected"

@@ -1,5 +1,13 @@
 import type { MetricBounds } from './types'
 
+export const DERIVED_METRIC_PREFIX = '@derived/'
+
+export function isDerivedMetricKey(key: string | null | undefined): boolean {
+  return typeof key === 'string'
+    && key.startsWith(DERIVED_METRIC_PREFIX)
+    && key.length > DERIVED_METRIC_PREFIX.length
+}
+
 export function finiteMetricValue(value: number | null | undefined): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }

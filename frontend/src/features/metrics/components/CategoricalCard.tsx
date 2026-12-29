@@ -1,33 +1,42 @@
+import { useMemo, type ReactNode } from 'react'
 import { FacetOptions, type FacetPositions } from './FacetOptions'
-import type { FilterAST } from '../../../lib/types'
+import type { BrowseItemPayload, FilterAST } from '../../../lib/types'
 import { getCategoricalInFilter } from '../../browse/model/filters'
-import type { CategoricalBucket } from '../model/categoricalValues'
-import type { FilteredCountState } from '../model/metricValues'
+import { withCategoricalSelection, type CategoricalBucket } from '../model/categoricalValues'
+import type { FacetScope } from '../model/metricValues'
 import type { FacetFieldState, FacetSelectionSize } from '../model/facetPresentation'
 
 interface CategoricalCardProps {
   categoricalKey: string
   positions?: FacetPositions
   selectionSize?: FacetSelectionSize
+  selectedItems?: BrowseItemPayload[]
   buckets: CategoricalBucket[]
   filters: FilterAST
   onChangeValues: (key: string, values: string[] | null) => void
-  showTitle?: boolean
-  filteredState?: FilteredCountState
+  title?: ReactNode
+  scope?: FacetScope
   state?: FacetFieldState
 }
+
+const optionLabel = (bucket: CategoricalBucket) => bucket.value
 
 export default function CategoricalCard({
   categoricalKey,
   positions,
   selectionSize,
+  selectedItems,
   buckets,
   filters,
   onChangeValues,
-  showTitle = false,
-  filteredState = 'ready',
+  title,
+  scope,
   state = 'ready',
 }: CategoricalCardProps) {
+  const options = useMemo(
+    () => withCategoricalSelection(buckets, categoricalKey, selectedItems),
+    [buckets, categoricalKey, selectedItems],
+  )
   const activeValues = getCategoricalInFilter(filters, categoricalKey)
   const activeSet = new Set(activeValues)
   const displayState = buckets.length ? 'ready' : state === 'ready' ? 'empty' : state
@@ -48,19 +57,19 @@ export default function CategoricalCard({
       data-categorical-card={categoricalKey}
       data-facet-state={displayState}
     >
-      {showTitle && <div className="ui-section-title mb-2" title={categoricalKey}>{categoricalKey}</div>}
+      {title}
       <FacetOptions
         fieldName={categoricalKey}
         positions={positions}
         selectionSize={selectionSize}
-        options={buckets}
-        label={(bucket) => bucket.value}
+        options={options}
+        label={optionLabel}
         identifier={(bucket) => bucket.value}
         selected={(bucket) => activeSet.has(bucket.value)}
         toggle={(bucket) => toggleValue(bucket.value)}
         clear={() => onChangeValues(categoricalKey, null)}
         active={activeValues.length > 0}
-        filteredState={filteredState}
+        scope={scope}
         state={displayState}
         subject="field"
       />

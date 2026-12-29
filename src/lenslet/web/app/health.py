@@ -7,8 +7,9 @@ from fastapi import Request
 from ...indexing_status import IndexingLifecycle, coerce_progress_count
 from ...storage.base import BrowseGenerationStorage, BrowseStorage, IndexingProgressStorage
 from ...workspace import Workspace
-from ..auth import TRUSTED_LOCAL_MUTATION_DENIAL_MESSAGE, request_can_mutate
+from ..auth import TRUSTED_LOCAL_MUTATION_DENIAL_MESSAGE, request_can_mutate, request_can_switch_table_source
 from ..cache.browse import RecursiveBrowseCache
+from .launch_session import workspace_detail_label
 from .options import StorageMode, StorageRefreshMode
 from ..generation import build_browse_generation_token
 from ..models import (
@@ -86,9 +87,12 @@ def _base_health_payload(
             **hotpath.counters,
             **runtime.query_coordinator.diagnostics(),
             **runtime.thumb_queue.diagnostics(),
+            "thumbnail_disk_budget_bytes": runtime.thumb_cache.max_disk_bytes if runtime.thumb_cache else 0,
         },
     })
-    table_launch_status = _table_launch_status_payload(storage, workspace)
+    table_launch_status = _table_launch_status_payload(request, storage, workspace)
+    if launch_session is not None and workspace.can_write and not writes_enabled:
+        launch_session = launch_session.model_copy(update={"detail_label": workspace_detail_label("read-only")})
     refresh = _refresh_health_payload(
         mode=mode,
         storage_origin=storage_origin,
@@ -138,6 +142,7 @@ def _redacted_table_base_dir(base_dir: str | None) -> str | None:
 
 
 def _table_launch_status_payload(
+    request: Request,
     storage: BrowseStorage,
     workspace: Workspace,
 ) -> TableLaunchStatusPayload | None:
@@ -150,6 +155,8 @@ def _table_launch_status_payload(
     return TableLaunchStatusPayload(
         source_column=status.source_column,
         source_column_id=status.source_column_id,
+        source_publication=status.source_publication,
+        can_switch_source=request_can_switch_table_source(request, writes_enabled=workspace.can_write),
         path_column=status.path_column,
         path_mode=status.path_mode,
         root_policy=status.root_policy,

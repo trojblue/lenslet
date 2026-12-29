@@ -3,13 +3,16 @@ import { flushSync } from 'react-dom'
 import type { TreeRow } from './useFolderTreeRows'
 
 const ITEM = '.tree-row[role="treeitem"]'
-const NAVIGATION = new Set(['Home', 'End', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'])
+const NAVIGATION = new Set(['Home', 'End', 'PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'])
 
-function adjacentItem(rows: TreeRow[], index: number, key: string): number {
+export function adjacentItem(rows: TreeRow[], index: number, key: string, pageSize = 1): number {
   const row = rows[index]
   if (key === 'ArrowRight') return rows[index + 1]?.depth > row.depth ? index + 1 : -1
-  const direction = key === 'ArrowDown' || key === 'Home' ? 1 : -1
-  const from = key === 'Home' ? 0 : key === 'End' ? rows.length - 1 : index + direction
+  if (key === 'PageUp' && index - pageSize <= 0) key = 'Home'
+  if (key === 'PageDown' && index + pageSize >= rows.length - 1) key = 'End'
+  const direction = key === 'ArrowDown' || key === 'Home' || key === 'PageDown' ? 1 : -1
+  const step = key === 'PageUp' || key === 'PageDown' ? pageSize : 1
+  const from = key === 'Home' ? 0 : key === 'End' ? rows.length - 1 : index + direction * step
   for (let i = from; i >= 0 && i < rows.length; i += direction) {
     if (rows[i].kind === 'status') continue
     if (key !== 'ArrowLeft' || rows[i].depth < row.depth) return i
@@ -19,18 +22,27 @@ function adjacentItem(rows: TreeRow[], index: number, key: string): number {
 
 type Search = { prefix: string; time: number }
 
-function findByPrefix(rows: TreeRow[], index: number, search: Search, key: string, time: number): number {
+export function findByPrefix(rows: TreeRow[], index: number, search: Search, key: string, time: number): number {
   const letter = key.toLocaleLowerCase()
-  const extend = time - search.time < 500 && search.prefix && search.prefix !== letter
-  search.prefix = extend ? search.prefix + letter : letter
+  const previous = time - search.time < 500 ? search.prefix : ''
   search.time = time
-  // Start at the current item only when refining a partial match.
-  for (let i = extend ? 0 : 1; i < rows.length; i++) {
-    const next = (index + i) % rows.length
-    const row = rows[next]
-    if (row.kind === 'folder' && row.label.toLocaleLowerCase().startsWith(search.prefix)) return next
+  // Try the complete name first, including repeated digits and spaces.
+  // If it doesn't match, a repeated letter cycles through the next siblings.
+  function match(prefix: string, offset: number) {
+    for (let i = offset; i < rows.length + offset; i++) {
+      const next = (index + i) % rows.length
+      const row = rows[next]
+      if (row.kind === 'folder' && row.label.toLocaleLowerCase().startsWith(prefix)) return next
+    }
+    return -1
   }
-  return -1
+  if (previous) {
+    search.prefix = previous + letter
+    const next = match(search.prefix, 0)
+    if (next >= 0) return next
+  }
+  search.prefix = letter.trim()
+  return search.prefix ? match(search.prefix, 1) : -1
 }
 
 export function useFolderTreeKeyboardNav(rows: TreeRow[]) {
@@ -45,8 +57,7 @@ export function useFolderTreeKeyboardNav(rows: TreeRow[]) {
   function onBlur(event: FocusEvent<HTMLDivElement>) {
     if (event.currentTarget.contains(event.relatedTarget)) return
     search.current.prefix = ''
-    // The actions menu restores focus to its opener on dismissal.
-    if (!event.relatedTarget?.closest('[role="menu"]')) setFocusedPath(null)
+    setFocusedPath(null)
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
@@ -54,14 +65,10 @@ export function useFolderTreeKeyboardNav(rows: TreeRow[]) {
     const row = event.target
     if (!(row instanceof HTMLElement) || !row.matches(ITEM)) return
     const { key } = event
+    if (key === 'Shift') return
     const expanded = row.getAttribute('aria-expanded')
     if (key.length !== 1) search.current.prefix = ''
 
-    if (key === 'Enter' || key === ' ') {
-      event.preventDefault()
-      if (!event.repeat) row.click()
-      return
-    }
     if (key === 'ContextMenu' || (event.shiftKey && key === 'F10')) {
       const actions = row.querySelector<HTMLButtonElement>('button.tree-row-action-btn')
       if (actions) {
@@ -76,7 +83,7 @@ export function useFolderTreeKeyboardNav(rows: TreeRow[]) {
       return
     }
 
-    if (key.length !== 1 && !NAVIGATION.has(key)) return
+    if (key !== 'Enter' && key.length !== 1 && !NAVIGATION.has(key)) return
     event.preventDefault()
     const index = Number(row.dataset.index)
     if (key === 'ArrowRight' && rows[index + 1]?.kind === 'status') {
@@ -84,9 +91,16 @@ export function useFolderTreeKeyboardNav(rows: TreeRow[]) {
       if (status?.matches('.tree-child-state')) status.querySelector('button')?.focus()
       return
     }
-    const next = key.length === 1
-      ? findByPrefix(rows, index, search.current, key, event.timeStamp)
-      : adjacentItem(rows, index, key)
+    const match = key.length === 1 ? findByPrefix(rows, index, search.current, key, event.timeStamp) : null
+    if (key === 'Enter' || (key === ' ' && match === -1)) {
+      if (!event.repeat) row.click()
+      return
+    }
+    const viewport = event.currentTarget.parentElement
+    if (!viewport) return
+    const paging = key === 'PageUp' || key === 'PageDown'
+    const pageSize = paging ? Math.max(1, Math.floor(viewport.clientHeight / row.offsetHeight) - 1) : 1
+    const next = match ?? adjacentItem(rows, index, key, pageSize)
     if (next < 0) return
     const selector = `[data-index="${next}"]`
     let target = event.currentTarget.querySelector<HTMLElement>(selector)
@@ -95,7 +109,11 @@ export function useFolderTreeKeyboardNav(rows: TreeRow[]) {
       flushSync(() => setFocusedPath(rows[next].path))
       target = event.currentTarget.querySelector<HTMLElement>(selector)
     }
-    target?.focus()
+    if (!target) return
+    // Native focus can recenter a list by half a page on a single arrow.
+    if (paging) viewport.scrollTop += target.offsetTop - row.offsetTop
+    target.focus({ preventScroll: true })
+    target.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }
 
   return { focusedPath, onFocus, onBlur, onKeyDown }

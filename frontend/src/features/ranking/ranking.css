@@ -64,6 +64,9 @@
 .ranking-tools .ranking-unassign { width: 98px; }
 .ranking-tools h2 span { margin-left: 4px; font-weight: 400; font-variant-numeric: tabular-nums; color: var(--muted); }
 .ranking-instructions { gap: 16px; flex: 1; color: var(--muted); font-size: 13px; }
+.ranking-tools .ranking-locate { min-width: 0; margin-right: auto; color: var(--accent-hover); }
+.ranking-locate svg { flex: none; }
+.ranking-tools:has(.ranking-locate) > :not(.ranking-locate) { flex: none; }
 .rank-keys kbd {
   padding: 2px 5px;
   font: inherit;
@@ -114,6 +117,7 @@
   height: 44px;
   pointer-events: none;
 }
+.ranking-root[data-complete="true"][data-dragging="true"] .ranking-column-unranked { pointer-events: auto; }
 .ranking-root[data-complete="true"] .ranking-ranks-board { padding-top: 2px; }
 .ranking-root[data-complete="true"] .ranking-column-rank { max-height: 100%; }
 
@@ -187,8 +191,21 @@
 .ranking-rank-button[aria-pressed="true"] > span { background: var(--accent-muted); color: var(--accent-hover); }
 .ranking-rank-button:disabled { cursor: default; }
 .ranking-rank-button:focus-visible { outline-offset: -2px; }
-.ranking-column-cards-rank { grid-template-columns: minmax(0, 1fr); padding: 5px 6px 6px; }
+.ranking-column-cards-rank { grid-template-columns: minmax(0, 1fr); padding: 5px 6px; }
 .ranking-card { position: relative; min-width: 0; }
+.ranking-card[data-insert]::after {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  height: 2px;
+  background: var(--accent-hover);
+  pointer-events: none;
+}
+.ranking-column-rank .ranking-card[data-insert="before"]::after { top: -3px; }
+.ranking-column-rank .ranking-card[data-insert="after"]::after { bottom: -3px; }
+.ranking-column-unranked .ranking-card[data-insert]::after { inset: 0 auto; height: auto; width: 2px; }
+.ranking-column-unranked .ranking-card[data-insert="before"]::after { left: -5px; }
+.ranking-column-unranked .ranking-card[data-insert="after"]::after { right: -5px; }
 .ranking-card-select {
   display: block;
   scroll-margin: 5px;
@@ -258,7 +275,16 @@
   .ranking-card-fullscreen:hover { background: #111; }
 }
 .ranking-rank-button:active:not(:disabled) { background: var(--accent-muted); }
-.ranking-card-overlay { height: 100%; overflow: hidden; opacity: .92; cursor: grabbing; }
+.ranking-card-overlay { border-radius: var(--radius); overflow: hidden; outline: 1px solid var(--border-strong); }
+.ranking-drop-rank {
+  position: absolute;
+  inset: auto 0 0;
+  background: rgb(12 12 12 / 85%);
+  color: white;
+  text-align: center;
+  font-size: 12px;
+  line-height: 20px;
+}
 .ranking-card.is-dragging { opacity: .35; }
 .ranking-root[data-dragging="true"] * { cursor: grabbing; }
 
@@ -442,6 +468,7 @@
   .ranking-workspace { grid-template-rows: minmax(0, 1.65fr) 6px minmax(min(48%, 210px), 1fr); }
   .ranking-tools { gap: 6px; }
   .ranking-tools h2 { font-size: 14px; flex: 1; }
+  .ranking-tools:has(.ranking-locate) h2 { display: none; }
   .ranking-instructions, .ranking-unassign span, .ranking-size > span { display: none; }
   .ranking-tools .ranking-unassign { width: 42px; }
   .ranking-ranks-board {
@@ -478,24 +505,17 @@
     grid-auto-rows: minmax(min(176px, 50% - 4px), 1fr);
     overflow: auto;
   }
-  @container (min-height: 260px) {
-    .ranking-root[data-complete="true"] .ranking-column-cards-rank:has(> :nth-child(2)) .ranking-card {
-      width: min(100%, 50cqh - 53px);
-    }
+}
+/* Two 44px photos, their captions and the rank control fit from 194px. */
+@container (min-height: 194px) {
+  .ranking-root[data-complete="true"] .ranking-column-cards-rank:has(> :nth-child(2)) .ranking-card {
+    width: min(100%, 50cqh - 53px);
   }
 }
 @media (max-width: 600px) and (min-height: 466px) {
-  /* The completed board can spend the whole tray height on photos. Keep
-     column positions independent of ties so the next tap stays predictable. */
-  .ranking-root[data-complete="true"] .ranking-workspace { container-type: size; }
-  /* Four columns once three rows can each fit two 44px tied photos. */
-  @container (min-height: 434px) {
-    .ranking-root[data-complete="true"] .ranking-ranks-board:not(:has(> :nth-child(13))) {
-      grid-template-columns: repeat(auto-fit, minmax(clamp(20vw, 20cqh - 36px, 28vw), 1fr));
-    }
-  }
-  .ranking-root[data-complete="true"] .ranking-ranks-board:not(:has(> :nth-child(9))) {
-    grid-template-columns: repeat(auto-fit, minmax(clamp(22vw, 16cqh, 28vw), 1fr));
+  .ranking-workspace { --rank-compact-review: 1; }
+  .ranking-root[data-complete="true"] .ranking-ranks-board {
+    grid-template-columns: repeat(var(--rank-columns), minmax(0, 1fr));
   }
 }
 @media (max-width: 600px), (max-height: 465px) {

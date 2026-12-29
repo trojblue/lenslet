@@ -20,6 +20,7 @@ from ...indexing_status import IndexingLifecycle
 from ...storage.local.preindex import (
     PREINDEX_PATH_COLUMN,
     PREINDEX_SOURCE_COLUMN,
+    ScannedFiles,
     compute_signature,
     ensure_local_preindex,
     load_preindex_meta,
@@ -27,13 +28,13 @@ from ...storage.local.preindex import (
     preindex_paths,
     scan_local_images,
 )
-from ...storage.base import BrowseAppStorage, SidecarStateStorage
+from ...storage.base import BrowseAppStorage
 from ...storage.memory.storage import MemoryStorage
 from ...storage.table.storage import TableStorage, TableStorageOptions
 from ...storage.table.launch import TableLaunchRequest, TableLaunchResult, prepare_table_launch
 from ...workspace import Workspace
 from ..auth import set_mutation_policy
-from ..browse import build_item_payload, categoricals_for_cached_item
+from ..browse import build_browse_item
 from ..context import AppContext, get_app_context, get_request_context, set_app_context
 from ..lifecycle import register_lifecycle_handlers
 from ..models import ErrorResponse, HealthResponse, RefreshResponse
@@ -201,6 +202,7 @@ def load_preindex_storage(
     thumb_quality: int,
     skip_dimension_probe: bool,
     preindex_signature: str | None = None,
+    scanned_files: ScannedFiles | None = None,
 ) -> TableStorage | None:
     """Load a reusable preindex table.
 
@@ -226,8 +228,7 @@ def load_preindex_storage(
             return None
     elif signature:
         try:
-            entries = scan_local_images(Path(root_path))
-            entries.sort(key=lambda entry: entry.rel_path)
+            entries, scanned_files = scan_local_images(Path(root_path))
             current = compute_signature(Path(root_path), entries)
         except _PREINDEX_SIGNATURE_ERRORS as exc:
             raise PreindexStartupError(f"failed to validate preindex signature: {exc}") from exc
@@ -235,7 +236,7 @@ def load_preindex_storage(
             print("[lenslet] Warning: preindex signature mismatch; rebuilding.")
             return None
     try:
-        table, _ = load_preindex_table(paths)
+        table, scanned_paths = load_preindex_table(paths, scanned_files=scanned_files)
     except FileNotFoundError:
         return None
     except _PREINDEX_BUILD_ERRORS as exc:
@@ -244,11 +245,13 @@ def load_preindex_storage(
     try:
         return TableStorage(
             table=table,
+            _scanned_paths=scanned_paths,
             options=TableStorageOptions(
                 root=root_path,
                 thumb_size=thumb_size,
                 thumb_quality=thumb_quality,
                 source_column=PREINDEX_SOURCE_COLUMN,
+                browse_signature_seed=signature,
                 path_column=PREINDEX_PATH_COLUMN,
                 skip_dimension_probe=skip_dimension_probe,
             ),
@@ -301,6 +304,7 @@ def ensure_preindex_storage(
         thumb_quality=thumb_quality,
         skip_dimension_probe=skip_dimension_probe,
         preindex_signature=preindex_result.signature,
+        scanned_files=preindex_result.scanned_files,
     )
     if storage is None:
         raise PreindexStartupError("preindex build completed but produced no readable storage")
@@ -381,7 +385,7 @@ def refresh_preindex_storage(
                 context.runtime,
                 updated_workspace,
                 preindex_storage,
-                thumb_cache_enabled=browse_options.thumb_cache,
+                thumb_cache_mib=browse_options.thumb_cache_mib,
             )
             updated_context = _stage_context(updated_runtime)
             with context.runtime.sidecar_lock:
@@ -468,7 +472,7 @@ def create_local_app(
         app,
         storage=storage,
         workspace=workspace,
-        thumb_cache=browse_options.thumb_cache,
+        thumb_cache_mib=browse_options.thumb_cache_mib,
         presence_view_ttl=browse_options.presence_view_ttl,
         presence_edit_ttl=browse_options.presence_edit_ttl,
         presence_prune_interval=browse_options.presence_prune_interval,
@@ -564,14 +568,6 @@ def build_local_browse_adapters(
     record_update: RecordUpdateFn,
     refresh_preindex_storage: LocalPreindexRefreshFn,
 ) -> BrowseAppAdapters:
-    def _to_item(storage: SidecarStateStorage, cached: Any) -> Any:
-        sidecar_state = storage.get_sidecar_readonly(cached.path)
-        return build_item_payload(
-            cached,
-            sidecar_state,
-            categoricals=categoricals_for_cached_item(storage, cached),
-        )
-
     def _health_payload(request: Request) -> HealthResponse:
         context = get_app_context(app)
         return _base_health_payload(
@@ -629,7 +625,7 @@ def build_local_browse_adapters(
 
     return BrowseAppAdapters(
         include_index_routes=True,
-        to_item=_to_item,
+        to_item=build_browse_item,
         record_update=record_update,
         health_payload=_health_payload,
         register_refresh_routes=_register_refresh_routes,

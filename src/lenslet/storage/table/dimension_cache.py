@@ -10,11 +10,19 @@ from typing import Any, Iterable
 
 from ...atomic_write import atomic_write_json
 from ..image_media import local_image_identity, read_dimensions_fast
+from ..source.paths import is_http_url
 from .index_types import TableCachedRowDimensions
 from .source_detection import normalized_source_text
 
 
 _CACHE_VERSION = 3  # Display dimensions belong to a specific local file generation.
+
+
+def _http_representation_key() -> str:
+    from ..source.probe_headers import image_source_headers
+
+    identity = repr(sorted(image_source_headers().items())).encode()
+    return hashlib.blake2b(identity, digest_size=16).hexdigest()
 
 
 def local_dimension_key(path: str, stat: os.stat_result) -> str:
@@ -124,6 +132,9 @@ def load_dimension_cache(
     if not isinstance(rows, list):
         return {}
 
+    # A CDN may serve different image sizes for different client headers.
+    # Check once per document and keep local and S3 measurements reusable.
+    http_changed = data.get("http_representation") != _http_representation_key()
     loaded: dict[int, TableCachedRowDimensions] = {}
     for row in rows:
         if not isinstance(row, dict):
@@ -137,6 +148,8 @@ def load_dimension_cache(
         source = normalized_source_text(row.get("source"))
         logical_path = normalized_source_text(row.get("path"))
         if row_idx < 0 or width <= 0 or height <= 0 or not source or not logical_path:
+            continue
+        if http_changed and is_http_url(source):
             continue
         loaded[row_idx] = TableCachedRowDimensions(
             source=source,
@@ -178,6 +191,7 @@ def write_dimension_cache(
         {
             "version": _CACHE_VERSION,
             "identity": identity,
+            "http_representation": _http_representation_key(),
             "rows": payload_rows,
         },
         sort_keys=True,

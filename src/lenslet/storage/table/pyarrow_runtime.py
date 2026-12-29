@@ -49,17 +49,36 @@ def pyarrow_exception_types() -> tuple[type[BaseException], ...]:
         return ()
 
 
+def numeric_buffer(values: pa.Array | pa.ChunkedArray, code: str) -> memoryview:
+    """Expose the selected slice of a null-free fixed-width column."""
+    if not len(values):
+        return memoryview(b"").cast(code)
+    if hasattr(values, "num_chunks"):
+        values = values.chunk(0) if values.num_chunks == 1 else values.combine_chunks()
+    width = values.type.byte_width
+    start = values.offset * width
+    raw = memoryview(values.buffers()[1])
+    return raw[start:start + len(values) * width].cast(code).toreadonly()
+
+
 def load_parquet_table(path: str, columns: list[str] | None = None) -> pa.Table:
     parquet = require_pyarrow_parquet()
     if not os.path.isfile(path):
         return parquet.read_table(path, columns=columns)
     # A single file owns its schema. Parent directories such as source=train
     # must not inject partition columns or conflict with real image sources.
-    if columns is not None:
-        # Keep Arrow's field validation and projected column order.
-        return parquet.read_table(path, columns=columns, partitioning=None)
     with parquet.ParquetFile(path) as source:
-        return source.read()
+        if columns is None:
+            return source.read()
+        names = source.schema_arrow.names
+        # A simple projection can use the file reader without importing the
+        # dataset scanner. Let Arrow resolve ambiguous or nested selections.
+        if (
+            len(names) == len(set(names)) and len(columns) == len(set(columns))
+            and set(columns) <= set(names) and not any("." in name for name in names)
+        ):
+            return source.read(columns=columns).select(columns)
+    return parquet.read_table(path, columns=columns, partitioning=None)
 
 
 def load_parquet_schema(path: str) -> pa.Schema:

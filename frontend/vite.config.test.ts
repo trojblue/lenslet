@@ -18,7 +18,7 @@ it('proxies Lenslet endpoints, including nested routes and query strings, withou
     '/health', '/sync/state', '/events?lenslet_workspace=test', '/presence/join',
     '/table/source-columns', '/table/source-column', '/folders/query', '/folders/paths',
     '/item/detail', '/metadata?path=a.jpg', '/embeddings', '/embeddings/search', '/refresh',
-    '/thumb?path=a.jpg', '/file?path=a.jpg', '/og-image', '/search', '/views',
+    '/thumb?path=a.jpg', '/preview?path=a.jpg', '/file?path=a.jpg', '/og-image', '/search', '/views',
     '/export-comparison', '/rank/dataset',
   ]) expect(path).toMatch(route)
   for (const path of [

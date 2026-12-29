@@ -214,6 +214,32 @@ def _configure_page(page: Any, base_url: str, timeout_ms: float, *, corrupt_path
     wait_for_grid(page, timeout_ms)
 
 
+def _activate_original(page: Any, path: str, *, pending: bool) -> dict[str, Any]:
+    """Open the magnifier with its original either in flight or already decoded."""
+    transfers: list[Any] = []
+    url = f"**/file?path={quote(path, safe='')}"
+
+    def original(route: Any) -> None:
+        transfers.append(route)
+        if not pending or len(transfers) > 1:
+            route.continue_()
+
+    _leave_preview(page)
+    # Release the artificial delay before the viewer can warm its neighbors.
+    page.unroute("**/file?*")
+    page.route(url, original)
+    with page.expect_request(url):
+        _hover(page, path)
+    if not pending:
+        page.locator(".grid-hover-preview img:visible").wait_for()
+    page.locator(f"[id='{_cell_id(path)}'] .grid-item-preview-hotspot").click()
+    if pending:
+        transfers[0].continue_()
+    photo = page.locator("img[data-viewer-image=full]:not([aria-hidden])")
+    photo.wait_for()
+    return {"pending": pending, "reads": len(transfers), "shown": photo.get_attribute("data-current-path")}
+
+
 def _exercise_context(
     browser: Any,
     base_url: str,
@@ -314,8 +340,12 @@ def _exercise_context(
             violations.append("hover rating: edited an image hidden behind another preview")
         if focused != _cell_id(rapid_path):
             violations.append("hover navigation: arrow key did not move gallery focus")
+        activation = _activate_original(page, success_path, pending=reduced_motion)
+        if activation["reads"] != 1 or activation["shown"] != success_path:
+            violations.append(f"hover activation: expected one original for {success_path!r}, got {activation!r}")
         return {
             "reduced_motion": reduced_motion,
+            "activation": activation,
             "cases": cases,
             "violations": violations,
         }
@@ -330,6 +360,8 @@ def _exercise_direct_context(browser: Any, base_url: str, timeout_ms: float) -> 
     )
     page = context.new_page()
     requests: list[tuple[str, str]] = []
+    hold_proxy: str | None = None
+    held: list[Any] = []
 
     def route_query(route: Any) -> None:
         response = route.fetch()
@@ -365,6 +397,9 @@ def _exercise_direct_context(browser: Any, base_url: str, timeout_ms: float) -> 
         path = query.get("path", [None])[0]
         if path:
             requests.append((path, mode or "proxy"))
+        if hold_proxy and path == hold_proxy and not mode and not held:
+            held.append(route)
+            return
         page.wait_for_timeout(220)
         if mode == "corrupt":
             route.fulfill(status=200, content_type="image/jpeg", body=b"not-an-image")
@@ -409,13 +444,28 @@ def _exercise_direct_context(browser: Any, base_url: str, timeout_ms: float) -> 
         # with an empty blob cache so a previous fallback cannot mask a failure.
         originals = {}
         expected = fixture_rgb(fallback_path)
-        for surface in ("viewer", "compare"):
+        for surface in ("viewer", "compare", "magnifier", "focused cell"):
             page.goto("about:blank")
             requests.clear()
             page.goto(base_url, wait_until="domcontentloaded")
             cell = page.locator(f"[id='{_cell_id(fallback_path)}']")
             wait_for_selectable_cell(cell)
-            if surface == "viewer":
+            if surface in ("magnifier", "focused cell"):
+                # Activate during the proxy fallback. Either the magnifier
+                # or its focused photo should keep the same transfer.
+                if surface == "focused cell":
+                    cell.click()
+                hold_proxy = fallback_path
+                with page.expect_request(f"**/file?path={quote(fallback_path, safe='')}"):
+                    _hover(page, fallback_path)
+                if surface == "focused cell":
+                    page.keyboard.press("Enter")
+                else:
+                    cell.locator(".grid-item-preview-hotspot").click()
+                hold_proxy = None
+                held.pop().continue_()
+                selector = '[data-viewer-image="full"]'
+            elif surface == "viewer":
                 cell.dblclick()
                 selector = '[data-viewer-image="full"]'
             else:
@@ -437,15 +487,42 @@ def _exercise_direct_context(browser: Any, base_url: str, timeout_ms: float) -> 
             originals[surface] = {"path": fallback_path, "requests": order, "rgb": rgb}
             if order != ["corrupt", "proxy"] or expected is None or not _rgb_matches(rgb, expected):
                 violations.append(f"{surface} failed to decode the proxied original after one direct attempt: {order}")
+            if surface == "magnifier":
+                page.keyboard.press("Escape")
+                image.wait_for(state="detached")
+                requests.clear()
+                cell.dblclick()
+                image.wait_for(state="visible")
+                warm = [mode for path, mode in requests if path == fallback_path]
+                originals[surface]["reopen"] = warm
+                if warm != ["corrupt"]:
+                    violations.append(f"Warm viewer did not try direct before its cached fallback: {warm}")
+
+        # A cold link can start the original before the folder supplies its
+        # direct URL. Wait for both the folder order and the decoded photo.
+        page.goto("about:blank")
+        requests.clear()
+        page.goto(f"{base_url}/#!{quote(ready_path)}", wait_until="domcontentloaded")
+        page.locator('[data-toolbar-control="next-image"][aria-disabled="false"]').wait_for()
+        page.locator(f'img[data-viewer-image="full"][data-current-path="{ready_path}"]').wait_for()
+        cold_reads = [mode for path, mode in requests if path == ready_path]
+        if len(cold_reads) != 1:
+            violations.append(f"Cold viewer link expected one original request, got {cold_reads}")
         return {
             "ready": {"path": ready_path, "frames": ready_frames},
             "fallback": {"path": fallback_path, "frames": fallback_frames},
             "direct_requests": direct_requests,
             "proxy_paths": proxy_paths,
             "originals": originals,
+            "cold_reads": cold_reads,
             "violations": violations,
         }
     finally:
+        # The linked photo can finish while a neighbor is still waiting in
+        # route_file. Finish those callbacks before destroying their page.
+        for route in held:
+            route.abort()
+        page.unroute_all(behavior="wait")
         context.close()
 
 

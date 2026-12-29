@@ -191,6 +191,8 @@ def start_browse_frame_trace(page: Any) -> None:
               now,
               phase: grid?.getAttribute('data-grid-presentation-phase') || null,
               gridState: document.querySelector('[data-grid-state]')?.getAttribute('data-grid-state') || null,
+              statusTitle: document.querySelector('.gallery-status-title')?.innerText || null,
+              decodedPhoto: grid?.querySelector('img[data-thumbnail-reveal="decoded"]')?.currentSrc || null,
               interactionDisabled: grid?.getAttribute('data-grid-interaction-disabled') === 'true',
               loadedCount: Number(grid?.getAttribute('data-grid-loaded-count') || 0),
               cellCount: paths.length,

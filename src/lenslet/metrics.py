@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 import math
 import sys
@@ -43,48 +44,46 @@ class DerivedMetricZStat:
         return (value / self.scale - self.origin - self.offset) / self.deviation
 
 
-@dataclass(slots=True)
-class ZScoreAccumulator:
-    """One-pass population variance for finite source values."""
-
-    count: int = 0
-    scale: float = 0.0
-    origin: float = 0.0
-    offset: float = 0.0
-    m2: float = 0.0
-
-    def add(self, value: float) -> None:
+def z_score_stats(values: Iterable[float | None]) -> DerivedMetricZStat | None:
+    """Compute population statistics in traversal order, skipping missing observations."""
+    count = 0
+    limit = scale = origin = offset = m2 = 0.0
+    for value in values:
+        if value is None or not math.isfinite(value):
+            continue
         # Scale by powers of two so differences can be squared without
         # overflowing or underflowing, even for opposite finite extremes.
         magnitude = abs(value)
-        if magnitude and magnitude >= 2 * self.scale:
-            scale = math.ldexp(1.0, math.frexp(magnitude)[1] - 1)
-            ratio = self.scale / scale
-            self.origin *= ratio
-            self.offset *= ratio
-            self.m2 *= ratio * ratio
-            self.scale = scale
+        if magnitude and magnitude >= limit:
+            new_scale = math.ldexp(1.0, math.frexp(magnitude)[1] - 1)
+            ratio = scale / new_scale
+            origin *= ratio
+            offset *= ratio
+            m2 *= ratio * ratio
+            scale = new_scale
+            limit = 2 * scale
 
         # Welford's update in coordinates relative to the first value retains
         # small differences even when their midpoint is unrepresentable.
-        scaled = value / self.scale if self.scale else 0.0
-        if not self.count:
-            self.origin = scaled
-        centered = scaled - self.origin
-        self.count += 1
-        delta = centered - self.offset
-        self.offset += delta / self.count
-        self.m2 += delta * (centered - self.offset)
+        scaled = value / scale if scale else 0.0
+        if not count:
+            origin = scaled
+        centered = scaled - origin
+        count += 1
+        delta = centered - offset
+        offset += delta / count
+        m2 += delta * (centered - offset)
 
-    def finish(self) -> DerivedMetricZStat:
-        deviation = math.sqrt(max(0.0, self.m2) / self.count)
-        # A first-row outlier can erase small differences when subtracted
-        # from every score. Recenter once, keeping the mean's rounding error
-        # so adjacent large values still straddle an unrepresentable midpoint.
-        center = self.origin + self.offset
-        shift = center - self.origin
-        residual = (self.origin - (center - shift)) + (self.offset - shift)
-        return DerivedMetricZStat(self.count, self.scale, center, residual, deviation)
+    if not count:
+        return None
+    deviation = math.sqrt(max(0.0, m2) / count)
+    # A first-row outlier can erase small differences when subtracted
+    # from every score. Recenter once, keeping the mean's rounding error
+    # so adjacent large values still straddle an unrepresentable midpoint.
+    center = origin + offset
+    shift = center - origin
+    residual = (origin - (center - shift)) + (offset - shift)
+    return DerivedMetricZStat(count, scale, center, residual, deviation)
 
 
 def coerce_finite_metric_value(value: object) -> float | None:

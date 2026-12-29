@@ -3,20 +3,27 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import StreamingResponse
 
+from ..auth import request_can_mutate
 from ..context import get_request_context
-from ..models import LabelPersistenceStatePayload
+from ..models import SyncStatePayload
 from ..request_headers import last_event_id_from_request
 from ..sync.events import format_sse
 
 
 def register_event_routes(app: FastAPI) -> None:
-    @app.get("/sync/state", response_model=LabelPersistenceStatePayload)
-    def sync_state(request: Request) -> LabelPersistenceStatePayload:
-        status = get_request_context(request).runtime.label_writer.status()
-        return LabelPersistenceStatePayload.model_validate(status)
+    @app.get("/sync/state", response_model=SyncStatePayload)
+    def sync_state(request: Request, response: Response) -> SyncStatePayload:
+        context = get_request_context(request)
+        writer = context.runtime.label_writer
+        writable = request_can_mutate(request, writes_enabled=context.workspace.can_write)
+        response.headers["Cache-Control"] = "no-store"
+        return SyncStatePayload.model_validate({
+            **writer.status(),
+            "restored_watermarks": writer.restored_watermarks if writable else (),
+        })
 
     @app.get("/events")
     async def events(request: Request) -> StreamingResponse:

@@ -11,12 +11,10 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from fastapi.testclient import TestClient
 
 from lenslet.server import BrowseAppOptions, StorageAppOptions, create_app_from_storage
 from lenslet.storage.table import TableStorage, TableStorageOptions, load_parquet_table
@@ -29,6 +27,9 @@ from scripts.perf.table_query_fixture import (
     table_query_body,
 )
 from scripts.smoke_harness import write_json_evidence
+
+if TYPE_CHECKING:
+    from fastapi.testclient import TestClient
 
 
 SCHEMA_VERSION = 1
@@ -97,6 +98,8 @@ def run_probe(
     warmups: int,
     repetitions: int,
 ) -> dict[str, Any]:
+    from fastapi.testclient import TestClient
+
     if warmups < 0 or repetitions <= 0:
         raise ValueError("warmups must be non-negative and repetitions must be positive")
     workspace = Workspace.for_parquet(parquet_path, can_write=False)
@@ -116,7 +119,7 @@ def run_probe(
     app = create_app_from_storage(
         storage,
         options=StorageAppOptions(
-            browse=BrowseAppOptions(thumb_cache=False),
+            browse=BrowseAppOptions(thumb_cache_mib=0),
             workspace=workspace,
             storage_mode="table",
             storage_origin="latency-probe",
@@ -189,17 +192,17 @@ def run_probe(
         "analysis_superseded": int(counters.get("analysis_superseded_total", 0)),
         "analysis_cancelled": int(counters.get("analysis_cancelled_total", 0)),
         "latency_ms": {
-            "query": _summary(query_ms),
-            "facets": _summary(facets_ms),
-            "combined": _summary(combined_ms),
+            "query": sample_summary(query_ms),
+            "facets": sample_summary(facets_ms),
+            "combined": sample_summary(combined_ms),
         },
         "response_bytes": {
-            "query": _summary(query_bytes),
-            "facets": _summary(facets_bytes),
-            "combined": _summary(combined_bytes),
+            "query": sample_summary(query_bytes),
+            "facets": sample_summary(facets_bytes),
+            "combined": sample_summary(combined_bytes),
         },
         "server_timing_ms": {
-            endpoint: {phase: _summary(samples) for phase, samples in phases.items()}
+            endpoint: {phase: sample_summary(samples) for phase, samples in phases.items()}
             for endpoint, phases in phase_samples.items()
         },
         "sidecars": {"rated": actual_rated_count},
@@ -299,7 +302,7 @@ def _correctness_payload(query: dict[str, Any], facets: dict[str, Any]) -> dict[
     }
 
 
-def _summary(values: Sequence[float]) -> dict[str, float | int]:
+def sample_summary(values: Sequence[float]) -> dict[str, float | int]:
     return {
         "count": len(values),
         "min": round(min(values), 3),

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { CompactLabel, selectedLabelParts } from './CompactLabel'
 import { Check, ChevronDown } from 'lucide-react'
 import { usePopoverDismiss } from '../hooks/usePopoverDismiss'
 import {
@@ -15,6 +16,7 @@ import {
   findEnabledOption,
   findFirstEnabledOption,
   findNextEnabledOption,
+  findOptionByPrefix,
   flattenDropdownOptions,
   getDropdownHighlight,
   isDropdownGrouped,
@@ -31,6 +33,8 @@ export interface DropdownOption {
 export interface DropdownGroup {
   label?: string
   options: DropdownOption[]
+  /** Keep leading choices in view while browsing long lists. */
+  pinned?: boolean
 }
 
 export interface DropdownProps {
@@ -39,6 +43,10 @@ export interface DropdownProps {
   options: DropdownOption[] | DropdownGroup[]
   placeholder?: string
   compactLabel?: string
+  /** Summarize a compound choice without changing its label in the list. */
+  selection?: { label: string, suffix: string, description: string }
+  /** A list choice can hand the same trigger over to a follow-up dialog. */
+  dialog?: { id: string, triggerRef: React.RefObject<HTMLButtonElement>, onClose: () => void }
   triggerClassName?: string
   panelClassName?: string
   align?: 'left' | 'right'
@@ -52,6 +60,8 @@ export interface DropdownProps {
   emptyMessage?: string
   editable?: boolean
   portal?: boolean
+  /** Keyboard selection and Escape always return to the trigger. */
+  restoreFocusOnPointerSelect?: boolean
   'aria-label'?: string
   'aria-busy'?: React.AriaAttributes['aria-busy']
   'aria-describedby'?: string
@@ -76,16 +86,24 @@ const useIsomorphicLayoutEffect = typeof window === 'undefined' ? useEffect : us
 
 type ScrollAnchor = { row: HTMLElement, offset: number }
 
+// A resize can pin or unpin the first group. Keep the reader's row
+// relative to the same visible edge used by keyboard scrolling.
+function optionInset(active: HTMLElement | null) {
+  return active ? parseFloat(getComputedStyle(active).scrollMarginTop) || 0 : 0
+}
+
 // A user can scroll away from the active option without changing it.
-// Sample one row below the sticky search field, independent of list length.
+// Sample one row below sticky controls, independent of list length.
 function browseAnchor(panel: HTMLElement, active: HTMLElement | null): ScrollAnchor | null {
+  // Home can scroll to a pinned option above the first ordinary row.
+  if (!panel.scrollTop && active?.closest('.dropdown-pinned-group')) return null
   const bounds = panel.getBoundingClientRect()
-  const top = bounds.top + (parseFloat(getComputedStyle(panel).scrollPaddingTop) || 0)
+  const top = bounds.top + optionInset(active)
   const current = active?.getBoundingClientRect()
   if (current && current.top >= top - 1 && current.bottom <= bounds.bottom + 1) return null
   const hit = document.elementFromPoint(bounds.left + bounds.width / 2, top + 12)
   const row = hit?.closest<HTMLElement>('[role="option"], .dropdown-label')
-  return row && panel.contains(row) ? { row, offset: row.getBoundingClientRect().top - bounds.top } : null
+  return row && panel.contains(row) ? { row, offset: row.getBoundingClientRect().top - top } : null
 }
 
 export function getDropdownPanelClassName(
@@ -101,6 +119,8 @@ export default function Dropdown({
   options,
   placeholder = 'Select…',
   compactLabel,
+  selection,
+  dialog,
   triggerClassName = '',
   panelClassName = '',
   align = 'left',
@@ -114,6 +134,7 @@ export default function Dropdown({
   emptyMessage = 'No matching options',
   editable = false,
   portal = true,
+  restoreFocusOnPointerSelect = true,
   'aria-label': ariaLabel,
   'aria-busy': busy,
   'aria-describedby': describedBy,
@@ -124,11 +145,14 @@ export default function Dropdown({
   const open = openMode !== null
   const [searchQuery, setSearchQuery] = useState('')
   const [navigatedValue, setNavigatedValue] = useState<string | null>(null)
+  const typed = useRef<{ prefix: string; at: number } | null>(null)
   const containerRef = useRef<HTMLDivElement>(null)
-  const triggerRef = useRef<HTMLButtonElement>(null)
+  const buttonRef = useRef<HTMLButtonElement>(null)
+  const triggerRef = dialog?.triggerRef ?? buttonRef
   const editableInputRef = useRef<HTMLInputElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const listboxRef = useRef<HTMLDivElement>(null)
+  const pinnedRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
   const highlightedRef = useRef<HTMLButtonElement>(null)
   const scrollAnchor = useRef<ScrollAnchor | null>(null)
@@ -136,12 +160,15 @@ export default function Dropdown({
   const [panelPosition, setPanelPosition] = useState<FloatingPanelPosition | null>(null)
 
   const flatOptions = useMemo(() => flattenDropdownOptions(options), [options])
-  const selectedLabel = flatOptions.find((option) => option.value === value)?.label ?? (value || placeholder)
+  const selectedLabel = selection?.label ?? flatOptions.find((option) => option.value === value)?.label ?? (value || placeholder)
+  const labelParts = useMemo(() => selectedLabelParts(selectedLabel, flatOptions), [selectedLabel, flatOptions])
   const effectiveSearchable = editable || searchable === true || (
     searchable === 'auto' && flatOptions.length >= searchThreshold
   )
   const hasSearchField = effectiveSearchable && !editable
-  const minimumWidth = effectiveSearchable ? 184 : width === 'trigger' ? 96 : 160
+  // A compact field can share a row with a weight or an action. Give its
+  // choices the same reading width with or without the search field.
+  const minimumWidth = effectiveSearchable || width === 'trigger' ? 184 : 160
   // Measure the whole list while hidden, even if a printable key opened it.
   const query = hasSearchField && !panelPosition ? '' : searchQuery
   const filteredOptions = useMemo(() => (
@@ -211,13 +238,14 @@ export default function Dropdown({
   }, [align, hasSearchField, minimumWidth, open, width])
 
   const closeDropdown = useCallback((focusTrigger = false) => {
+    typed.current = null
     setOpenMode(null)
     setSearchQuery('')
     setNavigatedValue(null)
     setPanelPosition(null)
     placementRef.current = null
     if (focusTrigger) {
-      const trigger = editableInputRef.current ?? triggerRef.current
+      const trigger = editableInputRef.current ?? buttonRef.current
       trigger?.focus({ preventScroll: true })
     }
   }, [])
@@ -269,23 +297,51 @@ export default function Dropdown({
   useIsomorphicLayoutEffect(() => {
     const panel = panelRef.current
     if (!panel || !visible) return
+    // Leave at least as much room for browsing as for the pinned group.
+    // With a short viewport or on-screen keyboard, scroll each choice
+    // independently so even the last one in that group can come into view.
+    const pinned = pinnedRef.current
+    if (pinned) {
+      const height = pinned.offsetHeight
+      const space = panel.clientHeight - (searchInputRef.current?.parentElement?.offsetHeight ?? 0)
+      const fits = space >= 2 * height
+      pinned.style.position = fits ? 'sticky' : ''
+      panel.style.setProperty('--dropdown-pinned-height', fits ? `${height}px` : '')
+    } else {
+      panel.style.removeProperty('--dropdown-pinned-height')
+    }
     // A narrower panel can wrap names or switch every option to a larger
     // touch target without changing the available height.
     const anchor = scrollAnchor.current
     if (anchor && panel.contains(anchor.row)) {
-      panel.scrollTop += anchor.row.getBoundingClientRect().top - panel.getBoundingClientRect().top - anchor.offset
+      const top = panel.getBoundingClientRect().top + optionInset(highlightedRef.current)
+      panel.scrollTop += anchor.row.getBoundingClientRect().top - top - anchor.offset
+    } else if (pinned?.style.position === 'sticky' && pinned.contains(highlightedRef.current)) {
+      panel.scrollTop = 0
     } else {
       highlightedRef.current?.scrollIntoView({ block: 'nearest' })
     }
   }, [highlightedValue, panelPosition?.maxHeight, panelPosition?.maxWidth, panelPosition?.triggerWidth, searchQuery, visible])
 
-  const handleSelect = useCallback((optValue: string) => {
-    closeDropdown(!editable)
+  const handleSelect = useCallback((optValue: string, restoreFocus = true) => {
+    closeDropdown(!editable && restoreFocus)
     onChange(optValue)
   }, [closeDropdown, editable, onChange])
 
   const moveHighlight = (direction: 1 | -1) => {
     setNavigatedValue(findNextEnabledOption(visibleFlatOptions, highlightedValue, direction)?.value ?? null)
+  }
+
+  const highlightByKey = (key: string) => {
+    const at = performance.now()
+    const previous = typed.current
+    const letter = key.toLowerCase()
+    const prefix = previous && at - previous.at < 700 && previous.prefix !== letter
+      ? previous.prefix + letter : letter
+    const match = findOptionByPrefix(visibleFlatOptions, navigatedValue ?? value, prefix)
+    typed.current = match ? { prefix, at } : null
+    if (match) setNavigatedValue(match.value)
+    return !!match
   }
 
   const selectHighlighted = () => {
@@ -298,6 +354,12 @@ export default function Dropdown({
       return
     }
     const searching = event.target === searchInputRef.current
+    if (!effectiveSearchable && isPrintableKey(event) && event.key !== ' ') {
+      event.preventDefault()
+      highlightByKey(event.key)
+      return
+    }
+    typed.current = null
     if (event.key === 'Tab') {
       // Continue the page's tab order from the trigger, even for a portal.
       closeDropdown(true)
@@ -307,10 +369,10 @@ export default function Dropdown({
     } else if (event.key === 'ArrowUp') {
       event.preventDefault()
       moveHighlight(-1)
-    } else if (!searching && event.key === 'Home') {
+    } else if ((!searching || !searchQuery) && event.key === 'Home') {
       event.preventDefault()
       setNavigatedValue(findFirstEnabledOption(visibleFlatOptions)?.value ?? null)
-    } else if (!searching && event.key === 'End') {
+    } else if ((!searching || !searchQuery) && event.key === 'End') {
       event.preventDefault()
       setNavigatedValue(findNextEnabledOption(visibleFlatOptions, null, -1)?.value ?? null)
     } else if (event.key === 'Enter' || (!searching && event.key === ' ')) {
@@ -323,7 +385,7 @@ export default function Dropdown({
   }
 
   const handleTriggerKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
-    if (disabled) return
+    if (disabled || dialog || event.nativeEvent.isComposing) return
     if (open) return handlePanelKeyDown(event)
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
@@ -331,9 +393,11 @@ export default function Dropdown({
       if (event.key === 'ArrowUp' && !findEnabledOption(flatOptions, value)) {
         moveHighlight(-1)
       }
-    } else if (effectiveSearchable && isPrintableKey(event) && event.key !== ' ') {
-      event.preventDefault()
-      openDropdown('keyboard', event.key)
+    } else if (isPrintableKey(event) && event.key !== ' ') {
+      if (effectiveSearchable || highlightByKey(event.key)) {
+        event.preventDefault()
+        openDropdown('keyboard', effectiveSearchable ? event.key : '')
+      }
     }
   }
 
@@ -368,9 +432,10 @@ export default function Dropdown({
         id={optionIds?.get(opt.value)}
         ref={opt.value === highlightedValue ? highlightedRef : undefined}
         className="dropdown-item"
+        data-dismiss-overlay
         data-highlighted={showFocus && opt.value === highlightedValue}
         disabled={opt.disabled}
-        onClick={() => !opt.disabled && handleSelect(opt.value)}
+        onClick={event => !opt.disabled && handleSelect(opt.value, restoreFocusOnPointerSelect || event.detail === 0)}
         role="option"
         aria-selected={opt.value === value}
       >
@@ -381,6 +446,23 @@ export default function Dropdown({
         </span>
       </button>
     ))
+  }
+
+  const renderGroup = (group: DropdownGroup, index: number) => {
+    const pinned = group.pinned && index === 0 && !query.trim()
+    return (
+      <div
+        key={group.label || index}
+        role={group.label ? 'group' : undefined}
+        aria-label={group.label}
+        className={pinned ? 'dropdown-pinned-group' : undefined}
+        ref={pinned ? pinnedRef : undefined}
+      >
+        {group.label && <div className="dropdown-label" aria-hidden>{group.label}</div>}
+        {renderOptions(group.options)}
+        {index < filteredOptions.options.length - 1 && <div className="dropdown-divider" aria-hidden />}
+      </div>
+    )
   }
 
   const panelStyle: React.CSSProperties = {
@@ -401,6 +483,8 @@ export default function Dropdown({
       className={getDropdownPanelClassName(panelClassName, hasSearchField)}
       style={panelStyle}
       role={portal && ariaLabel ? 'region' : 'group'}
+      // Firefox otherwise tabs into the scroll container as it closes.
+      tabIndex={-1}
       aria-label={ariaLabel}
       onKeyDown={handlePanelKeyDown}
       onScroll={event => { scrollAnchor.current = browseAnchor(event.currentTarget, highlightedRef.current) }}
@@ -411,6 +495,7 @@ export default function Dropdown({
             ref={searchInputRef}
             className="dropdown-search-input"
             size={1}
+            tabIndex={-1}
             value={searchQuery}
             role="searchbox"
             aria-controls={listboxId}
@@ -431,19 +516,13 @@ export default function Dropdown({
         ref={listboxRef}
         role="listbox"
         aria-label={ariaLabel}
-        tabIndex={effectiveSearchable ? undefined : -1}
+        tabIndex={-1}
         aria-activedescendant={effectiveSearchable ? undefined : activeOptionId}
         onMouseDown={(event) => event.preventDefault()}
       >
         {visibleFlatOptions.length ? (
           isDropdownGrouped(filteredOptions.options) ? (
-            filteredOptions.options.map((group, idx) => (
-              <div key={group.label || idx} role="group" aria-label={group.label}>
-                {group.label && <div className="dropdown-label" aria-hidden>{group.label}</div>}
-                {renderOptions(group.options)}
-                {idx < filteredOptions.options.length - 1 && <div className="dropdown-divider" aria-hidden />}
-              </div>
-            ))
+            filteredOptions.options.map(renderGroup)
           ) : (
             renderOptions(filteredOptions.options)
           )
@@ -501,19 +580,28 @@ export default function Dropdown({
           type="button"
           className={`dropdown-trigger ${triggerClassName}`}
           data-compact-label={compactLabel}
-          onClick={event => open ? closeDropdown() : openDropdown(event.detail ? 'pointer' : 'keyboard')}
+          onClick={event => {
+            if (dialog) {
+              event.currentTarget.focus({ preventScroll: true })
+              dialog.onClose()
+            } else if (open) closeDropdown()
+            else openDropdown(event.detail ? 'pointer' : 'keyboard')
+          }}
           onKeyDown={handleTriggerKeyDown}
           disabled={disabled}
           title={title}
-          aria-label={ariaLabel && selectedLabel ? `${ariaLabel} ${selectedLabel}` : ariaLabel}
+          aria-label={ariaLabel && selectedLabel ? `${ariaLabel} ${selection?.description ?? selectedLabel}` : ariaLabel}
           aria-busy={busy}
           aria-describedby={describedBy}
           aria-invalid={invalid}
-          aria-haspopup="listbox"
-          aria-expanded={open}
-          aria-controls={open ? listboxId : undefined}
+          aria-haspopup={dialog ? 'dialog' : 'listbox'}
+          aria-expanded={open || !!dialog}
+          aria-controls={dialog?.id ?? (open ? listboxId : undefined)}
         >
-          <span className="truncate">{selectedLabel}</span>
+          <span className="truncate">
+            <CompactLabel text={selectedLabel} parts={labelParts} />
+          </span>
+          {selection && <span className="shrink-0" aria-hidden>{selection.suffix}</span>}
           {showChevron && (
             <ChevronDown
               aria-hidden

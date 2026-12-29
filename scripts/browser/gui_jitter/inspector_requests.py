@@ -7,6 +7,7 @@ import time
 from typing import Any, Callable
 from urllib.parse import parse_qs, quote, urlsplit
 
+from scripts.browser.gui_jitter.inspector_frames import inspector_input_values
 from scripts.browser.gui_jitter.shared import MILLISECONDS_PER_SECOND, wait_for_grid, wait_for_selectable_cell
 from scripts.smoke_harness import SmokeFailure
 
@@ -193,7 +194,9 @@ def exercise_remote_inspector_cache_sync(
         }
       };
     })()""")
-    for page in (owner, remote):
+    for page, evidence in ((owner, owner_requests), (remote, remote_requests)):
+        draft = inspector_input_values(page)
+        evidence.set_phase("draft_recovery")
         page.reload(wait_until="domcontentloaded")
         wait_for_grid(page, browser_timeout_ms)
         cell = page.locator(selector)
@@ -211,6 +214,19 @@ def exercise_remote_inspector_cache_sync(
             arg=path,
             timeout=browser_timeout_ms,
         )
+        # Both tabs deliberately left different unsaved drafts on this image.
+        # Check their independent handoffs before starting the live edit phase.
+        review = page.get_by_role("region", name="Changes to review")
+        review.get_by_text("Recovered edits", exact=True).wait_for()
+        fields = dict(zip(
+            review.locator("dt").all_text_contents(), review.locator("dd").all_text_contents(), strict=True,
+        ))
+        if fields.get("Your notes") != draft["notes"] or fields.get("Your tags") != draft["tags"]:
+            raise SmokeFailure(f"{evidence.page_id} lost its notes or tags on reload: {fields}")
+        page.get_by_role("button", name="Discard edits", exact=True).press("Enter")
+        review.wait_for(state="hidden")
+        if evidence.count("draft_recovery", method="PATCH", pathname="/item"):
+            raise SmokeFailure(f"{evidence.page_id} wrote a draft during recovery or discard")
     owner_requests.set_phase("remote_cache_sync")
     remote_requests.set_phase("remote_cache_sync")
     owner.locator('input[aria-label="Tags"]').fill(live_tags)
@@ -261,7 +277,8 @@ def exercise_remote_inspector_cache_sync(
     owner.locator('textarea[aria-label="Notes"]').blur()
     delayed_updates = _rate_before_peer_events(remote, restore_notes, restore_tags)
     owner.locator('.rating-slot [aria-label="4 stars"][aria-pressed="true"]').wait_for()
-    owner.get_by_role("button", name="3 stars", exact=True).click()
+    owner.get_by_role("button", name="4 stars", exact=True).press("3")
+    owner.locator('.rating-slot [aria-label="3 stars"][aria-pressed="true"]:focus').wait_for()
     remote.locator('.rating-slot [aria-label="3 stars"][aria-pressed="true"]').wait_for()
     return {
         "delayed_updates": delayed_updates,
@@ -413,9 +430,10 @@ def _exercise_delayed_review(page: Any, base_url: str, timeout_ms: float) -> Non
     cells.nth(6).click(modifiers=["Shift"])
     page.set_viewport_size({"width": 390, "height": 490})
     cells.first.press("5")
-    page.get_by_role("button", name="Review", exact=True).press("Enter")
+    notice = page.locator(".gallery-notice").filter(has_text="7 unsaved edits")
+    notice.get_by_role("button", name="Review all", exact=True).press("Enter")
     review = page.get_by_role("region", name="Changes to review")
-    review.wait_for()
+    review.get_by_role("button", name="7 images", exact=True).wait_for()
     trace = review.evaluate_handle("""owner => {
       const panel = owner.closest('[data-inspector-panel]');
       const controls = owner.closest('.notes-conflict');
@@ -703,8 +721,11 @@ def exercise_inspector_conflict_regions(
         # single-image Inspector could not load the first sidecar.
         bulk_requests.clear()
         _exercise_bulk_draft_escape(page)
+        # Cross the first 1s retry of the failed single-image read. A fast
+        # Escape/Undo sequence alone can finish before an orphaned retry.
+        page.wait_for_timeout(1_100)
         if bulk_requests:
-            raise SmokeFailure(f"Escape or Undo triggered annotation requests: {bulk_requests!r}")
+            raise SmokeFailure(f"Unexpected annotation requests before saving the group: {bulk_requests!r}")
         multi_notes.fill("Shared note")
         multi_notes.press("Control+s")
         page.get_by_role("region", name="Changes to review").get_by_text("2 images").wait_for()
@@ -712,7 +733,22 @@ def exercise_inspector_conflict_regions(
             violations.append("rating remained available while the selection had blocked edits")
         if sorted(bulk_requests) != sorted(("PATCH", target) for target in multi_paths):
             violations.append(f"Expected one conditional note save per image, got {bulk_requests!r}")
-        page.get_by_role("button", name="Discard edits").press("Enter")
+        # Leave one failed image in a group. Its short path must expose the
+        # distinguishing sequence number without needing a disclosure.
+        extra = page.locator(f'[id="cell-{quote(path, safe="")}"]')
+        first = page.locator(f'[id="cell-{quote(multi_paths[0], safe="")}"]')
+        extra.click(modifiers=["Control"])
+        first.click(modifiers=["Control"])
+        owner = review.locator("[data-clamp]")
+        owner.wait_for()
+        if owner.text_content() != multi_paths[1] or owner.evaluate(
+            """el => [el, ...el.querySelectorAll('span')].some(s => s.scrollWidth > s.clientWidth)"""
+        ):
+            violations.append("a short review path lost its image number")
+        first.click(modifiers=["Control"])
+        extra.click(modifiers=["Control"])
+        review.get_by_text("2 images").wait_for()
+        page.get_by_role("button", name="Discard 2 edits", exact=True).press("Enter")
         page.unroute("**/item?*", reject_multi_sidecar)
         _exercise_late_save_failure(page, path, multi_paths[1])
         _exercise_delayed_review(page, base_url, browser_timeout_ms)

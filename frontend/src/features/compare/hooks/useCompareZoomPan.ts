@@ -4,8 +4,8 @@ import {
   type Size,
   captureNormalizedImageCenter,
   fitImageToContainer,
-  maxImageScale,
   restoreImageTransformForCenter,
+  zoomedToActualSize,
 } from '../../../lib/imageTransform'
 import {
   type ImageGesture, readElementSize, transformForGesture, useImageGestures, useImageStageResize,
@@ -24,31 +24,31 @@ type CompareTransform = {
 
 const INITIAL: CompareTransform = { scale: 1, a: IDENTITY_TRANSFORM, b: IDENTITY_TRANSFORM }
 
-// Both images must stop at the same multiple of fit, even when only one
-// original needs more than 8× to reach its native resolution.
-function pairLimit({ a, b }: Pick<CompareTransform, 'a' | 'b'>) {
-  return maxImageScale(Math.min(a.base, b.base))
-}
-
 type UseCompareZoomPanOptions = {
   pairKey: string | null
   imageA: Size | null
   imageB: Size | null
+  fullA: boolean
+  fullB: boolean
 }
 
-export function useCompareZoomPan({ pairKey, imageA, imageB }: UseCompareZoomPanOptions) {
+export function useCompareZoomPan({ pairKey, imageA, imageB, fullA, fullB }: UseCompareZoomPanOptions) {
   const fittedPair = useRef<string | null>(null)
   const centerA = useRef(CENTER)
   const centerB = useRef(CENTER)
-  const move = useCallback((transform: CompareTransform, gesture: ImageGesture) => {
+  const move = useCallback((transform: CompareTransform, gesture: ImageGesture): CompareTransform | null => {
     if (!imageA || !imageB) return null
-    const bounds = { ...comparePanBounds(transform.scale * gesture.factor), maxScale: pairLimit(transform) }
+    const bounds = comparePanBounds(transform)
     const a = transformForGesture(transform.a, imageA, gesture, bounds)
     const b = transformForGesture(transform.b, imageB, gesture, bounds)
     centerA.current = captureNormalizedImageCenter({ container: gesture.container, image: imageA, transform: a })
     centerB.current = captureNormalizedImageCenter({ container: gesture.container, image: imageB, transform: b })
-    return { a, b, scale: a.scale, actualSide: a.scale === transform.scale ? transform.actualSide : undefined }
-  }, [imageA, imageB])
+    let actualSide: CompareTransform['actualSide']
+    if (a.scale === transform.scale) actualSide = transform.actualSide
+    else if (fullA && zoomedToActualSize(a)) actualSide = 'a'
+    else if (fullB && zoomedToActualSize(b)) actualSide = 'b'
+    return { a, b, scale: a.scale, actualSide }
+  }, [imageA, imageB, fullA, fullB])
 
   const {
     transform, transformRef, commit, cancelGesture, containerRef, dragging, heldAt, zoomBy, handleImageKey,
@@ -69,7 +69,7 @@ export function useCompareZoomPan({ pairKey, imageA, imageB }: UseCompareZoomPan
     if (reset) return commit({ ...fit, scale: 1 })
     const actualSide = actualSize ?? transformRef.current.actualSide
     const scale = actualSide ? 1 / fit[actualSide].base : transformRef.current.scale
-    const clampOptions = { ...comparePanBounds(scale), maxScale: pairLimit(fit) }
+    const clampOptions = comparePanBounds(fit)
     const a = restoreImageTransformForCenter({ container, image: imageA, center: centerA.current, scale, clampOptions })
     const b = restoreImageTransformForCenter({ container, image: imageB, center: centerB.current, scale, clampOptions })
     commit({ a, b, scale: a.scale, actualSide })
@@ -96,7 +96,7 @@ export function useCompareZoomPan({ pairKey, imageA, imageB }: UseCompareZoomPan
   useImageStageResize(containerRef, preserveCenterAfterResize)
 
   return {
-    transform, maxScale: pairLimit(transform), dragging, heldAt, containerRef, zoomBy, toggleActualSize, resetView,
+    transform, maxScale: comparePanBounds(transform).maxScale, dragging, heldAt, containerRef, zoomBy, toggleActualSize, resetView,
     shouldSuppressSurfaceClick, handleImageKey,
     handlePointerDown, handlePointerMove, handlePointerUp, handlePointerCancel,
   }

@@ -69,27 +69,46 @@ export function normalizeRange(a: number, b: number): Range {
   return a < b ? { min: a, max: b } : { min: b, max: a }
 }
 
+// A rounded tick or cursor value must stay on the plot and move by at
+// most one pixel on a 1000px axis.
+function fitsHistogramLabel(value: number, rounded: number, { min, max }: Range): boolean {
+  return rounded >= min && rounded <= max && Math.abs(rounded - value) <= max / 1000 - min / 1000
+}
+
 export function formatHistogramBounds(domain: Range): [string, string] {
-  return [formatHistogramValue(domain.min, domain), formatHistogramValue(domain.max, domain)]
+  const { min, max } = domain
+  function endpoint(value: number, inward: (n: number) => number) {
+    const label = formatHistogramValue(value, domain)
+    if (label.length <= 8 || min === max || Number.isInteger(value)) return label
+    // Rounding to nearest can put an axis label outside its domain for
+    // many digits in a row. Round towards the plot, adding precision only
+    // as needed for a narrow range.
+    const [mantissa, exponent] = value.toExponential().split('e')
+    for (let places = 3; places < 16; places++) {
+      const coefficient = inward(Number(mantissa) * 10 ** places)
+      const rounded = Number(`${coefficient}e${Number(exponent) - places}`)
+      if (!fitsHistogramLabel(value, rounded, domain)) continue
+      const compact = formatInputValue(rounded)
+      return compact.length < label.length ? compact : label
+    }
+    return label
+  }
+  return [endpoint(min, Math.ceil), endpoint(max, Math.floor)]
 }
 
 export function describeHistogramDomain({ min, max }: Range): string {
   return min === max ? `at ${min}` : `from ${min} to ${max}`
 }
 
-export function formatHistogramValue(value: number, { min, max }: Range): string {
+export function formatHistogramValue(value: number, domain: Range): string {
+  const { min, max } = domain
   if (min === max || value < min || value > max) return formatInputValue(value)
-  // Keep the usual label when rounding moves the marker by less than a
-  // pixel on a 1000px plot. Narrow domains need more significant digits.
-  const tolerance = max / 1000 - min / 1000
-  const fits = (rounded: number) =>
-    rounded >= min && rounded <= max && Math.abs(rounded - value) <= tolerance
   const [fraction, exponent] = formatMetricNumber(value).split('e')
   const compact = exponent == null ? fraction : `${Number(fraction)}e${Number(exponent)}`
-  if (fits(Number(compact))) return compact
+  if (fitsHistogramLabel(value, Number(compact), domain)) return compact
   for (let digits = 4; digits <= 16; digits++) {
     const rounded = Number(value.toPrecision(digits))
-    if (fits(rounded)) return formatInputValue(rounded)
+    if (fitsHistogramLabel(value, rounded, domain)) return formatInputValue(rounded)
   }
   return formatInputValue(value)
 }

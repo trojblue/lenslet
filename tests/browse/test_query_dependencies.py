@@ -13,6 +13,7 @@ from lenslet.browse.query import (
     DerivedMetricNumericTerm,
     DerivedMetricSpec,
     HeightCompareFilter,
+    MetricMissingFilter,
     MetricRangeFilter,
     MetricSortSpec,
     NameContainsFilter,
@@ -43,6 +44,7 @@ from lenslet.browse.query import (
         (WidthCompareFilter(">=", 100), {"width"}, set(), set()),
         (HeightCompareFilter("<", 200), {"height"}, set(), set()),
         (MetricRangeFilter("quality", 0.1, 0.9), set(), {"quality"}, set()),
+        (MetricMissingFilter("quality"), set(), {"quality"}, set()),
         (CategoricalInFilter("source", ("gt",)), set(), set(), {"source"}),
     ],
 )

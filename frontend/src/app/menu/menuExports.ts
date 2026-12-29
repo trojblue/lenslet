@@ -3,7 +3,8 @@ import { api } from '../../api/client'
 import { buildBrowseQueryRequest, type BrowseQueryOptions } from '../../api/folders'
 import { itemDetailQueryKey } from '../../api/items'
 import { thumbnailObjectUrlCache } from '../../features/browse/model/thumbnailObjectUrlCache'
-import { isDerivedMetricKey } from '../../features/metrics/model/derivedMetric'
+import { isDerivedMetricKey } from '../../lib/metrics'
+import { metricSortKeys } from '../../lib/sort'
 import { createRatingsExport, type ExportFormat } from '../../features/ratings/services/exportRatings'
 import { BACKEND_BROWSE_PAGE_SIZE } from '../../lib/constants'
 import { downloadBlob } from '../../lib/download'
@@ -13,7 +14,7 @@ import type { BrowseItemPayload, ContextMenuState } from '../../lib/types'
 import { currentImageColumnId } from '../routing/workspaceHistory'
 
 export function metadataScope(ctx: ContextMenuState): (path: string) => boolean {
-  if (ctx.kind === 'grid') {
+  if (ctx.kind !== 'tree') {
     const paths = new Set(ctx.payload.paths)
     return (path) => paths.has(path)
   }
@@ -110,7 +111,7 @@ export async function exportFolderMetadata(
   const request = buildBrowseQueryRequest({
     path, sort, filters: { and: [] },
     randomSeed: sort.kind === 'builtin' && sort.key === 'random' ? order.randomSeed : null,
-    derivedMetric: isDerivedMetricKey(sort.key) ? order.derivedMetric : null,
+    derivedMetric: metricSortKeys(sort).some(isDerivedMetricKey) ? order.derivedMetric : null,
   })
   let offset = 0
   let snapshot: { total: number, generation: string, generatedAt: string } | undefined

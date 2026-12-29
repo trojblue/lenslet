@@ -1,4 +1,4 @@
-.grid-shell { --stack-height: 36px; }
+.app-shell { --stack-height: 36px; }
 
 .grid-top-stack {
   position: relative;
@@ -7,9 +7,10 @@
   height: var(--stack-height);
   flex: 0 0 var(--stack-height);
   min-width: 0;
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 4px;
+  --rail-step: 24px;
   padding: 0 8px 0 12px;
   background: var(--bg);
   container-type: inline-size;
@@ -18,21 +19,71 @@
 .grid-top-stack[hidden] { display: none; }
 
 .grid-top-rail {
+  --rail-room: 100%;
   container: gallery-rail / inline-size;
+  grid-area: 1 / 2;
   min-width: 0;
-  flex: 1;
   height: 100%;
   display: flex;
   align-items: center;
   gap: 8px;
   overflow-x: auto;
   overflow-y: hidden;
+  scroll-padding-inline: var(--rail-step);
   overscroll-behavior-inline: contain;
   white-space: nowrap;
   outline-offset: -2px;
 }
+.grid-top-rail:has(.filter-chip + .filter-chip) { gap: clamp(4px, 1%, 8px); }
+.grid-top-rail [data-rail-clipped] { clip-path: inset(50%); }
+.gallery-rail-step[data-available] ~ .grid-top-rail { --rail-room: calc(100% - 2 * var(--rail-step)); }
+.gallery-rail-step[data-available] ~ .grid-top-rail :is(.grid-top-status-list > .gallery-notice:first-child, .filter-chip:last-child) {
+  --rail-room: calc(100% - var(--rail-step));
+}
+.gallery-rail-step[data-available] ~ .grid-top-rail :is(.gallery-notice, .gallery-similarity, .filter-chip) {
+  max-width: var(--rail-room);
+}
 
-.grid-top-rail::-webkit-scrollbar { height: 6px; }
+.gallery-rail-step {
+  grid-area: 1 / 2;
+  justify-self: end;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: var(--rail-step);
+  height: calc(var(--stack-height) - 4px);
+  background: var(--bg);
+  color: var(--text-secondary);
+}
+.gallery-rail-step:not([data-available]) { display: none; }
+.gallery-rail-step[data-rail-step="start"] { justify-self: start; }
+.gallery-rail-step:hover { color: var(--text); background: var(--hover); }
+
+/* A native scrollbar shares the four pixels left after a 32/40px target. */
+@supports selector(::-webkit-scrollbar) {
+  .grid-top-rail.scrollbar-thin { scrollbar-width: auto; scrollbar-color: auto; }
+  .grid-top-rail.scrollbar-thin::-webkit-scrollbar { height: 4px; }
+  .grid-top-rail.scrollbar-thin::-webkit-scrollbar-thumb { border: 0; }
+}
+.gallery-result-count {
+  grid-area: 1 / 1;
+  margin-inline-end: 4px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-end;
+  min-width: 40px;
+  height: calc(var(--stack-height) - 4px);
+  padding-inline: 4px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 14px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.gallery-result-count > :first-child { color: var(--text); }
+.gallery-result-count:hover:not([aria-disabled]) { background: var(--hover); }
 .grid-top-status-list { display: contents; }
 .gallery-notice {
   display: flex;
@@ -51,15 +102,17 @@
 .gallery-notice[data-error] { color: var(--danger); }
 .gallery-notice > svg { flex-shrink: 0; }
 .gallery-notice .notice-dismiss { margin-right: -8px; }
-.gallery-notice button:focus-visible { outline-offset: -2px; }
+.grid-top-stack button:focus-visible, .gallery-notice button:focus-visible { outline-offset: -2px; }
 .grid-top-context-item { flex: 0 0 auto; }
-.grid-top-stack > .gallery-tool { padding-inline: 6px; }
+.grid-top-stack > .gallery-tool { grid-area: 1 / 3; margin-inline-start: 4px; padding-inline: 6px; }
 /* Use the existing control height for a field and its threshold. Long sets
    can scroll independently without pushing the reset action out of reach. */
 .grid-top-rail .filter-chip {
-  min-width: min(118px, 100%);
+  min-width: min(118px, var(--rail-room));
   justify-content: space-between;
 }
+/* Give short filters their natural width and keep dates and ratings whole. */
+.grid-top-rail .filter-chip:has(> .truncate) { min-width: 0; flex-shrink: 0; }
 .grid-top-rail .filter-chip > .truncate {
   flex: 1;
   line-height: 14px;
@@ -83,8 +136,19 @@
   align-items: baseline;
 }
 .filter-field { gap: 4px; color: var(--text-secondary); }
-.filter-field > span {
-  overflow: hidden;
+/* A field and its operator fit on one line, leaving the other for the term. */
+.grid-top-rail .filter-chip:has(.filter-text) { min-width: min(var(--rail-room), 20ch); }
+.grid-top-rail .filter-chip:has(.filter-options .compact-label) { min-width: min(var(--rail-room), 26ch); }
+.filter-term { display: flex; min-width: 0; }
+/* The metric's bounds set the minimum width. A shared identifier may
+   shorten on either side of its run number without widening the button. */
+.filter-field .compact-label { width: auto; }
+.filter-summary:has(.filter-bounds) .compact-label { min-width: 14ch; }
+/* WebKit applies an outer line clamp to the run number too. Clamp only
+   plain names and the two sides of a shared identifier. */
+.filter-field > span { overflow: hidden; }
+.filter-field > span:not(:has(.compact-label)),
+.filter-field .compact-label > [data-text]:not(.compact-label-key) {
   white-space: normal;
   overflow-wrap: anywhere;
   display: -webkit-box;
@@ -99,7 +163,7 @@
 .grid-top-rail .filter-chip:has(.filter-bounds) { min-width: auto; }
 .filter-summary:has(.filter-bounds) { min-width: 11ch; }
 @container gallery-rail (max-width: 400px) {
-  .filter-options:has(.filter-remaining) > :not(:first-child, .filter-remaining) { display: none; }
+  .filter-options > :not(:first-child):has(~ .filter-remaining) { display: none; }
   .filter-remaining { display: block; }
 }
 .notice-text { position: relative; min-width: 0; }
@@ -126,12 +190,16 @@
   user-select: text;
 }
 .rating-confirmation {
+  --confirmation-gap: max(12px, env(safe-area-inset-bottom, 0px), calc(var(--mobile-drawer-h) + 12px));
   position: fixed;
-  inset: auto calc(var(--overlay-right) + 8px) max(12px, env(safe-area-inset-bottom)) calc(var(--overlay-left) + 8px);
+  inset: auto calc(var(--overlay-right) + 8px) var(--confirmation-gap) calc(var(--overlay-left) + 8px);
   z-index: calc(var(--z-viewer) + 1);
   width: fit-content;
   margin-inline: auto;
   pointer-events: none;
+}
+.browse-shell:has(> .grid-shell[data-overlay-inert="false"] > .grid-top-stack:not([hidden])) ~ .rating-confirmation {
+  bottom: calc(var(--confirmation-gap) + var(--stack-height));
 }
 .rating-confirmation:not(:empty) { padding: 6px 12px; }
 .notice-detail {
@@ -151,6 +219,11 @@
   align-items: flex-start;
   padding: 4px 10px 4px 14px;
   gap: 8px;
+}
+/* Keep gallery and Viewer notices below an open toolbar menu. Compare
+   covers the toolbar and has its own overlay. */
+.app-shell:not([data-overlay-mode="compare"]) > .gallery-notice[data-floating] {
+  z-index: calc(var(--z-toolbar) - 1);
 }
 /* Leave image filenames, navigation and zoom controls unobscured. */
 .app-shell[data-overlay-mode="viewer"], .compare-dialog {
@@ -189,7 +262,7 @@
   flex: 0 1 auto;
   align-items: center;
   gap: 10px;
-  min-width: min(100%, 270px);
+  min-width: min(var(--rail-room), 270px);
   max-width: 100%;
 }
 .gallery-similarity h1 { min-width: 0; font-size: 13px; font-weight: 600; }
@@ -263,7 +336,7 @@
 }
 @container gallery-rail (max-width: 640px) {
   .grid-top-status-list:has(~ .gallery-range) .gallery-notice[aria-live="off"] {
-    min-width: 100%;
+    min-width: var(--rail-room);
     justify-content: space-between;
   }
 }
@@ -271,12 +344,14 @@
 .gallery-range .range-previous[data-error] { color: var(--danger); }
 .gallery-range [aria-disabled="true"] { pointer-events: none; opacity: 0.55; }
 .gallery-range [data-loading] { opacity: 1; color: var(--text-secondary); }
-.gallery-range .range-start svg { display: none; }
+.gallery-range .range-start-icon { display: none; }
 @container gallery-rail (max-width: 364px) {
-  .gallery-range .range-prefix { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+  .gallery-range { gap: 2px; font-size: 12px; }
+  .gallery-range [role="status"] { display: grid; justify-items: center; line-height: 14px; }
+  .gallery-range .range-previous { min-width: 94px; padding-inline: 4px; }
 }
 @container gallery-rail (640px < width < 800px) {
-  .grid-top-status-list:has(.gallery-notice[aria-live="off"]) ~ .gallery-range .range-prefix {
+  .grid-top-status-list:has(.gallery-notice[aria-live="off"]) ~ .gallery-range:not(:has(~ .filter-chip)) .range-prefix {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -284,8 +359,65 @@
   }
 }
 @container gallery-rail (width < 308px) {
-  .gallery-range .range-start span { display: none; }
-  .gallery-range .range-start svg { display: block; }
+  .gallery-range .range-start-label { display: none; }
+  .gallery-range .range-start-icon { display: block; }
+}
+
+/* When paging competes with active filters, use the same two lines as
+   the result count. Keep a short field name and both bounds intact. */
+@container gallery-rail (max-width: 900px) {
+  .gallery-range:has(~ .filter-chip) {
+    gap: 2px;
+    font-size: 12px;
+  }
+  .gallery-range:has(~ .filter-chip) [role="status"] {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    line-height: 14px;
+  }
+  .gallery-range:has(~ .filter-chip) .range-start-label { display: none; }
+  .gallery-range:has(~ .filter-chip) .range-start-icon { display: block; }
+  .gallery-range:has(~ .filter-chip) .range-previous { min-width: 94px; padding-inline: 4px; }
+  .gallery-range ~ .filter-chip:has(.filter-bounds) {
+    flex-shrink: 0;
+    & .filter-summary { display: grid; }
+    & .filter-field { max-width: min(20ch, 60cqi); }
+  }
+}
+@container gallery-rail (width < 235px) {
+  .gallery-range:has(~ .filter-chip) .range-previous {
+    min-width: 58px;
+    width: 58px;
+    white-space: normal;
+    line-height: 14px;
+    font-size: 12px;
+    gap: 2px;
+  }
+}
+
+/* Give a set of scores the same two-line layout when the result count
+   or Clear all leaves little room. A lone filter can stay on one line. */
+.grid-top-rail:has(.gallery-range, .filter-chip + .filter-chip) .filter-chip:has(.filter-bounds) {
+  @container gallery-rail (max-width: 900px) {
+    padding-inline: 6px;
+    gap: 4px;
+    & .filter-summary { justify-items: center; min-width: 5ch; }
+  }
+  @container gallery-rail (max-width: 590px) {
+    /* Only shorten fields with a distinguishing word or run number. */
+    &:not(:has(.compact-label)) { flex-shrink: 0; }
+    & .filter-summary { display: grid; }
+    & .filter-field { min-width: min-content; }
+    & .filter-bounds { min-width: max-content; }
+  }
+  @container gallery-rail (max-width: 480px) {
+    padding-inline: 4px;
+    gap: 2px;
+  }
+  @container gallery-rail (max-width: 270px) {
+    padding-inline: 3px 1px;
+  }
 }
 
 .gallery-notice[data-updates] {
@@ -313,8 +445,8 @@
 }
 
 @media (max-width: 900px), (pointer: coarse) {
-  .grid-shell { --stack-height: 44px; }
-  .grid-top-stack { padding-inline: 6px; }
+  .app-shell { --stack-height: 44px; }
+  .grid-top-stack { padding-inline: 6px; --rail-step: 28px; }
   .gallery-tool { min-width: 40px; height: 40px; }
   .gallery-tool:focus-visible { outline-offset: -2px; }
 }
@@ -343,6 +475,7 @@
 }
 .sidebar-pane[data-side="left"] { left: 0; }
 .sidebar-pane[data-side="right"] { right: 0; }
+.sidebar-pane[data-temporary="false"] > .sidebar-heading { display: none; }
 .sidebar-heading {
   display: flex;
   align-items: center;
@@ -415,41 +548,44 @@
   height: calc(max(16px, 1lh) + 1lh + 8px);
 }
 .thumb-caption {
+  --caption-inset: 2px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 5px 2px 0;
+  padding: 5px var(--caption-inset) 0;
   text-align: center;
   color: var(--text-secondary);
 }
 .thumb-filename {
   display: block;
-  color: var(--text);
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
   max-width: 100%;
-  font-weight: 500;
+  font-weight: 450;
   font-size: 12px;
   line-height: max(16px, 1lh);
 }
 /* Let an optional suffix wrap out of the single visible line as a unit.
    A short name that fits still gets its extension, even on a portrait. */
-.thumb-sequence {
+.thumb-sequence, .thumb-prefix {
   flex-wrap: wrap;
   align-items: baseline;
   justify-content: center;
   height: 1lh;
   overflow: clip;
 }
+/* Keep a short basename prefix such as /sample_ beside its number
+   whenever that still leaves space for the distinguishing folder. */
+.thumb-prefix { display: flex; min-width: 0; }
+.thumb-prefix > .filename-start { flex: 1 1 5ch; max-width: max-content; }
 .thumb-sequence-stem {
   display: flex;
-  flex: 1 1 7ch;
+  flex: 1 1 12ch;
   min-width: 0;
   max-width: max-content;
   align-items: baseline;
 }
-.thumb-sequence[data-has-folder] .thumb-sequence-stem { flex-basis: 12ch; }
 .thumb-sequence .filename-ending {
   flex: none;
   max-width: 100%;
@@ -472,12 +608,21 @@
   white-space: nowrap;
   color: var(--muted);
 }
+/* Fill from the rating back to the score and finally the dimensions.
+   Only complete values fit on the visible line. */
 .thumb-details {
   display: flex;
+  flex-flow: row-reverse wrap;
+  flex: none;
   align-items: baseline;
+  align-content: flex-start;
+  justify-content: center;
   max-width: 100%;
+  height: max(15px, 1lh);
   gap: 6px;
+  overflow: clip;
 }
+.thumb-details .thumb-dimensions { flex: none; }
 .thumb-rating, .thumb-score {
   display: inline-flex;
   align-items: center;
@@ -488,20 +633,15 @@
   font-variant-numeric: tabular-nums;
 }
 .thumb-rating { color: var(--star-active); }
-/* Put the score first in the flex flow so the optional dimensions drop
-   below the visible line as a unit when a score needs the whole width. */
 .thumb-caption[data-metric] { container: metric-caption / inline-size; }
+/* Use the full tile for scores. A wider tile must not lose a value when
+   filename padding or the space beside a star increases. */
 .thumb-metric {
-  flex-flow: row-reverse wrap;
-  align-content: flex-start;
-  flex: none;
-  gap: 4px 9px;
-  height: max(15px, 1lh);
-  justify-content: center;
-  overflow: clip;
+  width: calc(100% + 2 * var(--caption-inset));
+  max-width: none;
+  gap: 4px clamp(4px, 25cqi - 25px, 9px);
 }
-.thumb-metric .thumb-dimensions { flex: none; }
-.thumb-score { display: var(--score-visibility, inline-flex); }
+.thumb-measurement { display: inline-flex; flex: none; }
 .thumb-metric-name {
   display: none;
   color: var(--muted);
@@ -515,7 +655,6 @@
 }
 .gallery-grid[data-compact-captions] .thumb-caption {
   flex-direction: row;
-  justify-content: space-between;
   gap: 8px;
   padding: 0;
   text-align: left;
@@ -529,63 +668,80 @@
   .thumb-dimensions, .thumb-metric-name { font-size: 11px; }
 }
 @container (width < 112px) {
-  .thumb-caption { padding-inline: 0; }
+  .thumb-caption { --caption-inset: 0px; }
   .thumb-filename { font-size: 11px; }
   .thumb-details { gap: 4px; }
+  .gallery-grid[data-compact-captions] .thumb-caption { gap: 4px; }
 }
 .gallery-grid[data-compact-captions] :is(.thumb-details, .thumb-dimensions) { flex: none; font-size: 11px; }
 /* The active sort is named once in the toolbar. In the compact toolbar it
    lives in a menu, so identify the measurement in place of dimensions. */
 .gallery-grid[data-compact-captions] .thumb-metric .thumb-dimensions { display: none; }
-/* Keep at least eight characters for the name. If the score can't fit
-   beside it, let the whole detail wrap out of the single visible line. */
+/* Reserve the filename first. A rating can still fit beside it when the
+   entire measurement would wrap out of the single visible line. */
+.gallery-grid[data-compact-captions] .thumb-metric { display: contents; }
 .gallery-grid[data-compact-captions] .thumb-caption[data-metric] {
   flex-wrap: wrap;
   align-content: flex-start;
-  gap: 6px;
   overflow: clip;
 }
 .gallery-grid[data-compact-captions] .thumb-caption[data-metric] .thumb-filename {
   flex: 1 1 8ch;
   min-width: 0;
+  max-width: max-content;
   line-height: max(24px, 1lh + 4px);
 }
-/* Keep the second line consistent across a dense grid. Give the score
-   priority over dimensions and hide it as a unit if it would clip. */
-@container metric-caption (width < 23ch) {
-  .thumb-metric .thumb-dimensions { display: var(--size-visibility, none); }
+/* A rating or filename already pushes an oversized measurement to the next
+   line. Otherwise start with a zero-width slot for dimensions. It fills the
+   line only when the complete score has to wrap. */
+.thumb-metric .thumb-dimensions { display: none; }
+:where(.gallery-grid:not([data-compact-captions])) .thumb-metric:where(:not(:has(.thumb-rating))) {
+  column-gap: 0;
+  &::before { content: ''; height: 100%; align-self: flex-start; }
+  & .thumb-measurement { flex-basis: 100%; min-width: min-content; justify-content: center; }
+  & .thumb-dimensions { display: block; order: -1; flex: 1 0 0px; min-width: 0; }
 }
-@container metric-caption (width < 7.5ch) {
-  .thumb-metric { --score-visibility: none; }
-}
-@container metric-caption (width < 11ch) {
-  .thumb-metric:not([data-length="brief"]) { --score-visibility: none; }
-}
-@container metric-caption (width < 18ch) {
-  .thumb-metric:is([data-length="medium"], [data-length="long"]) { --score-visibility: none; --size-visibility: block; }
-}
-@container metric-caption (width < 28ch) {
-  .thumb-metric[data-length="long"] { --score-visibility: none; --size-visibility: block; }
+@media (width >= 640px) {
+  /* Show dimensions last if the row can hold both. */
+  @container metric-caption (width >= 23ch) {
+    .thumb-metric:not([data-long-score]) {
+      column-gap: 9px;
+      &::before { content: none; }
+      & .thumb-measurement { flex-basis: auto; }
+      & .thumb-dimensions { display: block; order: 0; flex: none; }
+    }
+  }
+  @container metric-caption (width >= 28ch) {
+    .thumb-metric {
+      column-gap: 9px;
+      &::before { content: none; }
+      & .thumb-measurement { flex-basis: auto; }
+      & .thumb-dimensions { display: block; order: 0; flex: none; }
+    }
+  }
 }
 @media (width < 640px) {
-  .thumb-metric { flex-wrap: nowrap; gap: 4px; }
-  .thumb-metric .thumb-dimensions { display: var(--size-visibility, none); }
-  .thumb-metric-name { display: var(--score-visibility, block); }
-  .gallery-grid[data-compact-captions] .thumb-metric { max-width: none; }
+  .thumb-metric:has(.thumb-rating) { gap: 4px; }
+  .thumb-measurement {
+    display: grid;
+    grid-template-columns: minmax(5ch, max-content) max-content;
+    align-items: center;
+    gap: 4px;
+  }
+  .thumb-rating + .thumb-measurement { flex: 1 1 min-content; max-width: max-content; }
+  .thumb-metric-name { display: block; }
+  /* In a 5ch slot the run number may need the space that the picker
+     reserves for an ellipsis. Let the first letter give way to it. */
+  .thumb-metric-name .compact-label[data-keep] > [data-text] {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .thumb-metric-name [data-text]:not(.compact-label-key)::before { content: "\200b" attr(data-text); }
+  /* Clip long runs from the start. Keep separators such as "_089" in order. */
+  .thumb-metric-name[data-number] .compact-label-key { direction: rtl; }
+  .thumb-metric-name[data-number]:dir(ltr) .compact-label-key::before { direction: ltr; unicode-bidi: isolate; }
+  .gallery-grid[data-compact-captions] .thumb-measurement { flex: none; }
   .gallery-grid[data-compact-captions] .thumb-metric-name { max-width: max(8ch, 34cqi); }
-  /* With Sort in the menu, the field must fit alongside its score. */
-  @container metric-caption (width < 12ch) {
-    .thumb-metric { --score-visibility: none; --size-visibility: block; }
-  }
-  @container metric-caption (width < 16ch) {
-    .thumb-metric:not([data-length="brief"]) { --score-visibility: none; --size-visibility: block; }
-  }
-  @container metric-caption (width < 23ch) {
-    .thumb-metric:is([data-length="medium"], [data-length="long"]) { --score-visibility: none; --size-visibility: block; }
-  }
-  @container metric-caption (width < 33ch) {
-    .thumb-metric[data-length="long"] { --score-visibility: none; --size-visibility: block; }
-  }
 }
 @container metric-caption (width < 11ch) {
   .thumb-metric .thumb-dimensions { display: none; }
@@ -620,10 +776,9 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding-block: 8px;
+  padding-block: 4px 8px;
   gap: 6px;
-  background: var(--surface-overlay);
-  border-right: 1px solid var(--border);
+  background: var(--panel);
   overflow-y: auto;
   scrollbar-width: none;
 }
@@ -642,6 +797,8 @@
   color: var(--accent-hover);
   background: var(--accent-muted);
 }
+.rail-button[aria-pressed="true"] svg { stroke-width: 2.4; }
+.rail-button[aria-pressed="true"] .lucide-folder { fill: currentColor; stroke-width: 1.5; }
 .rail-button:is([aria-pressed="true"], [aria-expanded="true"]):hover,
 .gallery-tool[aria-pressed="true"]:hover,
 .tree-row[aria-selected="true"]:hover,
@@ -664,6 +821,21 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* In a tight prefix the ellipsis must replace even the first digit.
+   Otherwise the two visible ends can look like a different ID. */
+.folder-name > span:first-child:not(:only-child)::before,
+.thumb-sequence-stem .filename-start:not(:empty)::before {
+  content: '';
+  display: inline-block;
+}
+/* If the number alone exceeds the slot, keep the last digits. */
+.folder-name > span + span {
+  flex: none;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  direction: rtl;
+}
 .tree-row {
   position: relative;
   display: grid;
@@ -673,7 +845,7 @@
   height: 32px;
   padding-left: min(var(--tree-depth) * 10px, 16%);
   border-radius: 6px;
-  color: var(--text);
+  color: var(--text-secondary);
   font-size: 13px;
   cursor: pointer;
 }
@@ -682,11 +854,18 @@
   justify-self: start;
   max-width: 100%;
 }
-/* Keep the action and count anchored. An unvisited folder can use the
-   empty count column for its name without moving either control. */
+/* Let names use spare room without moving the count or action column.
+   Keep a gap between a trailing run number and the item count. */
 .tree-row .folder-name:has(+ .tree-row-count:empty) { grid-column-end: 4; }
-.tree-row:hover { background: var(--hover); }
-.tree-row:focus-visible { outline-offset: -2px; }
+@container (width > 180px) {
+  .tree-row[data-short-count] .folder-name {
+    grid-column-end: 4;
+    max-width: calc(100% - 3.5ch);
+    position: relative;
+  }
+}
+.tree-row:hover { color: var(--text); background: var(--hover); }
+.tree-row:focus-visible { color: var(--text); outline-offset: -2px; }
 .tree-row[aria-selected="true"] { color: var(--accent-hover); background: var(--accent-muted); }
 @media (forced-colors: active) {
   .tree-row[aria-current] .folder-name span { text-decoration: underline; text-underline-offset: 3px; }
@@ -706,6 +885,7 @@
 .tree-row[aria-current] .tree-expand-btn:enabled svg { fill: currentColor; }
 .tree-row-count {
   grid-area: 1 / 3;
+  margin-inline-start: 5px;
   width: 7ch;
   min-height: 18px;
   overflow: hidden;
@@ -724,11 +904,13 @@
 /* The current folder keeps its menu visible. Reserve the same space on
    other rows so counts and labels stay put when the pointer moves. */
 @media (hover: hover) and (not (any-pointer: coarse)) {
-  .tree-row:not(:hover, :focus-within, [aria-current]) .tree-row-action-btn[aria-expanded="false"] {
-    opacity: 0;
-  }
+  .tree-row .tree-row-action-btn[aria-expanded="false"] { opacity: 0; }
+  .tree-row[aria-current] .tree-row-action-btn,
+  .tree-row:hover .tree-row-action-btn,
+  .tree-row:focus-within .tree-row-action-btn { opacity: 1; }
 }
 @media (pointer: coarse) {
+  .tool-rail { padding-block-start: 2px; }
   .rail-button { height: 42px; width: 42px; }
   .tree-row {
     height: 44px;
@@ -758,10 +940,11 @@
   display: flex;
   flex-direction: column;
   flex: 0 1 auto;
-  max-height: 50%;
+  /* Fit the heading, one touch row and Show more while leaving room for the tree. */
+  max-height: clamp(50%, 131px, 76%);
   overflow-y: auto;
   padding: 0 6px 2px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-subtle);
 }
 .smart-folders[hidden], .smart-folders form[hidden] { display: none; }
 .smart-folders:has(form:not([hidden])) { max-height: 76%; }
@@ -777,8 +960,8 @@
   padding-left: 6px;
   min-height: 42px;
 }
-.smart-folders h2 { font-size: 13px; font-weight: 600; }
-.smart-folders .gallery-tool { padding-inline: 6px; }
+.smart-folders h2 { color: var(--text-secondary); font-size: 13px; font-weight: 600; }
+.smart-folders .gallery-tool { font-weight: 400; padding-inline: 6px; }
 .smart-folders .gallery-tool:enabled { color: var(--text-secondary); }
 .smart-folders > header [role="alert"] { line-height: 16px; }
 .smart-folders > header button[aria-disabled="true"] { color: var(--muted); cursor: progress; }
@@ -787,8 +970,9 @@
 .smart-folders form p { font-size: 12px; line-height: 16px; }
 .smart-folder-feedback { min-height: 16px; }
 .smart-folders form .btn { padding-inline: 6px; }
-.smart-folders form .btn-primary { display: grid; min-width: 94px; }
-.smart-folders form .btn-primary > span { grid-area: 1 / 1; }
+.smart-folders form .btn-primary { min-width: 94px; }
+.smart-folder-label { display: grid; }
+.smart-folder-label > span { grid-area: 1 / 1; }
 @media (max-height: 390px) {
   .smart-folders:has(form:not([hidden])) { max-height: 100%; }
   .smart-folders form { gap: 4px; margin-block: 0 6px; }
@@ -829,6 +1013,24 @@
 @container (max-width: 236px) {
   .smart-folders > header .gallery-tool span { display: none; }
   .smart-folders > header { padding-left: 2px; }
+}
+@media (max-height: 319px) {
+  .smart-folders:has(form:not([hidden])) > header:has(h2) { display: none; }
+  .smart-folders form { grid-template-columns: auto minmax(0, 1fr); align-items: center; }
+  .smart-folders form > :is(p, div) { grid-column: 1 / -1; }
+  /* Share the heading row with Show more and keep scrolling inside the list. */
+  .smart-folders:has(.saved-views):not(:has(form)) {
+    display: grid;
+    grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) auto;
+    column-gap: 4px;
+    max-height: clamp(76px, 100% - 48px, 131px);
+  }
+  .smart-folders > .gallery-tool { grid-area: 1 / 2; align-self: center; }
+  .smart-folders:not(:has(form)) .saved-views { grid-column: 1 / -1; min-height: 0; }
+  @container (width < 364px) {
+    .smart-folders:has(> button[aria-expanded]) > header .gallery-tool svg { display: block; }
+    .smart-folders:has(> button[aria-expanded]) > header .gallery-tool span { display: none; }
+  }
 }
 
 .gallery-status {

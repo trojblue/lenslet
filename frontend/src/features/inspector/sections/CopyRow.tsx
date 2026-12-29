@@ -10,14 +10,15 @@ interface CopyRowProps {
   value: string
   copyText?: string
   copied: boolean
-  onCopy: (text: string) => void
+  onCopy: ((text: string) => void) | null
   source?: string
   kind?: 'quick' | 'path' | 'annotation' | 'score'
   highlighted?: boolean
+  busy?: boolean
 }
 
 export function CopyRow({
-  id, label, value, copyText = value, copied, onCopy, source, kind, highlighted,
+  id, label, value, copyText = value, copied, onCopy, source, kind, highlighted, busy,
 }: CopyRowProps): JSX.Element {
   const valueId = useId()
   const actionId = `${valueId}-copy`
@@ -32,13 +33,15 @@ export function CopyRow({
     className: 'ui-kv-row inspector-copy-value',
     title: fullValue ?? value,
   }
+  const Label = onCopy ? 'span' : 'dt'
+  const Value = onCopy ? 'span' : 'dd'
   const content = (
     <>
-      <span className={`ui-kv-label ${quick ? 'quick-view-label' : 'inspector-value-clamp'}`} title={source} data-clamp>
+      <Label className={`ui-kv-label ${quick ? 'quick-view-label' : 'inspector-value-clamp'}`} title={source} data-clamp>
         {quick && !expanded ? label : <bdi><PathText text={label} kind="field" /></bdi>}
-      </span>
+      </Label>
       {' '}
-      <span
+      <Value
         id={valueId}
         data-clamp
         data-kind={kind}
@@ -47,8 +50,8 @@ export function CopyRow({
         {value && kind === 'path' && expanded
           ? <bdi><PathText text={value} kind="path" /></bdi>
           : value || '—'}
-      </span>
-      {copied && <Check size={14} aria-hidden className="inspector-copied" />}
+      </Value>
+      {onCopy && copied && <Check size={14} aria-hidden className="inspector-copied" />}
     </>
   )
   return (
@@ -57,10 +60,13 @@ export function CopyRow({
       className="inspector-copy-row"
       data-inspector-row-id={id}
       data-highlighted={highlighted || undefined}
+      aria-busy={busy || undefined}
       data-clipped={clipped || undefined}
       data-expanded={expanded || undefined}
     >
-      {kind === 'annotation' ? (
+      {!onCopy ? (
+        <dl className="ui-kv-row inspector-static-value" tabIndex={-1}>{content}</dl>
+      ) : kind === 'annotation' ? (
         <SelectableCopy {...action} copy={() => onCopy(copyText)}>{content}</SelectableCopy>
       ) : (
         <button
@@ -88,7 +94,7 @@ export function CopyRow({
           <ChevronDown className="disclosure-caret" size={16} aria-hidden />
         </button>
       )}
-      <span className="sr-only" role="status">{copied ? `${label} copied` : ''}</span>
+      {onCopy && <span className="sr-only" role="status">{copied ? `${label} copied` : ''}</span>}
     </div>
   )
 }

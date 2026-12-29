@@ -36,6 +36,7 @@ def create_table_app(
             path_column=options.path_column,
             show_source=options.show_source,
             skip_dimension_probe=options.skip_dimension_probe,
+            probe_remote_dimensions=options.probe_remote_dimensions,
             allow_local=options.allow_local,
             source_refresh_tracker=source_refresh_tracker,
         ),

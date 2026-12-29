@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from dataclasses import replace
+from functools import lru_cache
 from typing import Any, Callable, Iterable, Mapping, cast
 
 from fastapi import HTTPException, Request
@@ -24,7 +26,7 @@ from ..browse.query import (
     is_derived_metric_key,
     query_dependency_manifest,
 )
-from ..browse.ratings import normalize_rating, rating_bucket, rating_counts
+from ..browse.ratings import normalize_rating, rating_counts
 from ..diagnostics import request_phase
 from ..metrics import HistogramDomain, histogram_summary, normalize_metric_mapping
 from ..media_errors import MediaDecodeError, MediaError, MediaReadError
@@ -37,12 +39,13 @@ from .cache.browse import (
     RecursiveCachePersistStatus,
     RecursiveCachedItemSnapshot,
 )
-from .metadata import read_jpeg_info, read_png_info, read_webp_info
+from .metadata import ImageMetadataInput, read_jpeg_info, read_png_info, read_webp_info
 from .context import get_request_context
 from .generation import build_browse_generation_token
 from .hotpath import HotpathTelemetry
-from .media import media_failure_to_http_error
+from .media import media_failure_to_http_error, resolve_local_file_path
 from .models import (
+    BROWSE_QUERY_DEFAULT_LIMIT,
     BrowseFolderEntryPayload,
     BrowseFolderPayload,
     BrowseItemPayload,
@@ -72,15 +75,17 @@ from ..storage.base import (
     BrowseQueryStorage,
     BrowseStorage,
     BrowseWindowStorage,
+    MediaStorage,
     RecursiveLimitStorage,
     SearchStorage,
     SidecarState,
     SidecarStorage,
 )
+from ..storage.image_header import HeaderCapture
 from ..storage.search_text import build_search_haystack, sidecar_source_fields
 from ..storage.sidecar_state import sidecar_version
 from ..storage.table.row_store import TableRowViewItem
-from ..storage.table.storage import TableStorage
+from ..storage.table.storage import TableBrowseIndex, TableStorage
 
 
 BrowseItemRecord = BrowseItem | RecursiveCachedItemSnapshot
@@ -94,6 +99,14 @@ def storage_from_request(request: Request) -> BrowseAppStorage:
 def check_image_column(storage: TableStorage, request: Request) -> None:
     expected = request.headers.get("x-lenslet-image-column")
     if expected is not None and expected != storage.source_column_id:
+        raise HTTPException(409, "image_column_changed")
+
+
+def check_image_publication(storage: BrowseAppStorage, request: Request) -> None:
+    # The same column can be active again by the time a delayed edit
+    # reaches us. Compare while resolve_image_edit still pins that source.
+    expected = request.headers.get("x-lenslet-image-publication")
+    if expected is not None and (not isinstance(storage, TableStorage) or expected != storage.source_generation.hex):
         raise HTTPException(409, "image_column_changed")
 
 
@@ -120,11 +133,27 @@ def ensure_image(storage: BrowseStorage, path: str) -> None:
         raise HTTPException(400, str(exc)) from exc
 
 
-def resolve_image_request(path: str, request: Request, *, for_write: bool = False) -> tuple[BrowseAppStorage, str]:
-    storage = storage_from_request(request) if for_write else read_storage_from_request(request)
+def _resolved_image_path(storage: BrowseAppStorage, path: str) -> str:
     resolved_path = canonical_path(path)
     ensure_image(storage, resolved_path)
-    return storage, resolved_path
+    return resolved_path
+
+
+def resolve_image_request(path: str, request: Request) -> tuple[BrowseAppStorage, str]:
+    storage = read_storage_from_request(request)
+    return storage, _resolved_image_path(storage, path)
+
+
+@contextmanager
+def resolve_image_edit(path: str, request: Request) -> Iterator[tuple[BrowseAppStorage, str, str | None]]:
+    storage = storage_from_request(request)
+    table = storage if isinstance(storage, TableStorage) else None
+    # A switch can reuse this path. Hold the source through the cache
+    # lookup and in-memory commit, but release it before any disk flush.
+    with table.pin_source_for_edit() if table is not None else nullcontext():
+        if table is not None:
+            check_image_column(table, request)
+        yield storage, _resolved_image_path(storage, path), table.source_column_id if table is not None else None
 
 
 def build_sidecar(storage: SidecarStorage, path: str) -> Sidecar:
@@ -140,13 +169,34 @@ def build_sidecar_from_state(storage: SidecarStorage, path: str, sidecar_state: 
     return sidecar.model_copy(update=enrichment)
 
 
-def build_image_metadata(storage: BrowseStorage, path: str) -> ImageMetadataResponse:
+def _metadata_source(
+    storage: MediaStorage, path: str, fmt: str,
+) -> tuple[ImageMetadataInput, HeaderCapture | None]:
+    local = resolve_local_file_path(storage, path, require_regular=True)
+    if local is not None:
+        return local[0], None
+    cached = getattr(storage, "cached_image_header", None)
+    header = cached(path) if cached else None
+    if header and header.format == fmt:
+        return header, None
+    # A disk thumbnail has no embedded metadata. When the Inspector opens
+    # the original first, use the same bounded capture as a fresh render.
+    read_remote = getattr(storage, "read_remote_metadata", None)
+    remote = read_remote(path, fmt) if read_remote else None
+    if remote is not None:
+        return io.BytesIO(remote.data), remote.capture
+    return io.BytesIO(storage.read_bytes(path)), None
+
+
+def build_image_metadata(storage: MediaStorage, path: str) -> ImageMetadataResponse:
     mime = storage.guess_mime(path)
-    if mime not in ("image/png", "image/jpeg", "image/webp"):
+    reader = {"image/png": read_png_info, "image/jpeg": read_jpeg_info, "image/webp": read_webp_info}.get(mime)
+    if reader is None:
         raise HTTPException(415, "metadata reading supports PNG, JPEG, and WebP images only")
 
+    fmt = mime.removeprefix("image/")
     try:
-        raw = storage.read_bytes(path)
+        source, capture = _metadata_source(storage, path, fmt)
     except HTTPException:
         raise
     except (FileNotFoundError, MediaError) as exc:
@@ -155,21 +205,24 @@ def build_image_metadata(storage: BrowseStorage, path: str) -> ImageMetadataResp
         raise media_failure_to_http_error(MediaReadError.from_exception(path, exc)) from exc
 
     try:
-        if mime == "image/png":
-            meta = read_png_info(io.BytesIO(raw))
-            fmt = "png"
-        elif mime == "image/jpeg":
-            meta = read_jpeg_info(io.BytesIO(raw))
-            fmt = "jpeg"
-        else:
-            meta = read_webp_info(io.BytesIO(raw))
-            fmt = "webp"
+        meta = reader(source, capture=capture)
     except HTTPException:
         raise
+    except FileNotFoundError as exc:
+        raise media_failure_to_http_error(exc) from exc
+    except OSError as exc:
+        raise media_failure_to_http_error(MediaReadError.from_exception(path, exc)) from exc
     except Exception as exc:  # pragma: no cover - unexpected parse errors
         raise media_failure_to_http_error(MediaDecodeError.from_exception(path, exc)) from exc
 
     return ImageMetadataResponse(path=path, format=fmt, meta=meta)
+
+
+# Adjusting an interval often brings back much of the preceding page.
+# Reuse only UTC timestamp formatting, independent of identity and access.
+@lru_cache(maxsize=2 * BROWSE_QUERY_DEFAULT_LIMIT)
+def _added_at(mtime: float) -> str | None:
+    return datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat() if mtime > 0 else None
 
 
 def build_item_payload(
@@ -204,10 +257,7 @@ def build_item_payload(
         direct_browser_preferred=bool(url),
         local_streaming_available=policy_source is not None and not url,
     )
-    added_at = None
-    mtime = float(getattr(cached, "mtime", 0) or 0)
-    if mtime > 0:
-        added_at = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+    added_at = _added_at(float(getattr(cached, "mtime", 0) or 0))
     return BrowseItemPayload(
         path=canonical,
         name=cached.name,
@@ -229,6 +279,32 @@ def build_item_payload(
         metric_labels=metric_labels or None,
         categoricals=categoricals or None,
         original_media=original_media.to_payload(),
+    )
+
+
+def build_browse_item(
+    storage: BrowseAppStorage, cached: BrowseItemRecord, *, show_source: bool = True,
+) -> BrowseItemPayload:
+    """Use the captured row for queries and live annotations for ordinary listings."""
+    if (
+        isinstance(storage, TableStorage)
+        and isinstance(cached, TableRowViewItem)
+        and cached.sidecar_snapshot is not None
+    ):
+        return build_table_query_item_payload(cached, show_source=show_source)
+    if isinstance(storage, TableStorage) and isinstance(cached, RecursiveCachedItemSnapshot):
+        # A recursive listing can outlive a measurement made on inspection.
+        # Read the pinned column's live media fields without probing the file.
+        width, height = storage.get_dimensions(cached.path)
+        size = storage.size(cached.path)
+        if (width, height, size) != (cached.width, cached.height, cached.size):
+            cached = replace(cached, width=width, height=height, size=size)
+    sidecar_state = storage.get_sidecar_readonly(cached.path)
+    return build_item_payload(
+        cached,
+        sidecar_state,
+        show_source=show_source,
+        categoricals=categoricals_for_cached_item(storage, cached),
     )
 
 
@@ -259,10 +335,7 @@ def build_table_query_item_payload(
         size=cached.size,
         has_thumbnail=True,
         has_metadata=True,
-        added_at=(
-            datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
-            if mtime > 0 else None
-        ),
+        added_at=_added_at(mtime),
         version=sidecar_version(sidecar_state),
         star=normalize_rating(sidecar_state.get("star")),
         notes=sidecar_state.get("notes", ""),
@@ -887,7 +960,13 @@ def _load_folder_index(storage: BrowseStorage, canonical: str, *, recursive: boo
         raise HTTPException(404, "folder not found") from exc
 
 
+def _folder_payloads(entries: Iterable[BrowseQueryFolderEntry]) -> list[BrowseFolderEntryPayload]:
+    return [BrowseFolderEntryPayload(name=entry.name, kind=entry.kind) for entry in entries]
+
+
 def _folder_entries(storage: BrowseStorage, index: Any) -> list[BrowseFolderEntryPayload]:
+    if isinstance(index, TableBrowseIndex):
+        return _folder_payloads(index.folder_entries)
     return [
         BrowseFolderEntryPayload(
             name=name,
@@ -1113,6 +1192,8 @@ def _query_result_payload(
             path=result.path,
             generated_at=result.generated_at,
             generation_token=result.generation_token,
+            order_token=result.order_token,
+            adjusted_order_token=result.adjusted_order_token,
             request_token=result.request_token,
             analysis_query_key=browse_analysis_query_key(spec),
             scope_total=result.scope_total,
@@ -1121,10 +1202,7 @@ def _query_result_payload(
             limit=result.limit,
             items=items,
             window_positions=list(result.window_positions),
-            folders=[
-                BrowseFolderEntryPayload(name=folder.name, kind=folder.kind)
-                for folder in result.folders
-            ],
+            folders=_folder_payloads(result.folders),
             metric_keys=list(result.metric_keys),
             categorical_keys=list(result.categorical_keys),
             derived_metric_status=_derived_metric_status_payload(result.derived_metric_status),
@@ -1285,17 +1363,16 @@ def _fallback_browse_query_result(
         records, spec, metric_keys=available_metric_keys, categorical_keys=available_categorical_keys,
     )
     generation = build_browse_generation_token(storage)
-    if "star" in query_dependency_manifest(spec).fields:
-        # Generic backends have no table rating revision. The materialized
-        # scope supplies one byte per image, shared by all pages of the query.
-        stars = bytes(rating_bucket(record.star) for record in records)
-        generation += f"|ratings={hashlib.sha256(stars).hexdigest()[:24]}"
+    if evaluation.order_token:
+        generation += f"|{evaluation.order_token}"
     if evaluation.derived_metric_status.key:
         available_metric_keys.add(evaluation.derived_metric_status.key)
     return BrowseQueryResult(
         path=spec.path,
         generated_at=index.generated_at,
         generation_token=generation,
+        order_token=evaluation.order_token or generation,
+        adjusted_order_token=evaluation.adjusted_order_token,
         request_token=browse_query_request_token(spec),
         scope_total=scope_total,
         filtered_total=evaluation.filtered_total,

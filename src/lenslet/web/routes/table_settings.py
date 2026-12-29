@@ -6,6 +6,7 @@ from fastapi import FastAPI, HTTPException, Request
 
 from ...media_errors import RemoteMediaReadError
 from ...storage.table.storage import TableSourceColumnState, TableStorage
+from ..auth import request_can_switch_table_source
 from ..context import get_request_context
 from ..media import media_failure_to_http_error
 from ..models import (
@@ -20,6 +21,7 @@ def _payload_from_state(state: TableSourceColumnState) -> TableSourceColumnsPayl
         enabled=state.enabled,
         current=state.current,
         source_column_id=state.source_column_id,
+        source_publication=state.source_publication,
         warning=state.warning,
         columns=[
             TableSourceColumnOptionPayload(
@@ -61,6 +63,8 @@ def register_table_settings_routes(app: FastAPI) -> None:
         storage = context.storage
         if not isinstance(storage, TableStorage):
             raise HTTPException(404, "table source switching is only available in table mode")
+        if not request_can_switch_table_source(request, writes_enabled=context.workspace.can_write):
+            raise HTTPException(403, "Only the gallery owner or an editor can change the image column.")
         with column_lock:
             previous = storage.browse_cache_signature()
             try:

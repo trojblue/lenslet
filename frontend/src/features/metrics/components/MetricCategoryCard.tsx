@@ -1,37 +1,46 @@
+import { useMemo, type ReactNode } from 'react'
 import { FacetOptions, type FacetPositions } from './FacetOptions'
-import type { FilterAST, MetricBounds } from '../../../lib/types'
+import type { BrowseItemPayload, FilterAST, MetricBounds } from '../../../lib/types'
 import { withinMetricBounds } from '../../../lib/metrics'
 import { getMetricRangeFilter } from '../../browse/model/filters'
-import type { FilteredCountState, MetricCategoryBucket } from '../model/metricValues'
+import { withMetricSelection, type FacetScope, type MetricCategoryBucket } from '../model/metricValues'
 import type { FacetFieldState, FacetSelectionSize } from '../model/facetPresentation'
 
 interface MetricCategoryCardProps {
   metricKey: string
   positions?: FacetPositions
   selectionSize?: FacetSelectionSize
+  selectedItems?: BrowseItemPayload[]
   metricLabel?: string
   categories: MetricCategoryBucket[]
   filters: FilterAST
   onChangeRange: (key: string, range: MetricBounds | null) => void
-  showTitle?: boolean
-  filteredState?: FilteredCountState
+  title?: ReactNode
+  scope?: FacetScope
   state?: FacetFieldState
   embedded?: boolean
 }
+
+const optionLabel = (category: MetricCategoryBucket) => category.label
 
 export default function MetricCategoryCard({
   metricKey,
   positions,
   selectionSize,
+  selectedItems,
   metricLabel,
   categories,
   filters,
   onChangeRange,
-  showTitle = false,
-  filteredState = 'ready',
+  title,
+  scope,
   state = 'ready',
   embedded = false,
 }: MetricCategoryCardProps) {
+  const options = useMemo(
+    () => withMetricSelection(categories, metricKey, selectedItems),
+    [categories, metricKey, selectedItems],
+  )
   const activeRange = getMetricRangeFilter(filters, metricKey)
   const displayLabel = metricLabel ?? metricKey
 
@@ -43,14 +52,14 @@ export default function MetricCategoryCard({
       data-metric-category-card={metricKey}
       data-facet-state={displayState}
     >
-      {showTitle && <div className="ui-section-title mb-2" title={displayLabel}>{displayLabel}</div>}
+      {title}
       <FacetOptions
         fieldName={displayLabel}
         fieldKey={metricKey}
         positions={positions}
         selectionSize={selectionSize}
-        options={categories}
-        label={(category) => category.label}
+        options={options}
+        label={optionLabel}
         identifier={(category) => category.code}
         selected={({ code }) => !!activeRange && withinMetricBounds(code, activeRange)}
         toggle={({ code }) => onChangeRange(
@@ -59,7 +68,7 @@ export default function MetricCategoryCard({
         )}
         clear={() => onChangeRange(metricKey, null)}
         active={!!activeRange}
-        filteredState={filteredState}
+        scope={scope}
         state={displayState}
         subject="metric"
       />

@@ -4,7 +4,125 @@ from __future__ import annotations
 
 from typing import Any
 
+from scripts.browser.gui_jitter.fixtures import METRICS_FIXTURE_ROW_COUNT
+from scripts.browser.gui_jitter.metrics_controller import configure_facets, install_facet_controller
 from scripts.browser.gui_jitter.shared import wait_for_grid
+from scripts.smoke_harness import SmokeFailure
+
+
+def open_field_list(page: Any, kind: str, field: str, *, touch: bool = False) -> None:
+    """Check the first expanded frame before scrolling to any other cards."""
+    button = page.locator(f"[data-{kind}-show-all]")
+    button.evaluate("""(button, [kind, field, count]) => {
+      window.__lensletExpandedField = new Promise(resolve => {
+        button.addEventListener('click', () => requestAnimationFrame(() => {
+          const panel = button.closest('[data-metrics-panel]');
+          const list = panel.querySelector('[data-virtual-field-list=' + kind + ']');
+          const card = list?.querySelector('[data-field-key="' + field + '"]');
+          const bounds = list?.getBoundingClientRect();
+          const panelBox = panel.getBoundingClientRect();
+          const box = card?.getBoundingClientRect();
+          const registered = JSON.parse(panel.getAttribute('data-requested-' + kind + '-fields'));
+          const title = card?.querySelector('.ui-section-title')?.textContent;
+          const counts = card?.querySelector('.facet-counts')?.textContent;
+          const plot = card?.querySelector('svg[role=img]');
+          const populated = kind === 'metric'
+            ? plot?.getAttribute('aria-label') === field + ' distribution from 0 to 1'
+              && !!plot.querySelector('rect:not([height="0"])') && card.querySelectorAll('input').length === 2
+            : !!card?.querySelector('button.facet-option');
+          const visible = box?.height > 0 && box.top >= Math.max(bounds.top, panelBox.top) - 1
+            && box.bottom <= Math.min(bounds.bottom, panelBox.bottom) + 1;
+          const image = document.querySelector('.gallery-cell img');
+          const decoded = image?.complete && image.naturalWidth > 0 && image.dataset.thumbnailReveal === 'decoded';
+          resolve(visible && decoded && registered.includes(field) && title === field && populated
+            && counts?.includes(count.toLocaleString()) ? null
+            : {bounds, panelBox, box, title, counts, populated, registered, decoded});
+        }), {once: true});
+      });
+    }""", [kind, field, METRICS_FIXTURE_ROW_COUNT])
+    if touch:
+        button.tap()
+    else:
+        button.click()
+    failure = page.evaluate("window.__lensletExpandedField")
+    if failure:
+        raise SmokeFailure(f"Show all lost {field} on the first painted frame: {failure!r}")
+
+
+def check_category_taps(page: Any, base_url: str, timeout_ms: float) -> None:
+    """The automatic reveal can put the first checkbox where Show all was pressed."""
+    page.set_viewport_size({"width": 360, "height": 740})
+    page.goto(f"{base_url}/?tool=metrics")
+    wait_for_grid(page, timeout_ms)
+    button = page.get_by_role("button", name="Show all categories")
+    if not button.is_visible():
+        page.get_by_role("button", name="Open Metrics and Filters").tap()
+    page.locator("button.facet-option").first.wait_for()
+    x, y = button.evaluate("""button => {
+      const b = button.getBoundingClientRect()
+      return [b.x + b.width / 2, b.y + b.height / 2]
+    }""")
+    open_field_list(page, "categorical", "custom_group", touch=True)
+    page.wait_for_function(
+        """([x, y]) => document.elementFromPoint(x, y)?.closest('button.facet-option')?.title === 'known-0'""",
+        arg=[x, y],
+    )
+    page.touchscreen.tap(x, y)
+    option = page.locator('button.facet-option[title="known-0"]').first
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    if option.get_attribute("aria-pressed") != "false" or "filters=" in page.url:
+        raise SmokeFailure("A second tap on Show all accidentally selected a category")
+    option.tap()
+    page.locator('button.facet-option[title="known-0"][aria-pressed=true]').first.wait_for()
+
+
+def _resize_open_dropdowns(page: Any, base_url: str) -> None:
+    """Keep both a searchable list and a plain list with the panel that opened them."""
+    page.set_viewport_size({"width": 1366, "height": 768})
+    page.goto(f"{base_url}/?tool=derived")
+    cell = page.get_by_role("gridcell").nth(1)
+    cell.locator('img[data-thumbnail-reveal="decoded"]').wait_for()
+    cell.click()
+    page.keyboard.press("Enter")
+    page.locator('img[data-viewer-image="full"]').wait_for()
+    page.get_by_label("Score name", exact=True).fill("draft_score")
+    for field, width in (("key", 639), ("missing", 640)):
+        trigger = page.locator(f'[data-derived-numeric-{field}="0"] button')
+        trigger.press("Enter")
+        page.keyboard.press("End")
+        trigger.evaluate("""button => {
+          const focus = document.activeElement;
+          const list = document.getElementById(button.getAttribute('aria-controls'));
+          const last = list.querySelector('[role=option]:last-child');
+          const image = document.querySelector('img[data-viewer-image="full"]');
+          const source = image.currentSrc;
+          const visible = node => {
+            const box = node.getBoundingClientRect();
+            return [box.top + 2, box.bottom - 2].every(y =>
+              node.contains(document.elementFromPoint(box.left + box.width / 2, y)));
+          };
+          window.__lensletDropdownResize = new Promise(resolve => {
+            const frames = [];
+            window.addEventListener('resize', () => requestAnimationFrame(function capture() {
+              frames.push({
+                focus: document.activeElement === focus && focus.getAttribute('aria-activedescendant') === last.id,
+                trigger: visible(button) && button.ariaExpanded === 'true',
+                option: visible(last) && last.dataset.highlighted === 'true',
+                draft: document.querySelector('[data-derived-score-name]')?.value === 'draft_score',
+                photo: image.isConnected && image.complete && image.naturalWidth > 0 && image.currentSrc === source,
+              });
+              if (frames.length === 3) resolve(frames);
+              else requestAnimationFrame(capture);
+            }), {once: true});
+          });
+        }""")
+        page.set_viewport_size({"width": width, "height": 560})
+        frames = page.evaluate("window.__lensletDropdownResize")
+        if not all(all(frame.values()) for frame in frames):
+            raise SmokeFailure(f"Resizing the score panel lost the {field} menu or its context: {frames!r}")
+        page.keyboard.press("Escape")
+        if not trigger.evaluate("button => document.activeElement === button && button.ariaExpanded === 'false'"):
+            raise SmokeFailure(f"Escape after resize did not return to the score {field} button")
 
 
 def exercise_field_focus(browser: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
@@ -84,6 +202,27 @@ def exercise_field_focus(browser: Any, base_url: str, timeout_ms: float) -> dict
         check_key("Tab", "custom_group", "known-0", following="dataset_from")
         check_key("End", "custom_group", "known-3")
         check_key("Tab", "dataset_from", "gt")
+
+        # Index 24 straddles the first request boundary. Its initial overscan
+        # must stay within one batch, even before the other charts arrive.
+        chosen = "zz_probe_metric_22"
+        page.goto(f"{base_url}/?tool=metrics&metric={chosen}")
+        wait_for_grid(page, timeout_ms)
+        page.locator(f'[data-metric-card-host="{chosen}"] input:enabled').first.wait_for()
+        page.evaluate(_CAPTURE_FIELD_FOCUS)
+        install_facet_controller(page)
+        configure_facets(page, delays={chosen: 250})
+        open_field_list(page, "metric", chosen)
+        page.locator(f'[data-metric-card-host="{chosen}"]:not([inert]) input:enabled').first.wait_for()
+        page.keyboard.press("Tab")
+        check_key("Tab", chosen, "minimum")
+        batches = page.evaluate("""() => ({
+          requests: window.__lensletFacetController.requests.flatMap(r => r.metricFields),
+          registered: JSON.parse(document.querySelector('[data-metrics-panel]').dataset.requestedMetricFields),
+        })""")
+        if len(batches["registered"]) != 24 or sorted(batches["requests"]) != sorted(batches["registered"]):
+            violations.append(f"Show all requested the wrong opening batch for {chosen}: {batches!r}")
+        _resize_open_dropdowns(page, base_url)
         return {"frames": frames, "violations": violations}
     finally:
         page.close()

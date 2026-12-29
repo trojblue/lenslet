@@ -49,26 +49,29 @@ function cacheLocation(value: string): string {
   return value
 }
 
-function TableDetails({ status }: { status: TableLaunchStatusPayload }) {
-  const { dimension_coverage: coverage, original_media_policy: policy } = status
+function TableDetails({ status, current }: { status: TableLaunchStatusPayload, current: boolean }) {
+  // A peer switch can arrive before its statistics. Keep the table facts,
+  // but never pair sizes or media from the old column with the new name.
+  const coverage = current ? status.dimension_coverage : null
+  const policy = current ? status.original_media_policy : null
   const refresh = formatSourceRefresh(status)
-  const origin = policy.redacted_origin
+  const origin = policy?.redacted_origin
   const count = (value: number) => value.toLocaleString()
   return (
-    <dl>
+    <>
       <dt>Table rows</dt><dd>{count(status.source_table_rows)}</dd>
-      {status.skipped_rows.total > 0 && (
+      {current && status.skipped_rows.total > 0 && (
         <><dt>Skipped rows</dt><dd>{count(status.skipped_rows.total)}</dd></>
       )}
-      <dt>Known sizes</dt><dd>{count(coverage.known)} of {count(coverage.total)}</dd>
+      <dt>Known sizes</dt><dd>{coverage ? `${count(coverage.known)} of ${count(coverage.total)}` : '—'}</dd>
       <dt>Size cache</dt><dd>{cacheLocation(status.dimension_cache_policy)}</dd>
       {status.dimension_write_policy !== status.dimension_cache_policy && (
         <><dt>Save sizes to</dt><dd>{cacheLocation(status.dimension_write_policy)}</dd></>
       )}
-      <dt>Original images</dt><dd>{MEDIA_LABELS[policy.mode]}</dd>
+      <dt>Original images</dt><dd>{policy ? MEDIA_LABELS[policy.mode] : '—'}</dd>
       {origin && !origin.startsWith('[') && <><dt>Origin</dt><dd>{origin}</dd></>}
       {refresh && <><dt>Source status</dt><dd>{refresh}</dd></>}
-    </dl>
+    </>
   )
 }
 
@@ -76,12 +79,14 @@ type Props = {
   launchSession?: LaunchSessionPayload | null
   status?: TableLaunchStatusPayload | null
   column?: TableSourceColumnOption | null
+  activeColumn?: string | null
 }
 
-export default function SettingsSource({ launchSession, status, column }: Props) {
+export default function SettingsSource({ launchSession, status, column, activeColumn = status?.source_column }: Props) {
   if (!launchSession && !status) return null
   const copyCommand = launchSession?.copy_command?.trim()
   const table = launchSession?.kind !== 'local_folder' ? status : null
+  const current = activeColumn === table?.source_column
   return (
     <SettingsDetails label="Source details">
       <div className="settings-source-info">
@@ -93,11 +98,16 @@ export default function SettingsSource({ launchSession, status, column }: Props)
             {copyCommand && <CopyCommand key={copyCommand} command={copyCommand} />}
           </>
         )}
-        {table && <TableDetails status={table} />}
+        {table && (
+          <dl aria-busy={!current || undefined}>
+            {!table.can_switch_source && activeColumn && <><dt>Image column</dt><dd>{activeColumn}</dd></>}
+            <TableDetails status={table} current={current} />
+          </dl>
+        )}
         {column && column.sample_usable < column.sample_total && (
           <span>{column.sample_usable} of {column.sample_total} sampled rows contain images.</span>
         )}
-        {table?.warnings.map((warning) => (
+        {current && table?.warnings.map((warning) => (
           <span key={warning}>{warning.replace(/^\[lenslet\]\s*/i, '')}</span>
         ))}
       </div>

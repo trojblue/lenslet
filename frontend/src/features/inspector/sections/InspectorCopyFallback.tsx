@@ -8,14 +8,19 @@ export function InspectorCopyFallback({ text, trigger, onDismiss }: {
   onDismiss: () => void
 }) {
   const panel = useRef<HTMLDivElement>(null)
+  const section = useRef<HTMLElement | null>(null)
   usePopoverDismiss(true, panel, onDismiss)
   useLayoutEffect(() => {
+    section.current = trigger.closest('.inspector-section')
     panel.current?.querySelector('textarea')?.focus({ preventScroll: true })
-  }, [text])
+  }, [text, trigger])
 
   function close() {
     onDismiss()
-    trigger.focus()
+    // A peer may have cleared this row while the manual copy was open.
+    const target = trigger.isConnected ? trigger
+      : section.current?.querySelector<HTMLElement>('.inspector-section-title, .inspector-section-message')
+    target?.focus()
   }
 
   return (

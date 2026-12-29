@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 from .display import is_internal_metric_key
@@ -104,39 +104,32 @@ def categorical_value_too_long(value: object) -> bool:
     return isinstance(value, str) and len(value.strip()) > CATEGORICAL_MAX_VALUE_LENGTH
 
 
-def arrow_array_has_low_cardinality(
-    values: Any,
-    compute: Any,
-    *,
-    max_unique_values: int = CATEGORICAL_MAX_UNIQUE_VALUES,
-    error_types: tuple[type[BaseException], ...] = (
-        AttributeError,
-        ImportError,
-        KeyError,
-        OSError,
-        TypeError,
-        ValueError,
-    ),
-) -> bool:
-    unique_values: set[str] = set()
-    try:
-        unique = compute.unique(values)
-        if len(unique) > max_unique_values + 2:
-            return False
-        raw_values = unique.to_pylist()
-    except error_types:
-        return False
+def categorical_chunks(chunks: Iterator[Any]) -> list[Any]:
+    """Keep the raw chunks for inspection only if the entire column qualifies."""
+    import pyarrow.compute as compute
 
-    for raw_value in raw_values:
-        value = normalize_categorical_value(raw_value)
-        if value is None:
-            if categorical_value_too_long(raw_value):
-                return False
-            continue
-        unique_values.add(value)
-        if len(unique_values) >= max_unique_values:
-            return False
-    return 0 < len(unique_values) < max_unique_values
+    retained = []
+    seen: set[str | None] = set()
+    labels: set[str] = set()
+    # Allow a null and a blank in addition to the distinct values. Apply
+    # both limits across chunks, even when their dictionaries differ.
+    raw_limit = CATEGORICAL_MAX_UNIQUE_VALUES + 2
+    for chunk in chunks:
+        unique = compute.unique(chunk)
+        if len(unique) > raw_limit:
+            return []
+        for value in unique.to_pylist():
+            if value in seen:
+                continue
+            seen.add(value)
+            if len(seen) > raw_limit or categorical_value_too_long(value):
+                return []
+            if (label := normalize_categorical_value(value)) is not None:
+                labels.add(label)
+                if len(labels) >= CATEGORICAL_MAX_UNIQUE_VALUES:
+                    return []
+        retained.append(chunk)
+    return retained if labels else []
 
 
 def infer_categorical_columns(
@@ -262,3 +255,82 @@ def _is_null_scalar(value: object) -> bool:
     if isinstance(value, float):
         return math.isnan(value)
     return False
+
+
+class ArrowCategoricalRows:
+    """The Parquet category projection serves both inspection and indexing."""
+
+    def __init__(self, table: Any) -> None:
+        self._columns = {
+            column: table[column]
+            for column in table.schema.names
+        }
+        self._row_count = table.num_rows
+
+    @property
+    def keys(self) -> tuple[str, ...]:
+        return tuple(self._columns)
+
+    def __call__(self, row_idx: int) -> dict[str, Any]:
+        if row_idx < 0 or row_idx >= self._row_count:
+            return {}
+        return {
+            column: values[row_idx].as_py()
+            for column, values in self._columns.items()
+        }
+
+    def project(
+        self, keys: tuple[str, ...], row_ids: tuple[int, ...],
+    ) -> dict[str, tuple[str | None, ...]] | None:
+        """Decode each category once per Arrow chunk in source-row order."""
+        # Rejected files can leave holes in the source row IDs. Let the
+        # ordinary row reader handle those tables and any reordered input.
+        if len(row_ids) != self._row_count or any(i != row for i, row in enumerate(row_ids)):
+            return None
+        result: dict[str, tuple[str | None, ...]] = {}
+        for key in keys:
+            column = self._columns.get(key)
+            if column is None:
+                return None
+            entries: list[str | None] = []
+            try:
+                for chunk in column.chunks:
+                    encoded = chunk.dictionary_encode()
+                    if len(encoded.dictionary) > CATEGORICAL_MAX_UNIQUE_VALUES + 2:
+                        return None
+                    # Different row groups can use the same index for unrelated labels.
+                    labels = tuple(normalize_categorical_value(v) for v in encoded.dictionary.to_pylist())
+                    entries.extend(labels[i] if i is not None else None for i in encoded.indices.to_pylist())
+            except (AttributeError, IndexError, NotImplementedError, TypeError, ValueError):
+                return None
+            if len(entries) != self._row_count:
+                return None
+            result[key] = tuple(entries)
+        return result
+
+
+def build_categorical_columns(
+    provider: Callable[[int], Mapping[str, object]],
+    keys: tuple[str, ...],
+    row_ids: tuple[int, ...],
+) -> dict[str, tuple[str | None, ...]]:
+    if not keys:
+        return {}
+    if isinstance(provider, ArrowCategoricalRows):
+        projected = provider.project(keys, row_ids)
+        if projected is not None:
+            return projected
+
+    # Scalar reads can allocate a new string for each occurrence of a label.
+    labels: dict[str, str] = {}
+    label_limit = CATEGORICAL_MAX_UNIQUE_VALUES * len(keys)
+    buffers: dict[str, list[str | None]] = {key: [None] * len(row_ids) for key in keys}
+    for slot, row_id in enumerate(row_ids):
+        row = provider(row_id)
+        for key, buffer in buffers.items():
+            value = normalize_categorical_value(row.get(key))
+            if value is not None:
+                if len(labels) < label_limit:
+                    labels.setdefault(value, value)
+                buffer[slot] = labels.get(value, value)
+    return {key: tuple(values) for key, values in buffers.items()}

@@ -120,7 +120,8 @@
   box-shadow: 0 0 0 1px rgb(255 255 255 / 75%);
 }
 
-.compare-divider-hit:is(:hover,:focus-within) :is(.compare-divider-handle,.compare-divider-line) {
+.compare-divider-hit:hover :is(.compare-divider-handle, .compare-divider-line),
+.compare-divider-hit:focus-within :is(.compare-divider-handle, .compare-divider-line) {
   background: var(--accent-hover);
   color: #171717;
 }

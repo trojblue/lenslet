@@ -60,7 +60,8 @@ def _context(
         ),
         policy=TableIndexPolicy(
             allow_local=allow_local,
-            skip_dimension_probe=skip_dimension_probe,
+            probe_local_dimensions=not skip_dimension_probe,
+            probe_remote_dimensions=not skip_dimension_probe,
             skip_local_realpath_validation=True,
         ),
         source_resolver=TableSourceResolver(
@@ -111,7 +112,10 @@ def test_row_store_preserves_http_aliases_duplicates_scope_and_original_rows() -
     assert store.path_for_row_index(2) == "logical/dup-2.jpg"
     assert store.row_index_for_path("/logical/dup-2.jpg") == 2
     assert store.row_to_slot is None
-    assert store.folder_dirs("/") == ("img.metanomaly.co", "logical")
+    assert [(entry.name, entry.kind) for entry in store.folder_entries("/")] == [
+        ("img.metanomaly.co", "branch"),
+        ("logical", "leaf"),
+    ]
     assert store.direct_rows("/logical") == (1, 2)
     assert store.count_in_scope("/logical") == 2
     assert store.rows_in_scope("/logical") == (2, 1)

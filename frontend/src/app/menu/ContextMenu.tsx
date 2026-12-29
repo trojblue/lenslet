@@ -1,4 +1,5 @@
 import { usePopoverDismiss } from '../../shared/hooks/usePopoverDismiss'
+import { useLatestRef } from '../../shared/hooks/useLatestRef'
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import {
   clampMenuPosition,
@@ -31,10 +32,13 @@ interface ContextMenuProps {
 
 export default function ContextMenu({ anchor, items, label, heading, status, busy, fallback, onDismiss }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null)
+  const trigger = 'trigger' in anchor ? anchor.trigger : null
+  const triggerRef = useLatestRef(trigger)
   const headingId = useId()
   const statusId = useId()
   const hasFocusableItems = items.some((item) => !item.disabled || item.pending)
   const showFallback = Boolean(fallback)
+  const dismissIfDetached = useLatestRef(busy || showFallback ? null : onDismiss)
   const [position, setPosition] = useState<{ x: number; y: number; width: number; maxHeight: number }>()
   const ready = !!position
   const handleItemClick = useCallback((item: MenuItem, event: React.MouseEvent<HTMLButtonElement>) => {
@@ -72,7 +76,7 @@ export default function ContextMenu({ anchor, items, label, heading, status, bus
     ))
   }, [anchor, showFallback, heading])
 
-  usePopoverDismiss(true, menuRef, onDismiss)
+  usePopoverDismiss(true, menuRef, onDismiss, triggerRef)
 
   // A pane can move the opener without resizing it. Measure after layout
   // and again when a heading wraps at the clamped width.
@@ -86,15 +90,30 @@ export default function ContextMenu({ anchor, items, label, heading, status, bus
 
   useLayoutEffect(() => {
     if (!ready || !menuRef.current) return
-    const origin = document.activeElement
+    // Safari leaves focus elsewhere after a pointer press. A keyboard
+    // shortcut from a tree row should still return to that row.
+    const focused = document.activeElement
+    const origin = trigger && focused !== trigger.parentElement ? trigger : focused
     const menu = menuRef.current
+    // Don't leave commands beside an unrelated row after scrolling.
+    // Pending exports and manual copies must survive a scroll.
+    let visible = true
+    let observer: IntersectionObserver | undefined
+    if (trigger) {
+      observer = new IntersectionObserver(([entry]) => {
+        visible = entry.isIntersecting
+        if (!visible && menu.isConnected) dismissIfDetached.current?.()
+      })
+      observer.observe(trigger)
+    }
     return () => {
-      if (origin instanceof HTMLElement && origin.isConnected &&
+      observer?.disconnect()
+      if (visible && triggerRef.current === trigger && origin instanceof HTMLElement && origin.isConnected &&
         (menu.contains(document.activeElement) || document.activeElement === document.body)) {
         origin.focus({ preventScroll: true })
       }
     }
-  }, [ready])
+  }, [ready, trigger, triggerRef, dismissIfDetached])
 
   // Keep the pending command focusable. A second Enter after completion must
   // never activate an unrelated first command such as Download or Refresh.
@@ -104,7 +123,7 @@ export default function ContextMenu({ anchor, items, label, heading, status, bus
     const first = menu.querySelector<HTMLElement>(showFallback ? 'textarea' : 'button:not(:disabled)')
     const target = first ?? menu
     target.focus({ preventScroll: true })
-  }, [ready, hasFocusableItems, showFallback])
+  }, [ready, anchor, hasFocusableItems, showFallback])
 
   const handleKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (event.key === 'Tab') {

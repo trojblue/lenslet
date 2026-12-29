@@ -153,6 +153,7 @@ describe('inspector metadata section rendering', () => {
         canWrite
         star={null}
         onSelectStar={noop}
+        readDecision={() => []}
         onApplyConflict={noop}
         onKeepTheirs={noop}
         currentItem={{

@@ -6,11 +6,10 @@ from PIL import Image
 
 from lenslet.media_errors import RemoteMediaNotFoundError, RemoteMediaReadError
 from lenslet.storage.dataset import DatasetStorage
-from lenslet.storage.source.media import MediaReadService
 
 
 @pytest.fixture
-def http_image_url():
+def http_image_url() -> str:
     return "https://example.com/path/cat.jpg"
 
 
@@ -19,21 +18,11 @@ def _make_image(path: Path) -> None:
     Image.new("RGB", (12, 8), color=(44, 88, 132)).save(path, format="JPEG")
 
 
-def _http_response(url: str, status_code: int, payload: bytes = b"") -> httpx.Response:
-    return httpx.Response(
-        status_code,
-        content=payload,
-        request=httpx.Request("GET", url),
-    )
-
-
-def test_http_url_index_and_read(monkeypatch, http_image_url):
+def test_http_url_index_and_read(http_image_url: str) -> None:
     """HTTP/HTTPS URLs should be indexed and readable like local/S3 entries."""
 
-    monkeypatch.setattr(DatasetStorage, "_probe_remote_dimensions", lambda self, tasks: None)
-
     # Prepare storage with a single HTTP image
-    ds = DatasetStorage({"web": [http_image_url]})
+    ds = DatasetStorage({"web": [http_image_url]}, probe_remote_dimensions=False)
 
     # The logical path should be present in the index
     logical_path = "/web/cat.jpg"
@@ -46,43 +35,31 @@ def test_http_url_index_and_read(monkeypatch, http_image_url):
     # Mock network fetch when reading bytes
     payload = b"fake-image-data"
 
-    def _fake_http_get(self, url):
-        _ = self
-        assert url == http_image_url
-        return _http_response(url, 200, payload)
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == http_image_url
+        return httpx.Response(200, stream=httpx.ByteStream(payload))
 
-    monkeypatch.setattr(MediaReadService, "_http_get", _fake_http_get)
-
-    data = ds.read_bytes(logical_path)
-    assert data == payload
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        ds._media_reads._clients.http = client
+        assert ds.read_bytes(logical_path) == payload
 
 
-def test_http_read_404_maps_to_remote_not_found(monkeypatch, http_image_url):
-    monkeypatch.setattr(DatasetStorage, "_probe_remote_dimensions", lambda self, tasks: None)
-    ds = DatasetStorage({"web": [http_image_url]})
+def test_http_read_404_maps_to_remote_not_found(http_image_url: str) -> None:
+    ds = DatasetStorage({"web": [http_image_url]}, probe_remote_dimensions=False)
 
-    def _fake_http_get(self, url):
-        _ = self
-        return _http_response(url, 404)
-
-    monkeypatch.setattr(MediaReadService, "_http_get", _fake_http_get)
-
-    with pytest.raises(RemoteMediaNotFoundError):
-        ds.read_bytes("/web/cat.jpg")
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(404))) as client:
+        ds._media_reads._clients.http = client
+        with pytest.raises(RemoteMediaNotFoundError):
+            ds.read_bytes("/web/cat.jpg")
 
 
-def test_http_read_403_preserves_permission_category(monkeypatch, http_image_url):
-    monkeypatch.setattr(DatasetStorage, "_probe_remote_dimensions", lambda self, tasks: None)
-    ds = DatasetStorage({"web": [http_image_url]})
+def test_http_read_403_preserves_permission_category(http_image_url: str) -> None:
+    ds = DatasetStorage({"web": [http_image_url]}, probe_remote_dimensions=False)
 
-    def _fake_http_get(self, url):
-        _ = self
-        return _http_response(url, 403)
-
-    monkeypatch.setattr(MediaReadService, "_http_get", _fake_http_get)
-
-    with pytest.raises(RemoteMediaReadError) as exc_info:
-        ds.read_bytes("/web/cat.jpg")
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(403))) as client:
+        ds._media_reads._clients.http = client
+        with pytest.raises(RemoteMediaReadError) as exc_info:
+            ds.read_bytes("/web/cat.jpg")
     assert exc_info.value.category == "permission"
 
 
@@ -117,7 +94,6 @@ def test_http_read_403_preserves_permission_category(monkeypatch, http_image_url
 )
 def test_dataset_storage_keeps_nested_folder_indexes(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     sources,
     expected_items: list[str],
     expected_dirs: list[str],
@@ -130,9 +106,8 @@ def test_dataset_storage_keeps_nested_folder_indexes(
         source_values = [str(local_a), str(local_c)]
     else:
         source_values = sources
-        monkeypatch.setattr(DatasetStorage, "_probe_remote_dimensions", lambda self, tasks: None)
 
-    storage = DatasetStorage({"demo": source_values})
+    storage = DatasetStorage({"demo": source_values}, probe_remote_dimensions=False)
 
     demo_index = storage.load_index("/demo")
     assert [item.path for item in demo_index.items] == [expected_items[0]]
@@ -143,10 +118,9 @@ def test_dataset_storage_keeps_nested_folder_indexes(
     assert sub_index.dirs == []
 
 
-def test_dataset_storage_dedupes_colliding_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dataset_storage_dedupes_colliding_paths(tmp_path: Path) -> None:
     local_cat = tmp_path / "local" / "cat.jpg"
     _make_image(local_cat)
-    monkeypatch.setattr(DatasetStorage, "_probe_remote_dimensions", lambda self, tasks: None)
 
     storage = DatasetStorage(
         {
@@ -154,7 +128,8 @@ def test_dataset_storage_dedupes_colliding_paths(tmp_path: Path, monkeypatch: py
                 str(local_cat),
                 "https://example.com/cat.jpg",
             ]
-        }
+        },
+        probe_remote_dimensions=False,
     )
 
     mixed_index = storage.load_index("/mixed")

@@ -21,6 +21,18 @@ function createActions() {
 }
 
 describe('filterChips', () => {
+  it('names a missing score and clears an unavailable source by its original key', () => {
+    const actions = createActions()
+    const filters = { and: ['@derived/q', 'removed'].map(key => ({ metricMissing: { key } })) }
+    const chips = buildFilterChips(filters, actions, {
+      metricDisplayNames: { '@derived/q': 'Quality' },
+      unavailableMetricKeys: ['removed'],
+    })
+    expect(chips.map(chip => chip.label)).toEqual(['Quality missing', 'removed missing (unavailable)'])
+    chips.forEach(chip => chip.onRemove())
+    expect(actions.clearMetricRange.mock.calls).toEqual([['@derived/q'], ['removed']])
+  })
+
   it('builds labels and clear handlers for all supported clause types', () => {
     const filters: FilterAST = {
       and: [
@@ -94,6 +106,19 @@ describe('filterChips', () => {
     }
 
     expect(buildFilterChips(filters, createActions())).toEqual([])
+  })
+
+  it('keeps the original search term separate from the field and operator', () => {
+    const chips = buildFilterChips({ and: [
+      { nameNotContains: { value: '  version “03”  ' } },
+      { notesContains: { value: 'needs review' } },
+      { urlNotContains: { value: '/test/asset' } },
+    ] }, createActions())
+    expect(chips.map(chip => chip.summary)).toEqual([
+      { field: 'Filename excludes', term: 'version “03”' },
+      { field: 'Notes contain', term: 'needs review' },
+      { field: 'URL excludes', term: '/test/asset' },
+    ])
   })
 
   it('retains close thresholds and small nonzero values in the active filters', () => {

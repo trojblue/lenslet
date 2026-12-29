@@ -1,9 +1,13 @@
-import { useEffect, useLayoutEffect, useRef } from 'react'
-import type { BrowseItemPayload } from '../../../lib/types'
+import { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { isDerivedMetricKey } from '../../../lib/metrics'
+import type { BrowseItemPayload, ScoreProjectionStatus } from '../../../lib/types'
 
 export type FacetQueryState = 'pending' | 'error' | 'settled'
-export type FacetSelection = BrowseItemPayload[] | 'pending' | 'error'
-export type FacetSelectionSize = number | 'pending' | 'error'
+export type FacetSelection = {
+  items: BrowseItemPayload[]
+  scoreStatus?: ScoreProjectionStatus
+} | 'pending' | 'error'
+export type FacetSelectionSize = number | ScoreProjectionStatus
 
 // Present only until this scope has supplied its first field list.
 export type FacetSchemaRequest =
@@ -21,6 +25,15 @@ export type FacetFieldQueryStates = {
 
 export type FacetFieldState = 'pending' | 'error' | 'empty' | 'ready'
 export type FacetDataState = 'absent' | 'empty' | 'ready'
+export type FacetResultKey = { rows: string; score: string }
+type Scope = string | FacetResultKey
+
+// A formula change invalidates its own scale, even when the score name and
+// matching photos stay the same. A different raw field can still be reused.
+export function sameFacetResult(previous: Scope, current: Scope, field: string) {
+  if (typeof previous === 'string' || typeof current === 'string') return previous === current
+  return previous.rows === current.rows && (!isDerivedMetricKey(field) || previous.score === current.score)
+}
 
 export type FacetFieldPresentation<T> = {
   key: string
@@ -45,7 +58,7 @@ export function resolveFacetFieldPresentation<T>(
 
 export function useFacetFieldPresentation<T>(
   candidate: FacetFieldPresentation<T>,
-  resetKey = 'default',
+  resetKey: Scope = 'default',
 ): {
   presentation: FacetFieldPresentation<T>
   retained: boolean
@@ -54,71 +67,56 @@ export function useFacetFieldPresentation<T>(
     resetKey,
     terminal: candidate.state === 'pending' ? null : candidate,
   })
-  const compatible = ownerRef.current.resetKey === resetKey
-  const terminal = compatible ? ownerRef.current.terminal : null
-  const presentation = resolveFacetFieldPresentation(terminal, candidate, compatible)
+  const { resetKey: previousKey, terminal: previous } = ownerRef.current
+  const terminal = previous && sameFacetResult(previousKey, resetKey, previous.key) ? previous : null
+  const presentation = resolveFacetFieldPresentation(terminal, candidate)
 
   usePrepaintEffect(() => {
-    if (ownerRef.current.resetKey !== resetKey) {
-      ownerRef.current = {
-        resetKey,
-        terminal: candidate.state === 'pending' ? null : candidate,
-      }
-    } else if (candidate.state !== 'pending') {
-      ownerRef.current.terminal = candidate
-    }
-  }, [candidate, resetKey])
+    ownerRef.current = { resetKey, terminal: candidate.state === 'pending' ? terminal : candidate }
+  }, [candidate, resetKey, terminal])
 
   return {
     presentation,
-    retained: compatible && candidate.state === 'pending' && terminal !== null,
+    retained: presentation !== candidate,
   }
 }
 
+type CachedField<T> = { scope: Scope; field: FacetFieldPresentation<T> }
+
 export function resolveFacetFieldPresentations<T>(
-  previous: ReadonlyMap<string, FacetFieldPresentation<T>>,
+  previous: ReadonlyMap<string, CachedField<T>>,
   candidates: readonly FacetFieldPresentation<T>[],
-  compatible = true,
+  scope: Scope,
 ): Map<string, FacetFieldPresentationResult<T>> {
   return new Map(candidates.map((candidate) => {
-    const terminal = compatible ? previous.get(candidate.key) ?? null : null
-    return [candidate.key, {
-      presentation: resolveFacetFieldPresentation(terminal, candidate, compatible),
-      retained: compatible && candidate.state === 'pending' && terminal !== null,
-    }]
+    const entry = previous.get(candidate.key)
+    const terminal = entry && sameFacetResult(entry.scope, scope, candidate.key) ? entry.field : null
+    const presentation = resolveFacetFieldPresentation(terminal, candidate)
+    return [candidate.key, { presentation, retained: presentation !== candidate }]
   }))
 }
 
 export function useFacetFieldPresentations<T>(
   candidates: readonly FacetFieldPresentation<T>[],
   validKeys: readonly string[],
-  resetKey = 'default',
+  scope: Scope,
+  resetKey: string,
 ): Map<string, FacetFieldPresentationResult<T>> {
-  const ownerRef = useRef<{
-    resetKey: string
-    terminal: Map<string, FacetFieldPresentation<T>>
-  }>({ resetKey, terminal: new Map() })
-  const compatible = ownerRef.current.resetKey === resetKey
-  const presentations = resolveFacetFieldPresentations(
-    ownerRef.current.terminal,
-    candidates,
-    compatible,
-  )
+  // Each offscreen field owns at most one result. A filter may be applied
+  // and cleared while the field is out of view. Reuse it on a matching
+  // return, but drop the whole cache when the data source changes.
+  const terminal = useMemo(() => new Map<string, CachedField<T>>(), [resetKey])
+  const presentations = resolveFacetFieldPresentations(terminal, candidates, scope)
 
   usePrepaintEffect(() => {
-    if (ownerRef.current.resetKey !== resetKey) {
-      ownerRef.current = { resetKey, terminal: new Map() }
-    }
     const valid = new Set(validKeys)
-    for (const key of ownerRef.current.terminal.keys()) {
-      if (!valid.has(key)) ownerRef.current.terminal.delete(key)
+    for (const key of terminal.keys()) {
+      if (!valid.has(key)) terminal.delete(key)
     }
-    for (const candidate of candidates) {
-      if (candidate.state !== 'pending') {
-        ownerRef.current.terminal.set(candidate.key, candidate)
-      }
+    for (const field of candidates) {
+      if (field.state !== 'pending') terminal.set(field.key, { scope, field })
     }
-  }, [candidates, resetKey, validKeys])
+  }, [candidates, scope, terminal, validKeys])
 
   return presentations
 }

@@ -100,27 +100,34 @@ export function wheelZoomSteps({ deltaMode, deltaY }: Pick<WheelEvent, 'deltaMod
   return Math.max(-1, Math.min(1, -deltaY / unitsPerStep))
 }
 
-export function useWheelZoom(
+function useImageStageInput(
   container: RefObject<HTMLElement | null>,
-  zoom: (direction: number, point: Point) => void,
+  zoom: (direction: number, event: WheelEvent) => void,
 ): void {
-  useEffect(() => {
+  useLayoutEffect(() => {
     const stage = container.current
     if (!stage) return
+    function overControl({ target }: Event) {
+      return target instanceof Element && target.closest('button, [role="alert"], .media-filename')
+    }
     function onWheel(event: WheelEvent) {
       if (event.defaultPrevented || event.ctrlKey || event.metaKey) return
       const steps = wheelZoomSteps(event)
-      if (!steps) return
-      if (event.target instanceof Element && event.target.closest('button, [role="alert"], .media-filename')) return
-      const bounds = readElementSize(container.current)
-      if (!bounds) return
+      if (!steps || overControl(event)) return
       event.preventDefault()
-      zoom(steps, stagePoint(event, bounds))
+      zoom(steps, event)
     }
-    // React delegates wheel events to a passive listener. Only the image
-    // stage consumes wheel input, leaving browser zoom shortcuts untouched.
-    stage.addEventListener('wheel', onWheel, { passive: false })
-    return () => stage.removeEventListener('wheel', onWheel)
+    function onTouchMove(event: TouchEvent) {
+      // With touch-action:none Chromium can still treat the next toolbar
+      // tap as a fling cancellation after a quick pan or divider drag.
+      if (event.cancelable && !overControl(event)) event.preventDefault()
+    }
+    // React delegates both events to passive listeners.
+    const events = new AbortController()
+    const options = { passive: false, signal: events.signal }
+    stage.addEventListener('wheel', onWheel, options)
+    stage.addEventListener('touchmove', onTouchMove, options)
+    return () => events.abort()
   }, [container, zoom])
 }
 
@@ -215,7 +222,7 @@ export function useImageGestures<T>(
   const pointers = useRef(new Map<number, Point>())
   const start = useRef<GestureStart<T> | null>(null)
   const suppressUntil = useRef(0)
-  useEffect(() => () => scheduler.cancel(), [scheduler])
+  useLayoutEffect(() => () => scheduler.cancel(), [scheduler])
 
   const anchorGesture = useCallback((moved = false) => {
     setHeldAt(null)
@@ -248,23 +255,26 @@ export function useImageGestures<T>(
     transformRef.current = next
     // A wheel or keyboard adjustment during a drag is the new starting point.
     if (!drag && start.current) anchorGesture(true)
-    scheduler.schedule(() => setTransform(transformRef.current))
+    // Commit the coalesced input before this frame paints. A normal state
+    // update inside rAF leaves the image one frame behind the pointer.
+    scheduler.schedule(() => flushSync(() => setTransform(transformRef.current)))
   }, [anchorGesture, move, scheduler])
 
-  const zoomBy = useCallback((direction: number, cursor?: Point) => {
+  const zoomBy = useCallback((direction: number, event?: WheelEvent) => {
     const container = readElementSize(containerRef.current)
     if (!container) return
-    const point = cursor ?? { x: container.width / 2, y: container.height / 2 }
+    const point = event ? stagePoint(event, container) : { x: container.width / 2, y: container.height / 2 }
     enqueue({ container, origin: point, point, factor: Math.pow(ZOOM_BASE, direction) })
   }, [enqueue])
 
-  useWheelZoom(containerRef, zoomBy)
+  useImageStageInput(containerRef, zoomBy)
 
   const handleImageKey = useCallback((event: KeyboardEvent, toggleActualSize: () => void): boolean => {
     if (event.defaultPrevented) return false
     const action = imageKeyAction(event)
     if (!action) return false
-    if (isInputElement(event.target) && !(isImageSlider(event.target) && 'zoom' in action)) return false
+    // Plain arrows still belong to the range. Shift + arrows pan the image.
+    if (isInputElement(event.target) && !isImageSlider(event.target)) return false
     if ('zoom' in action) {
       if (action.zoom === 'actual') {
         if (!event.repeat) toggleActualSize()
@@ -349,6 +359,12 @@ export function useImageGestures<T>(
     active.moved = true
     const factor = b ? getDistance(a, b) / active.distance : 1
     enqueue({ container, origin: active.origin, point, factor }, active)
+    // Drop excess travel at a pan limit so reversing moves immediately.
+    // A pinch needs its original two-finger anchor and distance throughout.
+    if (!b) {
+      active.origin = point
+      active.transform = transformRef.current
+    }
   }, [anchorGesture, enqueue])
 
   const endPointer = useCallback((event: StageEvent) => {

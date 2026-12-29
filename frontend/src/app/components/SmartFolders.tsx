@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState, type FormEvent } from 'react'
-import { Bookmark, BookmarkPlus, Download, RotateCw } from 'lucide-react'
+import { Bookmark, BookmarkPlus, Check, Download, RotateCw } from 'lucide-react'
 import FolderName from '../../features/folders/FolderName'
 import type { useSmartFolders } from '../hooks/useSmartFolders'
 import type { SavedView } from '../../lib/types'
@@ -15,7 +15,18 @@ type Props = {
 
 const INITIAL_ROWS = 3
 const DUPLICATE_NAME = 'This name is already in use.'
+const SAVE_ACTION = 'Save shared folder'
 type FolderError = { message: string; invalid: boolean }
+
+// Keep the original footprint during progress, success and the local fallback.
+function StableLabel({ text, reserve }: { text: string; reserve?: string }) {
+  return (
+    <span className="smart-folder-label">
+      {reserve && reserve !== text && <span className="invisible" aria-hidden>{reserve}</span>}
+      <span>{text}</span>
+    </span>
+  )
+}
 
 function visibleRows(views: SavedView[], activeId: string | null, expanded: boolean) {
   if (expanded || views.length <= INITIAL_ROWS) return views
@@ -44,11 +55,15 @@ export default function SmartFolders({ controls, canCreate, hasSelection, result
   const submitting = useRef(false)
   const returnFocus = useRef<'trigger' | 'saved' | null>(null)
   const rows = visibleRows(views, activeViewId, expanded)
-  const ActionIcon = failed ? RotateCw : canWrite ? BookmarkPlus : Download
+  const showExported = exported && !failed
+  const ActionIcon = failed ? RotateCw : showExported ? Check : canWrite ? BookmarkPlus : Download
   const title = failed ? 'Retry' : canWrite ? 'Save view' : 'Export view'
   const failure = views.length ? 'Couldn’t refresh folders' : 'Couldn’t load smart folders'
-  const share = canWrite && !exportOnly
-  const notice = editing && share ? controls.sharing() : null
+  const destination = canWrite && !exportOnly ? 'workspace' : 'file'
+  const share = destination === 'workspace'
+  const notice = editing ? controls.sharing(destination) : null
+  const sharedNotice = editing && canWrite && exportOnly ? controls.sharing('workspace') : null
+  const action = share ? SAVE_ACTION : 'Export JSON'
   const explainOrder = hasSelection && !notice?.blocked
   const description = explainOrder ? 'smart-folder-order smart-folder-scope' : 'smart-folder-scope'
   const unavailable = busy || waiting || failed || !!notice?.blocked
@@ -86,14 +101,14 @@ export default function SmartFolders({ controls, canCreate, hasSelection, result
     const label = name.trim()
     if (!label) return invalidName('Enter a folder name.')
     if (share && containsCredentials(label)) return invalidName('Remove passwords or tokens.')
-    if (views.some((view) => view.name.trim().toLowerCase() === label.toLowerCase())) {
+    if (share && views.some((view) => view.name.trim().toLowerCase() === label.toLowerCase())) {
       return invalidName(DUPLICATE_NAME)
     }
     setError(null)
     submitting.current = true
     setBusy(true)
     try {
-      const result = await saveView(label, exportOnly)
+      const result = await saveView(label, destination)
       if (result === 'conflict') return invalidName(DUPLICATE_NAME)
       if (result === 'denied') {
         setExportOnly(true)
@@ -130,6 +145,7 @@ export default function SmartFolders({ controls, canCreate, hasSelection, result
             title={title}
             ref={newButton}
             aria-disabled={waiting}
+            onBlur={() => setExported(false)}
             onClick={() => {
               if (waiting) return
               if (failed) {
@@ -143,10 +159,12 @@ export default function SmartFolders({ controls, canCreate, hasSelection, result
               setExported(false)
             }}
           >
-            <ActionIcon size={15} aria-hidden /><span>{title}</span>
+            <ActionIcon size={15} aria-hidden />
+            <StableLabel text={showExported ? 'Exported' : title} reserve={title} />
           </button>
         )}
       </header>
+      <span className="sr-only" role="status">{showExported ? 'View exported as JSON.' : ''}</span>
       {editing && (
         <form
           ref={form}
@@ -181,7 +199,10 @@ export default function SmartFolders({ controls, canCreate, hasSelection, result
             )}
           </div>
           <p id="smart-folder-scope" className={notice ? notice.blocked ? 'text-danger' : 'text-muted' : 'sr-only'}>
-            {notice?.message ?? (share ? 'Everyone with access can use this folder.' : 'Downloads a local JSON file.')}
+            <StableLabel
+              text={notice?.message ?? (share ? 'Everyone with access can use this folder.' : 'Downloads a local JSON file.')}
+              reserve={sharedNotice?.message}
+            />
           </p>
           <div className="flex flex-wrap justify-end gap-1">
             <button type="button" className="btn btn-ghost" onClick={() => reset()} disabled={busy}>Cancel</button>
@@ -192,15 +213,16 @@ export default function SmartFolders({ controls, canCreate, hasSelection, result
               aria-busy={busy || undefined}
               aria-describedby={explainOrder || notice ? description : undefined}
             >
-              <span className={busy ? 'invisible' : undefined}>{share ? 'Save shared folder' : 'Export JSON'}</span>
-              {busy && <span>{share ? 'Saving…' : 'Exporting…'}</span>}
+              <StableLabel
+                text={busy ? (share ? 'Saving…' : 'Exporting…') : action}
+                reserve={canWrite ? SAVE_ACTION : action}
+              />
             </button>
           </div>
         </form>
       )}
-      {exported && <p role="status" className="p-2 text-muted">Downloaded smart folders as JSON.</p>}
       {rows.length > 0 && (
-        <div className="saved-views scrollbar-thin">
+        <div id="smart-folder-list" className="saved-views scrollbar-thin">
           {rows.map((view) => (
             <button
               key={view.id}
@@ -212,13 +234,19 @@ export default function SmartFolders({ controls, canCreate, hasSelection, result
               aria-pressed={view.id === activeViewId}
               onClick={() => { setExported(false); activateView(view) }}
             >
-              <Bookmark size={14} aria-hidden /><FolderName name={view.name} />
+              <Bookmark size={14} aria-hidden /><FolderName name={view.name} siblings={views} />
             </button>
           ))}
         </div>
       )}
       {views.length > INITIAL_ROWS && (
-        <button type="button" className="gallery-tool" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        <button
+          type="button"
+          className="gallery-tool"
+          aria-controls="smart-folder-list"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
           {expanded ? 'Show less' : `Show ${(views.length - rows.length).toLocaleString()} more`}
         </button>
       )}

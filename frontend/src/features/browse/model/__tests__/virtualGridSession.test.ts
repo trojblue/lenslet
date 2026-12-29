@@ -5,6 +5,7 @@ import {
   getAnchorScrollTop,
   getResumeWindowStart,
   trackViewportPhotos,
+  visiblePhotoBounds,
   getRestoreScrollTopForPath,
   getSelectionScrollTop,
   getTopAnchorPathForVisibleCells,
@@ -63,13 +64,19 @@ describe('virtual grid session contracts', () => {
     expect(getSelectionScrollTop(grid, { paths: ['z'], active: null }, short)).toBeNull()
   })
 
+  it('excludes a caption and a subpixel sliver rounded below the fold from thumbnail demand', () => {
+    const rows = [0, 1, 2].map(index => ({ start: 100.875 * index, end: 100.875 * (index + 1) }))
+    expect(visiblePhotoBounds(rows, 71, 131, 30)).toEqual({ from: 1, to: 2 })
+    expect(visiblePhotoBounds(rows, 71, 132, 30)).toEqual({ from: 1, to: 3 })
+  })
+
   it.each(['grid', 'adaptive'] as const)('reports only visible photos for %s peer updates', (mode) => {
     const items = ['a', 'b', 'c', 'd', 'e', 'f'].map(makeItem)
     const rows = [0, 1, 2].map(index => ({ index, start: index * 100, end: (index + 1) * 100 }))
     const layout: VirtualGridLayoutLike = mode === 'grid' ? { mode, columns: 2, rowH: 100 } : {
       mode,
       rows: rows.map(({ index }) => ({
-        items: [index * 2, index * 2 + 1].map(originalIndex => ({ item: items[originalIndex], originalIndex })),
+        items: [index * 2, index * 2 + 1].map(originalIndex => ({ originalIndex })),
       })),
     }
     const changes: string[][] = []
@@ -117,13 +124,13 @@ describe('virtual grid session contracts', () => {
       rows: [
         {
           items: [
-            { item: items[0], originalIndex: 0 },
-            { item: items[1], originalIndex: 1 },
+            { originalIndex: 0 },
+            { originalIndex: 1 },
           ],
         },
         {
           items: [
-            { item: items[2], originalIndex: 2 },
+            { originalIndex: 2 },
           ],
         },
       ],
@@ -164,7 +171,7 @@ describe('virtual grid session contracts', () => {
     const items = [makeItem('/a.jpg'), makeItem('/b.jpg')]
     const layout: VirtualGridLayoutLike = {
       mode: 'adaptive',
-      rows: items.map((item, originalIndex) => ({ items: [{ item, originalIndex }] })),
+      rows: items.map((_, originalIndex) => ({ items: [{ originalIndex }] })),
     }
     const rows = [
       { index: 0, start: 0, end: 351.386 },
@@ -257,13 +264,13 @@ describe('virtual grid session contracts', () => {
       rows: [
         {
           items: [
-            { item: adaptiveItems[0], originalIndex: 0 },
-            { item: adaptiveItems[1], originalIndex: 1 },
+            { originalIndex: 0 },
+            { originalIndex: 1 },
           ],
         },
         {
           items: [
-            { item: adaptiveItems[2], originalIndex: 2 },
+            { originalIndex: 2 },
           ],
         },
       ],

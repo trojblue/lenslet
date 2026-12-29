@@ -179,6 +179,67 @@ def _check_gallery_thumbnail(trace: dict[str, Any], violations: list[str]) -> No
             break
 
 
+def exercise_panel_projection(
+    browser: Any, base_url: str, max_delta_px: float, timeout_ms: float,
+) -> dict[str, Any]:
+    """Changing a chart needs one photo's values, even in a paged gallery."""
+    page = browser.new_page(viewport={"width": 1366, "height": 768}, reduced_motion="reduce")
+    cell = '[role=gridcell][id$="item_0000.jpg"]'
+    selectors = {
+        "selector": "[data-metric-selector]", "chart": "[data-metric-card-host]",
+        "before": '[data-metric-card-host] [title="Selected value: 1"]',
+        "after": '[data-metric-card-host] [title="Selected value: 0"]',
+        "category": '[data-categorical-card] [title="Selected value: known-0"]',
+        "thumbnail": f"{cell} img",
+    }
+    held: list[Any] = []
+    windows: list[int] = []
+    try:
+        page.set_default_timeout(timeout_ms)
+        page.add_init_script("localStorage.setItem('rightOpen', '0')")
+        page.goto(f"{base_url}/?tool=metrics&metric=contrast_score&category=custom_group&sort=builtin:row:asc")
+        wait_for_grid(page, timeout_ms)
+        wait_for_selectable_cell(page.locator(cell))
+        page.locator(cell).click()
+        page.locator(selectors["before"]).wait_for()
+        page.locator(selectors["category"]).wait_for()
+        page.on("request", lambda r: windows.append(r.post_data_json["offset"]) if r.url.endswith("/folders/query") else None)
+        page.route("**/item/detail?*", lambda route: held.append(route))
+        page.locator("[data-metric-selector] button").click()
+        start_painted_frame_trace(page, page_id="metrics", phase="panel-projection", selectors=selectors)
+        arm_painted_frame_click_action(page, action_id="change-field", expected_path="quality_score")
+        with page.expect_response("**/folders/facets"):
+            page.get_by_role("option", name="quality_score", exact=True).click()
+        page.wait_for_function("() => window.__lensletPaintedFrameTrace.frames.filter(f => f.marker).length >= 4")
+        for route in held:
+            route.continue_()
+        page.wait_for_function("() => window.__lensletPaintedFrameTrace.frames.some(f => f.surfaces.after?.visible)")
+        trace = stop_painted_frame_trace(page)
+        summary = summarize_trace(
+            trace, anchor_names=("selector", "category"), required_names=("selector", "category", "chart"),
+            max_delta_px=max_delta_px,
+        )
+        violations = summary["violations"]
+        _check_gallery_thumbnail(trace, violations)
+        for frame in trace["frames"]:
+            surfaces = frame["surfaces"]
+            name = (surfaces["selector"] or {}).get("text")
+            value = {"contrast_score": "before", "quality_score": "after"}.get(name)
+            chart = (surfaces["chart"] or {}).get("histogram") or {}
+            if (not value or not (surfaces[value] or {}).get("visible") or not chart.get("plotted")
+                    or not (surfaces["category"] or {}).get("visible")):
+                violations.append("A chart and the selected photo's value disagreed during a field change")
+                break
+        page.get_by_role("button", name="Show all metrics").click()
+        page.locator('[data-metric-card-host="zz_probe_metric_00"][data-facet-state=ready]').first.wait_for()
+        summary.update(window_offsets=windows, detail_requests=len(held))
+        if windows or len(held) != 1:
+            violations.append("Changing or expanding charts reloaded the gallery or duplicated the detail read")
+        return summary
+    finally:
+        page.close()
+
+
 def exercise_projection_retry(
     browser: Any, base_url: str, max_delta_px: float, timeout_ms: float,
 ) -> dict[str, Any]:
@@ -190,6 +251,7 @@ def exercise_projection_retry(
         "histogram": "[data-metric-card-host]", "field": "[data-categorical-card]",
         "row": '[data-categorical-card] button[title="known-0"]', "attributes": "[data-attributes-card]",
         "selected": '[data-metric-card-host] [title="Selected value: 1"]',
+        "selected_category": '[data-categorical-card] [title="Selected value: known-0"]',
         "retry": ".notice-retry", "thumbnail": f"{cell} img",
     }
     try:
@@ -217,9 +279,35 @@ def exercise_projection_retry(
         held[1].continue_()
         page.wait_for_function("""() => window.__lensletPaintedFrameTrace.frames.some(f =>
           f.marker?.actionId === 'retry' && !f.surfaces.retry?.visible)""")
-        return _projection_summary(stop_painted_frame_trace(page), max_delta_px)
+        summary = _projection_summary(stop_painted_frame_trace(page), max_delta_px)
+        page.unroute("**/folders/query")
+        _check_unavailable_sort(page, base_url, summary)
+        return summary
     finally:
         page.close()
+
+
+def _check_unavailable_sort(page: Any, base_url: str, summary: dict[str, Any]) -> None:
+    """A missing sort field disables the page query. Only Reset sort can recover it."""
+    page.goto(f"{base_url}/?tool=metrics&sort=metric:desc:absent_score")
+    reset = page.get_by_role("button", name="Reset sort", exact=True)
+    reset.wait_for()
+    metrics = ("[data-metric-card-host]", "[data-categorical-card]")
+    term = '[data-derived-numeric-histogram-slot="0"] [data-derived-metric-histogram]'
+    preview = "[data-derived-score-preview-histogram] [data-derived-metric-histogram]"
+    unavailable = summary["unavailable_sort"] = {}
+    for tool, selectors in (("metrics", metrics), ("derived", (term, preview))):
+        if tool == "derived":
+            page.get_by_role("button", name="Derived Score", exact=True).click()
+        states = [page.locator(selector).get_attribute("data-facet-state") for selector in selectors]
+        unavailable[tool] = states
+        if states != ["error", "error"] or page.get_by_role("button", name="Retry").count():
+            summary["violations"].append(f"{tool} did not settle with Reset sort as the only recovery")
+    reset.press("Enter")
+    page.locator(f"{preview}[data-facet-state=ready] svg").wait_for()
+    page.get_by_role("button", name="Metrics and Filters", exact=True).click()
+    for selector in metrics:
+        page.locator(f"{selector}[data-facet-state=ready]").wait_for()
 
 
 def _projection_summary(trace: dict[str, Any], max_delta_px: float) -> dict[str, Any]:
@@ -250,7 +338,10 @@ def _projection_summary(trace: dict[str, Any], max_delta_px: float) -> dict[str,
         value = bool((surfaces["selected"] or {}).get("visible"))
         if "Missing" in chart.get("text", "") or (selected and not value):
             violations.append("A projected field failure lost the selected image's known value")
-        if value and "1 selected" not in row.get("text", ""):
+        category = surfaces["selected_category"] or {}
+        if value != bool(category.get("visible")) or value and (
+            "1 selected" not in row.get("text", "") or "known-0" not in category.get("text", "")
+        ):
             violations.append("The selected category disagreed with the selected metric")
         selected |= value
     if not selected:

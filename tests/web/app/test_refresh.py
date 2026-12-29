@@ -376,7 +376,7 @@ def test_refresh_swaps_health_index_og_and_views_from_current_context(
 
     thumb_cache_b = workspace_b.thumb_cache_dir()
     assert thumb_cache_b is not None
-    assert list(thumb_cache_b.rglob("*.webp")), "expected refreshed thumb cache writes in workspace_b"
+    assert list(thumb_cache_b.rglob("*.thumb")), "expected refreshed thumb cache writes in workspace_b"
     snapshot_b = workspace_b.labels_snapshot_path()
     assert snapshot_b is not None and snapshot_b.exists()
     assert any(
@@ -386,7 +386,7 @@ def test_refresh_swaps_health_index_og_and_views_from_current_context(
 
     thumb_cache_a = workspace_a.thumb_cache_dir()
     if thumb_cache_a is not None:
-        assert not list(thumb_cache_a.rglob("*.webp"))
+        assert not list(thumb_cache_a.rglob("*.thumb"))
     snapshot_a = workspace_a.labels_snapshot_path()
     if snapshot_a is not None:
         assert not snapshot_a.exists()

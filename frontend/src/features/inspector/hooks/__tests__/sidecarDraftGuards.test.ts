@@ -9,6 +9,7 @@ import {
   mergeAuthoritativeSidecarDraft,
   parseSidecarTags,
   pastedTagList,
+  previousValues,
   sharedAnnotations,
   sharedTagChanges,
 } from '../sidecarDraftGuards'
@@ -40,6 +41,38 @@ describe('inspector sidecar draft guards', () => {
     expect(review.map(([path]) => path)).toEqual(['one', 'three'])
   })
 
+  it('isolates failed decisions covering only part of a recovered draft', () => {
+    const fields = { notes: 'New', tags: ['lake'] }
+    const baseline = { v: 1 as const, version: 2, notes: 'Peer', tags: [], updated_by: '', updated_at: '' }
+    const all = { fields, failed: true }
+    const note = { ...all, approved: { fields: { notes: 'New' }, baseline } }
+    expect(editsForReview([['a', all], ['b', note]])).toEqual([['a', all]])
+    expect(editsForReview([['b', note], ['a', all]])).toEqual([['b', note]])
+  })
+
+  it('reviews matching restored changes together without including a replacement, removal or live failure', () => {
+    const recovered = { failed: true, recovered: true }
+    const review = editsForReview([
+      ['one', { ...recovered, fields: { tags: { add: ['lake'], remove: [] } } }],
+      ['two', { ...recovered, fields: { tags: ['lake'] } }],
+      ['three', { ...recovered, fields: { tags: { add: ['lake'], remove: [] } } }],
+      ['four', { ...recovered, fields: { tags: { add: ['lake'], remove: ['fog'] } } }],
+      ['five', { failed: true, fields: { tags: { add: ['lake'], remove: [] } } }],
+    ])
+    expect(review.map(([path]) => path)).toEqual(['one', 'three'])
+  })
+
+  it('distinguishes common, mixed and untouched values in a group review', () => {
+    const fields = { notes: 'After', tags: ['lake'], star: null }
+    const baseline = { notes: 'Before', tags: ['wind'], star: 2 as const }
+    const a = { fields, baseline }
+    const b = { fields, baseline: { ...baseline, notes: '', star: null } }
+    expect(previousValues([['a', a], ['b', b]])).toEqual({ notes: null, tags: 'wind', rating: null })
+    expect(previousValues([['a', a]])).toEqual({ notes: 'Before', tags: 'wind', rating: '2' })
+    const add = { fields: { tags: { add: ['lake'], remove: [] } }, baseline }
+    expect(previousValues([['a', add]])).toEqual({ notes: undefined, tags: undefined, rating: undefined })
+  })
+
   it('builds local drafts from sidecar values with safe empty defaults', () => {
     expect(buildSidecarDraft(undefined)).toEqual({ notes: '', tags: '' })
     expect(buildSidecarDraft({ notes: 'hello', tags: ['a', 'b'] })).toEqual({
@@ -53,10 +86,13 @@ describe('inspector sidecar draft guards', () => {
     expect(parseSidecarTags('soft light\twinter\r\nlake\nfog')).toEqual(['soft light', 'winter', 'lake', 'fog'])
   })
 
-  it('keeps pasted spreadsheet cells separate from adjacent tags', () => {
+  it.each([
+    'blue hour\tfog\nblue hour',
+    'blue hour, fog, blue hour',
+  ])('keeps a pasted list separate from adjacent tags (%j)', (list) => {
     const paste = (start: number, end: number) => {
       const value = 'city, walk'
-      const inserted = pastedTagList('blue hour\tfog\nblue hour', value, start, end)
+      const inserted = pastedTagList(list, value, start, end)
       return value.slice(0, start) + inserted + value.slice(end)
     }
     expect(paste(10, 10)).toBe('city, walk, blue hour, fog')
@@ -65,6 +101,12 @@ describe('inspector sidecar draft guards', () => {
     expect(paste(5, 5)).toBe('city, blue hour, fog, walk')
     expect(paste(6, 10)).toBe('city, blue hour, fog')
     expect(paste(0, 10)).toBe('blue hour, fog')
+  })
+
+  it('leaves single-tag fragments and punctuation to native paste', () => {
+    expect(pastedTagList('light', 'low ', 4, 4)).toBeNull()
+    expect(pastedTagList(', ', 'night', 5, 5)).toBeNull()
+    expect(pastedTagList('blue hour\n', 'night', 5, 5)).toBe(', blue hour')
   })
 
   it('shows shared values without conflating mixed notes with empty notes', () => {

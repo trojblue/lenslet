@@ -1,4 +1,5 @@
 import { createFieldRecord } from '../../lib/metrics'
+import { addedPaths } from '../../lib/paths'
 import type { BrowseItemPayload, BrowseWindowProjection, StarRating } from '../../lib/types'
 
 export const BROWSE_ENTITY_MAX_UNREFERENCED = 2_000
@@ -76,7 +77,7 @@ export function patchBrowseEntity(
 }
 
 type Subscription = {
-  paths: ReadonlySet<string>
+  paths: Set<string>
   notify?: (changed: string[]) => void
 }
 
@@ -123,8 +124,9 @@ export class BrowseEntityStore {
 
   get(path: string): BrowseItemPayload | undefined {
     const item = this.entities.get(path)
+    if (!item || !this.ratings.size) return item
     const draft = this.ratings.get(path)
-    if (!item || !draft || item.star === draft.star) return item
+    if (!draft || item.star === draft.star) return item
     if (draft.source !== item) {
       draft.source = item
       draft.presented = { ...item, star: draft.star }
@@ -274,20 +276,53 @@ export class BrowseEntityStore {
     return true
   }
 
-  // One subscription per view. A result page or bulk edit wakes each
-  // interested view once, irrespective of how many of its rows changed.
+  // An incoming page holds a fixed reservation until the view takes over.
   subscribe(paths: readonly string[], notify?: Subscription['notify']): () => void {
-    const subscription = { paths: new Set(paths), notify }
-    this.subscriptions.add(subscription)
-    for (const path of subscription.paths) this.unreferencedAt.delete(path)
-    return () => {
-      if (!this.subscriptions.delete(subscription)) return
-      const now = this.now()
-      for (const path of subscription.paths) {
-        if (this.entities.has(path) && !this.observed(path)) this.unreferencedAt.set(path, now)
-      }
-      this.prune(now)
+    const view = this.observe(notify)
+    view.replace(paths)
+    return view.release
+  }
+
+  // Keep existing rows pinned throughout paging and through a replacement
+  // that overlaps the prior view. Only removed rows become eviction candidates.
+  observe(notify?: Subscription['notify']) {
+    const view: Subscription = { paths: new Set(), notify }
+    let previous: readonly string[] = []
+    const release = () => {
+      if (!this.subscriptions.delete(view)) return
+      this.retire(view.paths)
+      view.paths.clear()
+      previous = []
     }
+    const replace = (paths: readonly string[]): readonly string[] => {
+      if (!paths.length) {
+        release()
+        return paths
+      }
+      const added = addedPaths(previous, paths)
+      previous = paths
+      const former = view.paths
+      if (!added) {
+        view.paths = new Set()
+        this.subscriptions.add(view)
+      }
+      const incoming = added ?? paths
+      for (const path of incoming) {
+        view.paths.add(path)
+        this.unreferencedAt.delete(path)
+      }
+      if (!added && former.size) this.retire(former)
+      return incoming
+    }
+    return { replace, release }
+  }
+
+  private retire(paths: ReadonlySet<string>): void {
+    const now = this.now()
+    for (const path of paths) {
+      if (this.entities.has(path) && !this.observed(path)) this.unreferencedAt.set(path, now)
+    }
+    this.prune(now)
   }
 
   private observed(path: string): boolean {

@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { imageTransformStyle, viewerZoom, type ViewerZoom } from '../../lib/imageTransform'
 import { galleryPathLabel } from '../../lib/imageLabels'
-import { decodeImage, useOriginalImage } from '../media/useOriginalImage'
+import { decodeImage, useDisplayImage, type DisplayImageSource } from '../media/useDisplayImage'
 import { useCloseOnDoubleClick } from '../media/useCloseOnDoubleClick'
 import MediaErrorOverlay from '../media/MediaErrorOverlay'
 import MediaFilename from '../../shared/ui/MediaFilename'
@@ -19,18 +19,33 @@ import {
   shouldHandleViewerNavigationKey,
 } from '../../lib/keyboard'
 import { useZoomPan } from '../../shared/hooks/useZoomPan'
+import type { PreviewSize } from '../../lib/previewSize'
 import { directOriginalImageUrl, originalMediaUnsupportedReason } from '../media/originalImageResource'
 import { mediaErrorSummary, type MediaResourceError } from '../../lib/mediaResourceState'
-import type { BrowseItemPayload, StarRating } from '../../lib/types'
+import type { BrowseItemPayload, ContextMenuAnchor, StarRating, ViewerPosition } from '../../lib/types'
 
 const VIEWER_LOADER_DELAY_MS = 150
 
-type ViewerRequest = {
-  key: string
-  path: string
-  direct: string | null
-  unsupported: string | null
+// Treat a held arrow as one continuous wait. Keep any visible status
+// through release, but give each independent step its own delay.
+function useViewerLoader(pending: boolean, key: string, holding: boolean): boolean {
+  const [visible, setVisible] = useState(false)
+  const wasHolding = useRef(false)
+  const target = holding ? null : key
+  useLayoutEffect(() => {
+    if (!pending || (target !== null && !wasHolding.current)) setVisible(false)
+    wasHolding.current = pending && target === null
+    if (!pending) return
+    const timer = window.setTimeout(() => setVisible(true), VIEWER_LOADER_DELAY_MS)
+    return () => window.clearTimeout(timer)
+  }, [pending, target])
+  return pending && visible
 }
+
+type ViewerRequest = DisplayImageSource & { key: string }
+
+// A failed image settles the requested identity with no displayed pixels.
+export type ViewerStatus = { identity: string; preview?: boolean }
 
 type ViewerPresentation = {
   request: ViewerRequest
@@ -51,9 +66,11 @@ export function getViewerImagePresentation(
 export function viewerImageLayers(
   requested: ViewerRequest,
   presented: ViewerPresentation | null,
+  deferRead = false,
 ) {
   const displayed = presented && !presented.error && !presented.request.unsupported ? presented.request : null
   if (!displayed && presented?.request.key === requested.key) return { displayed, layers: [] }
+  if (deferRead && displayed) return { displayed, layers: [displayed] }
   const layers = displayed && displayed.key !== requested.key ? [displayed, requested] : [requested]
   return { displayed, layers }
 }
@@ -70,8 +87,8 @@ function ViewerImage({
   transform: string
   onSettled?: (image: HTMLImageElement | null, error: MediaResourceError | null) => void
 }) {
-  const { path, direct, unsupported } = request
-  const { url, error, onError } = useOriginalImage(path, direct, unsupported)
+  const { path, unsupported } = request
+  const { url, error, onError } = useDisplayImage(request)
   const [decoded, setDecoded] = useState<HTMLImageElement | null>(null)
   const { isPresented, opacity } = getViewerImagePresentation(request.key, presentedKey)
 
@@ -88,7 +105,7 @@ function ViewerImage({
     <img
       src={url}
       alt={`Image viewer: ${label}`}
-      data-viewer-image={isPresented ? 'full' : 'candidate'}
+      data-viewer-image={!isPresented ? 'candidate' : request.preview ? 'preview' : 'full'}
       data-current-path={path}
       data-viewer-image-current={active}
       aria-hidden={!isPresented || undefined}
@@ -111,15 +128,22 @@ interface ViewerProps {
   path: string
   item?: BrowseItemPayload | null
   proxyHttpOriginals?: boolean
+  preview?: PreviewSize
   onClose: () => void
-  onNavigate: (delta: number) => string | undefined
+  onNavigate: (delta: number, deferRead?: boolean) => string | undefined
+  heldTarget?: ViewerPosition
+  paging?: 'pending' | 'earlierError' | 'laterError' | 'changed' | null
   canPrev?: boolean
   canNext?: boolean
   onZoomChange: (zoom: ViewerZoom | null) => void
   waitForPresentation: boolean
   requestedZoomPercent?: number | 'fit' | null
-  onPresented: (identity: string) => void
+  onPresented: (status: ViewerStatus) => void
   onRate?: (value: StarRating) => void
+  onRatingSkipped: () => void
+  ratingNoticeVisible: boolean
+  onGoToPosition?: () => void
+  onImageActions?: (anchor: ContextMenuAnchor) => void
   blocked: boolean
   columnRejected?: boolean
   columnNotice?: ReactNode
@@ -132,14 +156,21 @@ export default function Viewer({
   path,
   item = null,
   proxyHttpOriginals = false,
+  preview,
   onClose,
   onNavigate,
+  heldTarget,
+  paging,
   canPrev = false,
   canNext = false,
   onZoomChange,
   waitForPresentation,
   onPresented,
   onRate,
+  onRatingSkipped,
+  ratingNoticeVisible,
+  onGoToPosition,
+  onImageActions,
   blocked,
   columnRejected,
   columnNotice,
@@ -156,7 +187,7 @@ export default function Viewer({
     containerRef,
     imgRef,
     prepareImagePromotion,
-    actual,
+    actual = false,
     resetView,
     zoomToPercent,
     handleImageKey,
@@ -168,21 +199,26 @@ export default function Viewer({
   } = useZoomPan()
   const [retry, setRetry] = useState<{ source: string; attempt: number } | null>(null)
   const [presented, setPresented] = useState<ViewerPresentation | null>(null)
-  const keyboardMove = useRef<{ from: HTMLElement; path: string; delta: -1 | 1 } | null>(null)
-  const [loadingKey, setLoadingKey] = useState<string | null>(null)
-  const direct = directOriginalImageUrl(item, proxyHttpOriginals)
+  const keyboardMove = useRef<{ from: HTMLElement; path: string; paging: boolean; delta: -1 | 1 } | null>(null)
+  // A cold link can start /file before the folder reveals a direct URL.
+  // Keep the first transfer until it fails or another image takes its place.
+  const compressedPreviews = !!preview
+  const [openingProxy, setOpeningProxy] = useState(() => !item && !compressedPreviews ? identity : null)
+  const directUrl = compressedPreviews ? null : directOriginalImageUrl(item, proxyHttpOriginals)
+  const direct = openingProxy === identity ? null : directUrl
   const unsupported = originalMediaUnsupportedReason(item)
-  const source = [identity, direct, unsupported].join('\u0000')
+  const source = [identity, compressedPreviews, direct, unsupported].join('\u0000')
   const attempt = retry?.source === source ? retry.attempt : 0
   const key = `${source}\u0000${attempt}`
   // Only a proxy failure offers Retry. Skip the failed direct URL unless
   // the source changes, for example when a signed URL is renewed.
-  const request = { key, path, direct: attempt ? null : direct, unsupported }
-  const pending = presented?.request.key !== key
-  const { displayed, layers } = viewerImageLayers(request, presented)
+  const request = { key, path, direct: attempt ? null : direct, unsupported, preview }
+  const waitingForImage = presented?.request.key !== key
+  const pending = waitingForImage || paging === 'pending'
+  const { displayed, layers } = viewerImageLayers(request, presented, heldTarget !== undefined)
   const loadError = presented?.error
   const failure = loadError ? mediaErrorSummary(loadError) : presented?.request.unsupported
-  const showLoader = pending && loadingKey === key
+  const showLoader = useViewerLoader(pending, key, heldTarget !== undefined)
   const viewerLoadingState = pending
     ? showLoader ? 'loading' : 'pending'
     : unsupported ? 'unsupported' : loadError ? 'error' : 'ready'
@@ -190,17 +226,14 @@ export default function Viewer({
 
   const settle = (image: HTMLImageElement | null, error: MediaResourceError | null) => {
     if (image && !prepareImagePromotion(image, displayed?.path === path)) return
+    if (openingProxy && (openingProxy !== identity || compressedPreviews || !image)) {
+      setOpeningProxy(null)
+      if (error && openingProxy === identity && directUrl) return
+    }
     imgRef.current = image
     setPresented({ request, error })
-    onPresented(identity)
+    onPresented({ identity, preview: image ? compressedPreviews : undefined })
   }
-
-  useLayoutEffect(() => {
-    setLoadingKey(null)
-    if (!pending) return
-    const id = window.setTimeout(() => setLoadingKey(key), VIEWER_LOADER_DELAY_MS)
-    return () => window.clearTimeout(id)
-  }, [key, pending])
 
   // A closed tool keeps its opener focused and protected from rating keys.
   // Hand focus back to navigation only when the requested photo is ready.
@@ -208,6 +241,13 @@ export default function Viewer({
     const move = keyboardMove.current
     if (!move) return
     const cancel = () => { keyboardMove.current = null }
+    // At a page boundary the next path is unknown until the request
+    // succeeds. A cancelled or failed step must leave the tool focused.
+    if (move.paging && paging !== 'pending') {
+      if (paging || move.path === path) return cancel()
+      move.path = path
+      move.paging = false
+    }
     if (move.path !== path || move.from !== document.activeElement
       || blocked || columnRejected || hasActiveShortcutPopup()) {
       return cancel()
@@ -220,22 +260,42 @@ export default function Viewer({
     const events = new AbortController()
     const options = { capture: true, signal: events.signal }
     window.addEventListener('blur', cancel, options)
+    window.addEventListener('popstate', cancel, options)
     window.addEventListener('pointerdown', cancel, options)
     window.addEventListener('click', cancel, options)
     window.addEventListener('wheel', cancel, { ...options, passive: true })
     return () => events.abort()
-  }, [blocked, columnRejected, displayed, path, pending])
+  }, [blocked, columnRejected, displayed, paging, path, pending])
 
   useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // A shortcut can toggle a docked panel without moving focus.
       if (hasShortcutModifier(e)) keyboardMove.current = null
       if (e.defaultPrevented || e.isComposing || blocked) return
-      if (isKeyboardRegionTarget(e.target) || hasActiveShortcutPopup()) return
+      const fromRating = e.target instanceof HTMLElement && !!e.target.closest('[data-image-rating]')
+      const goToPosition = onGoToPosition && !hasShortcutModifier(e) && !e.shiftKey
+        && e.key.toLowerCase() === 'g' && !isInputElement(e.target)
+      // Focus hasn't moved from the tool yet. A digit after an accepted
+      // step needs the same skipped-rating feedback as a step from the image.
       const rating = ratingShortcutValue(e)
-      if (rating !== undefined && onRate && isRatingShortcutTarget(e.target)) {
+      const ratingDuringMove = rating !== undefined && pending && keyboardMove.current?.from === e.target
+      if (!ratingDuringMove && isKeyboardRegionTarget(e.target)) {
+        // Rating and sorting are followed by a step through the photos.
+        // Keep digit keys and editor navigation inside the panel.
+        if (!fromRating && !(e.target instanceof HTMLElement && e.target.closest('[data-viewer-step]'))) return
+        if (!goToPosition && e.key !== 'Escape' && !shouldHandleViewerNavigationKey(e)) return
+      }
+      if (hasActiveShortcutPopup()) return
+      if (goToPosition) {
         e.preventDefault()
-        if (!e.repeat && !pending && displayed?.path === path) onRate(rating)
+        if (!pending && !e.repeat) onGoToPosition()
+        return
+      }
+      if (rating !== undefined && onRate && (ratingDuringMove || isRatingShortcutTarget(e.target))) {
+        e.preventDefault()
+        if (e.repeat) return
+        if (!pending && displayed?.path === path) onRate(rating)
+        else onRatingSkipped()
         return
       }
       const onSlider = isImageSlider(e.target)
@@ -254,21 +314,30 @@ export default function Viewer({
       const delta = getHorizontalNavigationDelta(e)
       if (!delta || !(delta > 0 ? canNext : canPrev)) return
       e.preventDefault()
-      const next = onNavigate(delta)
+      // The Inspector disables the previous photo's controls during
+      // promotion. Move off the star before the browser drops focus.
+      if (fromRating) focusToolbarControl(delta > 0 ? 'next-image' : 'previous-image')
+      // Follow every step while the browser keeps up. Once auto-repeat
+      // overtakes a decode, let key release request the latest position.
+      const next = onNavigate(delta, e.repeat && waitingForImage && !!displayed)
       const from = e.target
-      const fromTool = from instanceof HTMLElement && !isRatingShortcutTarget(from)
-      keyboardMove.current = fromTool && next && next !== displayed?.path
-        ? { from, path: next, delta }
+      const fromTool = !fromRating && from instanceof HTMLElement && !isRatingShortcutTarget(from)
+      keyboardMove.current = fromTool && (!next || next !== displayed?.path)
+        ? { from, path: next ?? path, paging: !next, delta }
         : null
     }
 
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [blocked, canNext, canPrev, onClose, displayed, handleImageKey, onNavigate, onRate, path, pending])
+  }, [blocked, canNext, canPrev, onClose, displayed, handleImageKey, onNavigate, onRate, onRatingSkipped,
+    onGoToPosition, path, pending, waitingForImage])
 
+  // The stage tracks fractional zoom. Only publish a change when the
+  // toolbar's percentage, limits or actual-size toggle have changed.
+  const { percent, min, max } = viewerZoom(base, scale)
   useLayoutEffect(() => {
-    onZoomChange(displayed ? viewerZoom(base, scale, actual) : null)
-  }, [base, scale, actual, displayed, onZoomChange])
+    onZoomChange(displayed ? { percent, min, max, actual } : null)
+  }, [percent, min, max, actual, displayed, onZoomChange])
 
   useLayoutEffect(() => {
     containerRef.current?.toggleAttribute('inert', blocked)
@@ -299,6 +368,11 @@ export default function Viewer({
       tabIndex={-1}
       className={`toolbar-offset touch-none absolute inset-0 left-[var(--overlay-left)] right-[var(--overlay-right)] flex items-start justify-start bg-bg z-viewer overflow-hidden ${dragging ? 'cursor-grabbing select-none' : scale > 1 ? 'cursor-grab' : 'viewer-at-fit'}`}
       {...closeHandlers}
+      onContextMenu={event => {
+        if (event.target instanceof Element && event.target.closest('button, input, textarea, a')) return
+        event.preventDefault()
+        if (!pending) onImageActions?.({ x: event.clientX, y: event.clientY })
+      }}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -314,9 +388,18 @@ export default function Viewer({
         />,
         nameSlot,
       )}
-      {showLoader && !failure && (
+      {showLoader && !failure && !ratingNoticeVisible && (
         <div data-viewer-loader="neutral" className="media-loading-status" role="status">
-          Loading image…
+          {heldTarget && heldTarget !== 'outside'
+            ? <>Going to image<span aria-hidden="true"> {heldTarget.current.toLocaleString()}</span>…</>
+            : compressedPreviews ? 'Loading preview…' : 'Loading image…'}
+        </div>
+      )}
+      {!pending && paging && !failure && !columnNotice && (
+        <div className="media-loading-status" role={paging === 'changed' ? 'status' : 'alert'}>
+          {paging === 'changed' ? 'Results changed. Go back to continue in the updated gallery.' : paging === 'earlierError'
+            ? 'Couldn’t load earlier images. Try Previous image again.'
+            : 'Couldn’t load more images. Try Next image again.'}
         </div>
       )}
       {columnNotice}
@@ -324,6 +407,7 @@ export default function Viewer({
         <MediaErrorOverlay
           key={presented?.request.path}
           message={failure}
+          preview={!!presented?.request.preview}
           pending={pending}
           retrying={showLoader && presented?.request.path === path}
           onRetry={loadError?.retryable ? () => setRetry({ source, attempt: attempt + 1 }) : null}
@@ -337,7 +421,7 @@ export default function Viewer({
           active={key === layer.key}
           presentedKey={displayed?.key}
           transform={imageTransformStyle({ base, scale, tx, ty })}
-          onSettled={pending && key === layer.key && !waitForPresentation ? settle : undefined}
+          onSettled={waitingForImage && key === layer.key && !waitForPresentation ? settle : undefined}
         />
       ))}
     </div>

@@ -65,10 +65,7 @@ def apply_patch_to_sidecar(sidecar: SidecarState, body: SidecarPatch) -> bool:
 
     tags = list(sidecar.get("tags", []))
     if "set_tags" in fields:
-        next_tags = _normalize_tags(body.set_tags or [])
-        if next_tags != tags:
-            updated = True
-        tags = next_tags
+        tags = _normalize_tags(body.set_tags or [])
 
     add_tags = _normalize_tags(body.add_tags or [])
     remove_tags = set(_normalize_tags(body.remove_tags or []))
@@ -77,8 +74,6 @@ def apply_patch_to_sidecar(sidecar: SidecarState, body: SidecarPatch) -> bool:
         for tag in add_tags:
             if tag not in base:
                 base.append(tag)
-        if base != tags:
-            updated = True
         tags = base
 
     if "set_star" in fields:
@@ -92,6 +87,7 @@ def apply_patch_to_sidecar(sidecar: SidecarState, body: SidecarPatch) -> bool:
         sidecar["notes"] = body.set_notes or ""
 
     if tags != list(sidecar.get("tags", [])):
+        updated = True
         sidecar["tags"] = tags
 
     return updated

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI
@@ -21,13 +21,16 @@ async def _run_lifecycle_handler(handler: LifecycleHandler) -> None:
 
 @asynccontextmanager
 async def lenslet_lifespan(app: FastAPI) -> AsyncIterator[None]:
-    for handler in list(getattr(app.state, _STARTUP_HANDLERS, [])):
-        await _run_lifecycle_handler(handler)
-    try:
-        yield
-    finally:
-        for handler in reversed(list(getattr(app.state, _SHUTDOWN_HANDLERS, []))):
-            await _run_lifecycle_handler(handler)
+    async with AsyncExitStack() as shutdown:
+        try:
+            for handler in list(getattr(app.state, _STARTUP_HANDLERS, [])):
+                await _run_lifecycle_handler(handler)
+            yield
+        finally:
+            # Refresh can register another writer after startup. Run every
+            # cleanup in reverse order even if a worker fails before flush.
+            for handler in getattr(app.state, _SHUTDOWN_HANDLERS, []):
+                shutdown.push_async_callback(_run_lifecycle_handler, handler)
 
 
 def initialize_lifecycle_state(app: FastAPI) -> None:

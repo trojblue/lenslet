@@ -16,6 +16,7 @@ import {
 
 type ViewHistoryProps = {
   folder: string
+  flushPosition: () => void
   generation: number
   similarity: SimilarityLocation
   privateSearchId?: string
@@ -34,8 +35,9 @@ type ViewHistoryProps = {
  */
 export function useViewHistory({
   folder, generation, similarity, privateSearchId, viewState, query, searchOrigin,
-  randomSeed, tool, unsupportedMetricIntent, restore,
+  randomSeed, tool, unsupportedMetricIntent, restore, flushPosition,
 }: ViewHistoryProps) {
+  const previousHash = useRef(window.location.hash)
   const previousSearch = useRef(withoutImageColumn(window.location.search))
   const previousLocal = useRef(window.history.state?.localView ?? null)
   const previousFolder = useRef(folder)
@@ -93,11 +95,13 @@ export function useViewHistory({
     const active = document.activeElement
     const continuous = dragging.current || (active instanceof HTMLInputElement &&
       ['text', 'number', 'search', 'range'].includes(active.type))
-    if (search !== next || JSON.stringify(localView) !== JSON.stringify(previousLocal.current)) {
+    const changed = search !== next || JSON.stringify(localView) !== JSON.stringify(previousLocal.current)
+    const covered = hash.startsWith('#!') || readCompareEntry() !== null
+    if (changed) {
       const changedSearch = similarityKey(similarity) !== similarityKey(readSimilarityLocation(search))
         || privateSearchId !== previousLocal.current?.privateSearchId
       const replaceEntry = replace.current || previousFolder.current !== folder || previousGeneration.current !== generation
-        || (!changedSearch && editing.current && continuous) || hash.startsWith('#!') || readCompareEntry() !== null
+        || (!changedSearch && editing.current && continuous) || covered
       const url = `${pathname}${next}${hash}`
       const state = {
         ...(replaceEntry ? window.history.state : {}), localView, gridPosition: undefined,
@@ -106,12 +110,17 @@ export function useViewHistory({
       writeHistoryEntry(state, replaceEntry, url)
       editing.current = continuous
     }
+    // A tool switch or a return from the viewer can create a gallery entry
+    // without moving a single row. Capture the settled grid for that entry.
+    if (!covered && (changed || hash !== previousHash.current)) flushPosition()
+    previousHash.current = hash
     replace.current = false
     previousSearch.current = next
     previousLocal.current = localView
     previousFolder.current = folder
     previousGeneration.current = generation
-  }, [folder, generation, hash, similarity, privateSearchId, viewState, query, searchOrigin, randomSeed, tool, unsupportedMetricIntent])
+  }, [folder, generation, hash, similarity, privateSearchId, viewState, query, searchOrigin, randomSeed, tool,
+    unsupportedMetricIntent, flushPosition])
 
   // A folder choice can also change the active search. Merge both into
   // one gallery entry so Back returns to the photo.

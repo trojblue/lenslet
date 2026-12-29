@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
-import { defaultRangeExtractor, observeElementRect, useVirtualizer, type Range } from '@tanstack/react-virtual'
+import { defaultRangeExtractor, observeElementOffset, observeElementRect, useVirtualizer, type Range } from '@tanstack/react-virtual'
 import { useMediaQuery } from '../../../shared/hooks/useMediaQuery'
 import { folderAncestors, type TreeRow } from './useFolderTreeRows'
 
@@ -32,6 +32,7 @@ export function useFolderTreeWindow(
   const path = reveal === undefined ? undefined : rows[reveal].path
   const large = rows.length > WINDOW_THRESHOLD
   const coarse = useMediaQuery('(pointer: coarse)')
+  const reportOffset = useRef<(scrolling: boolean) => void>()
   const rangeExtractor = useCallback((range: Range) => {
     const result = defaultRangeExtractor(range)
     // Keep keyboard focus and the current location in the accessibility tree.
@@ -52,6 +53,15 @@ export function useFolderTreeWindow(
     observeElementRect: (instance, update) => observeElementRect(instance, rect => {
       if (rect.height) update(rect)
     }),
+    // A queued scroll event can read zero after the pane closes.
+    observeElementOffset: (instance, update) => {
+      const report = (scrolling: boolean) => {
+        const viewport = instance.scrollElement
+        if (viewport?.clientHeight) update(viewport.scrollTop, scrolling)
+      }
+      reportOffset.current = report
+      return observeElementOffset(instance, (_, scrolling) => report(scrolling))
+    },
     initialOffset: () => getScrollElement()?.scrollTop ?? 0,
     estimateSize: () => coarse ? 44 : 32,
     paddingStart: 4,
@@ -60,6 +70,16 @@ export function useFolderTreeWindow(
     rangeExtractor,
   })
   usePrepaint(() => { virtualizer.measure() }, [virtualizer, coarse])
+
+  // Some browsers drop scrollTop when an ancestor is hidden. Capture the
+  // outgoing position before that change, even if scroll hasn't fired yet.
+  const hiddenOffset = useRef(0)
+  usePrepaint(() => {
+    const viewport = tree.current?.parentElement
+    if (!active || !viewport) return
+    viewport.scrollTop = hiddenOffset.current
+    return () => { hiddenOffset.current = viewport.scrollTop }
+  }, [active])
 
   const revealed = useRef<string | null>(null)
   usePrepaint(() => {
@@ -70,6 +90,10 @@ export function useFolderTreeWindow(
     revealed.current = path
     return keepVisibleOnResize(row)
   }, [reveal, path, active, large])
+
+  usePrepaint(() => {
+    if (active && large) reportOffset.current?.(false)
+  }, [active, large, path])
 
   return { tree, entry, selected, virtualizer: large ? virtualizer : null }
 }

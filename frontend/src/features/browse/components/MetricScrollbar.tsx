@@ -29,7 +29,6 @@ export interface MetricRailSettings {
   state: MetricRailState
   histogram: MetricRailHistogram | null
   populationComplete: boolean
-  targetPath?: string | null
   onJumpToMetricValue: (value: number) => void
   onRetry?: () => void
 }
@@ -112,6 +111,9 @@ function MetricScrollbar({
   }, [metricKey, sortDir, items.length, state])
 
   const label = metricLabel ?? metricKey
+  if (state === 'empty' && !items.length) {
+    return <div className="metric-rail-placeholder" aria-hidden="true" />
+  }
   if (state !== 'ready' || !histogram) {
     return (
       <div

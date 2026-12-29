@@ -1,4 +1,5 @@
-import { withAbortSignal } from './fetcher'
+import type { RequestPriority } from './browseHotpath'
+import { isNoStoreBlob, withAbortSignal } from './fetcher'
 
 // Shared by hover preview, viewer, compare, and prefetch flows so cache
 // eviction, request deduplication, and abort ownership stay centralized.
@@ -11,11 +12,16 @@ interface CacheEntry {
 type AbortableBlobFetchResult = {
   promise: Promise<Blob>
   abort?: () => void
-  prioritize?: () => void
+  prioritize?: (priority: RequestPriority, allowDemotion?: boolean) => void
 }
 
-type InflightEntry = AbortableBlobFetchResult & { consumers: number }
-type BlobRequest = { cacheLimit?: number; signal?: AbortSignal }
+type InflightEntry = AbortableBlobFetchResult & { consumers: number; handoff?: boolean }
+type BlobRequest = {
+  cacheLimit?: number
+  signal?: AbortSignal
+  handoff?: boolean
+  acceptCached?: (blob: Blob) => boolean
+}
 type BlobFetchResult = Promise<Blob> | AbortableBlobFetchResult
 type BlobFetcher = () => BlobFetchResult
 
@@ -25,6 +31,9 @@ function isAbortableBlobFetchResult(result: BlobFetchResult): result is Abortabl
 
 export class BlobLRUCache {
   private readonly store = new Map<string, CacheEntry>()
+  // Remember only the last few paths to skip during speculation. Never
+  // retain a restricted response or let the hint suppress a requested read.
+  private readonly skipPrefetch = new Set<string>()
   private readonly inflight = new Map<string, InflightEntry>()
   private readonly listeners = new Map<string, Set<() => void>>()
   private totalBytes = 0
@@ -47,12 +56,26 @@ export class BlobLRUCache {
     return this.store.has(key)
   }
 
-  prioritize(key: string): void {
-    this.inflight.get(key)?.prioritize?.()
+  hasHandoff(key: string): boolean {
+    return this.inflight.get(key)?.handoff === true
   }
 
-  // Only failed surfaces listen. A successful retry elsewhere lets them
-  // decode the fresh bytes without starting another network request.
+  canPrefetch(key: string): boolean {
+    return !this.skipPrefetch.has(key)
+  }
+
+  prioritize(key: string, priority: RequestPriority = 'demand'): void {
+    this.inflight.get(key)?.prioritize?.(priority)
+  }
+
+  // Only a subscribed, sole owner can lower the priority of a transfer.
+  setPriority(key: string, priority: RequestPriority): void {
+    const entry = this.inflight.get(key)
+    entry?.prioritize?.(priority, entry.consumers === 1)
+  }
+
+  // Only failed surfaces listen. They can join a peer's successful read or
+  // adopt a shared terminal error without starting another request.
   onAvailable(key: string, listener: () => void): () => void {
     const listeners = this.listeners.get(key) ?? new Set<() => void>()
     this.listeners.set(key, listeners)
@@ -62,12 +85,23 @@ export class BlobLRUCache {
     }
   }
 
+  notifyAvailable(key: string): void {
+    this.listeners.get(key)?.forEach(listener => listener())
+  }
+
   get(key: string): Blob | undefined {
     const hit = this.store.get(key)
     if (!hit) return undefined
     this.store.delete(key)
     this.store.set(key, hit)
     return hit.blob
+  }
+
+  discard(key: string, blob: Blob): void {
+    const hit = this.store.get(key)
+    if (hit?.blob !== blob) return
+    this.totalBytes -= hit.size
+    this.store.delete(key)
   }
 
   private evictIfNeeded(extraBytes: number): void {
@@ -83,23 +117,28 @@ export class BlobLRUCache {
     }
   }
 
-  set(key: string, blob: Blob): void {
+  set(key: string, blob: Blob, cacheLimit = this.maxBytes): void {
     const size = blob.size || 0
-    
-    if (size > this.maxBytes) {
-      return
-    }
-    
-    if (this.store.has(key)) {
-      const prev = this.store.get(key)!
+    const cacheable = size <= Math.min(this.maxBytes, cacheLimit) && !isNoStoreBlob(blob)
+    this.skipPrefetch.delete(key)
+    const prev = this.store.get(key)
+    if (prev) {
       this.totalBytes -= prev.size
       this.store.delete(key)
     }
-    
-    this.evictIfNeeded(size)
-    this.store.set(key, { blob, size })
-    this.totalBytes += size
-    this.listeners.get(key)?.forEach(listener => listener())
+
+    // Active consumers can share this read. Speculating again would only
+    // discard another response, including when the reported size was low.
+    if (!cacheable) {
+      this.skipPrefetch.add(key)
+      if (this.skipPrefetch.size > 8) this.skipPrefetch.delete(this.skipPrefetch.values().next().value!)
+    } else {
+      this.evictIfNeeded(size)
+      this.store.set(key, { blob, size })
+      this.totalBytes += size
+    }
+    // A failed thumbnail can still join the active transfer before retirement.
+    this.notifyAvailable(key)
   }
 
   private retire(key: string, entry: InflightEntry): void {
@@ -125,10 +164,15 @@ export class BlobLRUCache {
     const { cacheLimit = this.maxBytes, signal } = options
     if (signal?.aborted) return Promise.reject(signal.reason)
     const cached = this.get(key)
-    if (cached) return Promise.resolve(cached)
+    if (cached && (!options.acceptCached || options.acceptCached(cached))) return Promise.resolve(cached)
 
     const existing = this.inflight.get(key)
-    if (existing) return this.consume(key, existing, signal)
+    if (existing) {
+      // The next reader takes the offered transfer. Later visits and cache
+      // hits must choose their own source, even if another reader remains.
+      if (existing.handoff) existing.handoff = false
+      return this.consume(key, existing, signal)
+    }
 
     let fetchResult: BlobFetchResult
     try {
@@ -143,7 +187,7 @@ export class BlobLRUCache {
     const current = () => this.inflight.get(key)?.promise === wrappedPromise
     const wrappedPromise: Promise<Blob> = promise
       .then((blob) => {
-        if (entry.consumers && current() && blob.size <= cacheLimit) this.set(key, blob)
+        if (entry.consumers && current()) this.set(key, blob, cacheLimit)
         return blob
       })
       .finally(() => {
@@ -151,12 +195,13 @@ export class BlobLRUCache {
       })
 
     const entry: InflightEntry = { promise: wrappedPromise, abort, prioritize, consumers: 0 }
+    if (options.handoff) entry.handoff = true
     this.inflight.set(key, entry)
     return this.consume(key, entry, signal)
   }
 
   async prefetch(key: string, fetcher: BlobFetcher, options: BlobRequest = {}): Promise<void> {
-    if (this.store.has(key) || (!options.signal && this.inflight.has(key))) return
+    if (!this.canPrefetch(key) || this.store.has(key) || (!options.signal && this.inflight.has(key))) return
     try {
       await this.getOrFetch(key, fetcher, options)
     } catch {
@@ -168,6 +213,7 @@ export class BlobLRUCache {
   clear(): void {
     for (const [key, entry] of this.inflight) this.retire(key, entry)
     this.store.clear()
+    this.skipPrefetch.clear()
     this.totalBytes = 0
   }
 
@@ -184,6 +230,9 @@ export class BlobLRUCache {
       return k === norm || k.startsWith(`${norm}/`)
     }
 
+    for (const key of this.skipPrefetch) {
+      if (matches(key)) this.skipPrefetch.delete(key)
+    }
     for (const [key, entry] of Array.from(this.store.entries())) {
       if (matches(key)) {
         this.totalBytes -= entry.size
@@ -202,5 +251,8 @@ export class BlobLRUCache {
 }
 
 export const fileCache = new BlobLRUCache(60 * 1024 * 1024)
+
+// A compressed preview and a download can share a path, never the bytes.
+export const previewCache = new BlobLRUCache(16 * 1024 * 1024)
 
 export const thumbCache = new BlobLRUCache(20 * 1024 * 1024)

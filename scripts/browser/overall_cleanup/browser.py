@@ -493,11 +493,32 @@ def run_sprint1_browser_checks(base_url: str, timeout_ms: float, screenshot_dir:
             browser.close()
 
 
+def _cancel_viewer_position(page: Any, total: int, timeout_ms: float) -> str:
+    trigger = "button.viewer-progress"
+    assert_focus_inside(page, trigger, "viewer position button")
+    assert_focused_element_has_visible_outline(page, "viewer position button")
+    page.keyboard.press("Enter")
+    dialog = page.get_by_role("dialog", name="Go to position")
+    field = dialog.get_by_role("textbox", name="Go to position")
+    field.wait_for(state="visible", timeout=timeout_ms)
+    if not field.evaluate("el => el === document.activeElement"):
+        active = collect_active_element_snapshot(page)
+        raise OverallCleanupBrowserFailure(f"Expected focus on the position field, got {active!r}.")
+    position = int(field.input_value())
+    if not 1 <= position <= total:
+        raise OverallCleanupBrowserFailure(f"Expected a position from 1 to {total}, got {position}.")
+    page.keyboard.press("Escape")
+    dialog.wait_for(state="hidden", timeout=timeout_ms)
+    assert_focus_restored(page, trigger, "viewer position button")
+    return f"Go to position, image {position:,} of {total:,}"
+
+
 def verify_viewer_resize_focus(page: Any, timeout_ms: float) -> dict[str, Any]:
     page.set_viewport_size({"width": 1440, "height": 920})
     page.get_by_role("grid", name="Gallery").wait_for(state="visible", timeout=timeout_ms)
     first_cell_id = wait_for_visible_grid_cell_ids(page, minimum_count=1, timeout_ms=timeout_ms)[0]
     first_cell_selector = f"[id='{first_cell_id}']"
+    total = int(page.locator(".toolbar-count").text_content().partition(" ")[0].replace(",", ""))
     page.locator(first_cell_selector).first.evaluate("(element) => element.focus()")
     page.keyboard.press("Enter")
     dialog_selector = '[role="dialog"][aria-label="Image viewer"]'
@@ -509,11 +530,21 @@ def verify_viewer_resize_focus(page: Any, timeout_ms: float) -> dict[str, Any]:
     toolbar = ".toolbar-shell"
     assert_focus_inside(page, toolbar, "viewer toolbar after open")
     focus_sequence = [collect_active_element_snapshot(page)]
-    for key in ("Tab", "Tab", "Tab", "Tab", "Shift+Tab"):
-        page.keyboard.press(key)
-        assert_focus_inside(page, toolbar, "viewer toolbar controls")
-        focus_sequence.append(collect_active_element_snapshot(page))
-    expected = ["Back to grid", "Previous image", "Next image", "Zoom level", "Fit image to window", "Zoom level"]
+
+    def follow_focus(*keys: str) -> None:
+        for key in keys:
+            page.keyboard.press(key)
+            assert_focus_inside(page, toolbar, "viewer toolbar controls")
+            focus_sequence.append(collect_active_element_snapshot(page))
+
+    follow_focus("Tab", "Tab", "Tab")
+    position_label = _cancel_viewer_position(page, total, timeout_ms)
+    wait_for_image_ready(page, image_selector, timeout_ms, expected_path=viewer_path)
+    follow_focus("Tab", "Tab", "Shift+Tab")
+    expected = [
+        "Back to grid", "Previous image", "Next image", position_label,
+        "Zoom level", "Fit image to window", "Zoom level",
+    ]
     if [(entry or {}).get("label") for entry in focus_sequence] != expected:
         raise OverallCleanupBrowserFailure(f"Unexpected viewer focus order: {focus_sequence!r}.")
     if not page.locator(first_cell_selector).first.evaluate("cell => Boolean(cell.closest('[inert]'))"):

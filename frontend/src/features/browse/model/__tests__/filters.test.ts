@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest'
 import {
   applyFilterAst,
+  getMetricMissingFilter,
+  getMetricRangeFilter,
   normalizeFilterAst,
   setNotesContainsFilter,
   setNotesNotContainsFilter,
@@ -34,6 +36,33 @@ const baseItem = (overrides: Partial<BrowseItemPayload>): BrowseItemPayload => (
 })
 
 describe('filter AST', () => {
+  it('edits missing and finite bounds as one field without changing other predicates', () => {
+    const base = setMetricRangeFilter(setStarsInFilter({ and: [] }, [3]), 'other', { max: 0 })
+    const bounded = setMetricRangeFilter(base, 'score', { min: 0 })
+    const missing = setMetricRangeFilter(bounded, 'score', 'missing')
+    expect(missing.and).toEqual([{ metricMissing: { key: 'score' } }, ...base.and])
+    expect(getMetricMissingFilter(missing, 'score')).toBe(true)
+    expect(getMetricRangeFilter(missing, 'score')).toBeNull()
+    expect(setMetricRangeFilter(missing, 'score', { min: 0 })).toEqual(bounded)
+    expect(setMetricRangeFilter(missing, 'score', null)).toEqual(base)
+  })
+
+  it('distinguishes absent and nonfinite values from zero and unknown fields', () => {
+    const items = [0, null, NaN, Infinity, -Infinity, 1].map(score => baseItem({ metrics: { score } }))
+    items.push(baseItem({}))
+    const missing = (key: string) => setMetricRangeFilter({ and: [] }, key, 'missing')
+    expect(applyFilterAst(items, missing('score'))).toEqual([...items.slice(1, 5), items[6]])
+    expect(applyFilterAst(items, missing('removed'))).toEqual([])
+    expect(applyFilterAst(items, missing('constructor'))).toEqual([])
+    expect(applyFilterAst(items, missing('empty'), ['empty'])).toEqual(items)
+  })
+
+  it('accepts only a single named field for a missing predicate', () => {
+    const invalid = [null, 3, 'x', {}, { key: ' ' }, { key: true }, { key: 'score', min: 0 }]
+    const and = [...invalid, { key: ' score ' }].map(metricMissing => ({ metricMissing }))
+    expect(normalizeFilterAst({ and })).toEqual({ and: [{ metricMissing: { key: 'score' } }] })
+  })
+
   it('moves a rating between include and exclude while preserving other criteria', () => {
     const base = setNameContainsFilter({ and: [] }, 'lake')
     const excluded = toggleRating(base, 'exclude', 4)

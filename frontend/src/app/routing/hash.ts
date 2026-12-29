@@ -67,12 +67,19 @@ export function buildViewerHash(path: string, search: string, folder?: string): 
   return buildGalleryHash(path, 'image', readSimilarityLocation(search) ? undefined : folder)
 }
 
+// Changing tools while inspecting a result can turn the viewer's own
+// entry into the gallery. Clear search still needs the row it started on.
+function viewerSearchState() {
+  const { localView, searchOrigin } = window.history.state ?? {}
+  return { localView, searchOrigin }
+}
+
 export function writeImageHash(p: string, folder: string, updates?: { paths: string[]; selection: string[] }): void {
   const h = buildViewerHash(p, window.location.search, updates ? undefined : folder)
   if (window.location.hash !== h) {
     const fromViewer = resolveHashTargets(readHash()).imageTarget !== null
     const viewer: ViewerEntry = { folder, viewKey: galleryViewKey(), fromViewer }
-    writeHistoryEntry({ localView: window.history.state?.localView, viewer, updates }, false, h)
+    writeHistoryEntry({ ...viewerSearchState(), viewer, updates }, false, h)
   }
 }
 
@@ -80,7 +87,7 @@ export function replaceHash(p: string): void {
   const h = buildGalleryHash(p, 'folder')
   if (window.location.hash !== h) {
     const url = `${window.location.pathname}${window.location.search}${h}`
-    writeHistoryEntry({ localView: window.history.state?.localView }, true, url)
+    writeHistoryEntry(viewerSearchState(), true, url)
   }
 }
 

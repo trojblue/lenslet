@@ -1,3 +1,4 @@
+import type { HoverPreviewRequest } from '../../../api/client'
 import { LAYOUT_BREAKPOINTS } from '../../../lib/breakpoints'
 import {
   MENU_VIEWPORT_MARGIN_PX,
@@ -12,11 +13,6 @@ export const HOVER_PREVIEW_MIN_WIDTH_PX = LAYOUT_BREAKPOINTS.phoneMax
 export const HOVER_PREVIEW_MIN_HEIGHT_PX = 90
 export const HOVER_PREVIEW_CAPTION_HEIGHT_PX = 24
 
-export interface HoverPreviewRequest {
-  promise: Promise<Blob>
-  abort?: () => void
-}
-
 export type HoverPreviewFetcher = (path: string) => HoverPreviewRequest
 
 export interface HoverPreviewRuntime {
@@ -25,7 +21,7 @@ export interface HoverPreviewRuntime {
 }
 
 export interface HoverPreviewCallbacks {
-  onReady: (result: { path: string; url: string }) => void
+  onReady: (result: { path: string; url: string; blob: Blob }) => void
   onError?: (result: { path: string; error: MediaResourceError }) => void
 }
 
@@ -79,8 +75,7 @@ export function getHoverPreviewPosition({
 }
 
 export class HoverPreviewRequestController {
-  private requestToken = 0
-  private activeAbort: (() => void) | null = null
+  private activeRequest: HoverPreviewRequest | null = null
   private activeUrl: string | null = null
 
   constructor(
@@ -91,26 +86,26 @@ export class HoverPreviewRequestController {
 
   begin(path: string): void {
     this.cancelRequest()
-    const token = this.requestToken + 1
-    this.requestToken = token
-
     const request = this.fetcher(path)
-    this.activeAbort = request.abort ?? null
+    this.activeRequest = request
     request.promise
       .then((blob) => {
-        if (token !== this.requestToken) return
-        this.activeAbort = null
+        if (this.activeRequest !== request) return
         const nextUrl = this.runtime.createObjectURL(blob)
         this.revokeActiveUrl()
         this.activeUrl = nextUrl
-        this.callbacks.onReady({ path, url: nextUrl })
+        this.callbacks.onReady({ path, url: nextUrl, blob })
       })
       .catch((error) => {
-        if (token !== this.requestToken) return
-        this.activeAbort = null
+        if (this.activeRequest !== request) return
+        this.activeRequest = null
         if (isAbortMediaError(error)) return
         this.callbacks.onError?.({ path, error: mediaErrorFromUnknown(error) })
       })
+  }
+
+  claimForViewer(): void {
+    this.activeRequest?.claimForViewer?.()
   }
 
   clear(): void {
@@ -119,14 +114,12 @@ export class HoverPreviewRequestController {
   }
 
   private cancelRequest(): void {
-    this.requestToken += 1
-    const abort = this.activeAbort
-    this.activeAbort = null
-    if (!abort) return
+    const request = this.activeRequest
+    this.activeRequest = null
     try {
-      abort()
+      request?.abort?.()
     } catch {
-      // Ignore abort errors. The stale-token guard owns visible state.
+      // A detached request cannot publish a late completion.
     }
   }
 

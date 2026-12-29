@@ -257,6 +257,40 @@ describe('AnnotationReconciler', () => {
     expect([...presented]).toEqual(['a', 'c'])
   })
 
+  it.each([2, 12])('waits for quiet after an obsolete read but bounds a burst of %i updates', async count => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    const client = new QueryClient()
+    const data = { dependency_manifest: manifest(['star']) }
+    const project = vi.fn()
+    const reads = vi.fn(async () => data)
+    const observer = new QueryObserver(client, {
+      queryKey: QUERY_KEY,
+      initialData: data,
+      queryFn: context => guardBrowseRead(context, reads()),
+      staleTime: Infinity,
+    })
+    const stop = observer.subscribe(() => undefined)
+    try {
+      const sync = new AnnotationReconciler(client, project)
+      sync.accept(projection('start'))
+      expect(reads).toHaveBeenCalledTimes(1)
+      sync.accept(projection('superseded'))
+      for (let i = 0; i < count; i++) {
+        await vi.advanceTimersByTimeAsync(40)
+        sync.accept(projection(String(i)))
+      }
+      expect(project).toHaveBeenCalledTimes(count + 2)
+      expect(reads).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(count === 12 ? 20 : 50)
+      await sync.whenIdle()
+      expect(reads).toHaveBeenCalledTimes(2)
+    } finally {
+      stop()
+      client.clear()
+      vi.useRealTimers()
+    }
+  })
+
   it.each([
     ['response-first', ['patch-1', 'patch-1']],
     ['event-first', ['patch-1', 'patch-1']],

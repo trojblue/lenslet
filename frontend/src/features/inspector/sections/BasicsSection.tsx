@@ -1,16 +1,17 @@
 import { useCallback, useId, useLayoutEffect, useRef } from 'react'
 import { ChevronDown, Star, X } from 'lucide-react'
 import type { PendingSidecarEdit } from '../../../api/items'
+import { hasActiveShortcutPopup, ratingShortcutValue } from '../../../lib/keyboard'
 import { getParentPath } from '../../../lib/paths'
 import { finiteMetricValue } from '../../../lib/metrics'
 import { getMetricDisplayName } from '../../../lib/metricDisplay'
 import { formatBytes } from '../../../lib/util'
-import type { MetricDisplayNames, SortSpec, StarRating } from '../../../lib/types'
+import type { MetricDisplayNames, ScoreProjectionStatus, StarRating } from '../../../lib/types'
 import type { InspectorWidgetId } from '../model/inspectorWidgetOrder'
 import { formatCopyValue, metadataNameOrder } from '../model/metadataCompare'
 import { CopyRow } from './CopyRow'
 import { InspectorSection } from './InspectorSection'
-import { ReviewAction } from './ReviewAction'
+import { ReviewAction, type ReadDecision } from './ReviewAction'
 import { SkipMetadataValues } from './SkipMetadataValues'
 
 interface BasicsInspectorItem {
@@ -35,16 +36,18 @@ interface BasicsSectionProps {
   star: StarRating | null
   mixedRatings?: boolean
   ratingUnavailable?: boolean
-  onSelectStar: (value: StarRating) => void
-  ratingReview?: Pick<PendingSidecarEdit, 'conflict' | 'failed'>
+  onSelectStar: (value: StarRating, origin?: 'shortcut') => boolean | void
+  ratingReview?: Pick<PendingSidecarEdit, 'conflict' | 'failed' | 'recovered'>
   onReviewEdits?: () => void
+  readDecision: ReadDecision
   onApplyConflict: () => void
   onKeepTheirs: () => void
   currentItem: BasicsInspectorItem | null
   sourceValue: string
   imageColumn?: string | null
   similarityScore?: number
-  sortSpec?: SortSpec
+  activeMetric?: { key: string; missing: boolean }
+  scoreProjection?: { key: string; status: ScoreProjectionStatus }
   metricDisplayNames?: MetricDisplayNames | null
   copiedField: string | null
   onCopyInfo: (key: string, text: string) => void
@@ -72,6 +75,31 @@ function tableFieldText(raw: unknown) {
   return { value: quoted ? JSON.stringify(raw) : copyText, copyText }
 }
 
+const metricStatus = { missing: 'Missing', pending: '—', error: 'Unavailable', excluded: 'Outside results' }
+
+function metricRows(
+  item: BasicsInspectorItem | null,
+  active: BasicsSectionProps['activeMetric'],
+  projection: BasicsSectionProps['scoreProjection'],
+) {
+  const rows: [string, number | keyof typeof metricStatus][] = []
+  if (!item) return rows
+  // A previous score may stay visible during lookup, but never once the
+  // result rules this photo out of the scored population.
+  const retain = projection?.status === 'pending' && finiteMetricValue(item.metrics?.[projection.key]) !== null
+  const unresolved = retain ? undefined : projection
+  for (const [key, raw] of Object.entries(item.metrics ?? {})) {
+    const value = finiteMetricValue(raw)
+    if (value !== null && key !== unresolved?.key) rows.push([key, value])
+  }
+  if (unresolved) rows.push([unresolved.key, unresolved.status])
+  if (active?.missing && active.key !== projection?.key && finiteMetricValue(item.metrics?.[active.key]) === null) {
+    rows.push([active.key, 'missing'])
+  }
+  return rows.sort(([a], [b]) =>
+    a === active?.key ? -1 : b === active?.key ? 1 : metadataNameOrder.compare(a, b))
+}
+
 export function BasicsSection({
   open,
   onToggle,
@@ -85,13 +113,15 @@ export function BasicsSection({
   onSelectStar,
   ratingReview,
   onReviewEdits,
+  readDecision,
   onApplyConflict,
   onKeepTheirs,
   currentItem,
   sourceValue,
   imageColumn,
   similarityScore,
-  sortSpec,
+  activeMetric,
+  scoreProjection,
   metricDisplayNames,
   copiedField,
   onCopyInfo,
@@ -107,10 +137,7 @@ export function BasicsSection({
   const metricsId = useId()
   const tableSummaryId = useId()
   const singleItem = !multi && !statusMessage ? currentItem : null
-  const highlightKey = sortSpec?.kind === 'metric' ? sortSpec.key : null
-  const metrics = Object.entries(singleItem?.metrics ?? {})
-    .filter((entry): entry is [string, number] => finiteMetricValue(entry[1]) !== null)
-    .sort(([a], [b]) => a === highlightKey ? -1 : b === highlightKey ? 1 : metadataNameOrder.compare(a, b))
+  const metrics = metricRows(singleItem, activeMetric, scoreProjection)
   const visibleMetrics = metricsExpanded ? metrics : metrics.slice(0, metricsPreviewLimit)
   const fields = singleItem && tableFields ? Object.entries(tableFields) : []
   const ratingControls = useRef<HTMLDivElement | null>(null)
@@ -169,13 +196,13 @@ export function BasicsSection({
     >
       <div className={canWrite || ratingReview ? 'rating-slot' : 'inspector-rows'} data-inspector-conflict-slot="rating">
         {ratingReview ? (
-          <div ref={bindRatingControls} key="review" className="rating-conflict" role="alert">
-            <span>{ratingReview.conflict ? 'Rating conflict.' : 'Save failed.'}</span>
-            <ReviewAction onClick={onApplyConflict} disabled={!canWrite || controlsDisabled}>
-              {ratingReview.conflict ? 'Keep mine' : 'Retry save'}
+          <div ref={bindRatingControls} key="review" className="rating-conflict" role={ratingReview.recovered ? 'status' : 'alert'}>
+            <span>{ratingReview.recovered ? 'Recovered' : ratingReview.conflict ? 'Rating conflict.' : 'Save failed.'}</span>
+            <ReviewAction data-resolve-edit readDecision={readDecision} onClick={onApplyConflict} disabled={!canWrite || controlsDisabled}>
+              {ratingReview.recovered ? 'Save rating' : ratingReview.conflict ? 'Keep mine' : 'Retry save'}
               <span>{ratingLabel(star)}</span>
             </ReviewAction>
-            <ReviewAction quiet={!ratingReview.conflict} onClick={onKeepTheirs} disabled={controlsDisabled}>
+            <ReviewAction data-resolve-edit readDecision={readDecision} quiet={!ratingReview.conflict} onClick={onKeepTheirs} disabled={controlsDisabled}>
               {ratingReview.conflict ? 'Keep theirs' : 'Discard'}
               {ratingReview.conflict && <span>{ratingLabel(ratingReview.conflict.star ?? null)}</span>}
             </ReviewAction>
@@ -185,7 +212,7 @@ export function BasicsSection({
             <span className="ui-kv-label inspector-star-label">
               {ratingUnavailable ? 'Unavailable' : mixedRatings ? 'Mixed ratings' : ratingLabel(star)}
             </span>
-            <ReviewAction onClick={reviewEdits} disabled={controlsDisabled}>Review edits to rate</ReviewAction>
+            <ReviewAction readDecision={readDecision} onClick={reviewEdits} disabled={controlsDisabled}>Review edits to rate</ReviewAction>
           </div>
         ) : !canWrite ? (
           <dl className="inspector-static-value select-text">
@@ -200,7 +227,19 @@ export function BasicsSection({
             </dd>
           </dl>
         ) : (
-          <div ref={bindRatingControls} key="stars" className="inspector-star-row" role="group"
+          <div ref={bindRatingControls} key="stars" className="inspector-star-row" role="group" data-image-rating
+            onKeyDown={(event) => {
+              const value = ratingShortcutValue(event)
+              if (value === undefined || event.defaultPrevented || event.nativeEvent.isComposing
+                || event.nativeEvent.keyCode === 229 || controlsDisabled || hasActiveShortcutPopup()) return
+              event.preventDefault()
+              if (event.repeat) return
+              // Keep the advertised digits usable after a click, with the
+              // same visibility checks as rating from the gallery or viewer.
+              if ((mixedRatings || value !== star) && !onSelectStar(value, 'shortcut')) return
+              const target = event.currentTarget.querySelector<HTMLButtonElement>(`[aria-keyshortcuts="${value ?? 1}"]`)
+              target?.focus({ preventScroll: true })
+            }}
             onFocusCapture={({ target }) => {
               if (singleItem && target instanceof HTMLButtonElement) {
                 focusedStar.current = { button: target, path: singleItem.path }
@@ -215,12 +254,14 @@ export function BasicsSection({
               const label = ratingLabel(value)
               return (
                 <ReviewAction
+                  readDecision={readDecision}
                   key={value}
                   className="inspector-star-button"
                   onClick={() => onSelectStar(star === value && !multi ? null : value)}
                   disabled={controlsDisabled}
                   title={`${label} (key ${value})`}
                   aria-label={label}
+                  aria-keyshortcuts={String(value)}
                   aria-pressed={star === value}
                 >
                   <Star size={19} fill={(star ?? 0) >= value ? 'currentColor' : 'none'} strokeWidth={1.6} aria-hidden />
@@ -228,9 +269,11 @@ export function BasicsSection({
               )
             })}
             <ReviewAction
+              readDecision={readDecision}
               className="inspector-clear"
               disabled={controlsDisabled || (!multi && !star)}
               aria-label="Clear rating"
+              aria-keyshortcuts="0"
               title="Clear rating (0)"
               onClick={(event) => {
                 // Clear disappears immediately on a single image, even if the save later fails.
@@ -302,18 +345,20 @@ export function BasicsSection({
                 )}
                 {visibleMetrics.map(([key, value]) => {
                   const id = `metric:${key}`
-                  const category = singleItem.metric_labels?.[key]
+                  const measured = typeof value === 'number'
+                  const category = measured ? singleItem.metric_labels?.[key] : null
                   const categoryLabel = typeof category === 'string' && category.trim() ? category : null
                   return (
                     <CopyRow
                       key={key}
                       id={id}
                       label={getMetricDisplayName(key, metricDisplayNames)}
-                      value={categoryLabel ?? String(value)}
+                      value={measured ? categoryLabel ?? String(value) : metricStatus[value]}
                       kind={categoryLabel ? undefined : 'score'}
-                      highlighted={highlightKey === key}
+                      highlighted={activeMetric?.key === key}
+                      busy={value === 'pending'}
                       copied={copiedField === id}
-                      onCopy={(text) => onCopyInfo(id, text)}
+                      onCopy={measured ? (text) => onCopyInfo(id, text) : null}
                     />
                   )
                 })}

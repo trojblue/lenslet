@@ -47,7 +47,7 @@
   --color-highlight: var(--highlight);
 
   /* Typography */
-  --font-sans: "IBM Plex Sans", system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  --font-sans: "Lenslet Sans", system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
   /* WebKit can paint text with zero-height hit targets on systems without a fixed-width font. */
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace, var(--font-sans);
 
@@ -223,35 +223,29 @@
 .grid-item-action-btn,
 .grid-item-preview-hotspot {
   position: absolute;
+  right: 0;
   width: 28px;
   height: 28px;
   display: inline-flex;
+  justify-content: end;
+  outline-offset: -2px;
+  opacity: 0;
   z-index: 4;
 }
 .grid-item-action-btn {
-  top: 7px;
-  right: 7px;
-  align-items: center;
-  justify-content: center;
-  border-radius: 10px;
-  background: rgb(15 15 15 / 85%);
-  color: var(--text);
+  top: 0;
+  align-items: start;
   cursor: pointer;
-  opacity: 0;
 }
-.gallery-media:is(:hover, :focus-within) .grid-item-action-btn { opacity: 1; }
-.grid-item-action-btn:hover {
-  background: var(--surface-hover);
-  color: var(--accent-hover);
-}
+/* In WebKit, nesting :focus-within in :is() or :not() slows every focus
+   change as the grid grows, even for rules in other panels. */
+.grid-item-action-btn[aria-expanded="true"],
+.gallery-media:hover .grid-item-action-btn,
+.gallery-media:focus-within .grid-item-action-btn { opacity: 1; }
 .grid-item-preview-hotspot {
-  right: 0;
   bottom: 0;
   align-items: end;
-  justify-content: end;
   cursor: zoom-in;
-  outline-offset: -2px;
-  opacity: 0;
 }
 /* A mouse can enter directly through the corner. On a touchscreen, leave
    the whole photo available for the first tap, even in Select mode. */
@@ -268,19 +262,26 @@
   .gallery-media:hover .grid-item-preview-hotspot { opacity: 1; pointer-events: auto; }
 }
 .grid-item-preview-hotspot:focus-visible { opacity: 1; pointer-events: auto; }
+.grid-item-action-btn svg,
+.grid-item-preview-corner {
+  width: 22px;
+  height: 22px;
+  background: rgb(15 15 15 / 76%);
+  color: white;
+  transition: var(--control-feedback);
+}
+.grid-item-action-btn svg {
+  padding: 3px;
+  border-radius: 0 var(--radius-sm) 0 9px;
+}
 .grid-item-preview-corner {
   display: grid;
   place-items: center;
-  width: 18px;
-  height: 18px;
   border-radius: 9px 0 var(--radius-sm) 0;
-  background: rgb(15 15 15 / 90%);
-  color: var(--text);
-  opacity: 0.72;
-  transition: var(--control-feedback);
 }
+.grid-item-action-btn:is(:hover, :focus-visible) svg,
 .grid-item-preview-hotspot:is(:hover, :focus-visible) .grid-item-preview-corner {
-  opacity: 1;
+  background: var(--surface-inset);
   color: var(--accent-hover);
 }
 .grid-selection-order-badge {
@@ -304,8 +305,6 @@
 }
 
 @container gallery-media (height < 86px) or (width < 82px) {
-  .grid-item-action-btn, .grid-item-preview-hotspot { width: 28px; height: 28px; }
-  .grid-item-action-btn { top: 4px; right: 4px; border-radius: 7px; }
   .grid-selection-order-badge { top: 4px; left: 4px; }
   .media-error-overlay-thumb { padding-right: 34px; }
   .grid-selection-order-badge + .media-error-overlay-thumb .btn { min-height: 24px; }
@@ -324,24 +323,12 @@
     width: clamp(24px, 45cqh, 36px);
     height: clamp(24px, 45cqh, 36px);
   }
-  .gallery-media .grid-item-action-btn {
-    top: 0;
-    right: 0;
-    align-items: start;
-    justify-content: end;
-    outline-offset: -2px;
-    background: transparent;
-    opacity: 1;
-  }
+  .grid-item-action-btn { opacity: 1; }
   .grid-item-action-btn svg {
     padding: 4px;
     width: 24px;
     height: 24px;
-    border-radius: 0 var(--radius-sm) 0 9px;
-    background: rgb(15 15 15 / 75%);
-    color: white;
   }
-  .grid-item-preview-corner { width: 22px; height: 22px; }
 }
 
 .grid-hover-preview {
@@ -367,7 +354,7 @@
   overflow: auto;
 }
 
-.viewer-at-fit [data-viewer-image="full"] { cursor: grab; }
+.viewer-at-fit [data-viewer-image]:not([aria-hidden]) { cursor: grab; }
 
 /* Leave the extension intact even when a narrow image needs to clip its suffix. */
 .filename-text, .filename-tail {
@@ -377,8 +364,17 @@
 }
 .filename-text { width: fit-content; max-width: 100%; }
 .grid-hover-caption .filename-text { margin-inline: auto; }
-.filename-tail { flex: none; max-width: max(85%, 100% - 4ch); }
-.filename-text[data-has-folder] .filename-tail { max-width: max(50%, 100% - 7ch); }
+/* Reserve a prefix only when space is scarce. Capping the tail against
+   a short name's own width can hide its number even in a wide panel. */
+.filename-text > .filename-start { flex: 1 0 min(4ch, 15%); max-width: max-content; }
+.filename-text[data-keep-folder] > .filename-start { flex-basis: min(7ch, 50%); }
+/* Allow a long generated suffix to share the line with the folder.
+   A short suffix takes only its natural width. */
+.filename-tail, .media-path > .media-basename {
+  flex: 1 1 20ch;
+  max-width: max-content;
+  min-width: 0;
+}
 .filename-start, .filename-ending, .media-basename {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -460,6 +456,10 @@
   bottom: max(12px, env(safe-area-inset-bottom));
   left: 50%;
   transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 24px);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
   z-index: 5;
   padding: 5px 10px;
   background: rgb(15 15 15 / 84%);
@@ -977,9 +977,8 @@ input.dropdown-trigger:not(:disabled) { cursor: text; }
 
 .dropdown-panel-searchable {
   --dropdown-search-height: 32px;
+  --dropdown-search-edge: calc(var(--dropdown-search-height) + 13px);
   scrollbar-gutter: stable;
-  /* Keep the active row below the sticky field, including its padding, rule and gap. */
-  scroll-padding-top: calc(var(--dropdown-search-height) + 17px);
 }
 
 .dropdown-search-wrap {
@@ -991,6 +990,16 @@ input.dropdown-trigger:not(:disabled) { cursor: text; }
   background: var(--surface);
   border-bottom: 1px solid var(--border-subtle);
 }
+
+.dropdown-pinned-group {
+  top: calc(var(--dropdown-search-edge, 0px) - 6px);
+  z-index: 1;
+  margin: -4px -6px 0;
+  padding: 4px 6px;
+  background: var(--surface);
+}
+
+.dropdown-pinned-group > .dropdown-divider { margin: 4px 0 0; }
 
 .dropdown-search-input {
   width: 100%;
@@ -1015,6 +1024,12 @@ input.dropdown-trigger:not(:disabled) { cursor: text; }
 }
 
 /* Dropdown item */
+.dropdown-panel .dropdown-item {
+  /* A panel-wide inset also scrolls the search caret when the query is cleared. */
+  scroll-margin-top: calc(var(--dropdown-search-edge, 0px) + var(--dropdown-pinned-height, 0px) + 4px);
+  scroll-margin-bottom: 6px;
+}
+
 .dropdown-item {
   display: flex;
   align-items: center;

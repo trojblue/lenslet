@@ -10,14 +10,16 @@ import type {
   BrowseFacetFields,
   BrowseFolderPayload,
   BrowseItemPayload,
-  MetricBounds,
+  MetricFilter,
   MetricDisplayNames,
   OpenFolderActions,
 } from '../../lib/types'
 import type { DerivedMetricEvaluation } from '../../features/metrics/model/derivedMetric'
+import type { Histogram } from '../../features/metrics/model/histogram'
 import type {
   FacetFieldQueryStates,
   FacetQueryState,
+  FacetResultKey,
   FacetSchemaRequest,
   FacetSelection,
 } from '../../features/metrics/model/facetPresentation'
@@ -58,19 +60,22 @@ type LeftSidebarProps = {
   metricsPopulationItemsComplete?: boolean
   metricsFilteredItemsComplete?: boolean
   metricsPresentationResetKey: string
+  metricsResultKey: FacetResultKey
   derivedPresentationResetKey: string
   derivedDraftResetKey: string
   derivedMetric: DerivedMetricEvaluation
+  appliedScoreHistogram?: Histogram | null
   derivedRankDisabledReason?: string | null
+  sortedByScore: boolean
   derivedMetricBackendAuthoritative?: boolean
-  selectedItems?: FacetSelection
+  metricsSelection?: FacetSelection
   selectedMetric?: string
   metricsFacetDemand: MetricsFacetDemand
   onSelectMetric: (key: string) => void
   onApplyDerivedMetric: (spec: DerivedMetricSpec | null) => void
   onRankByDerivedMetric: (spec: DerivedMetricSpec) => void
   filters: FilterAST
-  onChangeRange: (key: string, range: MetricBounds | null) => void
+  onChangeRange: (key: string, range: MetricFilter) => void
   onChangeCategoricalValues: (key: string, values: string[] | null) => void
   onChangeFilters: (filters: FilterAST) => void
   onMetricsFacetDemandAction: (action: MetricsFacetDemandAction) => void
@@ -113,12 +118,15 @@ export default function LeftSidebar({
   metricsPopulationItemsComplete,
   metricsFilteredItemsComplete,
   metricsPresentationResetKey,
+  metricsResultKey,
   derivedPresentationResetKey,
   derivedDraftResetKey,
   derivedMetric,
+  appliedScoreHistogram,
   derivedRankDisabledReason,
+  sortedByScore,
   derivedMetricBackendAuthoritative = false,
-  selectedItems,
+  metricsSelection,
   selectedMetric,
   metricsFacetDemand,
   onSelectMetric,
@@ -227,6 +235,8 @@ export default function LeftSidebar({
         >
           <MetricsPanel
             active={metricsActive}
+            validScoreKey={derivedMetric.status === 'valid' ? derivedMetric.key : null}
+            resultCount={resultCount}
             folder={current}
             schemaRequest={metricsSchema}
             items={items}
@@ -240,11 +250,12 @@ export default function LeftSidebar({
             onRetry={onRetryMetrics}
             populationItemsComplete={metricsPopulationItemsComplete}
             filteredItemsComplete={metricsFilteredItemsComplete}
-            selectedItems={selectedItems}
+            selection={metricsSelection}
             selectedMetric={selectedMetric}
             filteredFacets={metricsFilteredFacets}
             facetDemand={metricsFacetDemand}
             presentationResetKey={metricsPresentationResetKey}
+            resultKey={metricsResultKey}
             onSelectMetric={onSelectMetric}
             filters={filters}
             onChangeRange={onChangeRange}
@@ -262,7 +273,7 @@ export default function LeftSidebar({
         >
           <DerivedScorePanel
             active={derivedActive}
-            items={items}
+            items={derivedMetricBackendAuthoritative ? items : derivedMetric.items}
             metricKeys={metricKeys}
             categoricalKeys={categoricalKeys}
             metricDisplayNames={metricDisplayNames}
@@ -272,10 +283,13 @@ export default function LeftSidebar({
             onRetry={onRetryMetrics}
             populationItemsComplete={metricsPopulationItemsComplete}
             presentationResetKey={derivedPresentationResetKey}
+            resultKey={metricsResultKey.score}
             draftResetKey={derivedDraftResetKey}
             derivedMetric={derivedMetric}
+            appliedScoreHistogram={appliedScoreHistogram}
             backendAuthoritative={derivedMetricBackendAuthoritative}
-            derivedRankDisabledReason={derivedRankDisabledReason}
+            rankDisabledReason={derivedRankDisabledReason}
+            sortedByScore={sortedByScore}
             onApplyDerivedMetric={onApplyDerivedMetric}
             onRankByDerivedMetric={onRankByDerivedMetric}
             onFacetFieldsChange={onDerivedFacetFieldsChange}

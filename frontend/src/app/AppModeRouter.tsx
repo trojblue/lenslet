@@ -51,7 +51,7 @@ async function loadWorkspace(
     // Blur queues a text draft locally, after outgoing requests are blocked.
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
     onChange(<WorkspaceChanged edits={pendingEdits.current()} />)
-  }, currentImageColumnId)
+  }, currentImageColumnId, health.table_launch_status?.source_publication)
   signal.addEventListener('abort', () => {
     unbind()
     unbindHistory()
@@ -63,10 +63,14 @@ async function loadWorkspace(
   }
 
   const theme = applyThemePreset(loadWorkspaceThemePreset(workspaceId, healthMode))
-  const [{ default: AppShell }, { pendingSidecarChanges }] = await Promise.all([
+  const [{ default: AppShell }, { pendingSidecarChanges, bindSidecarRecovery }] = await Promise.all([
     import('./AppShell'),
     import('../api/items'),
   ])
+  if (signal.aborted) return null
+  bindSidecarRecovery(workspaceId, {
+    id: currentImageColumnId(), name: health.table_launch_status?.source_column ?? null,
+  }, health.can_write === true, signal)
   pendingEdits.current = pendingSidecarChanges
   return <AppShell initialHealth={health} themeWorkspaceId={workspaceId} initialTheme={theme} />
 }

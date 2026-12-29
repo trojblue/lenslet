@@ -33,6 +33,13 @@ describe('viewer image presentation', () => {
     expect(viewerImageLayers(a, first)).toEqual({ displayed: a, layers: [a] })
   })
 
+  it('skips overtaken decodes during key repeat only while there is a photo to retain', () => {
+    const first = { request: a, error: null }
+    expect(viewerImageLayers(b, first, true)).toEqual({ displayed: a, layers: [a] })
+    expect(viewerImageLayers(b, first, false)).toEqual({ displayed: a, layers: [a, b] })
+    expect(viewerImageLayers(b, null, true)).toEqual({ displayed: null, layers: [b] })
+  })
+
   it('retires failed decoders until the user retries or navigates', () => {
     const failed = { request: b, error: browserDecodeMediaError() }
     const retry = { ...b, key: 'b-2' }

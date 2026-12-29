@@ -48,6 +48,8 @@ function makeSettings(overrides: Partial<PersistedAppShellSettings> = {}): Persi
     proxyHttpOriginals: false,
     compactCaptions: false,
     showMagnifier: true,
+    compressedPreviews: false,
+    preloadThumbnails: false,
     ...overrides,
   }
 }
@@ -132,6 +134,8 @@ describe('settings persistence view-state contract', () => {
       gridItemSize: 260,
       compactCaptions: true,
       showMagnifier: false,
+      compressedPreviews: true,
+      preloadThumbnails: true,
       leftOpen: false,
       compareOrderMode: 'selection',
       proxyHttpOriginals: true,
@@ -147,6 +151,8 @@ describe('settings persistence view-state contract', () => {
       gridItemSize: 260,
       compactCaptions: true,
       showMagnifier: false,
+      compressedPreviews: true,
+      preloadThumbnails: true,
       leftOpen: false,
       rightOpen: true,
       autoloadImageMetadata: true,
@@ -179,6 +185,8 @@ describe('settings persistence view-state contract', () => {
     storage.setItem('gridItemSize', '9999')
     storage.setItem('leftOpen', 'sometimes')
     storage.setItem('showMagnifier', 'bad')
+    storage.setItem('compressedPreviews', 'sometimes')
+    storage.setItem('preloadThumbnails', 'invalid')
     storage.setItem('compactCaptions', '')
     storage.setItem('rightOpen', '0')
     storage.setItem('autoloadImageMetadata', 'true')

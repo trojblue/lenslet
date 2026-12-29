@@ -1,5 +1,8 @@
 import { useCallback, useId, useMemo } from 'react'
-import type { FilterAST, BrowseFacetsPayload, BrowseItemPayload, MetricBounds, MetricDisplayNames } from '../../../lib/types'
+import type {
+  FilterAST, BrowseFacetsPayload, BrowseItemPayload, MetricFilter, MetricDisplayNames, ScoreProjectionStatus,
+} from '../../../lib/types'
+import { isDerivedMetricKey } from '../../../lib/metrics'
 import { getMetricDisplayName } from '../../../lib/metricDisplay'
 import {
   facetFieldQueryState,
@@ -10,24 +13,21 @@ import {
   type FacetFieldState,
   type FacetSelectionSize,
   type FacetQueryState,
+  type FacetResultKey,
 } from '../model/facetPresentation'
-import {
-  facetSchemaKey,
-  type MetricsFacetDemand,
-  type MetricsFacetDemandAction,
-} from '../model/facetDemand'
+import type { MetricsFacetDemand, MetricsFacetDemandAction } from '../model/facetDemand'
 import {
   collectMetricCategoriesByKey,
   collectMetricValuesByKey,
-  filteredCountState,
+  facetScope,
   getMetricCategories,
   getMetricValues,
   metricHistogramFromFacet,
-  type FilteredCountState,
+  type FacetScope,
   type MetricValuesByKey,
 } from '../model/metricValues'
 import Dropdown from '../../../shared/ui/Dropdown'
-import FacetHeading, { FacetViewToggle, type FacetRetry } from './FacetHeading'
+import FacetHeading, { FacetViewToggle, useFacetTitles, type FacetRetry } from './FacetHeading'
 import MetricCategoryCard from './MetricCategoryCard'
 import MetricHistogramCard, { useRangeEdits } from './MetricHistogramCard'
 import type { FacetPositions } from './FacetOptions'
@@ -50,12 +50,16 @@ interface MetricRangePanelProps {
   selectedItems?: BrowseItemPayload[]
   selectionSize?: FacetSelectionSize
   selectedValuesByKey?: MetricValuesByKey | null
+  scoreStatus?: ScoreProjectionStatus
+  validScoreKey?: string | null
+  resultCount?: number | null
   selectedMetric?: string
   demand: MetricsFacetDemand['metric']
   presentationResetKey?: string
+  resultKey?: FacetResultKey
   onSelectMetric: (key: string) => void
   filters: FilterAST
-  onChangeRange: (key: string, range: MetricBounds | null) => void
+  onChangeRange: (key: string, range: MetricFilter) => void
   onDemandAction: (action: MetricsFacetDemandAction) => void
 }
 
@@ -68,9 +72,7 @@ type MetricFieldValue = {
   label: string
   populationHistogram: ReturnType<typeof metricHistogramFromFacet>
   populationValues: number[]
-  selectionSize?: FacetSelectionSize
-  selectedValues: number[]
-  filteredState: FilteredCountState
+  scope?: FacetScope
 }
 
 export default function MetricRangePanel({
@@ -90,9 +92,13 @@ export default function MetricRangePanel({
   selectedItems,
   selectionSize = selectedItems?.length,
   selectedValuesByKey,
+  scoreStatus,
+  validScoreKey,
+  resultCount,
   selectedMetric,
   demand,
   presentationResetKey = 'default',
+  resultKey = { rows: presentationResetKey, score: presentationResetKey },
   onSelectMetric,
   filters,
   onChangeRange,
@@ -119,15 +125,15 @@ export default function MetricRangePanel({
   }, [filtered, items, populationItemsComplete, populationValuesByKey, scopedMetricKeys])
   const categoriesByKey = useMemo(
     () => active && facets
-      ? collectMetricCategoriesByKey(facets, filtered, selectedItems, scopedMetricKeys)
+      ? collectMetricCategoriesByKey(facets, filtered, scopedMetricKeys)
       : new Map(),
-    [active, facets, filtered, selectedItems, scopedMetricKeys],
+    [active, facets, filtered, scopedMetricKeys],
   )
   const localCategoriesByKey = useMemo(
     () => active && populationItemsComplete
-      ? collectMetricCategoriesByKey(items, filtered, selectedItems, scopedMetricKeys)
+      ? collectMetricCategoriesByKey(items, filtered, scopedMetricKeys)
       : new Map(),
-    [active, filtered, items, populationItemsComplete, scopedMetricKeys, selectedItems],
+    [active, filtered, items, populationItemsComplete, scopedMetricKeys],
   )
   const selectedValues = selectedValuesByKey ?? EMPTY_VALUES_BY_KEY
   const metricOptions = useMemo(() => (
@@ -152,8 +158,6 @@ export default function MetricRangePanel({
           label: getMetricDisplayName(key, metricDisplayNames),
           populationHistogram: null,
           populationValues: [],
-          selectedValues: [],
-          filteredState: 'unknown',
         },
       }
     }
@@ -167,6 +171,12 @@ export default function MetricRangePanel({
     const queryState = facetFieldQueryState(facetFieldStates, 'metrics', key, facetsState)
     const filteredHistogram = filtered === facets ? populationHistogram
       : Array.isArray(filtered) ? null : metricHistogramFromFacet(filtered?.metrics[key]?.histogram)
+    const scope = facetScope(hasFacet || !populationItemsComplete ? facets : items, filtered, queryState)
+    // Empty populations have no bins to request for the matching overlay.
+    if (!filtered && queryState === 'settled' && scope.population != null && resultCount != null
+      && !categories.length && !populationHistogram && !populationValues.length) {
+      scope.filtered = resultCount
+    }
     return {
       state: resolveFacetFieldState({
         facetDataState: !hasFacet
@@ -188,9 +198,9 @@ export default function MetricRangePanel({
         label: getMetricDisplayName(key, metricDisplayNames),
         populationHistogram,
         populationValues: hasFacet ? [] : populationValues,
-        selectionSize,
-        selectedValues: getMetricValues(selectedValues, key),
-        filteredState: filteredCountState(filtered, queryState),
+        // A linked formula can be unavailable. An invalid score is not a
+        // measurement missing from every image in the result.
+        scope: isDerivedMetricKey(key) && key !== validScoreKey ? undefined : scope,
       },
     }
   }, [
@@ -201,12 +211,13 @@ export default function MetricRangePanel({
     facetsState,
     filtered,
     filteredValuesByKey,
+    items,
     localCategoriesByKey,
     metricDisplayNames,
     populationItemsComplete,
     populationValuesByKey,
-    selectionSize,
-    selectedValues,
+    validScoreKey,
+    resultCount,
   ])
   const requestedField = useMemo(() => ({
     key: activeMetric,
@@ -214,7 +225,7 @@ export default function MetricRangePanel({
   }), [activeMetric, metricFieldValue])
   const { presentation: presentedField, retained } = useFacetFieldPresentation(
     requestedField,
-    presentationResetKey,
+    resultKey,
   )
   const cachedMetricKeys = useMemo(() => Array.from(new Set([
     ...scopedMetricKeys,
@@ -227,27 +238,19 @@ export default function MetricRangePanel({
   const cachedMetricPresentations = useFacetFieldPresentations(
     cachedMetricCandidates,
     metricKeys,
+    resultKey,
     presentationResetKey,
   )
 
-  const handleVisibleKeysChange = useCallback((keys: string[]) => {
-    if (!keys.length) return
-    onDemandAction({
-      type: 'set-visible-keys',
-      kind: 'metric',
-      schemaKey: facetSchemaKey(metricKeys),
-      schemaRevision: demand.schemaRevision,
-      keys,
-    })
-  }, [demand.schemaRevision, metricKeys, onDemandAction])
+  const titleFor = useFacetTitles(demand.showAll, metricOptions)
 
   const renderMetricCard = (
     key: string,
-    showTitle = false,
     field = metricFieldValue(key),
     fieldRetained = false,
     requestedKey = fieldRetained ? activeMetric : key,
   ) => {
+    const scoreIssue = isDerivedMetricKey(key) && scoreStatus
     return (
       <div
         className="ui-card"
@@ -268,12 +271,13 @@ export default function MetricRangePanel({
             metricKey={key}
             positions={positions}
             metricLabel={field.value.label}
-            selectionSize={field.value.selectionSize}
+            selectionSize={selectionSize}
+            selectedItems={selectedItems}
             categories={field.value.categories}
             filters={filters}
             onChangeRange={onChangeRange}
-            showTitle={showTitle}
-            filteredState={field.value.filteredState}
+            title={titleFor(field.value.label)}
+            scope={field.value.scope}
             state={field.state}
             embedded
           />
@@ -287,12 +291,12 @@ export default function MetricRangePanel({
             filteredValues={field.value.filteredValues}
             filteredHistogram={field.value.filteredHistogram}
             populationHistogram={field.value.populationHistogram}
-            selectionSize={field.value.selectionSize}
-            selectedValues={field.value.selectedValues}
+            selectionSize={scoreIssue || selectionSize}
+            selectedValues={scoreIssue ? [] : getMetricValues(selectedValues, key)}
             filters={filters}
             onChangeRange={onChangeRange}
-            showTitle={showTitle}
-            filteredState={field.value.filteredState}
+            title={titleFor(field.value.label)}
+            scope={field.value.scope}
             state={field.state}
             embedded
           />
@@ -307,8 +311,9 @@ export default function MetricRangePanel({
         <FacetHeading title={demand.showAll ? 'Metrics' : 'Metric'} folder={populationFolder} retry={retry}>
           <FacetViewToggle
             kind="metric"
-            count={metricKeys.length}
-            showAll={demand.showAll}
+            fields={metricKeys}
+            selected={presentedField.key}
+            demand={demand}
             listId={listId}
             onDemandAction={onDemandAction}
           />
@@ -343,17 +348,16 @@ export default function MetricRangePanel({
         ref={(element) => element?.toggleAttribute('inert', !demand.showAll)}
       >
         <VirtualFieldList
-          key={presentationResetKey}
+          key={`${presentationResetKey}:${demand.schemaRevision}:${demand.startIndex}`}
           keys={metricKeys}
           kind="metric"
-          schemaRevision={demand.schemaRevision}
+          demand={demand}
           active={active && demand.showAll}
-          onVisibleKeysChange={handleVisibleKeysChange}
+          onDemandAction={onDemandAction}
           renderCard={(key) => {
             const cached = cachedMetricPresentations.get(key)
             return renderMetricCard(
               key,
-              true,
               cached
                 ? { state: cached.presentation.state, value: cached.presentation.value }
                 : metricFieldValue(key),
@@ -365,7 +369,6 @@ export default function MetricRangePanel({
       </div>
       {!demand.showAll && renderMetricCard(
         presentedField.key,
-        false,
         presentedField,
         retained,
       )}

@@ -6,6 +6,7 @@ type Workspace = {
   changed: boolean
   onChange: () => void
   imageColumn?: () => string | null
+  publication?: string | null
   rejectedColumn?: string
 }
 
@@ -14,14 +15,24 @@ const columnListeners = new Set<() => void>()
 
 export type RequestScope = 'workspace' | 'image-column'
 
-export function bindWorkspace(id: string, origin: string, onChange: () => void, imageColumn?: Workspace['imageColumn']) {
-  const current = { id, origin, changed: false, onChange, imageColumn }
+export function bindWorkspace(
+  id: string, origin: string, onChange: () => void, imageColumn?: Workspace['imageColumn'], publication?: string | null,
+) {
+  const current = { id, origin, changed: false, onChange, imageColumn, publication }
   active = current
   return () => { if (current === active) active = null }
 }
 
 export function workspaceId(): string | undefined {
   return active?.id
+}
+
+export function imagePublication(): string | null {
+  return active?.publication ?? null
+}
+
+export function setImagePublication(publication?: string | null) {
+  if (active) active.publication = publication
 }
 
 export function notifyWorkspaceChanged(): void {
@@ -62,11 +73,18 @@ export function startWorkspaceRequest(
   headers.set('X-Lenslet-Workspace', owner.id)
   const column = scope === 'image-column' && owner.imageColumn?.()
   if (column) headers.set('X-Lenslet-Image-Column', column)
+  // A retry carries the publication from its original submission.
+  const publication = headers.get('X-Lenslet-Image-Publication') ?? owner.publication
+  if (scope === 'image-column' && publication && (options.method === 'PATCH' || options.method === 'PUT')) {
+    headers.set('X-Lenslet-Image-Publication', publication)
+  }
   const response = fetch(url, { ...options, headers })
   if (!column) return { response }
-  // A late failure belongs to the workspace and column that sent the read.
+  // A delayed rejection from a previous visit to this same column must
+  // never unmount the current editor or commit its draft on blur.
   const rejectColumn = () => {
     if (owner !== active || owner.changed || owner.rejectedColumn || owner.imageColumn?.() !== column) return
+    if (publication !== owner.publication) return
     owner.rejectedColumn = column
     columnListeners.forEach(listener => listener())
   }

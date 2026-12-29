@@ -205,7 +205,7 @@ export function useBlobResource(
         const next = URL.createObjectURL(blob)
         const previous = urlRef.current
         urlRef.current = next
-        setState({ status: 'ready', requestId, source, url: next, identity })
+        setState({ status: 'ready', requestId, source, url: next, blob, identity })
         if (previous) {
           queueObjectUrlRevoke(previous, pendingRevokesRef)
         }

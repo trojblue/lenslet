@@ -9,6 +9,8 @@ const STORAGE_KEYS = {
   viewMode: 'viewMode',
   compactCaptions: 'compactCaptions',
   showMagnifier: 'showMagnifier',
+  compressedPreviews: 'compressedPreviews',
+  preloadThumbnails: 'preloadThumbnails',
   gridItemSize: 'gridItemSize',
   leftOpen: 'leftOpen',
   rightOpen: 'rightOpen',
@@ -65,7 +67,7 @@ export function readPersistedSettingsFromStorage(storage: Storage): RestoredAppS
     }
   }
 
-  for (const key of ['compactCaptions', 'showMagnifier'] as const) {
+  for (const key of ['compactCaptions', 'showMagnifier', 'compressedPreviews', 'preloadThumbnails'] as const) {
     const value = storage.getItem(STORAGE_KEYS[key])
     if (value === '0' || value === '1') restored[key] = value === '1'
   }

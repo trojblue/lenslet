@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, TypedDict
 
@@ -10,9 +9,9 @@ from ...browse.ratings import normalize_rating
 from ...metrics import coerce_finite_metric_value
 from ...storage.base import SidecarInventoryStorage, SidecarState
 from ...storage.sidecar_state import ensure_sidecar_fields
-from ...workspace import Workspace, WorkspaceReadResult
+from ...workspace import LabelLog, Workspace, WorkspaceReadResult
 from ..paths import canonical_path
-from .events import EventBroker, IdempotencyCache, IdempotencyPayload
+from .events import IdempotencyPayload
 
 
 class LabelPersistenceError(RuntimeError):
@@ -35,6 +34,7 @@ class PersistedSidecarRecord(_PersistedSidecarRecordRequired, total=False):
 class PersistedMutationResult(TypedDict):
     status: int
     payload: IdempotencyPayload
+    fingerprint: str | None
 
 
 class LabelsSnapshotPayload(TypedDict):
@@ -59,56 +59,51 @@ class SnapshotWriterOptions:
 
 
 class SnapshotWriter:
-    """Persist writer-owned durable state, never the live sidecar mapping."""
+    """Persist durable state under the label writer's flush lock."""
 
     def __init__(
         self,
         workspace: Workspace,
+        log: LabelLog,
         *,
         options: SnapshotWriterOptions | None = None,
     ) -> None:
         config = options or SnapshotWriterOptions()
         self._workspace = workspace
+        self._log = log
         self._min_interval = config.min_interval
         self._min_updates = config.min_updates
         self._compact_threshold = config.compact_threshold_bytes
         self._last_write = 0.0
         self._since = 0
-        self._lock = threading.Lock()
 
     def maybe_write(
         self,
-        items: Mapping[str, PersistedSidecarRecord],
-        mutations: Mapping[str, PersistedMutationResult],
+        items: dict[str, PersistedSidecarRecord],
+        mutations: dict[str, PersistedMutationResult],
         last_event_id: int,
         *,
+        pending_lines: Callable[[], list[bytes] | None],
         force: bool = False,
     ) -> bool:
         if not self._workspace.can_write:
             return False
         now = time.monotonic()
-        with self._lock:
-            self._since += 1
-            if not force and self._since < self._min_updates and now - self._last_write < self._min_interval:
-                return False
-            self._since = 0
-            self._last_write = now
+        self._since += 1
+        if not force and self._since < self._min_updates and now - self._last_write < self._min_interval:
+            return False
+        self._since = 0
+        self._last_write = now
         payload: LabelsSnapshotPayload = {
             "version": 2,
             "last_event_id": last_event_id,
-            "items": {path: dict(record) for path, record in items.items()},
-            "mutations": {
-                key: {"status": result["status"], "payload": dict(result["payload"])}
-                for key, result in mutations.items()
-            },
+            "items": items,
+            "mutations": mutations,
         }
         try:
             self._workspace.write_labels_snapshot(payload)
             if self._compact_threshold > 0:
-                self._workspace.compact_labels_log(
-                    last_event_id,
-                    max_bytes=self._compact_threshold,
-                )
+                self._log.compact(self._compact_threshold, pending_lines)
         except (OSError, PermissionError, RuntimeError, TypeError, ValueError) as exc:
             print(f"[lenslet] Warning: failed to write labels snapshot: {exc}")
             return False
@@ -214,6 +209,7 @@ def coerce_durable_mutation_result(value: object) -> PersistedMutationResult | N
         return None
     status = value.get("status")
     payload = value.get("payload")
+    fingerprint = value.get("fingerprint")
     if not isinstance(status, int) or not isinstance(payload, dict):
         return None
     durable_payload = dict(payload)
@@ -221,7 +217,11 @@ def coerce_durable_mutation_result(value: object) -> PersistedMutationResult | N
     if isinstance(accepted_event, dict):
         durable_payload["persistence"] = "saved"
         durable_payload["durable_watermark"] = dict(accepted_event)
-    return {"status": status, "payload": durable_payload}
+    return {
+        "status": status,
+        "payload": durable_payload,
+        "fingerprint": fingerprint if isinstance(fingerprint, str) else None,
+    }
 
 
 def load_label_state(storage: SidecarInventoryStorage, workspace: Workspace) -> LoadedLabelState:
@@ -229,6 +229,11 @@ def load_label_state(storage: SidecarInventoryStorage, workspace: Workspace) -> 
     last_snapshot_id = 0
     durable_items: dict[str, PersistedSidecarRecord] = {}
     durable_mutations: dict[str, PersistedMutationResult] = {}
+    # A read-only app may open while the writer compacts. The writer
+    # installs the snapshot before trimming the log, so read in reverse
+    # order to avoid pairing an old snapshot with a newly trimmed log.
+    log_result = workspace.read_labels_log_result()
+    _raise_for_workspace_state("labels log", log_result)
     snapshot_result = workspace.read_labels_snapshot_result()
     _raise_for_workspace_state("labels snapshot", snapshot_result)
     snapshot = snapshot_result.value
@@ -251,8 +256,6 @@ def load_label_state(storage: SidecarInventoryStorage, workspace: Workspace) -> 
                 if isinstance(key, str) and result is not None:
                     durable_mutations[key] = result
 
-    log_result = workspace.read_labels_log_result()
-    _raise_for_workspace_state("labels log", log_result)
     for entry in log_result.value:
         event_id = entry.get("id", 0)
         if not isinstance(event_id, int):
@@ -281,15 +284,3 @@ def _raise_for_workspace_state(label: str, result: WorkspaceReadResult[Any]) -> 
         return
     detail = result.detail or result.status
     raise RuntimeError(f"workspace {label} is unreadable: {detail}")
-
-
-def init_sync_state(
-    storage: SidecarInventoryStorage,
-    workspace: Workspace,
-) -> tuple[EventBroker, IdempotencyCache, LoadedLabelState]:
-    loaded = load_label_state(storage, workspace)
-    broker = EventBroker(buffer_size=500)
-    broker.set_next_id(loaded.last_event_id + 1)
-    idempotency = IdempotencyCache(ttl_seconds=600, max_entries=10_000)
-    idempotency.seed(loaded.mutations)
-    return broker, idempotency, loaded

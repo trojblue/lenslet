@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from collections import Counter
-from typing import Any, Iterable
+from collections.abc import Iterable, Iterator
+from typing import Any
 
 from ...browse.query import (
     BrowseQuerySpec,
@@ -9,10 +9,8 @@ from ...browse.query import (
     derived_metric_key,
     normalize_derived_metric_spec,
 )
-from ...browse.ratings import rating_counts
 from ...diagnostics import request_phase
-from ...metrics import histogram_summary
-from .query_engine import TableFilterAnalysis, TableQueryEngine
+from .query_engine import CancellationProbe, TableFilterAnalysis, TableQueryCancelled, TableQueryEngine
 
 
 def metric_keys_for_query_spec(
@@ -26,6 +24,15 @@ def metric_keys_for_query_spec(
     return result
 
 
+def _requested_fields(keys: Iterable[str], cancel: CancellationProbe | None) -> Iterator[str]:
+    # A wide batch shares the query worker with the next interval. Stop
+    # between columns once the last subscriber leaves the current request.
+    for key in keys:
+        if cancel is not None and cancel():
+            raise TableQueryCancelled("table facet calculation cancelled")
+        yield key
+
+
 def build_table_query_facet_summary(
     *,
     spec: BrowseQuerySpec,
@@ -37,22 +44,21 @@ def build_table_query_facet_summary(
     metric_keys: Iterable[str],
     categorical_keys: Iterable[str],
     bins: int,
+    cancel: CancellationProbe | None = None,
 ) -> dict[str, Any]:
-    metric_key_list = list(metric_keys)
-    categorical_key_list = list(categorical_keys)
     domains = dict(spec.facet_fields.histogram_domains) if spec.facet_fields else {}
 
     with request_phase("facet"):
-        metric_values = {
-            key: list(engine.iter_metric_values(analysis, key))
-            for key in metric_key_list
+        histograms = {
+            key: engine.metric_histogram(analysis, key, bins, domains.get(key))
+            for key in _requested_fields(metric_keys, cancel)
         }
         categorical_counts = {
-            key: Counter(engine.iter_categorical_values(analysis, key))
-            for key in categorical_key_list
+            key: engine.category_counts(analysis, key)
+            for key in _requested_fields(categorical_keys, cancel)
         }
 
-        metric_keys_out = sorted(metric_values)
+        metric_keys_out = sorted(histograms)
         categorical_keys_out = sorted(categorical_counts)
         return {
             "version": 1,
@@ -61,7 +67,7 @@ def build_table_query_facet_summary(
             "analysis_query_key": browse_analysis_query_key(spec),
             "total_items": len(analysis.row_ids),
             "rating_counts": (
-                rating_counts(engine.iter_ratings(analysis))
+                engine.rating_counts(analysis)
                 if spec.facet_fields and spec.facet_fields.include_ratings
                 else None
             ),
@@ -75,11 +81,11 @@ def build_table_query_facet_summary(
             "categorical_keys": categorical_keys_out,
             "metrics": {
                 key: {
-                    "histogram": histogram_summary(values, bins, domain=domains.get(key)),
+                    "histogram": histogram,
                     "categories": [],
                 }
-                for key, values in metric_values.items()
-                if values
+                for key, histogram in histograms.items()
+                if histogram is not None
             },
             "categoricals": {
                 key: {

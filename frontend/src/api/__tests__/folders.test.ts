@@ -19,6 +19,7 @@ import {
   folderQueryKey,
   folderQueryOptions,
   mergeBrowseFacetPayloads,
+  planFacetBatches,
   projectedWindowSeed,
   pruneBrowseQueryVariants,
   resetSemanticQueryRevisionForTests,
@@ -110,6 +111,32 @@ describe('folder api query helpers', () => {
     expect(url.searchParams.get('path')).toBe('/shots')
     expect(url.searchParams.get('recursive')).toBe('1')
     expect(url.searchParams.get('count_only')).toBe('1')
+  })
+
+  it.each([
+    ['visible', undefined, ['/folders/fields', '/folders/query', '/', '/album']],
+    ['demand', undefined, ['/', '/folders/fields', '/folders/query', '/album']],
+    ['visible', 'visible', ['/folders/fields', '/', '/album', '/folders/query']],
+  ] as const)('prioritizes the schema, ancestor listings and active page (tree %s, page %s)', async (tree, page, order) => {
+    const client = new QueryClient()
+    const started: string[] = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+      const { pathname, searchParams } = new URL(String(url), 'http://localhost')
+      started.push(pathname === '/folders' ? searchParams.get('path')! : pathname)
+      return Response.json({ items: [], folders: [], total_items: 0 })
+    })
+    const body = buildBrowseQueryRequest({
+      path: '/', filters: { and: [] }, sort: { kind: 'builtin', key: 'name', dir: 'asc' },
+    })
+    // The child tree registers both reads before the parent registers the page.
+    await Promise.all([
+      client.fetchQuery(folderQueryOptions('/', false, { countOnly: true, priority: tree })),
+      api.getFolderCount('/album'),
+      api.getFolderFields('/'),
+      api.queryFolder(body, { priority: page }),
+    ])
+    client.clear()
+    expect(started).toEqual(order)
   })
 
   it('posts query-shaped folder facets to the dedicated endpoint', async () => {
@@ -212,12 +239,44 @@ describe('folder api query helpers', () => {
     expect(analysisQueryKey(anchored)).toEqual(analysisQueryKey(base))
     expect(folderFacetsQueryKey(anchored)).toEqual(folderFacetsQueryKey(base))
     expect(windowRequestToken(anchored, 0)).not.toEqual(windowRequestToken(base, 0))
-    const positioned = { ...anchored, anchorBefore: 502 }
-    expect(buildBrowseQueryRequest(positioned)).toMatchObject({ offset: 0, anchor_before: 502, anchor_path: anchored.anchorPath })
+    const positioned = { ...anchored, anchorBefore: 502, anchorOffset: 290 }
+    expect(buildBrowseQueryRequest(positioned)).toMatchObject({ offset: 290, anchor_before: 502, anchor_path: anchored.anchorPath })
     expect(buildBrowseQueryRequest(positioned, 1290).offset).toBe(1290)
     expect(buildBrowseQueryRequest(positioned, { before: 290 })).toMatchObject({ offset: 0, limit: 290 })
     expect(analysisQueryKey(positioned)).toEqual(analysisQueryKey(base))
     expect(windowRequestToken(positioned, 0)).not.toEqual(windowRequestToken(anchored, 0))
+  })
+
+  it('shortens only the first unanchored page without changing the analyzed population', () => {
+    const base: BrowseQueryOptions = {
+      path: '/shots', filters: { and: [{ metricRange: { key: 'score', min: 0.5 } }] },
+      sort: { kind: 'metric', key: 'score', dir: 'desc' },
+    }
+    const fast = { ...base, initialLimit: 256 }
+    expect(buildBrowseQueryRequest(fast)).toMatchObject({ offset: 0, limit: 256 })
+    expect(buildBrowseQueryRequest(fast, 256)).toMatchObject({ offset: 256, limit: 1000 })
+    expect(buildBrowseQueryRequest(fast, { before: 320 })).toMatchObject({ offset: 0, limit: 320 })
+    expect(buildBrowseQueryRequest({ ...fast, limit: 100 }).limit).toBe(100)
+    for (const anchor of [{ anchorIndex: 0 }, { anchorValue: 0 }, { anchorPath: '/shots/a.jpg' }]) {
+      expect(buildBrowseQueryRequest({ ...fast, ...anchor }).limit).toBe(1000)
+    }
+    expect(analysisQueryKey(fast)).toEqual(analysisQueryKey(base))
+    expect(windowRequestToken(fast)).not.toEqual(windowRequestToken(base))
+  })
+
+  it('seeks by filtered index without re-anchoring adjacent pages or changing the population', () => {
+    const base: BrowseQueryOptions = {
+      path: '/shots', filters: { and: [] }, sort: { kind: 'builtin', key: 'name', dir: 'asc' },
+    }
+    const seek = { ...base, anchorIndex: 199999 }
+    const resolved = { ...seek, anchorPath: '/shots/chosen.jpg' }
+    expect(buildBrowseQueryRequest(seek)).toMatchObject({ offset: 199499, limit: 1000 })
+    expect(buildBrowseQueryRequest(resolved).anchor_path).toEqual(resolved.anchorPath)
+    expect(buildBrowseQueryRequest(resolved, 200499).offset).toBe(200499)
+    expect(buildBrowseQueryRequest(resolved, { before: 199499 }).offset).toBe(198499)
+    expect(analysisQueryKey(seek)).toEqual(analysisQueryKey(base))
+    expect(windowRequestToken(seek)).toEqual(windowRequestToken(resolved))
+    expect(windowRequestToken({ ...base, anchorIndex: 0 })).not.toEqual(windowRequestToken(base))
   })
 
   it('seeks once by score, then refreshes by image without changing the window identity', () => {
@@ -432,6 +491,76 @@ describe('folder api query helpers', () => {
     })
   })
 
+  it('shares the first chart read, then requests only changed fields and isolates failures', async () => {
+    const client = new QueryClient()
+    const pair = { metric_keys: ['quality'], categorical_keys: ['scene'] }
+    const options: BrowseQueryOptions = {
+      path: '/run', generationToken: '1', filters: { and: [] },
+      sort: { kind: 'builtin', key: 'added', dir: 'desc' }, facetFields: pair,
+    }
+    const first = planFacetBatches(client, options, [])
+    const target = { ...options, facetFields: { ...pair, metric_keys: ['detail'] } }
+    const cold = planFacetBatches(client, target, [])
+    expect(first).toHaveLength(1)
+    expect(planFacetBatches(client, target, first)).toEqual(cold)
+    const queryKey = folderFacetsQueryKey(options)
+    client.setQueryData(queryKey, {
+      metrics: { quality: { categories: [] } },
+      categoricals: { scene: { values: [{ value: 'day', population_count: 5 }] } },
+    })
+    const next = planFacetBatches(client, target, first)
+    expect(next.map(batch => batch.source)).toEqual([pair, { metric_keys: ['detail'], categorical_keys: [] }])
+    expect(planFacetBatches(client, options, next)).toEqual(first)
+    expect(buildFacetFieldQueryStates(next.map(batch => batch.fields), [{ data: {} }, { isError: true }]))
+      .toEqual({ metrics: { detail: 'error' }, categoricals: { scene: 'settled' } })
+    const opening = ['quality', ...Array.from({ length: 23 }, (_, index) => 'score' + index)].sort()
+    const expanded = planFacetBatches(client, { ...options, facetFields: { ...pair, metric_keys: opening } }, first)
+    expect(expanded.map(batch => batch.source)).toEqual([pair, { metric_keys: opening, categorical_keys: [] }])
+    expect(expanded[0].fields).toEqual({ metric_keys: [], categorical_keys: ['scene'] })
+    const both = { metric_keys: [], categorical_keys: ['scene', 'split'] }
+    const categories = planFacetBatches(client, {
+      ...options, facetFields: { ...pair, categorical_keys: both.categorical_keys },
+    }, first)
+    client.setQueryData(folderFacetsQueryKey({ ...options, facetFields: both }), {
+      metrics: {}, categoricals: { scene: { values: [] }, split: { values: [] } },
+    })
+    const changed = planFacetBatches(client, {
+      ...target, facetFields: { ...both, metric_keys: ['detail'] },
+    }, categories)
+    expect(changed.map(batch => batch.source)).toEqual([both, { metric_keys: ['detail'], categorical_keys: [] }])
+    expect(planFacetBatches(client, { ...target, generationToken: '2' }, first)).toEqual(cold)
+    expect(planFacetBatches(client, { ...target, textQuery: 'night' }, first)).toEqual(cold)
+    await client.invalidateQueries({ queryKey })
+    expect(planFacetBatches(client, target, first)).toEqual(cold)
+    client.clear()
+  })
+
+  it('requires the same histogram scale and a verified response for the unchanged numeric field', () => {
+    const client = new QueryClient()
+    const fields = {
+      metric_keys: ['score'], categorical_keys: ['scene'],
+      histogram_domains: { score: { min: -1, max: 1 } },
+    }
+    const options: BrowseQueryOptions = {
+      path: '/run', filters: { and: [{ metricRange: { key: 'score', min: 0 } }] },
+      sort: { kind: 'builtin', key: 'added', dir: 'desc' }, facetFields: fields,
+    }
+    const first = planFacetBatches(client, options, [])
+    const changed = { ...fields, categorical_keys: ['split'] }
+    const target = { ...options, facetFields: changed }
+    const queryKey = folderFacetsQueryKey(options)
+    client.setQueryData(queryKey, { metrics: {}, categoricals: {} })
+    expect(planFacetBatches(client, target, first)).toEqual(planFacetBatches(client, target, []))
+    client.setQueryData(queryKey, { metrics: { score: { categories: [] } }, categoricals: {} })
+    const next = planFacetBatches(client, target, first)
+    expect(next.map(batch => batch.source)).toEqual([fields, { metric_keys: [], categorical_keys: ['split'] }])
+    const unscaled = { ...target, facetFields: { ...changed, histogram_domains: undefined } }
+    expect(planFacetBatches(client, unscaled, first)).toEqual(planFacetBatches(client, unscaled, []))
+    const unfiltered = { ...target, filters: { and: [] } }
+    expect(planFacetBatches(client, unfiltered, first)).toEqual(planFacetBatches(client, unfiltered, []))
+    client.clear()
+  })
+
   it('marks retrying fields pending while preserving settled values after a failed refresh', () => {
     const batches = [
       { metric_keys: ['q1'], categorical_keys: [] },
@@ -578,6 +707,16 @@ describe('folder api query helpers', () => {
     expect(queryClient.getQueryData(keys[49])).toBeDefined()
   })
 
+  it('keeps the visible pages inside the same limit after repeated cancellations', () => {
+    const client = new QueryClient()
+    const keys = Array.from({ length: 6 }, (_, revision) => [
+      'folder-query', ['analysis-query', '/shots'], 0, 1000, '{}', null, String(revision),
+    ] as const)
+    keys.forEach((key, index) => client.setQueryData(key, { pages: [] }, { updatedAt: index + 1 }))
+    pruneBrowseQueryVariants(client, '/shots', keys[4], JSON.stringify(keys[0]))
+    expect(keys.filter(key => client.getQueryData(key))).toEqual([keys[0], keys[4], keys[5]])
+  })
+
   it('starts a reloaded tab above its prior in-memory revision without another storage key', () => {
     const options: BrowseQueryOptions = {
       path: '/shots',
@@ -593,12 +732,34 @@ describe('folder api query helpers', () => {
     expect(semanticQueryRevision(analysisQueryKey(options))).toBeGreaterThan(beforeReload)
   })
 
+  it.each(['applied', 'unavailable'])('distinguishes sparse projected values from %s scores', async status => {
+    const score = '@derived/score_v1'
+    const raw = '__proto__'
+    const body = buildBrowseQueryRequest({
+      path: '/shots',
+      filters: { and: [] },
+      sort: { kind: 'metric', key: raw, dir: 'desc' },
+      projection: { metric_keys: [raw, score], categorical_keys: [] },
+    })
+    const page = {
+      items: [{ path: '/empty' }, { path: '/zero', metrics: { [raw]: 0, [score]: 0 } }],
+      metric_keys: [raw, score],
+      derived_metric_status: { key: score, status },
+    }
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(page)))
+    const [empty, zero] = (await api.queryFolder(body)).items
+    expect(empty.metrics?.[raw]).toBeNull()
+    expect(empty.metrics?.[score]).toBe(status === 'applied' ? null : undefined)
+    expect(zero.metrics).toEqual({ [raw]: 0, [score]: 0 })
+  })
+
   it('uses separate analysis identities with explicit semantic revisions', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
       new Response(JSON.stringify({
         path: '/shots',
         generated_at: 'test',
         generation_token: 'gen',
+        order_token: 'order',
         request_token: 'req',
         analysis_query_key: 'analysis',
         scope_total: 0,

@@ -105,7 +105,8 @@ def _table_index_context() -> table_index.TableIndexInput:
         table=data,
         policy=table_index.TableIndexPolicy(
             allow_local=True,
-            skip_dimension_probe=False,
+            probe_local_dimensions=True,
+            probe_remote_dimensions=True,
             skip_local_realpath_validation=True,
         ),
         source_resolver=table_index.TableSourceResolver(
@@ -307,7 +308,7 @@ def test_source_backed_base_provides_common_item_lookup_methods() -> None:
             is_s3_uri=lambda source: source.startswith("s3://"),
             is_http_url=lambda source: source.startswith("http://") or source.startswith("https://"),
             resolve_local_source=lambda source: source,
-            read_dimensions_from_bytes=lambda _raw, _name: None,
+            read_dimensions_from_bytes=lambda _raw, _name, **_: None,
             progress=lambda _done, _total, _label: None,
         ),
     )
@@ -349,7 +350,7 @@ def test_source_media_service_presigns_and_classifies_remote_errors(tmp_path: Pa
         resolve_local_source=lambda source: str(tmp_path / source),
         is_s3_uri=lambda source: source.startswith("s3://"),
         is_http_url=lambda source: source.startswith("https://"),
-        read_dimensions_from_bytes=lambda _data, _ext: None,
+        read_dimensions_from_bytes=lambda _data, _ext, **_: None,
     )
 
     assert service.remote_access_url("https://example.test/cat.jpg") == "https://example.test/cat.jpg"
@@ -365,7 +366,7 @@ def test_source_media_service_presigns_and_classifies_remote_errors(tmp_path: Pa
         resolve_local_source=lambda source: str(tmp_path / source),
         is_s3_uri=lambda source: source.startswith("s3://"),
         is_http_url=lambda source: source.startswith("https://"),
-        read_dimensions_from_bytes=lambda _data, _ext: None,
+        read_dimensions_from_bytes=lambda _data, _ext, **_: None,
     )
     assert failing_service.remote_access_url("s3://bucket/cat.jpg") is None
 
@@ -398,13 +399,12 @@ def test_source_media_service_presigns_and_classifies_remote_errors(tmp_path: Pa
             request=httpx.Request("GET", url),
         )
 
-    service._http_get = invalid_key_response
+    service._http_stream = lambda url, **_kwargs: invalid_key_response(url)
     with pytest.raises(RemoteMediaReadError) as http_permission_error:
         service.read_bytes("/cat.jpg", "s3://bucket/cat.jpg")
     assert http_permission_error.value.category == "permission"
     assert http_permission_error.value.error_code == "InvalidAccessKeyId"
 
-    service._http_stream = lambda url, **_kwargs: invalid_key_response(url)
     with pytest.raises(RemoteMediaReadError) as probe_permission_error:
         service.remote_header_info(
             "s3://bucket/cat.jpg",

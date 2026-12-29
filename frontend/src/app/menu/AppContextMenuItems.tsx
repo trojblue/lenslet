@@ -4,6 +4,7 @@ import { pendingSidecarStatus, subscribeSyncStatus } from '../../api/items'
 import type { ExportFormat } from '../../features/ratings/services/exportRatings'
 import { FetchError, isImageColumnError } from '../../lib/fetcher'
 import type { ContextMenuState, BrowseItemPayload } from '../../lib/types'
+import { mediaErrorFromUnknown, mediaErrorSummary } from '../../lib/mediaResourceState'
 import { ClipboardFallback, useClipboardCopy } from '../../shared/ui/toolbar/clipboard'
 import { buildGalleryLink } from '../routing/viewStateUrl'
 import ContextMenu, { type MenuItem } from './ContextMenu'
@@ -16,6 +17,7 @@ interface AppContextMenuItemsProps {
   ctx: ContextMenuState
   filteredView: boolean
   viewLink: string | null
+  previousOrder?: boolean
   folderOrder: FolderOrder
   galleryItems: BrowseItemPayload[]
   imageHeading?: string
@@ -27,18 +29,19 @@ interface AppContextMenuItemsProps {
   refreshEnabled: boolean
   onRefreshFolder: (path: string) => Promise<void>
   onOpenViewer?: (path: string) => void
+  onGoToPosition?: () => void
   onFindSimilar?: (path: string) => void
   onActionStart?: () => void
   onActionError?: (action: string, error: unknown) => void
 }
 
 type CopyCommand = 'copy-link' | 'copy-view'
-type Command = 'refresh' | 'view' | 'similar' | 'download' | CopyCommand | ExportFormat
+type Command = 'refresh' | 'view' | 'position' | 'similar' | 'download' | CopyCommand | ExportFormat
 type PendingAction = { ctx: ContextMenuState; command: Command; controller: AbortController }
 const LINK_LABEL = { tree: 'Folder link', grid: 'Image link', view: 'View link' } as const
 
 function linkKind(ctx: ContextMenuState, command?: CopyCommand) {
-  return ctx.kind === 'tree' && command === 'copy-view' ? 'view' : ctx.kind
+  return ctx.kind !== 'tree' ? 'grid' : command === 'copy-view' ? 'view' : 'tree'
 }
 
 export function isDeviceOnlyLink(address: string): boolean {
@@ -80,6 +83,7 @@ function downloadError(failure: unknown, count: number): unknown {
     }
     if (failure.status === 413) return 'Select fewer images. ZIPs must be under 2 GiB with at most 65,535 images.'
   }
+  if (failure.status === 413) return mediaErrorSummary(mediaErrorFromUnknown(failure))
   return actionError(failure)
 }
 
@@ -87,7 +91,9 @@ interface MenuOptions {
   ctx: ContextMenuState
   filteredView?: boolean
   hasViewLink?: boolean
+  previousOrder?: boolean
   canOpenViewer?: boolean
+  canGoToPosition?: boolean
   canFindSimilar: boolean
   refreshEnabled: boolean
   selectionReady: boolean
@@ -99,7 +105,7 @@ interface MenuOptions {
 }
 
 export function buildMenuItems({
-  ctx, filteredView, hasViewLink, canOpenViewer, canFindSimilar, refreshEnabled, selectionReady,
+  ctx, filteredView, hasViewLink, previousOrder, canOpenViewer, canGoToPosition, canFindSimilar, refreshEnabled, selectionReady,
   metadataBlocked = false, copied, deviceOnly = false, pending, run,
 }: MenuOptions): MenuItem[] {
   const items: MenuItem[] = []
@@ -125,13 +131,16 @@ export function buildMenuItems({
   } else {
     const count = ctx.payload.paths.length
     if (!count) return []
-    if (count === 1 && canOpenViewer) add('view', 'Open in viewer')
-    if (count === 1 && canFindSimilar) add('similar', 'Find similar')
-    add('download', count > 1 ? `Download ZIP (${count})` : 'Download', 'Downloading…')
+    if (ctx.kind === 'grid' && count === 1 && canOpenViewer) add('view', 'Open in viewer')
+    if (ctx.kind === 'grid' && count === 1 && canFindSimilar) add('similar', 'Find similar')
+    add('download', count > 1 ? `Download ZIP (${count})` : 'Download original', 'Downloading…')
+    if (ctx.kind === 'grid' && canGoToPosition) add('position', 'Go to position')
     if (count === 1) {
-      if (hasViewLink) addCopy('copy-view', 'Copy image link in results')
-      addCopy('copy-link', filteredView ? 'Copy image link in full folder' : 'Copy image link')
+      const gridOrder = ctx.kind === 'viewer' && previousOrder ? 'Copy image link in grid order' : null
+      if (hasViewLink) addCopy('copy-view', gridOrder ?? 'Copy image link in results')
+      addCopy('copy-link', filteredView ? 'Copy image link in full folder' : gridOrder ?? 'Copy image link')
     }
+    if (ctx.kind === 'viewer') return items
   }
   const metadata = ctx.kind === 'tree' ? 'folder metadata'
     : ctx.payload.paths.length > 1 ? 'selection metadata' : 'metadata'
@@ -141,9 +150,9 @@ export function buildMenuItems({
 }
 
 export default function AppContextMenuItems({
-  ctx, filteredView, viewLink, folderOrder, galleryItems, imageHeading, selectionOrder, selectedItems, itemDetailScope,
+  ctx, filteredView, viewLink, previousOrder, folderOrder, galleryItems, imageHeading, selectionOrder, selectedItems, itemDetailScope,
   targetBlocked, setCtx, refreshEnabled, onRefreshFolder,
-  onOpenViewer, onFindSimilar, onActionStart, onActionError,
+  onOpenViewer, onGoToPosition, onFindSimilar, onActionStart, onActionError,
 }: AppContextMenuItemsProps): JSX.Element {
   const client = useQueryClient()
   const targets = useMemo(() => {
@@ -158,6 +167,7 @@ export default function AppContextMenuItems({
     return resolveMenuSelection(paths, selectedItems, selectionOrder)
   }, [ctx, targetBlocked, galleryItems, selectedItems, selectionOrder])
   const getEditStatus = useMemo(() => {
+    if (ctx.kind === 'viewer') return () => null
     const matches = metadataScope(ctx)
     return () => pendingSidecarStatus(matches)
   }, [ctx])
@@ -203,7 +213,7 @@ export default function AppContextMenuItems({
     }
   }
 
-  const downloadSelection = async (items: BrowseItemPayload[], signal: AbortSignal) => {
+  const downloadSelection = async (items: Pick<BrowseItemPayload, 'path'>[], signal: AbortSignal) => {
     const error = await downloadOriginals(items, signal)
     if (!error || (signal.aborted && !error.columnChanged)) return
     const { failure } = error
@@ -220,10 +230,20 @@ export default function AppContextMenuItems({
       if (address) await clipboard.copy(address)
       return
     }
+    if (command === 'position') {
+      closeMenu()
+      return onGoToPosition?.()
+    }
+    if (command === 'download') {
+      const files = ctx.kind === 'viewer' ? [{ path: ctx.payload.paths[0] }] : targets
+      if (!files || targetBlocked) return
+      onActionStart?.()
+      return runPending(command, signal => downloadSelection(files, signal))
+    }
+    if (ctx.kind === 'viewer') return
     if (ctx.kind === 'grid') {
       if (!targets || command === 'refresh') return
       onActionStart?.()
-      if (command === 'download') return runPending(command, signal => downloadSelection(targets, signal))
       closeMenu()
       if (command === 'view') return onOpenViewer?.(targets[0].path)
       if (command === 'similar') return onFindSimilar?.(targets[0].path)
@@ -235,7 +255,7 @@ export default function AppContextMenuItems({
       return
     }
 
-    if (command === 'view' || command === 'similar' || command === 'download') return
+    if (command === 'view' || command === 'similar') return
     onActionStart?.()
     return runPending(command, async (signal) => {
       try {
@@ -257,8 +277,8 @@ export default function AppContextMenuItems({
         heading={ctx.kind === 'tree' ? ctx.payload.clippedLabel : imageHeading}
         fallback={fallback}
         items={buildMenuItems({
-          ctx, filteredView, hasViewLink: !!viewLink, canOpenViewer: !!onOpenViewer,
-          canFindSimilar: !!onFindSimilar, refreshEnabled,
+          ctx, filteredView, hasViewLink: !!viewLink, previousOrder, canOpenViewer: !!onOpenViewer,
+          canFindSimilar: !!onFindSimilar, canGoToPosition: !!onGoToPosition, refreshEnabled,
           selectionReady: !!targets, metadataBlocked: targetBlocked || !!edits, copied, deviceOnly,
           pending: clipboard.copying ? copyAction : active?.command, run,
         })}

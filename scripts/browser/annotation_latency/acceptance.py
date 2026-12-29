@@ -30,6 +30,7 @@ from scripts.browser.annotation_latency.probe import (
 from scripts.perf.table_query_fixture import (
     DEFAULT_RATED_COUNT,
     DEFAULT_ROW_COUNT,
+    SyntheticTableFixture,
     build_synthetic_table_fixture,
 )
 from scripts.smoke_harness import (
@@ -384,9 +385,19 @@ def _validate_round(round_result: dict[str, Any]) -> None:
             raise SmokeFailure(f"{role} unexpectedly refreshed stable population facets: {requests}")
 
 
-def _gallery_count_label(page: Any) -> str:
-    value = page.locator("[data-grid-state] span").last.text_content()
-    return (value or "").strip()
+def _gallery_count_label(page: Any, *, session: str, filtered: int, total: int) -> str:
+    # Each editor may have loaded a different window of the same filtered gallery.
+    actual, expected = page.locator(".toolbar-count").evaluate(
+        """(button, [filtered, total]) => {
+          const scope = filtered === total ? '' : ' / ' + total.toLocaleString()
+          const unit = total === 1 ? ' item' : ' items'
+          return [button.textContent.trim(), filtered.toLocaleString() + scope + unit]
+        }""",
+        [filtered, total],
+    )
+    if actual != expected:
+        raise SmokeFailure(f"{session} gallery count was {actual!r}, expected {expected!r}")
+    return actual
 
 
 def _projection_p95(values: list[float]) -> float:
@@ -400,7 +411,9 @@ def _projection_p95(values: list[float]) -> float:
     return ordered[lower] * (1 - weight) + ordered[upper] * weight
 
 
-def run_browser_scenario(base_url: str, browser_timeout_ms: float) -> dict[str, Any]:
+def run_browser_scenario(
+    base_url: str, browser_timeout_ms: float, fixture: SyntheticTableFixture,
+) -> dict[str, Any]:
     playwright_error, playwright_timeout_error, sync_playwright = import_playwright()
     evidence_a = BrowserRequestEvidence()
     evidence_b = BrowserRequestEvidence()
@@ -426,6 +439,17 @@ def run_browser_scenario(base_url: str, browser_timeout_ms: float) -> dict[str, 
             if not all(result["completed"] for result in initial_quiescence.values()):
                 raise SmokeFailure(f"initial requests did not quiesce: {initial_quiescence}")
 
+            def counts_after(mutations: int) -> dict[str, str]:
+                # All fixture rows pass the metric ranges. Each rating removes one unrated photo.
+                filtered = fixture.row_count - fixture.rated_count - mutations
+                return {
+                    session: _gallery_count_label(
+                        page, session=session, filtered=filtered, total=fixture.row_count,
+                    )
+                    for session, page in (("session_a", page_a), ("session_b", page_b))
+                }
+
+            initial_count_labels = counts_after(0)
             wide_table = _run_filter_and_wide_panel_acceptance(
                 page_a,
                 evidence_a,
@@ -446,6 +470,7 @@ def run_browser_scenario(base_url: str, browser_timeout_ms: float) -> dict[str, 
                 timeout_ms=timeout_ms,
             )
             _validate_round(round_one)
+            round_one["count_labels"] = counts_after(1)
             remaining = sorted(set(visible_paths(page_a)) & set(visible_paths(page_b)))
             if not remaining:
                 raise SmokeFailure("sessions did not converge on a second visible unrated item")
@@ -459,6 +484,7 @@ def run_browser_scenario(base_url: str, browser_timeout_ms: float) -> dict[str, 
                 timeout_ms=timeout_ms,
             )
             _validate_round(round_two)
+            round_two["count_labels"] = counts_after(2)
 
             context_churn = browser.new_context(viewport={"width": 1440, "height": 960})
             page_churn = context_churn.new_page()
@@ -478,10 +504,7 @@ def run_browser_scenario(base_url: str, browser_timeout_ms: float) -> dict[str, 
                 "session_a": page_a.evaluate("sessionStorage.getItem('lenslet.client_id.session')"),
                 "session_b": page_b.evaluate("sessionStorage.getItem('lenslet.client_id.session')"),
             }
-            count_labels = {
-                "session_a": _gallery_count_label(page_a),
-                "session_b": _gallery_count_label(page_b),
-            }
+            count_labels = counts_after(2)
             final_paths = {
                 "session_a": visible_paths(page_a),
                 "session_b": visible_paths(page_b),
@@ -497,8 +520,6 @@ def run_browser_scenario(base_url: str, browser_timeout_ms: float) -> dict[str, 
 
     if not all(session_ids.values()) or session_ids["session_a"] == session_ids["session_b"]:
         raise SmokeFailure(f"browser contexts did not retain independent session IDs: {session_ids}")
-    if count_labels["session_a"] != count_labels["session_b"]:
-        raise SmokeFailure(f"authoritative counts did not converge: {count_labels}")
     projections = [
         (session, role, result[role]["projection"])
         for session, result, role in (
@@ -556,6 +577,7 @@ def run_browser_scenario(base_url: str, browser_timeout_ms: float) -> dict[str, 
         },
         "rounds": {"mutation_1": round_one, "mutation_2": round_two},
         "wide_table": wide_table,
+        "initial_count_labels": initial_count_labels,
         "count_labels": count_labels,
         "multi_editor_converged": True,
         "query_requests": max(int(summary["query_requests"]) for summary in request_summaries),
@@ -634,7 +656,7 @@ def main() -> int:
         ) as server:
             server_log = server.log_path
             initial_health = wait_for_health(server.base_url, args.server_timeout_seconds)
-            scenario = run_browser_scenario(server.base_url, args.browser_timeout_ms)
+            scenario = run_browser_scenario(server.base_url, args.browser_timeout_ms, fixture)
             final_health = wait_for_health(server.base_url, args.server_timeout_seconds)
             summary = build_summary(
                 fixture_name=fixture.name,

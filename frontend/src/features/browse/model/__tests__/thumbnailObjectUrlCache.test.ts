@@ -1,22 +1,84 @@
 import { describe, expect, it, vi } from 'vitest'
+import { BlobLRUCache } from '../../../../lib/blobCache'
 import { fetchBlob } from '../../../../lib/fetcher'
 import { ThumbnailObjectUrlCache } from '../thumbnailObjectUrlCache'
 
 function createCache(maxEntries = 2, maxBytes = 10) {
   let sequence = 0
   const revokeObjectURL = vi.fn()
+  const blobs = new BlobLRUCache(maxBytes)
   const cache = new ThumbnailObjectUrlCache(
     { maxEntries, maxBytes },
     {
       createObjectURL: () => `blob:test-${sequence += 1}`,
       revokeObjectURL,
     },
+    blobs,
   )
-  return { cache, revokeObjectURL }
+  return { cache, blobs, revokeObjectURL }
 }
 
 describe('ThumbnailObjectUrlCache', () => {
   const invalid = { category: 'decode', status: 422, retryable: false, message: 'Invalid image' } as const
+
+  it('discards damaged bytes for retry while another consumer still holds the URL', () => {
+    const { cache, blobs, revokeObjectURL } = createCache()
+    const key = '/broken.jpg'
+    const damaged = new Blob(['bad'])
+    blobs.set(key, damaged)
+    const row = cache.acquire(key, damaged)
+    const inspector = cache.acquireExisting(key)!
+    cache.discard(key, row.url)
+    row.release()
+    expect(blobs.has(key)).toBe(false)
+    expect(cache.peekFailure(key)).toBeNull()
+    expect(cache.acquireExisting(key)).toBeNull()
+    expect(revokeObjectURL).not.toHaveBeenCalled()
+
+    const repaired = new Blob(['ok'])
+    blobs.set(key, repaired)
+    const fresh = cache.acquire(key, repaired)
+    cache.discard(key, inspector.url)
+    inspector.release()
+    expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith(inspector.url)
+    expect(cache.peekUrl(key)).toBe(fresh.url)
+    expect(blobs.get(key)).toBe(repaired)
+    fresh.release()
+  })
+
+  it('preserves a newer transfer even before the new URL is installed', () => {
+    const { cache, blobs } = createCache()
+    const key = '/refresh.jpg'
+    const row = cache.acquire(key, new Blob(['old']))
+    const repaired = new Blob(['new'])
+    blobs.set(key, repaired)
+    cache.discard(key, row.url)
+    expect(cache.peekUrl(key)).toBeNull()
+    expect(blobs.get(key)).toBe(repaired)
+    row.release()
+  })
+
+  it('keeps the compact URL when only the standard response is broken', async () => {
+    const { cache, blobs, revokeObjectURL } = createCache()
+    const key = '/small.jpg'
+    vi.stubGlobal('fetch', async () => new Response('webp', { headers: { 'x-lenslet-thumbnail': 'compact' } }))
+    vi.stubGlobal('Image', class {
+      async decode() { throw new Error('Incomplete image') }
+    })
+    try {
+      const row = cache.acquire(key, await fetchBlob('/thumb').promise)
+      const damaged = new Blob(['bad'])
+      blobs.set(key, damaged)
+      await cache.enlarge(key, row.url, damaged, new AbortController().signal)
+      expect(blobs.has(key)).toBe(false)
+      expect(cache.peekUrl(key)).toBe(row.url)
+      expect(cache.canEnlarge(key, row.url)).toBe(true)
+      expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:test-2')
+      row.release()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 
   it('keeps display dimensions with the exact blob through refresh, reuse and replacement', async () => {
     const { cache } = createCache()
@@ -48,6 +110,27 @@ describe('ThumbnailObjectUrlCache', () => {
     }
   })
 
+  it('keeps no-store thumbnails only while a row or the Inspector still needs them', async () => {
+    const { cache, revokeObjectURL } = createCache()
+    const path = '/restricted.jpg'
+    vi.stubGlobal('fetch', async () => new Response('jpg', { headers: { 'Cache-Control': 'no-store' } }))
+    try {
+      const row = cache.acquire(path, await fetchBlob('/thumb').promise)
+      expect(cache.isNoStore(path)).toBe(true)
+      row.release()
+      const inspector = cache.acquireExisting(path)
+      await Promise.resolve()
+      expect(inspector?.url).toBe(row.url)
+      expect(revokeObjectURL).not.toHaveBeenCalled()
+      inspector?.release()
+      await Promise.resolve()
+      expect(cache.peekUrl(path)).toBeNull()
+      expect(revokeObjectURL).toHaveBeenCalledWith(row.url)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('retains terminal failures within the same bound without blocking a retryable request', () => {
     const { cache, revokeObjectURL } = createCache(1)
     cache.recordFailure('/busy.jpg', { ...invalid, category: 'read', status: 503, retryable: true })
@@ -61,6 +144,20 @@ describe('ThumbnailObjectUrlCache', () => {
     expect(cache.getSize()).toBe(1)
     expect(cache.peekFailure('/a.jpg')).toBeNull()
     expect(revokeObjectURL).not.toHaveBeenCalled()
+  })
+
+  it('lets failed peers adopt a terminal retry result once', () => {
+    const { cache, blobs } = createCache()
+    const key = '/broken.jpg'
+    const settled = vi.fn(() => cache.peekFailure(key))
+    const stop = blobs.onAvailable(key, settled)
+    cache.recordFailure(key, { ...invalid, status: 503, retryable: true })
+    expect(settled).not.toHaveBeenCalled()
+    cache.recordFailure(key, invalid)
+    cache.recordFailure(key, invalid)
+    expect(settled).toHaveBeenCalledTimes(1)
+    expect(settled).toHaveReturnedWith(invalid)
+    stop()
   })
 
   it('retires failures on subtree refresh, source change or a successful replacement', () => {

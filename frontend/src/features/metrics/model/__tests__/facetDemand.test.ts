@@ -49,14 +49,53 @@ describe('metrics facet demand ownership', () => {
     })
   })
 
+  it('opens a missing-value filter on a shared link and keeps focus when it replaces a range', () => {
+    const missing = { metricMissing: { key: 'metric_9' } }
+    const range = { metricRange: { key: 'metric_7', min: 0 } }
+    const filters = { and: [missing, range] }
+    expect(filteredFacetKeys(filters, metricKeys, [])).toEqual({ metric: 'metric_9' })
+    const previous = { metric: 'metric_7', filters: { and: [range, missing] } }
+    expect(filteredFacetKeys({ and: [missing] }, metricKeys, [], previous)).toEqual({ metric: 'metric_7' })
+  })
+
   it('suppresses Show all only while the field group has fewer than two choices', () => {
     const owner = updateMetricsFacetDemandOwner(
       INITIAL_METRICS_FACET_DEMAND_OWNER,
-      { type: 'set-show-all', kind: 'categorical', showAll: true },
+      {
+        type: 'set-show-all', kind: 'categorical', showAll: true, schemaRevision: 0,
+        fields: categoricalKeys, selected: categoricalKeys[0],
+      },
       'reset-a',
     )
     expect(resolveMetricsFacetDemand(owner, 'reset-b', [], ['group']).categorical.showAll).toBe(false)
     expect(resolveMetricsFacetDemand(owner, 'reset-a', [], categoricalKeys).categorical.showAll).toBe(true)
+  })
+
+  it.each(['metric', 'categorical'] as const)('opens at the displayed %s and retains a manual Home', kind => {
+    const keys = Array.from({ length: 90 }, (_, i) => 'field_' + i)
+    const open = {
+      type: 'set-show-all', kind, showAll: true, fields: keys,
+      schemaRevision: 0, selected: keys[51],
+    } as const
+    const owner = updateMetricsFacetDemandOwner(INITIAL_METRICS_FACET_DEMAND_OWNER, open, 'a')
+    const first = resolveMetricsFacetDemand(owner, 'a', keys, keys)[kind]
+    expect(first.startIndex).toBe(51)
+    expect(first.visibleKeys).toHaveLength(24)
+    expect(first.visibleKeys).toContain(keys[51])
+    const scrolled = updateMetricsFacetDemandOwner(owner, {
+      type: 'set-visible-keys', kind, keys: keys.slice(0, 24), schemaRevision: 0, schemaKey: facetSchemaKey(keys),
+    }, 'a')
+    const closed = updateMetricsFacetDemandOwner(scrolled, { ...open, showAll: false }, 'a')
+    const reopened = updateMetricsFacetDemandOwner(closed, { ...open, selected: keys[72] }, 'a')
+    expect(resolveMetricsFacetDemand(reopened, 'a', keys, keys)[kind]).toEqual({
+      ...first, visibleKeys: keys.slice(0, 24),
+    })
+    const reset = updateMetricsFacetDemandOwner(closed, { ...open, selected: keys[72] }, 'b')
+    expect(resolveMetricsFacetDemand(reset, 'b', keys, keys)[kind].startIndex).toBe(72)
+
+    const resetWhileOpen = updateMetricsFacetDemandOwner(owner, { ...open, showAll: false }, 'b')
+    const reused = updateMetricsFacetDemandOwner(resetWhileOpen, open, 'b')
+    expect(resolveMetricsFacetDemand(reused, 'b', keys, keys)[kind].startIndex).toBe(0)
   })
 
   it('derives selected field requirements without child registration', () => {
@@ -81,7 +120,10 @@ describe('metrics facet demand ownership', () => {
   it('owns Show-all and scroll batches in the same action update', () => {
     const shown = updateMetricsFacetDemandOwner(
       INITIAL_METRICS_FACET_DEMAND_OWNER,
-      { type: 'set-show-all', kind: 'metric', showAll: true },
+      {
+        type: 'set-show-all', kind: 'metric', showAll: true, schemaRevision: 0,
+        fields: metricKeys, selected: metricKeys[0],
+      },
       'reset-a',
     )
     const scrolled = updateMetricsFacetDemandOwner(
@@ -120,11 +162,15 @@ describe('metrics facet demand ownership', () => {
             resetKey: 'reset-a',
             schemaKey: facetSchemaKey(metricKeys),
             schemaRevision: 0,
+            startIndex: 25,
             keys: metricKeys.slice(24),
           },
         },
       },
-      { type: 'set-show-all', kind: 'metric', showAll: true },
+      {
+        type: 'set-show-all', kind: 'metric', showAll: true, schemaRevision: 0,
+        fields: metricKeys, selected: metricKeys[0],
+      },
       'reset-a',
     )
 
@@ -140,6 +186,7 @@ describe('metrics facet demand ownership', () => {
     expect(demand.metric).toEqual({
       showAll: true,
       schemaRevision: 0,
+      startIndex: 0,
       visibleKeys: metricKeys.slice(0, 24),
     })
     expect(demand.categorical.selectedKey).toBe('category_4')

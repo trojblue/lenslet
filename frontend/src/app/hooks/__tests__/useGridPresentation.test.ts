@@ -243,7 +243,7 @@ describe('presented browse snapshot continuity', () => {
     })
   })
 
-  it('invalidates retention immediately across an incompatible reset', () => {
+  it.each([null, 'b'])('invalidates retention immediately and delays cold loading copy (%s)', expiredTargetKey => {
     const result = resolvePresentedBrowseSnapshot({
       target: target('b', {
         resetKey: 'workspace-b:source',
@@ -251,13 +251,13 @@ describe('presented browse snapshot continuity', () => {
         statusKind: 'loading',
       }),
       previous: settledA,
-      expiredTargetKey: null,
+      expiredTargetKey,
     })
 
     expect(result).toMatchObject({
       targetKey: null,
       membershipPaths: [],
-      phase: 'loading',
+      phase: expiredTargetKey ? 'loading' : 'grace',
       retained: false,
     })
   })
@@ -296,7 +296,7 @@ describe('presented browse snapshot continuity', () => {
       targetKey: null,
       requestedTargetKey: 'a',
       membershipPaths: [],
-      phase: 'loading',
+      phase: 'grace',
       retained: false,
     })
   })

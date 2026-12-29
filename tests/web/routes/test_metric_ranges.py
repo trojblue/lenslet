@@ -11,11 +11,12 @@ import pytest
 from PIL import Image
 from pydantic import ValidationError
 
-from lenslet.server import create_app_from_storage
+from lenslet.server import StorageAppOptions, create_app_from_storage
 from lenslet.storage.dataset import DatasetStorage
 from lenslet.storage.memory import MemoryStorage
 from lenslet.storage.table import TableStorage, TableStorageOptions
 from lenslet.web.models import BrowseFacetFieldsPayload, BrowseQueryMetricRangePayload, BrowseQueryRequest
+from lenslet.workspace import Workspace
 
 
 def _storage(
@@ -104,8 +105,10 @@ def test_metric_anchor_centers_the_first_closest_filtered_score(tmp_path: Path, 
             assert page["offset"] == 4
             assert page["items"][1]["metrics"] == {derived: -4}
             assert page["derived_metric_status"]["score_population_count"] == 8
-            missing = await post(sort={**sort, "key": "absent"}, anchor_value=1)
-            assert missing["offset"] == 0 and len(missing["items"]) == 3
+            missing = await client.post("/folders/query", json={
+                **body, "sort": {**sort, "key": "absent"}, "anchor_value": 1,
+            })
+            assert missing.status_code == 422 and "absent" in missing.json()["detail"]
             empty = await post(anchor_value=1, filters={"and": [{"metricRange": {"key": "score", "min": 9}}]})
             assert empty["offset"] == empty["filtered_total"] == 0 and empty["items"] == []
 
@@ -210,6 +213,79 @@ def test_one_sided_filters_share_membership_and_counts_without_sharing_cache_ent
     asyncio.run(check())
 
 
+def test_missing_filter_requires_only_a_nonempty_metric_key() -> None:
+    for raw in ({}, {"key": None}, {"key": 4}, {"key": " "}, {"key": "score", "min": 0}):
+        with pytest.raises(ValidationError):
+            BrowseQueryRequest.model_validate({"filters": {"and": [{"metricMissing": raw}]}})
+
+
+@pytest.mark.parametrize("kind", ["folder", "dataset", "table"])
+def test_missing_values_filter_known_fields_before_scoring_and_applied_scores_afterwards(
+    tmp_path: Path, kind: str,
+) -> None:
+    storage = _storage(tmp_path, kind, (None, 0, None, 2, None))
+    app = create_app_from_storage(storage)
+    headers = {"X-Lenslet-Client-Session": "missing", "X-Lenslet-Query-Revision": "1"}
+    key = "@derived/result"
+    raw = {"metricMissing": {"key": "score"}}
+    derived = {"metricMissing": {"key": key}}
+    term = {"key": "score", "weight": 1, "missing": "invalid", "zNormalize": True}
+    formula = {"version": 1, "id": "result", "name": "Result", "intercept": 0, "numericTerms": [term]}
+    body = {
+        "path": "/gallery", "recursive": True, "limit": 2, "derived_metric": formula,
+        "sort": {"kind": "builtin", "key": "name", "dir": "asc"},
+        "facet_fields": {"metric_keys": ["score", key], "include_ratings": True},
+        "projection": {"metric_keys": ["score", key]},
+    }
+
+    async def check() -> None:
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers,
+        ) as client:
+            async def post(*clauses: dict[str, Any], route: str = "query", **options: Any) -> dict[str, Any]:
+                response = await client.post("/folders/" + route, json={
+                    **body, "filters": {"and": list(clauses)}, **options,
+                })
+                assert response.status_code == 200, response.text
+                return response.json()
+
+            page = await post(derived)
+            facets = await post(derived, route="facets")
+            assert page["analysis_query_key"] == facets["analysis_query_key"]
+            assert page["filtered_total"] == facets["total_items"] == facets["rating_counts"]["0"] == 3
+            assert page["derived_metric_status"]["score_population_count"] == 5
+            assert page["derived_metric_status"]["valid_count"] == 2
+            assert not facets["metrics"].get(key, {}).get("histogram")
+            assert [item["name"] for item in page["items"]] == ["image0.jpg", "image2.jpg"]
+            selected = await post(raw, derived, window_paths=["/gallery/image1.jpg", "/gallery/image4.jpg"])
+            assert selected["window_positions"] == [2]
+            status = selected["derived_metric_status"]
+            assert status["status"] == "applied" and status["invalid_count"] == status["score_population_count"] == 3
+            assert selected["analysis_query_key"] != page["analysis_query_key"]
+            zero = {**formula, "numericTerms": [{**term, "missing": "zero"}]}
+            assert (await post(derived, derived_metric=zero))["filtered_total"] == 0
+            histogram = (await post(raw, route="facets", derived_metric=zero))["metrics"][key]["histogram"]
+            assert histogram["count"] == sum(histogram["bins"]) == 3
+            assert histogram["min"] == histogram["max"] == 0
+
+            unknown = {"metricMissing": {"key": "absent"}}
+            absent = {**formula, "numericTerms": [{**term, "key": "absent"}]}
+            for clause, spec in (
+                (unknown, None), (derived, None), (derived, absent), (derived, {**formula, "id": "old"}),
+            ):
+                assert (await post(clause, derived_metric=spec))["filtered_total"] == 0
+
+            path = "/gallery/image2.jpg"
+            previous = storage.ensure_sidecar(path)
+            storage.set_sidecar(path, {**previous, "metrics": {"score": 0}})
+            assert (await post(derived))["filtered_total"] == 2
+            assert (await post(raw, route="facets"))["total_items"] == 2
+            storage.set_sidecar(path, previous)
+            assert (await post(raw))["filtered_total"] == 3
+
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize("kind", ["folder", "dataset", "table"])
 def test_filtered_facets_use_population_bins_independent_of_page_and_missing_rows(
     tmp_path: Path, kind: str,
@@ -304,3 +380,129 @@ def test_rejected_bounds_return_serializable_validation_errors(tmp_path: Path) -
                 assert "input" not in error
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("kind", ["folder", "dataset", "table"])
+def test_combined_sort_uses_unprojected_values_and_reorders_after_peer_edits(tmp_path: Path, kind: str) -> None:
+    storage = _storage(tmp_path, kind, (2, 2, 2, 2, 2, 2, 1, None))
+    paths = [f"/gallery/image{i}.jpg" for i in range(8)]
+
+    def update(i: int, star: int, blur: int, rating: int) -> None:
+        sidecar = storage.ensure_sidecar(paths[i])
+        metrics = {**(sidecar.get("metrics") or {}), "blur": blur, "rating": rating}
+        storage.set_sidecar(paths[i], {**sidecar, "star": star, "metrics": metrics})
+
+    for index, values in enumerate(((2, 1, 8), (4, 1, 3), (4, 2, 0), (5, 1, 5), (5, 1, 4), (0, 0, 0))):
+        update(index, *values)
+    app = create_app_from_storage(storage)
+    headers = {"X-Lenslet-Client-Session": "multi", "X-Lenslet-Query-Revision": "1"}
+    body = {
+        "path": "/gallery", "recursive": True, "limit": 2,
+        "sort": {"kind": "metric", "key": "score", "dir": "asc", "thenBy": [
+            {"kind": "builtin", "key": "rating", "dir": "desc"},
+            {"kind": "metric", "key": "@derived/sharpness", "dir": "desc"},
+            {"kind": "metric", "key": "rating", "dir": "asc"},
+        ]},
+        "derived_metric": {
+            "version": 1, "id": "sharpness", "name": "Sharpness", "intercept": 0,
+            "numericTerms": [{"key": "blur", "weight": -1, "missing": "invalid"}],
+        },
+        "projection": {"metric_keys": ["score"]},
+    }
+
+    async def check() -> None:
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers,
+        ) as client:
+            async def page(expected: list[int], **options: Any) -> dict[str, Any]:
+                response = await client.post("/folders/query", json={**body, **options})
+                assert response.status_code == 200, response.text
+                result = response.json()
+                assert [row["path"] for row in result["items"]] == [paths[i] for i in expected]
+                return result
+
+            first = await page([6, 4])
+            assert first["items"][1]["metrics"] == {"score": 2}
+            assert "star" in first["dependency_manifest"]["fields"]
+            assert set(first["dependency_manifest"]["metric_keys"]) >= {"score", "rating", "blur", "@derived/sharpness"}
+            await page([3, 1], offset=2)
+            await page([4], anchor_value=2, limit=1)
+            await page([2, 0], anchor_path=paths[2], anchor_before=0)
+            picks = await page([3, 5], window_paths=[paths[5], paths[3]])
+            assert picks["window_positions"] == [2, 6]
+            assert picks["generation_token"] == first["generation_token"]
+            update(5, 5, 0, 0)
+            changed = await page([6, 5])
+            assert changed["generation_token"] != first["generation_token"]
+            update(3, 5, 1, 3)
+            await page([3, 4], offset=2)
+            update(4, 5, -1, 4)
+            await page([6, 4])
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("kind", ["folder", "dataset", "table"])
+@pytest.mark.parametrize("combined", [False, True])
+def test_sort_distinguishes_missing_fields_from_empty_matches(tmp_path: Path, kind: str, combined: bool) -> None:
+    app = create_app_from_storage(
+        _storage(tmp_path, kind, (None, None, 2)),
+        options=StorageAppOptions(workspace=Workspace.for_dataset(None, can_write=False)),
+    )
+    headers = {"X-Lenslet-Client-Session": "sparse", "X-Lenslet-Query-Revision": "1"}
+
+    def request(key: str) -> dict[str, Any]:
+        term = {"kind": "metric", "key": key, "dir": "desc"}
+        return {
+            "path": "/gallery", "recursive": True,
+            "filters": {"and": [{"nameNotContains": {"value": "image2"}}]},
+            "sort": {"kind": "builtin", "key": "rating", "dir": "asc", "thenBy": [term]} if combined else term,
+        }
+
+    async def check() -> None:
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers,
+        ) as client:
+            assert (await client.get("/health")).json()["can_write"] is False
+            for route, total in (("/folders/query", "filtered_total"), ("/folders/facets", "total_items")):
+                sparse = await client.post(route, json=request("score"))
+                assert sparse.status_code == 200, sparse.text
+                assert sparse.json()[total] == 2
+                missing = await client.post(route, json=request("unknown"))
+                assert missing.status_code == 422 and "unknown" in missing.json()["detail"]
+                assert (await client.post(route, json=request("@derived/a"))).status_code == 422
+            derived = {**request("@derived/a"), "derived_metric": {
+                "version": 1, "id": "a", "name": "A", "intercept": 0,
+                "numericTerms": [{"key": "unknown", "weight": 1, "missing": "invalid"}],
+            }}
+            unavailable = await client.post("/folders/query", json=derived)
+            assert unavailable.status_code == 200, unavailable.text
+            assert unavailable.json()["derived_metric_status"]["status"] == "unavailable"
+            mismatch = {**derived, **request("@derived/b")}
+            assert (await client.post("/folders/query", json=mismatch)).status_code == 422
+
+    asyncio.run(check())
+
+
+def test_combined_sort_requires_two_to_four_distinct_numeric_or_rating_fields() -> None:
+    metric = {"kind": "metric", "key": "score", "dir": "asc"}
+    stars = {"kind": "builtin", "key": "rating", "dir": "desc"}
+    assert BrowseQueryRequest.model_validate({"sort": metric}).sort.model_dump(by_alias=True) == metric
+    for sort in (
+        {**metric, "thenBy": []},
+        {**metric, "thenBy": None},
+        {**metric, "thenBy": stars},
+        {**metric, "thenBy": [{**metric, "key": key} for key in "abcd"]},
+        {**metric, "thenBy": [{**metric, "dir": "desc"}]},
+        {**metric, "thenBy": [stars, stars]},
+        {**metric, "thenBy": [{**stars, "thenBy": [metric]}]},
+        {**stars, "key": "random", "thenBy": [metric]},
+        {**metric, "thenBy": [{**stars, "key": "name"}]},
+        {**stars, "thenBy": [{**metric, "key": " a "}]},
+        {**metric, "thenBy": [{**stars, "dir": "down"}]},
+        {"kind": "metric", "key": "score", "thenBy": [stars]},
+        {**metric, "thenBy": [{"kind": "builtin", "key": "rating"}]},
+        {**metric, "then_by": [stars]},
+    ):
+        with pytest.raises(ValidationError):
+            BrowseQueryRequest.model_validate({"sort": sort})

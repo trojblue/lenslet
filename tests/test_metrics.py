@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from lenslet.metrics import ZScoreAccumulator, histogram_summary
+from lenslet.metrics import histogram_summary, z_score_stats
 
 
 @pytest.mark.parametrize(
@@ -65,10 +65,8 @@ def test_filtered_histogram_keeps_the_population_scale_and_all_finite_scores() -
     ],
 )
 def test_z_normalization_preserves_finite_differences(values: list[float], expected: list[float]) -> None:
-    accumulator = ZScoreAccumulator()
-    for value in values:
-        accumulator.add(value)
-    stats = accumulator.finish()
+    stats = z_score_stats([None, *values, math.nan, math.inf])
+    assert stats is not None
     assert stats.count == len(values)
     assert math.isfinite(stats.mean) and math.isfinite(stats.std)
     scores = [stats.normalize(value) for value in values]

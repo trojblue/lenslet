@@ -885,8 +885,13 @@ def run_mobile_drawer_theme_scenario(page: Any, base_url: str, timeout_ms: float
     page.goto(base_url, wait_until="domcontentloaded")
     wait_for_shell(page, timeout_ms)
     open_toolbar_drawer(page, timeout_ms)
-    page.locator('[data-toolbar-control="drawer-theme"] button').click(timeout=timeout_ms)
-    page.locator('[role="dialog"][aria-label="Settings"]').wait_for(state="visible", timeout=timeout_ms)
+    before = collect_snapshot(page, "mobile-drawer-before-settings")
+    assert_mobile_drawer_reachable(before)
+
+    trigger = page.locator('[data-toolbar-control="drawer-theme"] button')
+    settings = page.get_by_role("dialog", name="Settings", exact=True)
+    trigger.tap(timeout=timeout_ms)
+    settings.wait_for(state="visible", timeout=timeout_ms)
     wait_for_ui_settled(page, timeout_ms)
     snapshot = collect_snapshot(
         page,
@@ -896,7 +901,19 @@ def run_mobile_drawer_theme_scenario(page: Any, base_url: str, timeout_ms: float
     assert_no_document_overflow(snapshot)
     assert_mobile_drawer_reachable(snapshot)
     assert_theme_settings_reachable(snapshot)
-    return snapshot
+    if not settings.evaluate("panel => panel.contains(document.activeElement)"):
+        raise ResponsiveGeometryFailure("Opening Settings left keyboard focus outside the dialog.")
+
+    page.keyboard.press("Escape")
+    settings.wait_for(state="hidden", timeout=timeout_ms)
+    if not trigger.evaluate("button => button === document.activeElement && button.ariaExpanded === 'false'"):
+        raise ResponsiveGeometryFailure("Closing Settings lost focus on the drawer button.")
+    page.keyboard.press("Enter")
+    settings.get_by_role("button", name="Close settings").tap(timeout=timeout_ms)
+    settings.wait_for(state="hidden", timeout=timeout_ms)
+    after = collect_snapshot(page, "mobile-drawer-after-settings")
+    assert_mobile_drawer_reachable(after)
+    return {"name": "mobile-drawer-theme-settings", "steps": [before, snapshot, after]}
 
 
 def layout_scenario_runner(scenario: Scenario) -> ScenarioRunner:

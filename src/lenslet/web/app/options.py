@@ -5,7 +5,7 @@ from typing import Literal, TypeAlias
 
 from ...embeddings.config import EmbeddingConfig
 from ...indexing_status import IndexingListener
-from ...storage.image_media import DEFAULT_THUMB_QUALITY, DEFAULT_THUMB_SIZE
+from ...storage.image_media import DEFAULT_THUMB_CACHE_MIB, DEFAULT_THUMB_QUALITY, DEFAULT_THUMB_SIZE
 from ...workspace import Workspace
 from ..models import LaunchSessionPayload
 
@@ -18,7 +18,7 @@ TableSourceRefreshMode: TypeAlias = Literal["untracked", "restart-required"]
 class BrowseAppOptions:
     thumb_size: int = DEFAULT_THUMB_SIZE
     thumb_quality: int = DEFAULT_THUMB_QUALITY
-    thumb_cache: bool = True
+    thumb_cache_mib: int = DEFAULT_THUMB_CACHE_MIB
     presence_view_ttl: float = 75.0
     presence_edit_ttl: float = 60.0
     presence_prune_interval: float = 5.0
@@ -54,6 +54,7 @@ class DatasetAppOptions:
     browse: BrowseAppOptions = field(default_factory=BrowseAppOptions)
     show_source: bool = True
     launch_session: LaunchSessionPayload | None = None
+    probe_remote_dimensions: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +74,7 @@ class TableAppOptions:
     source_refresh: TableSourceRefreshMode = "untracked"
     trusted_write_origins: tuple[str, ...] = ()
     allow_remote_writes: bool = False
+    probe_remote_dimensions: bool = True
 
 
 @dataclass(frozen=True, slots=True)

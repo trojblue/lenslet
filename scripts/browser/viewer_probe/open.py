@@ -281,6 +281,7 @@ def install_file_delay_route(page: Any, delayed_ms: int) -> None:
             }} catch {{}}
             if (url?.pathname !== '/file') return originalFetch(input, init);
             const hold = window.lensletFileHold;
+            hold?.requested.push(url.searchParams.get('path'));
             const start = hold?.paths.includes(url.searchParams.get('path')) ? hold.ready : Promise.resolve();
             return start.then(() => new Promise((resolve) => {{
               window.setTimeout(resolve, delayedMs);
@@ -370,13 +371,8 @@ def run_viewer_open_probe(
         if is_viewer_open(page):
             close_viewer(page, config.timeout_ms)
         page.close()
-    results.extend(
-        run_rapid_navigation_probe(
-            context,
-            base_url,
-            config=config,
-        )
-    )
+    results.extend(run_rapid_navigation_probe(context, base_url, config=config))
+    results.extend(run_rapid_navigation_probe(context, base_url, config=config, held=True))
     results.extend(run_reduced_motion_probe(context, base_url, config=config))
     results.append(run_corrupt_navigation_probe(context, base_url, config=config))
     return results
@@ -399,7 +395,7 @@ def _defer_navigation_files(page: Any, paths: list[str]) -> Iterator[None]:
     # Prefetch starts alongside the first original. Start the simulated
     # delay at navigation so a slow test client cannot warm the targets.
     page.evaluate("""paths => {
-      const hold = window.lensletFileHold = {paths};
+      const hold = window.lensletFileHold = {paths, requested: []};
       hold.ready = new Promise(resolve => { hold.release = resolve; });
     }""", paths)
     try:
@@ -413,6 +409,7 @@ def run_rapid_navigation_probe(
     base_url: str,
     *,
     config: ViewerOpenProbeConfig,
+    held: bool = False,
 ) -> list[dict[str, Any]]:
     page, requests = _new_probe_page(
         context,
@@ -427,15 +424,25 @@ def run_rapid_navigation_probe(
         wait_for_viewer_ready(page, opened_path, config.timeout_ms)
         retained_transform = zoom_presented_viewer(page)
         for path in paths[1:]:
-            page.keyboard.press("ArrowRight")
+            if held:
+                page.keyboard.down("ArrowRight")
+            else:
+                page.keyboard.press("ArrowRight")
             wait_for_viewer_path(page, path, config.timeout_ms)
+        if held:
+            # The first two neighbors may already be warming. The third
+            # should cost no work until the held arrow stops advancing.
+            requested = page.evaluate("window.lensletFileHold.requested")
+            page.keyboard.up("ArrowRight")
+            if paths[3] in requested:
+                raise ViewerProbeFailure("A held arrow fetched an overtaken original.")
 
     results: list[dict[str, Any]] = []
     results.append(
         collect_navigation_samples(
             page,
             ViewerNavigationSample(
-                name="rapid-next-delayed-file-load",
+                name="held-next-delayed-file-load" if held else "rapid-next-delayed-file-load",
                 expected_path=paths[3],
                 opened_cell_id=cell_ids[3],
                 loader_expected=True,
@@ -452,28 +459,29 @@ def run_rapid_navigation_probe(
             requests=requests,
         )
     )
-    retained_transform = zoom_presented_viewer(page)
-    page.keyboard.press("ArrowLeft")
-    results.append(
-        collect_navigation_samples(
-            page,
-            ViewerNavigationSample(
-                name="rapid-prev-delayed-file-load",
-                expected_path=paths[2],
-                opened_cell_id=cell_ids[2],
-                loader_expected=False,
-                loader_forbidden=True,
-                trace=ViewerNavigationTrace(
-                    from_path=paths[3],
-                    to_path=paths[2],
-                    direction="previous",
-                    retained_transform=retained_transform,
+    if not held:
+        retained_transform = zoom_presented_viewer(page)
+        page.keyboard.press("ArrowLeft")
+        results.append(
+            collect_navigation_samples(
+                page,
+                ViewerNavigationSample(
+                    name="rapid-prev-delayed-file-load",
+                    expected_path=paths[2],
+                    opened_cell_id=cell_ids[2],
+                    loader_expected=False,
+                    loader_forbidden=True,
+                    trace=ViewerNavigationTrace(
+                        from_path=paths[3],
+                        to_path=paths[2],
+                        direction="previous",
+                        retained_transform=retained_transform,
+                    ),
                 ),
-            ),
-            config=config,
-            requests=requests,
+                config=config,
+                requests=requests,
+            )
         )
-    )
     if is_viewer_open(page):
         close_viewer(page, config.timeout_ms)
     page.close()

@@ -50,7 +50,10 @@ def build_fixture_dataset(root: Path, *, nested_scope: bool = False) -> None:
     for idx in range(12):
         write_image(
             root / f"sample_{idx:03d}.jpg",
-            jpeg_payload(color=(32 + idx * 12, 72 + idx * 5, 144 - idx * 4)),
+            jpeg_payload(
+                color=(32 + idx * 12, 72 + idx * 5, 144 - idx * 4),
+                size=(1152, 768) if idx == 11 else (48, 32),
+            ),
         )
     for idx in range(2):
         folder = root / "scope_a"
@@ -132,11 +135,17 @@ def fixture_image_paths(root: Path) -> list[Path]:
     return sorted(paths, key=lambda path: path.relative_to(root).as_posix())
 
 
+def fixture_metrics(idx: int, image_path: Path) -> dict[str, float]:
+    values = {"probe_score": round((idx % 7) / 7.0, 6), "probe_rank": float(idx)}
+    if image_path.name == "sample_000.jpg":
+        values["probe_sparse"] = 0.0
+    return values
+
+
 def write_fixture_labels_snapshot(root: Path) -> None:
     items: dict[str, Any] = {}
     for idx, image_path in enumerate(fixture_image_paths(root)):
         path = f"/{image_path.relative_to(root).as_posix()}"
-        score = round((idx % 7) / 7.0, 6)
         sentinel = image_path.stem.replace("quick_", "")
         inspector_fixture = image_path.name.startswith("quick_")
         item = {
@@ -147,10 +156,7 @@ def write_fixture_labels_snapshot(root: Path) -> None:
             "updated_at": "",
             "updated_by": "probe",
         }
-        item["metrics"] = {
-            "probe_score": score,
-            "probe_rank": float(idx),
-        }
+        item["metrics"] = fixture_metrics(idx, image_path)
         items[path] = item
 
     write_json_atomic(
@@ -167,7 +173,6 @@ def write_fixture_items_parquet(root: Path) -> None:
     rows: list[dict[str, Any]] = []
     for idx, image_path in enumerate(fixture_image_paths(root)):
         rel_path = image_path.relative_to(root).as_posix()
-        score = round((idx % 7) / 7.0, 6)
         source_alt = root / rel_path
         if image_path.name == "quick_01_meta.png":
             source_alt = root / ".lenslet" / "probe_source_alt" / "quick_01_meta.asset"
@@ -176,10 +181,7 @@ def write_fixture_items_parquet(root: Path) -> None:
                 "path": rel_path,
                 "source": str((root / rel_path).resolve()),
                 "source_alt": str(source_alt.resolve()),
-                "metrics": {
-                    "probe_score": score,
-                    "probe_rank": float(idx),
-                },
+                "metrics": fixture_metrics(idx, image_path),
             }
         )
     table = pa.Table.from_pylist(rows)
@@ -221,9 +223,11 @@ def write_metrics_fixture_parquet(root: Path) -> None:
     pq.write_table(pa.Table.from_pylist(rows), root / "metrics_items.parquet")
 
 
-def jpeg_payload(color: tuple[int, int, int] = (44, 88, 132)) -> bytes:
+def jpeg_payload(
+    color: tuple[int, int, int] = (44, 88, 132), *, size: tuple[int, int] = (48, 32),
+) -> bytes:
     buf = BytesIO()
-    Image.new("RGB", (48, 32), color=color).save(buf, format="JPEG", quality=80)
+    Image.new("RGB", size, color=color).save(buf, format="JPEG", quality=80)
     return buf.getvalue()
 
 

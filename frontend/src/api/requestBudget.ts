@@ -1,35 +1,37 @@
-import type { BrowseEndpoint, BrowseRequestBudgetSnapshot } from '../lib/browseHotpath'
+import type { BrowseEndpoint, BrowseRequestBudgetSnapshot, RequestPriority } from '../lib/browseHotpath'
 import { reportBrowseRequestBudget } from '../lib/browseHotpath'
+import { watchThumbnailTransfers } from './thumbnailTiming'
 
 type BudgetTask<T> = {
   promise: Promise<T>
   abort?: () => void
-  prioritize?: () => void
+  prioritize?: (priority: RequestPriority, allowDemotion?: boolean) => void
 }
 
-type BudgetFactory<T> = () => BudgetTask<T>
-export type RequestPriority = 'demand' | 'visible' | 'prefetch'
+type BudgetFactory<T> = (priority: RequestPriority) => BudgetTask<T>
 
 type QueueEntry = {
   id: number
+  facet: boolean
   priority: RequestPriority
-  start: () => void
+  start: (priority: RequestPriority) => void
   reject: (reason?: unknown) => void
 }
 
 type ActiveEntry = {
+  priority: RequestPriority
   abort?: () => void
   reject: (reason?: unknown) => void
 }
 
 type EndpointState = {
-  limit: number
   inflight: Map<number, ActiveEntry>
   queued: QueueEntry[]
   peakInflight: number
 }
 
 const ENDPOINTS: BrowseEndpoint[] = ['folders', 'thumb', 'file']
+const PRIORITY_ORDER = { demand: 0, visible: 1, incoming: 2, prefetch: 3 }
 
 const DEFAULT_LIMITS: Record<BrowseEndpoint, number> = {
   folders: 2,
@@ -40,9 +42,69 @@ const DEFAULT_LIMITS: Record<BrowseEndpoint, number> = {
 let nextTaskId = 1
 
 const endpointState: Record<BrowseEndpoint, EndpointState> = {
-  folders: { limit: DEFAULT_LIMITS.folders, inflight: new Map(), queued: [], peakInflight: 0 },
-  thumb: { limit: DEFAULT_LIMITS.thumb, inflight: new Map(), queued: [], peakInflight: 0 },
-  file: { limit: DEFAULT_LIMITS.file, inflight: new Map(), queued: [], peakInflight: 0 },
+  folders: { inflight: new Map(), queued: [], peakInflight: 0 },
+  thumb: { inflight: new Map(), queued: [], peakInflight: 0 },
+  file: { inflight: new Map(), queued: [], peakInflight: 0 },
+}
+
+let liveRemote = false
+let thumbnailTiming: ReturnType<typeof watchThumbnailTransfers>
+let costlyReads = 0
+let sawDelay = false
+
+export function hasSlowThumbnails() {
+  return sawDelay && costlyReads >= 4
+}
+
+function resetRemoteReads() {
+  costlyReads = 0
+  sawDelay = false
+}
+
+// Require a batch of costly source reads, including a delay long enough
+// to cross half the lookahead window. One quick hit restores lookahead.
+function reportWork(ms: number) {
+  if (ms < 150) return resetRemoteReads()
+  costlyReads++
+  sawDelay ||= ms >= 350
+}
+
+function releaseThumbnailTiming() {
+  thumbnailTiming?.disconnect()
+  thumbnailTiming = undefined
+}
+
+export function setLiveRemoteThumbnails(connected: boolean) {
+  if (liveRemote === connected) return
+  liveRemote = connected
+  resetRemoteReads()
+  const { inflight, queued } = endpointState.thumb
+  if (thumbnailTiming) thumbnailTiming.setLiveRemote(connected)
+  else if (connected && (inflight.size || queued.length)) thumbnailTiming = watchThumbnailTransfers(true, reportWork)
+}
+
+function baseLimit(endpoint: BrowseEndpoint) {
+  // Of six usual HTTP/1.1 connections, leave one for live events and
+  // one to open a photo, read metadata or save an edit.
+  if (endpoint === 'thumb' && thumbnailTiming?.reserveConnection()) return 4
+  return DEFAULT_LIMITS[endpoint]
+}
+
+function limitFor(endpoint: BrowseEndpoint) {
+  if (endpoint === 'folders') {
+    const { inflight, queued } = endpointState.folders
+    // A page, sort distribution and two panel batches can share one
+    // analysis. Allow the counts to travel with the page, keeping the
+    // normal two-request limit for pagination and folder traversal.
+    return queued[0]?.facet ? 4 : Math.max(DEFAULT_LIMITS.folders, inflight.size)
+  }
+  if (endpoint !== 'thumb') return DEFAULT_LIMITS[endpoint]
+  const { queued, inflight } = endpointState.thumb
+  // At speed, keep one incoming transfer to discover cached photos ahead.
+  // Explicit destinations and settled photos always get the normal budget.
+  if (hasSlowThumbnails() && queued[0]?.priority === 'incoming') return Math.max(1, inflight.size)
+  if (thumbnailTiming?.mayExpand() && queued.some(task => task.priority === 'incoming')) return 10
+  return Math.max(baseLimit(endpoint), inflight.size)
 }
 
 function makeAbortError(): Error {
@@ -57,9 +119,9 @@ function makeAbortError(): Error {
 function snapshotCounts(): BrowseRequestBudgetSnapshot {
   return {
     limits: {
-      folders: endpointState.folders.limit,
-      thumb: endpointState.thumb.limit,
-      file: endpointState.file.limit,
+      ...DEFAULT_LIMITS,
+      folders: limitFor('folders'),
+      thumb: limitFor('thumb'),
     },
     inflight: {
       folders: endpointState.folders.inflight.size,
@@ -88,21 +150,47 @@ export function initializeBrowseRequestBudgetTelemetry(): void {
   publishSnapshot()
 }
 
+function nextRequest(state: EndpointState) {
+  // At speed an outgoing photo can leave before its transfer completes.
+  // Keep a slot for the current viewport and let incoming rows use the
+  // others. An explicit destination always gets the next free slot.
+  if (state.queued[0].priority === 'visible' && Array.from(state.inflight.values()).some(
+    active => active.priority === 'demand' || active.priority === 'visible',
+  )) {
+    const incoming = state.queued.findIndex(entry => entry.priority === 'incoming')
+    if (incoming >= 0) return state.queued.splice(incoming, 1)[0]
+  }
+  return state.queued.shift()
+}
+
 function drainQueue(endpoint: BrowseEndpoint): void {
   const state = endpointState[endpoint]
-  while (state.inflight.size < state.limit && state.queued.length > 0) {
-    const next = state.queued.shift()
+  while (state.queued.length && state.inflight.size < limitFor(endpoint)) {
+    const next = nextRequest(state)
     if (!next) break
-    next.start()
+    next.start(next.priority)
   }
+  if (endpoint === 'thumb' && !state.inflight.size && !state.queued.length) releaseThumbnailTiming()
+}
+
+function enqueue(queue: QueueEntry[], entry: QueueEntry, position: 'first' | 'last'): void {
+  const rank = PRIORITY_ORDER[entry.priority]
+  const before = queue.findIndex(other =>
+    PRIORITY_ORDER[other.priority] > rank || (position === 'first' && other.priority === entry.priority),
+  )
+  queue.splice(before < 0 ? queue.length : before, 0, entry)
 }
 
 export function runWithRequestBudget<T>(
-  endpoint: BrowseEndpoint,
+  kind: BrowseEndpoint | 'facets',
   factory: BudgetFactory<T>,
   priority: RequestPriority = 'demand',
 ): BudgetTask<T> {
+  const endpoint = kind === 'facets' ? 'folders' : kind
   const state = endpointState[endpoint]
+  if (endpoint === 'thumb' && !state.inflight.size && !state.queued.length) {
+    thumbnailTiming ??= watchThumbnailTransfers(liveRemote, reportWork)
+  }
   const taskId = nextTaskId
   nextTaskId += 1
   let settled = false
@@ -118,12 +206,12 @@ export function runWithRequestBudget<T>(
       publishSnapshot()
     }
 
-    const start = () => {
+    const start = (currentPriority: RequestPriority) => {
       if (settled || started) return
       started = true
       let scheduled: BudgetTask<T>
       try {
-        scheduled = factory()
+        scheduled = factory(currentPriority)
       } catch (error) {
         settled = true
         finish()
@@ -132,6 +220,7 @@ export function runWithRequestBudget<T>(
       }
 
       activeEntry = {
+        priority: currentPriority,
         abort: scheduled.abort,
         reject,
       }
@@ -155,20 +244,17 @@ export function runWithRequestBudget<T>(
       )
     }
 
-    if (priority === 'demand' && state.inflight.size < state.limit) {
-      start()
+    if (priority === 'demand' && state.inflight.size < baseLimit(endpoint)) {
+      start(priority)
       return
     }
 
-    // The keyboard destination may be the last cell mounted. Give it a
-    // slot before the rest of this viewport. Newer spare rows go first.
-    const before = state.queued.findIndex(entry =>
-      entry.priority === 'prefetch' || (priority === 'demand' && entry.priority === 'visible'),
-    )
-    const position = before < 0 ? state.queued.length : before
-    state.queued.splice(position, 0, { id: taskId, priority, start, reject })
+    // Newly arriving rows precede old ones. Viewer files are already
+    // requested nearest first, so preserve that order within the priority.
+    const spare = endpoint === 'thumb' && (priority === 'prefetch' || priority === 'incoming')
+    enqueue(state.queued, { id: taskId, facet: kind === 'facets', priority, start, reject }, spare ? 'first' : 'last')
     // Give every visible cell in the same render a chance to register first.
-    if (state.queued.length === 1 && state.inflight.size < state.limit) {
+    if (state.queued.length === 1 && state.inflight.size < limitFor(endpoint)) {
       queueMicrotask(() => drainQueue(endpoint))
     }
     publishSnapshot()
@@ -203,21 +289,36 @@ export function runWithRequestBudget<T>(
     }
   }
 
-  // The next keyboard destination often joined the queue as a neighbor.
-  // Give it the next free slot without replacing the shared transfer.
-  const prioritize = () => {
-    if (started || settled) return
-    const index = state.queued.findIndex(entry => entry.id === taskId)
-    if (index < 0) return
-    const [entry] = state.queued.splice(index, 1)
-    entry.priority = 'demand'
-    state.queued.unshift(entry)
+  // Count an active transfer against the viewport it currently belongs to.
+  // A second consumer (e.g. Inspector) can still need its higher priority.
+  const prioritize = (next: RequestPriority, allowDemotion = false) => {
+    if (settled) return
+    const index = started ? -1 : state.queued.findIndex(entry => entry.id === taskId)
+    const entry = activeEntry ?? state.queued[index]
+    if (!entry) return
+    if (next !== 'demand' && entry.priority === next) return
+    if (!allowDemotion && PRIORITY_ORDER[next] > PRIORITY_ORDER[entry.priority]) return
+    // A gesture can end with the entire viewport already queued. Refill
+    // immediately when its first cell becomes visible or receives focus.
+    if (!started && state.queued[0]?.priority === 'incoming' && hasSlowThumbnails()
+      && (next === 'visible' || next === 'demand')) {
+      queueMicrotask(() => drainQueue(endpoint))
+    }
+    entry.priority = next
+    if (started) return
+    // During a held arrow, the newest visible row will stay in view longest.
+    const [waiting] = state.queued.splice(index, 1)
+    enqueue(state.queued, waiting, next === 'prefetch' ? 'last' : 'first')
   }
   return { promise, abort, prioritize }
 }
 
 export function cancelBrowseRequests(endpoints: readonly BrowseEndpoint[] = ENDPOINTS): void {
   for (const endpoint of endpoints) {
+    if (endpoint === 'thumb') {
+      releaseThumbnailTiming()
+      resetRemoteReads()
+    }
     const state = endpointState[endpoint]
     for (const active of Array.from(state.inflight.values())) {
       if (active.abort) {
@@ -243,13 +344,15 @@ export function getBrowseRequestBudgetSnapshot(): BrowseRequestBudgetSnapshot {
 }
 
 export function resetBrowseRequestBudgetForTests(): void {
+  releaseThumbnailTiming()
+  liveRemote = false
+  resetRemoteReads()
   nextTaskId = 1
   for (const endpoint of ENDPOINTS) {
     const state = endpointState[endpoint]
     state.inflight.clear()
     state.queued = []
     state.peakInflight = 0
-    state.limit = DEFAULT_LIMITS[endpoint]
   }
   publishSnapshot()
 }

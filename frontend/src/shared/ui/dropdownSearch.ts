@@ -100,6 +100,19 @@ export function findNextEnabledOption<T extends DropdownSearchOption>(
   return enabled[nextIndex] ?? null
 }
 
+// Short lists have no search box. Like a native select, start after the
+// selected option for one letter, then refine the match as typing continues.
+export function findOptionByPrefix<T extends DropdownSearchOption>(
+  options: readonly T[], current: string | null, prefix: string,
+): T | undefined {
+  const index = current === null ? -1 : options.findIndex(option => option.value === current)
+  const start = Math.max(0, index + (prefix.length === 1 ? 1 : 0))
+  for (let offset = 0; offset < options.length; offset++) {
+    const option = options[(start + offset) % options.length]
+    if (!option.disabled && option.label.toLowerCase().startsWith(prefix)) return option
+  }
+}
+
 function normalizeDropdownQuery(query: string): string[] {
   return query
     .trim()

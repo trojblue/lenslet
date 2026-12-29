@@ -10,15 +10,14 @@ export function useBrowseScope() {
     generation: 0,
     viewerEntryToken: 0,
   }))
-  const setCurrent = useCallback((current: string, directViewer = false) => {
+  const setCurrent = useCallback((current: string, anchorViewer = false) => {
     setScope(previous => {
       const changed = previous.current !== current
-      if (!changed && !directViewer) return previous
-      // A link can also land beyond the first page of the current folder.
+      if (!changed && !anchorViewer) return previous
       return {
         current,
         generation: previous.generation + Number(changed),
-        viewerEntryToken: previous.viewerEntryToken + Number(directViewer),
+        viewerEntryToken: previous.viewerEntryToken + Number(anchorViewer),
       }
     })
   }, [])
@@ -30,18 +29,20 @@ export function useBrowseScope() {
 
 type UseAppHashRoutingParams = {
   current: string
-  setCurrent: (path: string, directViewer: boolean) => void
+  loaded: ReadonlyMap<string, number> | null
+  setCurrent: (path: string, anchorViewer: boolean) => void
   syncHistorySelection: (path: string | null) => void
   bumpRestoreGridToSelectionToken: () => void
 }
 
 export function useAppHashRouting({
   current,
+  loaded,
   setCurrent,
   syncHistorySelection,
   bumpRestoreGridToSelectionToken,
 }: UseAppHashRoutingParams): void {
-  const currentRef = useLatestRef(current)
+  const gallery = useLatestRef({ folder: current, loaded })
   const syncHistorySelectionRef = useLatestRef(syncHistorySelection)
   const bumpRestoreGridToSelectionTokenRef = useLatestRef(bumpRestoreGridToSelectionToken)
 
@@ -49,12 +50,13 @@ export function useAppHashRouting({
     const applyHash = () => {
       const { folderTarget, imageTarget, directViewer } = readGalleryRoute()
       syncHistorySelectionRef.current(imageTarget)
-      // A folder traversal resumes its viewport. Only a linked photo can
-      // override it, including when Back cancels a pending folder change.
-      if (imageTarget && !window.history.state?.updates && currentRef.current !== folderTarget) {
-        bumpRestoreGridToSelectionTokenRef.current()
-      }
-      setCurrent(folderTarget, directViewer)
+      // Forward can restore a viewer long after its page was discarded.
+      // Reuse resident rows. A review of peer edits has its own order.
+      const changedFolder = gallery.current.folder !== folderTarget
+      const anchorViewer = !!imageTarget && !window.history.state?.updates
+        && (directViewer || changedFolder || !gallery.current.loaded?.has(imageTarget))
+      if (anchorViewer && changedFolder) bumpRestoreGridToSelectionTokenRef.current()
+      setCurrent(folderTarget, anchorViewer)
     }
 
     // A traversal can change both search and hash. Ignore the later hash
@@ -75,5 +77,5 @@ export function useAppHashRouting({
       window.removeEventListener('popstate', onPop)
       window.removeEventListener('hashchange', onHash)
     }
-  }, [bumpRestoreGridToSelectionTokenRef, currentRef, setCurrent, syncHistorySelectionRef])
+  }, [bumpRestoreGridToSelectionTokenRef, gallery, setCurrent, syncHistorySelectionRef])
 }

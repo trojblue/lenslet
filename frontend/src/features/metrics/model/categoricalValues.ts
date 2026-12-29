@@ -15,7 +15,6 @@ const EMPTY_BUCKETS: CategoricalBucket[] = []
 export function collectCategoricalBucketsByKey(
   population: FacetSource,
   filtered: FacetSource | null,
-  selectedItems: BrowseItemPayload[] | undefined,
   categoricalKeys: readonly string[],
 ): CategoricalBucketsByKey {
   const bucketsByKey: CategoricalBucketsByKey = new Map()
@@ -46,9 +45,6 @@ export function collectCategoricalBucketsByKey(
         if (bucket) bucket.filteredCount = entry.population_count
       }
     }
-    if (selectedItems?.length) {
-      addCategoricalCounts(byValue, key, selectedItems, 'selectedCount')
-    }
     bucketsByKey.set(key, Array.from(byValue.values()).sort(compareBuckets))
   }
   return bucketsByKey
@@ -59,6 +55,17 @@ export function getCategoricalBuckets(
   key: string,
 ): CategoricalBucket[] {
   return bucketsByKey.get(key) ?? EMPTY_BUCKETS
+}
+
+export function withCategoricalSelection(
+  buckets: CategoricalBucket[],
+  key: string,
+  selectedItems?: BrowseItemPayload[],
+): CategoricalBucket[] {
+  if (!selectedItems?.length || !buckets.length) return buckets
+  const counts = new Map(buckets.map(bucket => [bucket.value, { ...bucket }]))
+  addCategoricalCounts(counts, key, selectedItems, 'selectedCount')
+  return Array.from(counts.values())
 }
 
 function addCategoricalCounts(

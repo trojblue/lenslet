@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Collection
 from decimal import Decimal
 from numbers import Integral
 from typing import Any, Final
@@ -65,14 +66,17 @@ def needs_exact_text(value: object) -> bool:
     return False
 
 
-def normalize_metrics_display_value(value: object, *, exact_keys: frozenset[str] = frozenset()) -> Any | None:
+def normalize_metrics_display_value(
+    value: object, *, exact_keys: frozenset[str] = frozenset(), metric_sources: Collection[object] | None = None,
+) -> Any | None:
     value = _convert_known_scalar(value)
     if isinstance(value, dict):
         normalized: dict[str, Any] = {}
         for raw_key, raw_value in value.items():
             if is_internal_metric_key(raw_key):
                 continue
-            if str(raw_key) not in exact_keys and not needs_exact_text(raw_value) and coerce_float(raw_value) is not None:
+            is_metric = raw_key in metric_sources if metric_sources is not None else str(raw_key) not in exact_keys
+            if is_metric and not needs_exact_text(raw_value) and coerce_float(raw_value) is not None:
                 continue
             display_value = normalize_display_value(raw_value, depth=1)
             if display_value is None:

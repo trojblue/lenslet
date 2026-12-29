@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from io import BytesIO
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -427,12 +428,192 @@ def _check_compare_preview(page: Any) -> None:
             raise SmokeFailure(f"Compare preview lost the image, zoom or divider on {key} {action}: {result}")
 
 
+def _check_image_pan(page: Any, image: Any, control: Any) -> None:
+    """Check the next paint with the slider focused, then reverse a drag at the image edge."""
+    source = image.evaluate("img => img.currentSrc")
+
+    def pan(kind: str, move: Callable[[], None]) -> list[float]:
+        # Register after the stage handler, before Playwright sends the input.
+        image.evaluate("""(img, [kind, src]) => {
+          window.panFrame = null;
+          function read(event) {
+            if (kind === 'keydown' && event.key !== 'ArrowRight') return;
+            window.removeEventListener(kind, read);
+            requestAnimationFrame(() => {
+              const rect = img.getBoundingClientRect();
+              const actual = document.querySelector('.media-actual').ariaPressed === 'true';
+              window.panFrame = img.isConnected && img.complete && img.currentSrc === src && img.naturalWidth === 6144
+                && actual && rect.width === 6144 && getComputedStyle(img).opacity === '1' ? [rect.x, rect.y] : [];
+            });
+          }
+          window.addEventListener(kind, read);
+        }""", [kind, source])
+        move()
+        point = page.wait_for_function("window.panFrame").json_value()
+        if not point:
+            raise SmokeFailure("Expected the same decoded image at 1:1 after zoom and pan")
+        return point
+
+    before = image.bounding_box()
+    if not before:
+        raise SmokeFailure("Expected a visible image before panning")
+    value = control.input_value()
+    shifted = pan("keydown", lambda: control.press("Shift+ArrowRight"))
+    if control.input_value() != value or abs(before["x"] - shifted[0] - 64) > 1:
+        raise SmokeFailure("Shift + arrow did not pan while the image slider had focus")
+    page.mouse.move(210, 350)
+    page.mouse.down()
+    edge = pan("pointermove", lambda: page.mouse.move(210, 550))
+    reverse = pan("pointermove", lambda: page.mouse.move(210, 530))
+    page.mouse.up()
+    if edge[1] <= before["y"] or abs(edge[1] - reverse[1] - 20) > 1:
+        raise SmokeFailure(f"Image did not follow the pointer back from the edge: {edge!r} → {reverse!r}")
+    control.focus()
+
+
+def _check_compressed_viewer(page: Any, base_url: str, original: bytes) -> None:
+    """A saved preference covers a cold viewer link, its neighbors and 1:1."""
+    preview = BytesIO()
+    Image.new("RGB", (1536, 48), (24, 80, 160)).save(preview, format="JPEG")
+    files: list[str] = []
+    previews: list[Any] = []
+    waiting: dict[str, Any] = {}
+    held: set[str] = set()
+
+    def serve_preview(route: Any) -> None:
+        previews.append(route)
+        target = parse_qs(urlparse(route.request.url).query)["path"][0]
+        if target in held:
+            waiting[target] = route
+        elif len(previews) > 1:
+            route.fulfill(body=preview.getvalue(), content_type="image/jpeg")
+
+    def serve_original(route: Any) -> None:
+        files.append(route.request.url)
+        route.fulfill(body=original, content_type="image/png")
+
+    page.route("**/preview?*", serve_preview)
+    page.route("**/file?*", serve_original)
+    page.set_viewport_size({"width": 1366, "height": 768})
+    page.goto(base_url, wait_until="domcontentloaded")
+    settings = page.locator(".theme-settings-menu-trigger-sidebar")
+    switch = page.get_by_role("switch", name="Use compressed previews")
+    settings.click()
+    switch.click()
+    page.get_by_role("button", name="Close settings").click()
+    cells = page.get_by_role("gridcell")
+    trigger = cells.first.locator(".grid-item-preview-hotspot")
+    first, second, third = [
+        unquote(cells.nth(i).get_attribute("id").removeprefix("cell-")) for i in range(3)
+    ]
+    total = page.locator(".toolbar-count").text_content().removesuffix(" items")
+    held.update((second, third))
+    with page.expect_request("**/preview?*"):
+        trigger.hover()
+    with page.expect_request(lambda r: "/preview?" in r.url and r.headers.get("x-lenslet-prefetch") == "viewer"):
+        trigger.click()
+        page.get_by_role("dialog", name="Image viewer").wait_for()
+        previews[0].fulfill(body=preview.getvalue(), content_type="image/jpeg")
+    if any(route.request.url == previews[0].request.url for route in previews[1:]):
+        raise SmokeFailure("Opening the magnifier restarted its pending preview")
+
+    # Both transfers are in flight at the first step. Only a new neighbor
+    # can start after that step. The third photo must keep its original read.
+    page.wait_for_function("""() => window.__lensletBrowseHotpath.requestBudget.inflight.file === 2""")
+    page.evaluate("""([paths, total]) => {
+        const trace = window.orderFrames = [];
+        const zoom = document.querySelector('.media-zoom').getBoundingClientRect().left;
+        function read() {
+            const layer = document.querySelector('[data-viewer-loading-state]');
+            const img = layer?.querySelector('img[data-viewer-image]:not([aria-hidden])');
+            const label = document.querySelector('.viewer-progress');
+            const position = paths.indexOf(layer?.dataset.presentedPath) + 1;
+            if (!position || !img?.complete || !img.naturalWidth || img.dataset.currentPath !== paths[position - 1]
+                || !label?.offsetWidth || label.textContent !== 'Image ' + position + ' of ' + total
+                || document.querySelector('.media-zoom')?.getBoundingClientRect().left !== zoom) {
+                trace.push([position, label?.textContent, img?.dataset.currentPath]);
+                return;
+            }
+            if (trace.at(-1) !== position) trace.push(position);
+            if (position !== paths.length) requestAnimationFrame(read);
+        }
+        read();
+    }""", [[first, second, third], total])
+    for old, target in ((first, second), (second, third)):
+        page.keyboard.press("ArrowRight")
+        page.wait_for_function("""([old, target]) => {
+            const layer = document.querySelector('[data-viewer-loading-state]');
+            const photo = layer?.querySelector('img[data-viewer-image]:not([aria-hidden])');
+            return layer?.dataset.currentPath === target && layer.dataset.presentedPath === old
+                && photo?.dataset.currentPath === old && photo.complete && photo.naturalWidth > 0;
+        }""", arg=[old, target])
+        if page.get_by_role("button", name="Image actions", exact=True).is_enabled():
+            raise SmokeFailure("Image actions were available between two different viewer photos")
+        held.remove(target)
+        waiting.pop(target).fulfill(body=preview.getvalue(), content_type="image/jpeg")
+        page.wait_for_function("""path => {
+            const layer = document.querySelector('[data-viewer-loading-state=ready]');
+            const photo = layer?.querySelector('img[data-viewer-image=preview]:not([aria-hidden])');
+            return layer?.dataset.presentedPath === path && photo?.dataset.currentPath === path
+                && photo.complete && photo.naturalWidth === 1536;
+        }""", arg=target)
+    page.wait_for_function("orderFrames.at(-1) === 3 || Array.isArray(orderFrames.at(-1))")
+    frames = page.evaluate("orderFrames")
+    if frames != [1, 2, 3]:
+        raise SmokeFailure(f"Viewer progress or zoom drifted away from the displayed photo: {frames!r}")
+    paths = [parse_qs(urlparse(route.request.url).query)["path"][0] for route in previews]
+    if files or paths.count(second) != 1 or paths.count(third) != 1:
+        raise SmokeFailure(f"Viewer navigation restarted an adjacent preview or requested an original: {paths!r}")
+
+    actions = page.get_by_role("button", name="Image actions", exact=True)
+    actions.press("Enter")
+    with page.expect_download() as transfer:
+        page.get_by_role("menuitem", name="Download original", exact=True).press("Enter")
+    if [parse_qs(urlparse(url).query)["path"][0] for url in files] != [third] or (
+        transfer.value.path().read_bytes() != original
+    ):
+        raise SmokeFailure("The viewer downloaded the wrong photo or resolution")
+    if not actions.evaluate("button => button === document.activeElement"):
+        raise SmokeFailure("The viewer download lost keyboard focus")
+    files.clear()
+    page.reload(wait_until="domcontentloaded")
+    photo = page.locator('img[data-viewer-image="preview"]')
+    photo.wait_for()
+    page.keyboard.press("z")
+    page.get_by_role("button", name="1:1 actual size of preview", exact=True, pressed=True).wait_for()
+    page.locator(".media-preview-label").wait_for()
+    if files or photo.evaluate("img => img.getBoundingClientRect().width") != 1536:
+        raise SmokeFailure(f"1:1 did not use the compressed preview exclusively: {files!r}")
+
+    settings.click()
+    # The switch can change immediately. The zoom label belongs to the visible pixels.
+    switch.evaluate("""button => {
+      const pixel = document.createElement('canvas').getContext('2d', {willReadFrequently: true});
+      const frames = window.qualityFrames = [];
+      button.addEventListener('click', () => requestAnimationFrame(function read() {
+        const img = document.querySelector('img[data-viewer-image]:not([aria-hidden])');
+        const preview = !!document.querySelector('.media-preview-label');
+        if (!img?.complete || !img.currentSrc || getComputedStyle(img).opacity !== '1' ||
+            img.getBoundingClientRect().width !== (preview ? 1536 : 6144)) return frames.push('mixed');
+        pixel.drawImage(img, 0, 0);
+        const blue = pixel.getImageData(0, 0, 1, 1).data[2];
+        if (preview !== (blue > 100)) return frames.push('mixed');
+        frames.push(preview ? 'preview' : 'original');
+        if (preview) requestAnimationFrame(read);
+      }), {once: true});
+    }""")
+    switch.click()
+    page.wait_for_function("qualityFrames.some(frame => frame !== 'preview')")
+    if page.evaluate("qualityFrames.includes('mixed')"):
+        raise SmokeFailure("Viewer quality changed out of sync with the displayed pixels")
+
+
 def _exercise_image_detail(browser: Any, base_url: str, browser_timeout_ms: float) -> dict[str, int]:
     """At 100% a half-pixel translation blends alternating columns into gray."""
     context = browser.new_context(viewport={"width": 641, "height": 700})
     try:
+        context.set_default_timeout(browser_timeout_ms)
         page = context.new_page()
-        page.set_default_timeout(browser_timeout_ms)
         payload = BytesIO()
         Image.frombytes("L", (6144, 192), b"\x00\xff" * (3072 * 192)).save(payload, format="PNG")
         page.route("**/file?*", lambda route: route.fulfill(body=payload.getvalue(), content_type="image/png"))
@@ -489,6 +670,11 @@ def _exercise_image_detail(browser: Any, base_url: str, browser_timeout_ms: floa
             for key, width in (("z", 6144), ("-", 5120), ("=", 6144)):
                 page.keyboard.press(key)
                 wait_for_width(width)
+            _check_image_pan(page, image, control)
+            page.keyboard.press("z")
+            wait_for_width(641)
+            page.keyboard.press("z")
+            wait_for_width(6144)
             # Sample the composited image to the left of the divider.
             shot = page.screenshot(clip={"x": 210, "y": 350, "width": 40, "height": 1})
             dark, light = Image.open(BytesIO(shot)).convert("L").getextrema()
@@ -526,8 +712,12 @@ def _exercise_image_detail(browser: Any, base_url: str, browser_timeout_ms: floa
         page.locator(f'img[data-viewer-image="full"][data-current-path="{following}"]').wait_for()
         page.unroute("**/file?*", missing_original)
         page.keyboard.press("Escape")
+        # Firefox can still have the image link while history.back() settles.
+        page.wait_for_function("!location.hash.startsWith('#!')")
         _check_compare_hold(page, payload.getvalue())
         compare = inspect('img[data-compare-image="a"][data-resource-kind="full"]', "Comparison divider")
+        page.close()
+        _check_compressed_viewer(context.new_page(), base_url, payload.getvalue())
         return {"viewer": viewer, "compare": compare}
     finally:
         context.close()

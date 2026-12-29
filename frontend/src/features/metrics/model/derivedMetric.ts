@@ -1,6 +1,6 @@
 import { normalizeFilterAst } from '../../browse/model/filters'
-import { isBuiltinSortKey } from '../../../lib/builtinSort'
-import { createFieldRecord, finiteMetricValue } from '../../../lib/metrics'
+import { normalizeSortSpec } from '../../../lib/sort'
+import { createFieldRecord, DERIVED_METRIC_PREFIX, finiteMetricValue, isDerivedMetricKey } from '../../../lib/metrics'
 import type {
   BrowseItemPayload,
   DerivedMetricStatusPayload,
@@ -10,11 +10,8 @@ import type {
   DerivedMetricSpec,
   DerivedMetricViewSpec,
   MetricDisplayNames,
-  SortSpec,
   ViewState,
 } from '../../../lib/types'
-
-export const DERIVED_METRIC_PREFIX = '@derived/'
 
 const DEFAULT_DERIVED_METRIC_NAME = 'Derived score'
 const DERIVED_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/
@@ -71,15 +68,22 @@ export type EvaluateBackendDerivedMetricParams = {
 type ZStat = { count: number; scale: number; origin: number; offset: number; m2: number; deviation: number }
 type ZStatsByKey = Map<string, ZStat>
 
-export function isDerivedMetricKey(key: string | null | undefined): boolean {
-  return typeof key === 'string'
-    && key.startsWith(DERIVED_METRIC_PREFIX)
-    && key.length > DERIVED_METRIC_PREFIX.length
-}
-
 export function derivedMetricKey(spec: Pick<DerivedMetricSpec, 'id'> | string): string {
   const id = typeof spec === 'string' ? spec : spec.id
   return `${DERIVED_METRIC_PREFIX}${id}`
+}
+
+// The detail endpoint owns the raw fields. A normalized score belongs to
+// the current result, so never write it into the shared per-photo cache.
+export function withAppliedScore(
+  detail: BrowseItemPayload,
+  row: BrowseItemPayload | undefined,
+  key: string | null | undefined,
+): BrowseItemPayload {
+  if (!key || !row || row === detail || row.path !== detail.path) return detail
+  const value = finiteMetricValue(row.metrics?.[key])
+  if (value === null && row.metrics?.[key] !== null) return detail
+  return { ...detail, metrics: { ...detail.metrics, [key]: value } }
 }
 
 export function normalizeDerivedMetricSpec(raw: unknown): DerivedMetricSpec | null {
@@ -359,7 +363,7 @@ export function evaluateBackendDerivedMetric({
   }
 }
 
-function derivedMetricDefinitionIdentity(raw: unknown): string | null {
+export function derivedMetricDefinitionIdentity(raw: unknown): string | null {
   if (raw == null) return null
   const normalized = normalizeDerivedMetricSpec(raw)
   return JSON.stringify(normalized ?? canonicalizeDefinitionValue(raw))
@@ -408,25 +412,6 @@ function normalizeMetricKey(value: unknown): string | null {
   if (typeof value !== 'string') return null
   const key = value.trim()
   return key || null
-}
-
-function normalizeSortSpec(value: unknown): SortSpec | null {
-  if (!value || typeof value !== 'object') return null
-  const spec = value as Partial<SortSpec>
-  if (spec.kind === 'builtin' && isBuiltinSortKey(spec.key) && isSortDir(spec.dir)) {
-    return { kind: 'builtin', key: spec.key, dir: spec.dir }
-  }
-  if (spec.kind === 'metric') {
-    const key = normalizeMetricKey(spec.key)
-    if (key && isSortDir(spec.dir)) {
-      return { kind: 'metric', key, dir: spec.dir }
-    }
-  }
-  return null
-}
-
-function isSortDir(value: unknown): value is SortSpec['dir'] {
-  return value === 'asc' || value === 'desc'
 }
 
 function normalizeNumericTerms(value: unknown): DerivedMetricNumericTerm[] | null {

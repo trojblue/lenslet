@@ -28,7 +28,7 @@ def _browse_args(**overrides: Any) -> cli_browse.BrowseCliArgs:
         "dimension_cache": "workspace",
         "cache_dimensions": False,
         "skip_dimension_probe": True,
-        "thumb_cache": True,
+        "thumb_cache_mib": 200,
         "og_preview": False,
         "reload": False,
         "no_write": False,

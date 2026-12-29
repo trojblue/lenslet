@@ -31,7 +31,7 @@ export function useToolbarPanel({ open, onClose, width, align, gap, maxHeight = 
     const viewport = getVisibleViewportBounds()
     const panelWidth = Math.min(width, Math.max(1, viewport.width - 2 * MENU_VIEWPORT_MARGIN_PX))
     const height = Math.min(maxHeight, panel.scrollHeight + panel.offsetHeight - panel.clientHeight)
-    const { x: left, y: top, availableHeight } = getDropdownPanelPosition({
+    const { x: left, y, side, availableHeight } = getDropdownPanelPosition({
       anchorRect: anchor.getBoundingClientRect(),
       menuSize: { width: panelWidth, height },
       viewport,
@@ -39,9 +39,14 @@ export function useToolbarPanel({ open, onClose, width, align, gap, maxHeight = 
       sideOffset: gap,
     })
     const limit = Math.min(maxHeight, availableHeight)
+    // Pin the edge next to the trigger. An editor can gain a row before
+    // a resize observer runs, even when it opens above a phone drawer.
+    const top = side === 'below' ? y : undefined
+    const bottom = side === 'above' ? `calc(100% - ${y + Math.min(height, limit)}px)` : undefined
     setPosition((prev) => (
-      prev?.left === left && prev.top === top && prev.width === panelWidth && prev.maxHeight === limit
-        ? prev : { left, top, width: panelWidth, maxHeight: limit }
+      prev?.left === left && prev.top === top && prev.bottom === bottom
+        && prev.width === panelWidth && prev.maxHeight === limit
+        ? prev : { left, top, bottom, width: panelWidth, maxHeight: limit }
     ))
   }, [align, gap, maxHeight, width])
 
@@ -65,7 +70,9 @@ export function useToolbarPanel({ open, onClose, width, align, gap, maxHeight = 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (event.key !== 'Tab' || !event.shiftKey || event.defaultPrevented) return
     const panel = event.currentTarget
-    if (event.target !== panel && event.target !== panel.querySelector('button:enabled')) return
+    // A picker can return focus to the first button during this same Tab.
+    const first = panel.querySelector('button:enabled')
+    if (event.target !== panel && event.target !== first && document.activeElement !== first) return
     // The trigger is inside the dismiss boundary, so focusin alone won't close the panel.
     event.preventDefault()
     onClose()

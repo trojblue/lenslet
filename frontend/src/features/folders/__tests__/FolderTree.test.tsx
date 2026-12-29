@@ -4,7 +4,8 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { folderQueryKey } from '../../../api/folders'
 import type { BrowseFolderPayload } from '../../../lib/types'
 import FolderTree from '../FolderTree'
-import { shouldObserveFolderNode, visibleBranches } from '../hooks/useFolderTreeRows'
+import { adjacentItem, findByPrefix } from '../hooks/useFolderTreeKeyboardNav'
+import { shouldObserveFolderNode, visibleBranches, type TreeRow } from '../hooks/useFolderTreeRows'
 
 const ROOT_DATA: BrowseFolderPayload = {
   version: 1,
@@ -62,6 +63,18 @@ describe('FolderTree stable rows', () => {
     expect(html.match(/role="treeitem"/g)?.length).toBeLessThan(50)
     expect(html.match(/tabindex="0"/g)).toHaveLength(1)
     expect(html).toMatch(/data-path="\/shots-9999"[^>]*aria-posinset="10000" aria-setsize="10000"[^>]*aria-current="location"[^>]*tabindex="0"/)
+  })
+
+  it('keeps six-digit checkpoint identifiers distinct from siblings outside the window', () => {
+    const prefix = 'Ablation synthetic dataset release checkpoint_'
+    const folders = Array.from({ length: 140 }, (_, index) => ({
+      name: index === 0 ? prefix + '100000' : index === 139 ? prefix + '110000' : `trial ${index}`,
+      kind: 'leaf' as const,
+    }))
+    const html = renderTree({ ...ROOT_DATA, folders })
+    expect(html).toContain(`title="${prefix}100000"`)
+    expect(html).toMatch(/data-text="_?100000" class="compact-label-key"/)
+    expect(html).not.toContain(prefix + '110000')
   })
 
   it('renders one reserved pending child row and stable columns', () => {
@@ -174,5 +187,34 @@ describe('FolderTree stable rows', () => {
     expect(html).toContain('aria-label="Root 1 item"')
     expect(html).toContain('aria-current="location"')
     expect(html).not.toContain('aria-expanded')
+  })
+})
+
+describe('Folder navigation', () => {
+  const siblings = ['01 Baseline', 'Run 1', 'Run 10', 'Run 11', '0100', '0010'].map(name => ({ name }))
+  const rows: TreeRow[] = siblings.map(({ name }, i) => ({
+    kind: 'folder', path: '/' + name, label: name, depth: 1, position: i + 1, siblings,
+  }))
+
+  it('refines names with spaces and repeated digits, then releases Space for activation', () => {
+    const search = { prefix: '', time: 0 }
+    let index = 0
+    const type = (text: string) => {
+      for (const key of text) index = findByPrefix(rows, index, search, key, search.time + 50)
+      return index
+    }
+    expect(type('run 10')).toBe(2)
+    expect(findByPrefix(rows, index, search, ' ', search.time + 600)).toBe(-1)
+    expect(type('001')).toBe(5)
+    expect(type('rr')).toBe(2)
+  })
+
+  it('pages through folders, skipping pending rows and clamping at each end', () => {
+    const pending: TreeRow = { kind: 'status', depth: 1, path: '/Run 1', failed: false, retry: () => {} }
+    const tree = [...rows.slice(0, 2), pending, ...rows.slice(2)]
+    expect(adjacentItem(tree, 0, 'PageDown', 2)).toBe(3)
+    expect(adjacentItem(tree, 4, 'PageUp', 2)).toBe(1)
+    expect(adjacentItem(tree, 4, 'PageDown', 12)).toBe(6)
+    expect(adjacentItem(tree, 4, 'PageUp', 12)).toBe(0)
   })
 })

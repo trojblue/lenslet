@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
+import type { HoverPreviewRequest } from '../../../../api/client'
 import {
   HOVER_PREVIEW_CAPTION_HEIGHT_PX,
   HoverPreviewRequestController,
   getHoverPreviewPosition,
   getHoverPreviewSurfaceSize,
-  type HoverPreviewRequest,
 } from '../hoverPreview'
 
 function deferredBlob(): HoverPreviewRequest & { resolve: (blob: Blob) => void; reject: (error: unknown) => void } {
@@ -78,11 +78,13 @@ describe('HoverPreviewRequestController', () => {
     controller.begin('/b.jpg')
     first.resolve(new Blob(['stale']))
     await Promise.resolve()
-    second.resolve(new Blob(['fresh']))
+    const blob = new Blob(['fresh'])
+    second.resolve(blob)
     await Promise.resolve()
 
     expect(onReady).toHaveBeenCalledTimes(1)
-    expect(onReady).toHaveBeenCalledWith({ path: '/b.jpg', url: 'blob:5' })
+    expect(onReady).toHaveBeenCalledWith({ path: '/b.jpg', url: 'blob:5', blob })
+    expect(onReady.mock.calls[0][0].blob).toBe(blob)
   })
 
   it('keeps fast replacement output when the previous request resolves late', async () => {
@@ -101,7 +103,8 @@ describe('HoverPreviewRequestController', () => {
 
     controller.begin('/a.jpg')
     controller.begin('/b.jpg')
-    second.resolve(new Blob(['fresh']))
+    const blob = new Blob(['fresh'])
+    second.resolve(blob)
     await Promise.resolve()
     first.resolve(new Blob(['stale-delayed']))
     await Promise.resolve()
@@ -109,7 +112,7 @@ describe('HoverPreviewRequestController', () => {
     expect(first.abort).toHaveBeenCalledTimes(1)
     expect(createObjectURL).toHaveBeenCalledTimes(1)
     expect(onReady).toHaveBeenCalledTimes(1)
-    expect(onReady).toHaveBeenCalledWith({ path: '/b.jpg', url: 'blob:fresh' })
+    expect(onReady).toHaveBeenCalledWith({ path: '/b.jpg', url: 'blob:fresh', blob })
     expect(revokeObjectURL).not.toHaveBeenCalled()
   })
 
@@ -160,6 +163,25 @@ describe('HoverPreviewRequestController', () => {
 
     expect(revokeObjectURL).toHaveBeenNthCalledWith(1, 'blob:first')
     expect(revokeObjectURL).toHaveBeenNthCalledWith(2, 'blob:second')
+  })
+
+  it('offers only the current hover after a column change with the same filename', async () => {
+    const first = { ...deferredBlob(), claimForViewer: vi.fn() }
+    const next = { ...deferredBlob(), claimForViewer: vi.fn() }
+    const controller = new HoverPreviewRequestController(
+      vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(next),
+      { createObjectURL: vi.fn(), revokeObjectURL: vi.fn() },
+      { onReady: vi.fn() },
+    )
+    controller.begin('/photo.jpg')
+    first.resolve(new Blob(['old']))
+    await first.promise
+    controller.clear()
+    controller.claimForViewer()
+    controller.begin('/photo.jpg')
+    controller.claimForViewer()
+    expect(first.claimForViewer).not.toHaveBeenCalled()
+    expect(next.claimForViewer).toHaveBeenCalledTimes(1)
   })
 
   it('reports active backend preview failures with typed media errors', async () => {

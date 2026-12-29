@@ -3,15 +3,17 @@ from __future__ import annotations
 import logging
 import os
 from collections import OrderedDict
+from collections.abc import Iterator
 from bisect import bisect_right
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Callable, TypeAlias
 
 from .categoricals import (
-    CATEGORICAL_MAX_UNIQUE_VALUES,
-    arrow_array_has_low_cardinality,
+    ArrowCategoricalRows,
+    categorical_chunks,
     is_categorical_identifier_column,
 )
 from ...embeddings.config import EmbeddingConfig
@@ -37,7 +39,9 @@ from .pyarrow_runtime import (
     require_pyarrow,
     require_pyarrow_parquet,
 )
-from .schema import resolve_column, resolve_named_column, resolve_path_column
+from .input import _startup_column_values
+from .schema import resolve_column, resolve_metrics_column, resolve_named_column, resolve_path_column
+from .source_detection import SourceColumnScore, better_source_column
 from .source_refresh import (
     TABLE_SOURCE_CHANGED_MESSAGE,
     TableSourceChangedError,
@@ -70,6 +74,8 @@ _HEIGHT_COLUMNS = ("height", "h")
 _SIZE_COLUMNS = ("size", "bytes")
 _MTIME_COLUMNS = ("mtime", "modified", "modified_at")
 _ROW_GROUP_CACHE_SIZE = 4
+_FIELD_BATCH_ROWS = 2048
+_PARQUET_READ_BUFFER = 64 * 1024
 
 
 def _table_schema_errors() -> tuple[type[BaseException], ...]:
@@ -139,6 +145,7 @@ class TableLaunchRequest:
     auto_detect_root: bool = False
     thumb_size: int = DEFAULT_THUMB_SIZE
     thumb_quality: int = DEFAULT_THUMB_QUALITY
+    allow_remote_source_probe: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,7 +162,7 @@ class BrowseColumnSelection:
     source_column: str | None
     path_column: str | None
     table_field_columns: tuple[str, ...]
-    categorical_columns: tuple[str, ...]
+    categories: ArrowCategoricalRows | None
     is_projected: bool
 
 
@@ -164,12 +171,6 @@ class TableDimensionState:
     width_name: str | None
     height_name: str | None
     missing_count: int
-
-
-@dataclass(frozen=True, slots=True)
-class TableDimensionProbePolicy:
-    skip_dimension_probe: bool
-    notices: tuple[TableLaunchNotice, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,16 +198,11 @@ def prepare_table_launch(request: TableLaunchRequest) -> TableLaunchResult:
         readable_columns=column_selection.columns,
     )
     table = load_parquet_table(str(parquet_path), columns=browse_columns.columns)
-    workspace_dimension_cache_enabled = request.dimension_cache_dir is not None
     dimensions = inspect_table_dimensions(
         table,
-        count_missing=request.cache_dimensions or workspace_dimension_cache_enabled,
+        count_missing=request.cache_dimensions or request.dimension_cache_dir is not None,
     )
-    dimension_probe_policy = resolve_dimension_probe_policy(
-        cache_dimensions=request.cache_dimensions or workspace_dimension_cache_enabled,
-        skip_dimension_probe=request.skip_dimension_probe,
-        missing_dimensions=dimensions.missing_count,
-    )
+    probe_notices = _dimension_probe_notices(request, dimensions.missing_count)
     root_resolution = resolve_launch_root(
         parquet_path=parquet_path,
         table=table,
@@ -225,20 +221,14 @@ def prepare_table_launch(request: TableLaunchRequest) -> TableLaunchResult:
             base_dir=request.base_dir,
             workspace_cache_dir=request.dimension_cache_dir,
         )
-        if request.dimension_cache_dir is not None
+        if request.dimension_cache_dir is not None and _needs_dimension_cache(table, dimensions)
         else None
     )
-    dimension_overrides = load_dimension_cache(
-        request.dimension_cache_dir,
-        dimension_cache_identity,
+    dimension_overrides = (
+        load_dimension_cache(request.dimension_cache_dir, dimension_cache_identity)
+        if dimension_cache_identity is not None else None
     )
-    categorical_row_provider = (
-        ArrowTableRowFieldProvider(
-            load_parquet_table(str(parquet_path), columns=list(browse_columns.categorical_columns))
-        )
-        if browse_columns.categorical_columns
-        else None
-    )
+    categories = browse_columns.categories
     storage = TableStorage(
         table=table,
         options=TableStorageOptions(
@@ -247,17 +237,18 @@ def prepare_table_launch(request: TableLaunchRequest) -> TableLaunchResult:
             thumb_quality=request.thumb_quality,
             source_column=browse_columns.source_column or request.source_column,
             path_column=request.path_column,
-            skip_dimension_probe=dimension_probe_policy.skip_dimension_probe,
+            skip_dimension_probe=request.skip_dimension_probe,
+            allow_remote_source_probe=request.allow_remote_source_probe,
             table_field_columns=browse_columns.table_field_columns,
-            categorical_columns=browse_columns.categorical_columns,
-            categorical_row_provider=categorical_row_provider,
+            categorical_columns=categories.keys if categories is not None else (),
+            categorical_row_provider=categories,
             browse_signature_seed=parquet_browse_signature_seed(parquet_path),
-            dimension_overrides=dimension_overrides if workspace_dimension_cache_enabled else None,
+            dimension_overrides=dimension_overrides,
             dimension_cache_policy=_dimension_cache_policy(request),
             dimension_write_policy=_dimension_write_policy(request),
             launch_warnings=tuple(notice.message for notice in (
                 *column_selection.notices,
-                *dimension_probe_policy.notices,
+                *probe_notices,
                 *root_resolution.notices,
             )),
         ),
@@ -270,18 +261,18 @@ def prepare_table_launch(request: TableLaunchRequest) -> TableLaunchResult:
         table=table,
         table_is_projected=browse_columns.is_projected,
         dimensions=dimensions,
-        row_dims=storage.row_dimensions(),
+        row_dims=storage.row_dimensions() if request.cache_dimensions and dimensions.missing_count else [],
         source_guard=source_refresh_tracker.ensure_current,
     )
     notices = [
         *column_selection.notices,
-        *dimension_probe_policy.notices,
+        *probe_notices,
         *root_resolution.notices,
         *dimension_cache_result.notices,
         *cache_workspace_dimensions(
             dimension_cache_dir=request.dimension_cache_dir,
             dimension_cache_identity=dimension_cache_identity,
-            rows=storage.take_launch_dimension_rows() if workspace_dimension_cache_enabled else [],
+            rows=storage.take_launch_dimension_rows() if dimension_cache_identity is not None else [],
         ),
     ]
     if dimension_cache_result.rewritten_table is not None:
@@ -299,9 +290,12 @@ def prepare_table_launch(request: TableLaunchRequest) -> TableLaunchResult:
             raise TableSourceChangedError(TABLE_SOURCE_CHANGED_MESSAGE)
     source_refresh_tracker.ensure_current()
     if browse_columns.is_projected and browse_columns.table_field_columns:
-        storage.set_row_field_provider(
-            ParquetRowFieldProvider(parquet_path, browse_columns.table_field_columns)
-        )
+        loaded = set(categories.keys) if categories is not None else set()
+        pending = tuple(name for name in browse_columns.table_field_columns if name not in loaded)
+        if pending:
+            storage.set_row_field_provider(ParquetRowFieldProvider(parquet_path, pending, categories))
+        elif categories is not None:
+            storage.set_row_field_provider(categories)
         source_refresh_tracker.ensure_current()
     storage.set_source_refresh_tracker(source_refresh_tracker)
 
@@ -368,22 +362,33 @@ def select_browse_columns(
 ) -> BrowseColumnSelection:
     schema_names = list(schema.names)
     readable = set(readable_columns) if readable_columns is not None else set(schema_names)
-    source_column = resolve_launch_source_column(parquet_path, request, schema_names)
+    requested = resolve_column(schema_names, request.source_column) if request.source_column else None
+    if request.source_column and requested is None:
+        raise ValueError(f"source column '{request.source_column}' not found")
+    path_column = resolve_path_column(
+        schema_names,
+        request.path_column,
+        logical_path_columns=_LOGICAL_PATH_COLUMNS,
+    )
+    table_fields = select_table_field_columns(schema=schema, readable=readable, path_column=path_column)
+    source_column, source_candidates, categories = _scan_browse_columns(
+        parquet_path=parquet_path,
+        base_dir=request.base_dir or os.path.abspath(str(parquet_path.parent)),
+        schema=schema,
+        readable=readable,
+        requested=requested,
+        table_fields=set(table_fields),
+    )
     if source_column is None:
         return BrowseColumnSelection(
             columns=readable_columns,
             source_column=None,
             path_column=request.path_column,
             table_field_columns=(),
-            categorical_columns=(),
+            categories=None,
             is_projected=readable_columns is not None,
         )
 
-    path_column = resolve_path_column(
-        schema_names,
-        request.path_column,
-        logical_path_columns=_LOGICAL_PATH_COLUMNS,
-    )
     selected: list[str] = []
 
     def add(column: str | None) -> None:
@@ -402,15 +407,8 @@ def select_browse_columns(
         _MTIME_COLUMNS,
     ):
         add(resolve_named_column(schema_names, candidates))
-    metrics_column = next((name for name in schema_names if name.lower() == "metrics"), None)
-    add(metrics_column)
-    for column in select_source_candidate_columns(
-        parquet_path=parquet_path,
-        request=request,
-        schema=schema,
-        readable=readable,
-        source_column=source_column,
-    ):
+    add(resolve_metrics_column(schema_names))
+    for column in source_candidates:
         add(column)
     for column in schema_names:
         if column not in readable:
@@ -419,87 +417,64 @@ def select_browse_columns(
             continue
         add(column)
 
-    table_field_columns = select_table_field_columns(
-        schema=schema,
-        readable=readable,
-        source_column=source_column,
-        path_column=path_column,
-    )
-    categorical_columns = select_categorical_columns(
-        parquet_path=parquet_path,
-        schema=schema,
-        readable=readable,
-        source_column=source_column,
-        path_column=path_column,
-        table_field_columns=tuple(table_field_columns),
-    )
-
     return BrowseColumnSelection(
         columns=selected,
         source_column=source_column,
         path_column=path_column,
-        table_field_columns=tuple(table_field_columns),
-        categorical_columns=tuple(categorical_columns),
+        table_field_columns=tuple(name for name in table_fields if name != source_column),
+        categories=categories,
         is_projected=set(selected) != readable,
     )
 
 
-def resolve_launch_source_column(
-    parquet_path: Path,
-    request: TableLaunchRequest,
-    schema_names: list[str],
-) -> str | None:
-    if request.source_column:
-        resolved = resolve_column(schema_names, request.source_column)
-        if resolved is None:
-            raise ValueError(f"source column '{request.source_column}' not found")
-        return resolved
-    default_root = os.path.abspath(str(parquet_path.parent))
-    return detect_source_column(str(parquet_path), request.base_dir or default_root)
-
-
-def select_source_candidate_columns(
+def _scan_browse_columns(
     *,
     parquet_path: Path,
-    request: TableLaunchRequest,
+    base_dir: str,
     schema: Any,
     readable: set[str],
-    source_column: str,
+    requested: str | None,
+    table_fields: set[str],
     sample_size: int = 50,
-) -> tuple[str, ...]:
-    candidate_columns = [
-        column
-        for column in schema.names
-        if (
-            column != source_column
-            and column in readable
-            and is_string_browse_column(schema, column)
-            and is_browse_scalar_column(schema, column)
-        )
-    ]
-    if not candidate_columns:
-        return ()
-    try:
-        parquet = require_pyarrow_parquet()
-        parquet_file = parquet.ParquetFile(str(parquet_path))
-        batch = next(
-            parquet_file.iter_batches(batch_size=sample_size, columns=candidate_columns),
-            None,
-        )
-    except _table_schema_errors():
-        return ()
-    if batch is None or getattr(batch, "num_rows", 0) == 0:
-        return ()
-
-    default_root = os.path.abspath(str(parquet_path.parent))
-    base_dir = request.base_dir or default_root
+) -> tuple[str | None, tuple[str, ...], ArrowCategoricalRows | None]:
+    """Share the first text batch between image detection and category indexing."""
     candidates: list[tuple[float, str]] = []
-    for column in candidate_columns:
-        score = source_column_score(column, batch, base_dir)
-        if score is None:
-            continue
-        candidates.append((score.score, column))
-    return tuple(column for _score, column in sorted(candidates, reverse=True))
+    categories: dict[str, Any] = {}
+    best: SourceColumnScore | None = None
+    arrow, parquet = require_pyarrow()
+    with parquet.ParquetFile(str(parquet_path), buffer_size=_PARQUET_READ_BUFFER) as source:
+        for column in schema.names:
+            if column == requested or column not in readable:
+                continue
+            boolean = column in table_fields and is_boolean_browse_column(schema, column)
+            if not boolean and not is_string_browse_column(schema, column):
+                continue
+            try:
+                batches = source.iter_batches(
+                    columns=[column], batch_size=_FIELD_BATCH_ROWS, use_threads=False,
+                )
+                first = next(batches, None)
+                if first is None:
+                    continue
+                if not boolean:
+                    score = source_column_score(column, first.slice(0, sample_size), base_dir)
+                    if score is not None:
+                        candidates.append((score.score, column))
+                        if better_source_column(score, best):
+                            best = score
+                    if column not in table_fields or is_categorical_identifier_column(column):
+                        continue
+                chunks = (batch.column(column) for batch in chain((first,), batches))
+                values = list(chunks) if boolean else categorical_chunks(chunks)
+                if values:
+                    categories[column] = arrow.chunked_array(values)
+            except _table_schema_errors():
+                continue
+    selected = requested or (best.name if best is not None else None)
+    if selected is not None:
+        categories.pop(selected, None)
+    names = tuple(name for _score, name in sorted(candidates, reverse=True) if name != selected)
+    return selected, names, ArrowCategoricalRows(arrow.table(categories)) if categories else None
 
 
 def is_browse_scalar_column(schema: Any, column: str) -> bool:
@@ -551,26 +526,25 @@ def is_string_browse_column(schema: Any, column: str) -> bool:
     try:
         pyarrow, _parquet = require_pyarrow()
         dtype = schema.field(column).type
-        if pyarrow.types.is_string(dtype) or pyarrow.types.is_large_string(dtype):
-            return True
         if pyarrow.types.is_dictionary(dtype):
-            value_type = dtype.value_type
-            return pyarrow.types.is_string(value_type) or pyarrow.types.is_large_string(value_type)
-        return False
+            dtype = dtype.value_type
+        return (
+            pyarrow.types.is_string(dtype)
+            or pyarrow.types.is_large_string(dtype)
+            or pyarrow.types.is_string_view(dtype)
+        )
     except _table_schema_errors():
         return False
 
 
 def _duplicate_display_columns(
     *,
-    source_column: str,
     path_column: str | None,
     schema_names: list[str],
 ) -> set[str]:
     return {
         column
         for column in (
-            source_column,
             path_column,
             resolve_named_column(schema_names, _NAME_COLUMNS),
             resolve_named_column(schema_names, _MIME_COLUMNS),
@@ -587,12 +561,11 @@ def select_table_field_columns(
     *,
     schema: Any,
     readable: set[str],
-    source_column: str,
     path_column: str | None,
 ) -> list[str]:
     schema_names = list(schema.names)
+    metrics_column = resolve_metrics_column(schema_names)
     duplicates = _duplicate_display_columns(
-        source_column=source_column,
         path_column=path_column,
         schema_names=schema_names,
     )
@@ -604,64 +577,12 @@ def select_table_field_columns(
             continue
         if is_internal_metric_key(column):
             continue
-        if column.lower() != "metrics" and is_numeric_metric_candidate(schema, column):
+        if column != metrics_column and is_numeric_metric_candidate(schema, column):
             continue
         if not is_browse_scalar_column(schema, column):
             continue
         fields.append(column)
     return fields
-
-
-def select_categorical_columns(
-    *,
-    parquet_path: Path,
-    schema: Any,
-    readable: set[str],
-    source_column: str,
-    path_column: str | None,
-    table_field_columns: tuple[str, ...],
-    max_unique_values: int = CATEGORICAL_MAX_UNIQUE_VALUES,
-) -> tuple[str, ...]:
-    candidates = [
-        column
-        for column in table_field_columns
-        if (
-            column in readable
-            and column not in _duplicate_display_columns(
-                source_column=source_column,
-                path_column=path_column,
-                schema_names=list(schema.names),
-            )
-            and is_browse_scalar_column(schema, column)
-            and (
-                is_boolean_browse_column(schema, column)
-                or (
-                    not is_categorical_identifier_column(column)
-                    and is_string_browse_column(schema, column)
-                )
-            )
-        )
-    ]
-    if not candidates:
-        return ()
-
-    try:
-        import pyarrow.compute as compute
-
-        categorical_table = load_parquet_table(str(parquet_path), columns=candidates)
-    except _table_schema_errors():
-        return ()
-
-    selected: list[str] = []
-    for column in candidates:
-        if is_boolean_browse_column(schema, column) or arrow_array_has_low_cardinality(
-            categorical_table[column],
-            compute,
-            max_unique_values=max_unique_values,
-            error_types=_table_schema_errors(),
-        ):
-            selected.append(column)
-    return tuple(selected)
 
 
 def parquet_browse_signature_seed(parquet_path: Path) -> str:
@@ -686,24 +607,29 @@ def inspect_table_dimensions(table: PyArrowTable, *, count_missing: bool = True)
     )
 
 
-def resolve_dimension_probe_policy(
-    *,
-    cache_dimensions: bool,
-    skip_dimension_probe: bool,
-    missing_dimensions: int,
-) -> TableDimensionProbePolicy:
-    if not (cache_dimensions and skip_dimension_probe and missing_dimensions > 0):
-        return TableDimensionProbePolicy(skip_dimension_probe=skip_dimension_probe)
-
-    return TableDimensionProbePolicy(
-        skip_dimension_probe=False,
-        notices=(
-            TableLaunchNotice(
-                kind="dimension_cache_requires_probe",
-                message="[lenslet] dimension caching enabled; missing width/height -> probing dimensions.",
-            ),
-        ),
+def _needs_dimension_cache(table: PyArrowTable, dimensions: TableDimensionState) -> bool:
+    # Explicit source writes target width and height. The row index can use
+    # a preceding w or h alias instead, so only elide matching complete data.
+    names = table.schema.names
+    return (
+        dimensions.missing_count > 0
+        or dimensions.width_name != resolve_named_column(names, _WIDTH_COLUMNS)
+        or dimensions.height_name != resolve_named_column(names, _HEIGHT_COLUMNS)
     )
+
+
+def _dimension_probe_notices(
+    request: TableLaunchRequest, missing_dimensions: int,
+) -> tuple[TableLaunchNotice, ...]:
+    if not request.skip_dimension_probe or missing_dimensions <= 0:
+        return ()
+    if request.cache_dimensions:
+        message = "[lenslet] Measuring missing image dimensions for the source Parquet."
+    elif request.dimension_cache_dir is not None:
+        message = "[lenslet] The workspace measures local images at startup and remote images on demand."
+    else:
+        return ()
+    return (TableLaunchNotice(kind="dimension_cache_requires_probe", message=message),)
 
 
 def resolve_launch_root(
@@ -851,8 +777,8 @@ def find_dimension_column(table: PyArrowTable, target: str) -> str | None:
 def count_missing_dimensions(table: PyArrowTable, width_name: str | None, height_name: str | None) -> int:
     if width_name is None or height_name is None:
         return table.num_rows
-    width = table[width_name].to_pylist()
-    height = table[height_name].to_pylist()
+    width = _startup_column_values(table[width_name])
+    height = _startup_column_values(table[height_name])
     missing = 0
     for w, h in zip(width, height):
         if not valid_dimension(w) or not valid_dimension(h):
@@ -940,14 +866,34 @@ def write_missing_dimensions(
     return table_out
 
 
+@dataclass(slots=True)
+class _RowWindow:
+    start: int
+    batch: Any
+    following: Iterator[Any] | None = None
+
+    @property
+    def end(self) -> int:
+        return self.start + self.batch.num_rows
+
+
 class ParquetRowFieldProvider:
-    def __init__(self, parquet_path: Path, columns: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        parquet_path: Path,
+        columns: tuple[str, ...],
+        categories: ArrowCategoricalRows | None = None,
+    ) -> None:
         _pyarrow, parquet = require_pyarrow()
         self._parquet_path = parquet_path
-        self._parquet_file = parquet.ParquetFile(str(parquet_path))
+        self._parquet_file = parquet.ParquetFile(str(parquet_path), buffer_size=_PARQUET_READ_BUFFER)
         self._columns = list(columns)
-        self._row_group_starts = self._build_row_group_starts()
-        self._row_group_cache: OrderedDict[int, dict[str, list[Any]]] = OrderedDict()
+        self._categories = categories
+        self._bounds = [0]
+        metadata = self._parquet_file.metadata
+        for idx in range(metadata.num_row_groups):
+            self._bounds.append(self._bounds[-1] + metadata.row_group(idx).num_rows)
+        self._row_group_cache: OrderedDict[int, _RowWindow] = OrderedDict()
         self._failed_row_groups: set[int] = set()
         self._lock = RLock()
         self._source_refresh_tracker: TableSourceRefreshTracker | None = None
@@ -955,68 +901,61 @@ class ParquetRowFieldProvider:
     def set_source_refresh_tracker(self, tracker: TableSourceRefreshTracker) -> None:
         self._source_refresh_tracker = tracker
 
-    def _build_row_group_starts(self) -> list[int]:
-        starts: list[int] = []
-        total = 0
-        metadata = self._parquet_file.metadata
-        if metadata is None:
-            return [0]
-        for idx in range(metadata.num_row_groups):
-            starts.append(total)
-            total += metadata.row_group(idx).num_rows
-        return starts or [0]
+    def _read_window(self, group: int, row: int, previous: _RowWindow | None) -> _RowWindow:
+        start, end = self._bounds[group], self._bounds[group + 1]
+        if end - start <= _FIELD_BATCH_ROWS:
+            return _RowWindow(start, self._parquet_file.read_row_group(group, columns=self._columns))
 
-    def __call__(self, row_idx: int) -> dict[str, Any]:
-        row_group = max(0, bisect_right(self._row_group_starts, row_idx) - 1)
-        local_idx = row_idx - self._row_group_starts[row_group]
-        with self._lock:
-            if row_group in self._failed_row_groups:
-                return {}
-            cached_columns = self._row_group_cache.get(row_group)
-            if cached_columns is None:
-                tracker = self._source_refresh_tracker
+        # Parquet can seek to a group. Within a large group stream to the
+        # requested row and reuse the cursor when moving to the next batch.
+        if previous is not None and row >= previous.end and previous.following is not None:
+            start = previous.end
+            batches = previous.following
+        else:
+            batches = self._parquet_file.iter_batches(
+                row_groups=[group], columns=self._columns, batch_size=_FIELD_BATCH_ROWS,
+            )
+        for batch in batches:
+            if row < start + batch.num_rows:
+                return _RowWindow(start, batch, batches if start + batch.num_rows < end else None)
+            start += batch.num_rows
+        raise IndexError(row)
+
+    def _fields(self, group: int, row: int) -> dict[str, Any]:
+        window = self._row_group_cache.get(group)
+        if window is None or not window.start <= row < window.end:
+            tracker = self._source_refresh_tracker
+            if tracker is not None:
+                tracker.ensure_current()
+            try:
+                window = self._read_window(group, row, window)
+            finally:
                 if tracker is not None:
                     tracker.ensure_current()
-                try:
-                    table = self._parquet_file.read_row_group(row_group, columns=self._columns)
-                    cached_columns = table.to_pydict()
-                except _parquet_row_field_read_errors() as exc:
-                    if tracker is not None:
-                        tracker.ensure_current()
-                    self._failed_row_groups.add(row_group)
-                    logger.warning(
-                        "table field enrichment skipped for parquet row group %s in %s: %s",
-                        row_group,
-                        self._parquet_path,
-                        exc,
-                    )
-                    return {}
-                if tracker is not None:
-                    tracker.ensure_current()
-                self._row_group_cache[row_group] = cached_columns
-                if len(self._row_group_cache) > _ROW_GROUP_CACHE_SIZE:
-                    self._row_group_cache.popitem(last=False)
-            else:
-                self._row_group_cache.move_to_end(row_group)
-            return {
-                column: values[local_idx]
-                for column, values in cached_columns.items()
-                if local_idx < len(values)
-            }
-
-
-class ArrowTableRowFieldProvider:
-    def __init__(self, table: PyArrowTable) -> None:
-        self._columns = {
-            column: table[column]
-            for column in table.schema.names
-        }
-        self._row_count = table.num_rows
+            self._row_group_cache[group] = window
+            if len(self._row_group_cache) > _ROW_GROUP_CACHE_SIZE:
+                self._row_group_cache.popitem(last=False)
+        self._row_group_cache.move_to_end(group)
+        index = row - window.start
+        return {name: window.batch.column(name)[index].as_py() for name in self._columns}
 
     def __call__(self, row_idx: int) -> dict[str, Any]:
-        if row_idx < 0 or row_idx >= self._row_count:
+        if row_idx < 0 or row_idx >= self._bounds[-1]:
             return {}
-        return {
-            column: values[row_idx].as_py()
-            for column, values in self._columns.items()
-        }
+        group = bisect_right(self._bounds, row_idx) - 1
+        fields = self._categories(row_idx) if self._categories is not None else {}
+        with self._lock:
+            if group in self._failed_row_groups:
+                return fields
+            try:
+                fields.update(self._fields(group, row_idx))
+            except _parquet_row_field_read_errors() as exc:
+                self._failed_row_groups.add(group)
+                self._row_group_cache.pop(group, None)
+                logger.warning(
+                    "table field enrichment skipped for parquet row group %s in %s: %s",
+                    group,
+                    self._parquet_path,
+                    exc,
+                )
+            return fields

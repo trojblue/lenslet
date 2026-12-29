@@ -1,13 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import type { BrowseItemPayload, DerivedMetricSpec, ViewState } from '../../lib/types'
 import type { DerivedMetricEvaluation } from '../../features/metrics/model/derivedMetric'
+import { withoutRatings } from '../../features/browse/model/filters'
 import {
   applyDerivedMetricToViewState,
   buildDerivedMetricWarning,
   buildStarCounts,
-  getBackendBrowseDerivedMetricUnsupportedReason,
+  evaluateSimilarityView,
+  sortUnavailableReason,
   getDerivedMetricRankDisabledReason,
-  getUnavailableDerivedMetricFilterKeys,
+  getUnavailableMetricFilterKeys,
   hasMetricSortValues,
   rankByDerivedMetricInViewState,
   resolveCategoricalKeys,
@@ -16,7 +18,6 @@ import {
   resolveMetricKeys,
   resolvePanelMetricKeys,
   resolveSelectedMetricKey,
-  shouldResetUnavailableMetricSort,
 } from '../model/appShellSelectors'
 
 function makeItem(
@@ -80,6 +81,54 @@ function makeDerivedMetricSpec(overrides: Partial<DerivedMetricSpec> = {}): Deri
 }
 
 describe('appShellSelectors', () => {
+  it('normalizes over matching raw similarity rows before score cutoffs and rating alternatives', () => {
+    const rows = [
+      makeItem('/0', { metrics: { detail: 0, color: 1 }, star: 3 }),
+      makeItem('/1', { metrics: { detail: 1, color: 1 }, star: 5 }),
+      makeItem('/2', { metrics: { detail: 100, color: 2 }, star: 3 }),
+    ]
+    const spec = makeDerivedMetricSpec({
+      numericTerms: [{ key: 'detail', weight: 1, missing: 'invalid', zNormalize: true }],
+    })
+    const key = '@derived/rubric_1'
+    const filters = { and: [
+      { metricRange: { key, min: 0 } },
+      { starsIn: { values: [3] } },
+      { metricRange: { key: 'color', max: 1 } },
+    ] }
+    const full = evaluateSimilarityView(rows, { and: [] }, spec).derivedMetric
+    expect(evaluateSimilarityView(rows, filters, spec, full).derivedMetric.scorePopulationCount).toBe(1)
+    const result = evaluateSimilarityView(rows, withoutRatings(filters), spec, full)
+    expect(result.derivedMetric.items.map(item => item.metrics?.[key])).toEqual([-1, 1])
+    expect(result.items.map(item => item.path)).toEqual(['/1'])
+    expect(buildStarCounts(result.items)['5']).toBe(1)
+    expect(rows.every(item => !item.metrics?.[key])).toBe(true)
+  })
+
+  it('preserves similarity rank, including an applied score missing from every source match', () => {
+    const rows = [
+      makeItem('/z'),
+      makeItem('/x', { metrics: { q1: 0 } }),
+      makeItem('/a', { metrics: { q1: null } }),
+    ]
+    const key = '@derived/rubric_1'
+    const filters = { and: [{ metricMissing: { key } }, { metricMissing: { key: 'q1' } }] }
+    const spec = makeDerivedMetricSpec()
+    const result = evaluateSimilarityView(rows, filters, spec)
+    expect(result.items.map(item => item.path)).toEqual(['/z', '/a'])
+    expect(result.derivedMetric).toMatchObject({ status: 'valid', validCount: 0, invalidCount: 2 })
+    expect(getUnavailableMetricFilterKeys(filters, result.derivedMetric, ['q1'])).toEqual([])
+    expect(buildDerivedMetricWarning({ kind: 'metric', key, dir: 'asc' }, filters, result.derivedMetric)).toBeNull()
+    const zero = makeDerivedMetricSpec({ numericTerms: [{ ...spec.numericTerms[0], missing: 'zero' }] })
+    expect(evaluateSimilarityView(rows, filters, zero).items).toEqual([])
+    for (const unavailable of [null, { ...spec, id: 'old' }, { ...spec, numericTerms: [] }]) {
+      expect(evaluateSimilarityView(rows, filters, unavailable).items).toEqual([])
+    }
+    const absent = evaluateSimilarityView([rows[0]], filters, spec)
+    expect(absent.items).toEqual([])
+    expect(getUnavailableMetricFilterKeys(filters, absent.derivedMetric, [])).toEqual([key, 'q1'])
+  })
+
   it('detects whether a metric sort key has numeric values', () => {
     const items = [
       makeItem('/a.jpg', { metrics: { score: null } }),
@@ -205,11 +254,21 @@ describe('appShellSelectors', () => {
       .toEqual({ [key]: 'Derived q1' })
     expect(resolvePanelMetricKeys(score, view)).toEqual([])
     expect(resolvePanelMetricKeys(score, { ...view, selectedMetric: key })).toEqual([key])
+    expect(resolvePanelMetricKeys(score, { ...view, filters: { and: [{ metricMissing: { key } }] } })).toEqual([key])
+    expect(resolvePanelMetricKeys(score, { ...view, sort: { kind: 'metric', key, dir: 'desc' } })).toEqual([key])
     expect(resolvePanelMetricKeys({ ...score, metricKeys: ['q1'] }, { ...view, filters })).toEqual(['q1', key])
-    expect(getUnavailableDerivedMetricFilterKeys(filters, score)).toEqual(['@derived/stale'])
-    expect(getUnavailableDerivedMetricFilterKeys(filters, { ...score, status: 'unavailable' }))
+    expect(getUnavailableMetricFilterKeys(filters, score)).toEqual(['@derived/stale'])
+    expect(getUnavailableMetricFilterKeys(filters, { ...score, status: 'unavailable' }))
       .toEqual([key, '@derived/stale'])
     expect(score.metricKeys).toEqual([])
+  })
+
+  it('opens the sorted distribution without displacing a selected or filtered metric', () => {
+    const sort = { kind: 'metric', key: 'quality_score', dir: 'desc' } as const
+    const fields = ['alignment', 'noise', 'quality_score']
+    expect(resolveSelectedMetricKey(undefined, fields, null, sort)).toBe('quality_score')
+    expect(resolveSelectedMetricKey('noise', fields, null, sort)).toBe('noise')
+    expect(resolveSelectedMetricKey(undefined, ['alignment'], null, sort)).toBe('alignment')
   })
 
   it('keeps selected derived metrics when the active definition owns the key', () => {
@@ -223,41 +282,7 @@ describe('appShellSelectors', () => {
     expect(resolveSelectedMetricKey('@derived/stale', ['score'], '@derived/rubric_1')).toBe('score')
   })
 
-  it('resets missing raw and stale derived metric sorts but keeps active derived sorts', () => {
-    expect(shouldResetUnavailableMetricSort(
-      { kind: 'metric', key: 'missing_score', dir: 'desc' },
-      ['score'],
-      false,
-    )).toBe(true)
-    expect(shouldResetUnavailableMetricSort(
-      { kind: 'metric', key: '@derived/rubric_1', dir: 'desc' },
-      ['score'],
-      false,
-      '@derived/rubric_1',
-      'none',
-    )).toBe(false)
-    expect(shouldResetUnavailableMetricSort(
-      { kind: 'metric', key: '@derived/rubric_1', dir: 'desc' },
-      ['score'],
-      false,
-      '@derived/rubric_1',
-      'unavailable',
-    )).toBe(false)
-    expect(shouldResetUnavailableMetricSort(
-      { kind: 'metric', key: '@derived/stale', dir: 'desc' },
-      ['score'],
-      false,
-      '@derived/rubric_1',
-      'unavailable',
-    )).toBe(true)
-    expect(shouldResetUnavailableMetricSort(
-      { kind: 'metric', key: 'missing_score', dir: 'desc' },
-      ['score'],
-      true,
-    )).toBe(false)
-  })
-
-  it('builds warnings for unavailable derived sorts and filters', () => {
+  it.each([0, 2])('flags missing score inputs even with %i candidate images', invalidCount => {
     const filters = {
       and: [{ metricRange: { key: '@derived/rubric_1', min: 0, max: 10 } }],
     }
@@ -265,12 +290,15 @@ describe('appShellSelectors', () => {
       metricKeys: ['q1'],
       status: 'unavailable',
       validCount: 0,
-      invalidCount: 2,
+      invalidCount,
+      scorePopulationCount: invalidCount,
+      loadedCount: 0,
+      totalItems: 0,
       missingMetricKeys: ['q2'],
       missingCategoricalKeys: ['dataset_from'],
     })
 
-    expect(getUnavailableDerivedMetricFilterKeys(filters, unavailable)).toEqual(['@derived/rubric_1'])
+    expect(getUnavailableMetricFilterKeys(filters, unavailable)).toEqual(['@derived/rubric_1'])
     expect(buildDerivedMetricWarning(
       { kind: 'metric', key: '@derived/rubric_1', dir: 'desc' },
       filters,
@@ -298,6 +326,25 @@ describe('appShellSelectors', () => {
     )).toBeNull()
   })
 
+  it.each([
+    { validCount: 0, invalidCount: 0, unavailable: false },
+    { validCount: 0, invalidCount: 1, unavailable: true },
+    { validCount: 3, invalidCount: 1, unavailable: false },
+  ])('agrees on score availability for $validCount valid and $invalidCount unscored images', ({
+    validCount, invalidCount, unavailable,
+  }) => {
+    const key = '@derived/rubric_1'
+    const filters = { and: [{ starsIn: { values: [1] } }, { metricRange: { key, min: 0.6 } }] }
+    const score = makeDerivedMetricEvaluation({
+      validCount, invalidCount, scorePopulationCount: validCount + invalidCount,
+      loadedCount: 0, totalItems: 0,
+    })
+    const warning = unavailable ? 'Derived score has no valid values in this view.' : null
+    expect(getUnavailableMetricFilterKeys(filters, score)).toEqual(unavailable ? [key] : [])
+    expect(buildDerivedMetricWarning({ kind: 'builtin', key: 'added', dir: 'desc' }, filters, score)).toBe(warning)
+    expect(buildDerivedMetricWarning({ kind: 'metric', key, dir: 'desc' }, { and: [] }, score)).toBe(warning)
+  })
+
   it('warns when an active derived sort ranks only a loaded window', () => {
     expect(buildDerivedMetricWarning(
       { kind: 'metric', key: '@derived/rubric_1', dir: 'desc' },
@@ -310,31 +357,34 @@ describe('appShellSelectors', () => {
     )).toBe('Derived score ranks only the 25 loaded items out of 100.')
   })
 
-  it('allows derived metric filters and sorts in normal backend browse', () => {
-    const filters = {
-      and: [{ metricRange: { key: '@derived/rubric_1', min: 0, max: 10 } }],
-    }
+  it('checks every field in an order without replacing it while the schema arrives', () => {
+    const score = makeDerivedMetricSpec()
+    const term = { kind: 'metric', key: '@derived/rubric_1', dir: 'desc' } as const
+    const sharpness = { kind: 'metric', key: 'sharpness', dir: 'asc' } as const
+    const sort: ViewState['sort'] = { kind: 'builtin', key: 'rating', dir: 'desc', thenBy: [term, sharpness] }
+    // A single score can reach the server even when it is not available in the field list.
+    expect(sortUnavailableReason(term, score, [])).toBeNull()
+    expect(sortUnavailableReason(sort, score, undefined)).toBeNull()
+    expect(sortUnavailableReason(sort, score, ['sharpness'])).toBeNull()
+    expect(sortUnavailableReason(sort, score, [])).toMatch(/field/)
+    expect(sortUnavailableReason(sort, null, ['sharpness'])).toMatch(/score/)
+    expect(sortUnavailableReason(sort, { ...score, id: 'other' }, ['sharpness'])).toMatch(/score/)
+    expect(sortUnavailableReason(sharpness, score, undefined)).toBeNull()
+    expect(sortUnavailableReason(sharpness, score, ['sharpness'])).toBeNull()
+    expect(sortUnavailableReason(sharpness, score, [])).toMatch(/field/)
+    expect(sortUnavailableReason(term, null, ['sharpness'])).toMatch(/score/)
+    expect(sortUnavailableReason(term, { ...score, id: 'other' }, [])).toMatch(/score/)
+    expect(resolveSelectedMetricKey(undefined, ['other', 'sharpness'], null, sort)).toBe('sharpness')
+    expect(resolvePanelMetricKeys(makeDerivedMetricEvaluation({
+      status: 'none', spec: score, key: term.key, metricKeys: ['sharpness'],
+    }), { sort, filters: { and: [] } })).toContain(term.key)
+    expect(buildDerivedMetricWarning(sort, { and: [] }, makeDerivedMetricEvaluation({
+      status: 'unavailable', spec: score, key: term.key, missingMetricKeys: ['q1'],
+    }))).toContain('q1')
 
-    expect(getBackendBrowseDerivedMetricUnsupportedReason(
-      { kind: 'builtin', key: 'added', dir: 'desc' },
-      filters,
-      false,
-    )).toBeNull()
-    expect(getBackendBrowseDerivedMetricUnsupportedReason(
-      { kind: 'metric', key: '@derived/rubric_1', dir: 'desc' },
-      { and: [] },
-      false,
-    )).toBeNull()
-    expect(getBackendBrowseDerivedMetricUnsupportedReason(
-      { kind: 'metric', key: '@derived/rubric_1', dir: 'desc' },
-      filters,
-      false,
-    )).toBeNull()
-    expect(getBackendBrowseDerivedMetricUnsupportedReason(
-      { kind: 'metric', key: '@derived/rubric_1', dir: 'desc' },
-      filters,
-      true,
-    )).toBeNull()
+    const view = { sort, filters: { and: [] }, derivedMetric: score }
+    expect(applyDerivedMetricToViewState(view, null).sort).toEqual({ ...sort, thenBy: [sharpness] })
+    expect(applyDerivedMetricToViewState(view, score).sort).toEqual(sort)
   })
 
   it('reports mode-level disabled reasons for derived ranking', () => {
@@ -348,6 +398,8 @@ describe('appShellSelectors', () => {
         and: [
           { nameContains: { value: 'cat' } },
           { metricRange: { key: '@derived/rubric_1', min: 0, max: 10 } },
+          { metricMissing: { key: '@derived/old' } },
+          { metricMissing: { key: 'partial' } },
           { metricRange: { key: 'q1', min: 0, max: 10 } },
         ],
       },
@@ -361,6 +413,7 @@ describe('appShellSelectors', () => {
       filters: {
         and: [
           { nameContains: { value: 'cat' } },
+          { metricMissing: { key: 'partial' } },
           { metricRange: { key: 'q1', min: 0, max: 10 } },
         ],
       },

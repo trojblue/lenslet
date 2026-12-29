@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 import lenslet.storage.table.launch as table_launch_module
+from lenslet.storage.source.media import MediaReadService
 from lenslet.storage.table.launch import (
     ParquetRowFieldProvider,
     TableLaunchRequest,
@@ -211,9 +212,9 @@ def test_dimension_rewrite_rejects_replacement_before_recapture(
     )
     monkeypatch.setattr(TableStorage, "_source_header_is_image", lambda self, value: True)
     monkeypatch.setattr(
-        TableStorage,
-        "_get_remote_header_info",
-        lambda self, url, name: ((8, 6), 128),
+        MediaReadService,
+        "remote_header_info",
+        lambda self, url, name, *, path=None: ((8, 6), 128),
     )
     real_cache = table_launch_module.cache_missing_dimensions
 

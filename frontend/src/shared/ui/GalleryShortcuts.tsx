@@ -10,6 +10,7 @@ export default function GalleryShortcuts({ canWrite }: { canWrite: boolean }) {
       <div><dt>Select a range</dt><dd><kbd>Shift</kbd> click or arrows</dd></div>
       <div><dt>Move between images</dt><dd><kbd>Arrows</kbd></dd></div>
       <div><dt>Jump one screen</dt><dd><kbd>PgUp</kbd><kbd>PgDn</kbd></dd></div>
+      <div><dt>Go to position</dt><dd><kbd>G</kbd></dd></div>
       <div><dt>First or last in row</dt><dd><kbd>Home</kbd><kbd>End</kbd></dd></div>
       {canWrite && (
         <div><dt>Set or clear rating</dt><dd><kbd>1</kbd>–<kbd>5</kbd> or <kbd>0</kbd></dd></div>

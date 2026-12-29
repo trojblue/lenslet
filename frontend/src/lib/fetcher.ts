@@ -40,21 +40,27 @@ function looksLikeJson(text: string): boolean {
   return trimmed.startsWith('{') || trimmed.startsWith('[')
 }
 
-function parseBodyText(text: string, contentType: string): unknown {
-  if (!text) return null
-  if (contentType.includes('application/json') || looksLikeJson(text)) {
+function parseBodyText(text: string, res: Response): unknown {
+  if (!text && (!res.ok || res.status === 204 || res.status === 205)) return null
+  if (res.ok || res.headers.get('content-type')?.includes('application/json') || looksLikeJson(text)) {
     try {
       return JSON.parse(text)
     } catch {
-      return text
+      if (res.ok) throw new Error('The server sent an invalid response.')
     }
   }
   return text
 }
 
-async function readResponseBody(res: Response): Promise<unknown> {
-  const text = await res.text().catch(() => '')
-  const body = parseBodyText(text, res.headers.get('content-type') || '')
+async function readResponseBody(res: Response, signal?: AbortSignal | null): Promise<unknown> {
+  const text = await res.text().catch(error => {
+    // A rejected write still has a status. A successful write with a lost
+    // receipt must go through the same recovery as a lost connection.
+    if (res.ok || error?.name === 'AbortError') throw error
+    return ''
+  })
+  signal?.throwIfAborted()
+  const body = parseBodyText(text, res)
   if (res.status === 409 && body && typeof body === 'object' && 'error' in body &&
       body.error === 'workspace_changed') {
     notifyWorkspaceChanged()
@@ -77,20 +83,26 @@ function formatValidationDetail(detail: unknown): string | null {
   return `validation failed: ${messages.slice(0, 3).join('; ')}${suffix}`
 }
 
-function buildMessage(status: number, body: unknown, url: string): string {
+export const RETRY_LATER_MESSAGE = 'Try again in a moment.'
+
+function buildMessage(status: number, body: unknown): string {
   if (body && typeof body === 'object') {
     const maybe = body as Record<string, unknown>
-    const err = typeof maybe.error === 'string' ? maybe.error : null
-    const msg = typeof maybe.message === 'string' ? maybe.message : null
+    const err = typeof maybe.error === 'string' ? maybe.error.trim() : null
+    const msg = typeof maybe.message === 'string' ? maybe.message.trim() : null
     if (err && msg) return `${err}: ${msg}`
     if (err) return err
     if (msg) return msg
-    if (typeof maybe.detail === 'string') return maybe.detail
-    const validationMessage = formatValidationDetail(maybe.detail)
-    if (validationMessage) return validationMessage
+    const detail = typeof maybe.detail === 'string' ? maybe.detail.trim() : formatValidationDetail(maybe.detail)
+    if (detail) return detail
   }
-  if (typeof body === 'string' && body) return body
-  return `HTTP ${status} for ${url}`
+  // Request URLs and proxy error pages can contain private paths. Keep
+  // diagnostics on FetchError.url and .body, outside the displayed message.
+  if (status === 401 || status === 403) return 'You don’t have permission.'
+  if (status === 404) return 'Not found.'
+  if (status === 408 || status === 504) return 'Request timed out.'
+  if (status === 425 || status === 429 || status === 503) return RETRY_LATER_MESSAGE
+  return 'The server could not complete the request.'
 }
 
 function createAbortBridge(
@@ -136,8 +148,8 @@ async function fetchResponse(url: string, options: RequestInit, scope?: RequestS
   const { response, rejectColumn } = startWorkspaceRequest(url, options, scope)
   const res = await response
   if (res.ok) return res
-  const body = await readResponseBody(res)
-  const error = new FetchError(res.status, buildMessage(res.status, body, url), url, body)
+  const body = await readResponseBody(res, options.signal)
+  const error = new FetchError(res.status, buildMessage(res.status, body), url, body)
   if (error.imageColumnChanged) rejectColumn?.()
   throw error
 }
@@ -147,7 +159,7 @@ export function fetchJSON<T>(url: string, opts: FetchOpts & { scope?: RequestSco
   const abortBridge = createAbortBridge(timeoutMs, signal)
 
   const promise = fetchResponse(url, { ...init, signal: abortBridge.signal }, scope)
-    .then(res => readResponseBody(res) as Promise<T>)
+    .then(res => readResponseBody(res, abortBridge.signal) as Promise<T>)
     .finally(abortBridge.cleanup)
 
   return { promise, abort: abortBridge.abort }
@@ -157,13 +169,26 @@ export function fetchJSON<T>(url: string, opts: FetchOpts & { scope?: RequestSco
 // it with the exact bytes through prefetch, eviction and image-column changes.
 export type ImageDimensions = Readonly<{ width: number; height: number }>
 const imageDimensions = new WeakMap<Blob, ImageDimensions>()
+const noStoreBlobs = new WeakSet<Blob>()
+const compactThumbnails = new WeakSet<Blob>()
+
+export function isCompactThumbnail(blob: Blob): boolean {
+  return compactThumbnails.has(blob)
+}
+
+export function isNoStoreBlob(blob: Blob): boolean {
+  return noStoreBlobs.has(blob)
+}
 
 export function originalImageDimensions(blob: Blob) {
   return imageDimensions.get(blob)
 }
 
-async function readBlob(res: Response) {
+async function readBlob(res: Response, signal: AbortSignal) {
   const blob = await res.blob()
+  signal.throwIfAborted()
+  if (res.headers.get('x-lenslet-thumbnail') === 'compact') compactThumbnails.add(blob)
+  if (/(?:^|,)\s*no-store\s*(?:,|$)/i.test(res.headers.get('cache-control') ?? '')) noStoreBlobs.add(blob)
   const value = res.headers.get('X-Lenslet-Image-Dimensions')
   if (value && /^[1-9]\d{0,9}x[1-9]\d{0,9}$/.test(value)) {
     const [width, height] = value.split('x').map(Number)
@@ -176,7 +201,8 @@ export function fetchBlob(url: string, opts: FetchOpts = {}) {
   const { timeoutMs, signal, ...init } = opts
   const abortBridge = createAbortBridge(timeoutMs, signal, () => new FetchError(504, 'Request timed out.', url))
 
-  const read = fetchResponse(url, { ...init, signal: abortBridge.signal }, 'image-column').then(readBlob)
+  const read = fetchResponse(url, { ...init, signal: abortBridge.signal }, 'image-column')
+    .then(res => readBlob(res, abortBridge.signal))
 
   // A stalled response body may ignore cancellation or surface a generic
   // AbortError. A deadline must release its slot and leave a retryable error.

@@ -197,6 +197,10 @@ def request_is_local_origin(request: Request) -> bool:
     return request_has_trusted_write_origin(request)
 
 
+def request_can_switch_table_source(request: Request, *, writes_enabled: bool) -> bool:
+    return request_can_mutate(request, writes_enabled=writes_enabled) or request_is_local_origin(request)
+
+
 def _browser_origin_from_headers(request: Request) -> tuple[RequestOrigin | None, bool]:
     origin = request.headers.get("origin")
     if origin is not None:

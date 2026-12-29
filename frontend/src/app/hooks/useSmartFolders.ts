@@ -1,14 +1,15 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { saveSharedFolder, smartFoldersQuery } from '../../api/views'
-import { normalizeViewState } from '../../features/metrics/model/derivedMetric'
 import type { SavedView, ViewState } from '../../lib/types'
 import {
-  buildSmartFolderNoWriteExport,
+  buildSmartFolderExport,
   createSavedViewDraft,
   isSmartFolderNoWriteSaveError,
+  normalizeSavedView,
   shouldClearActiveSavedView,
   smartFolderSharing,
+  type SmartFolderDestination,
 } from '../model/smartFolders'
 import { downloadBlob } from '../../lib/download'
 import { FetchError } from '../../lib/fetcher'
@@ -23,13 +24,13 @@ type UseSmartFoldersParams = {
   setQuery: (query: string) => void
   setViewState: (state: ViewState) => void
   openFolder: (path: string) => void
-  clearSimilarity: () => void
+  onInvalidOrder: () => void
   canWrite: boolean
 }
 
 export function useSmartFolders({
   current, query, retained, randomSeed, viewState, setQuery, setRandomSeed, setViewState,
-  openFolder, clearSimilarity, canWrite,
+  openFolder, onInvalidOrder, canWrite,
 }: UseSmartFoldersParams) {
   const client = useQueryClient()
   const { data, isError, isFetching, refetch } = useQuery(smartFoldersQuery)
@@ -44,10 +45,12 @@ export function useSmartFolders({
     if (!retained) presentedId.current = requestedId
   }, [requestedId, retained])
 
-  async function saveView(name: string, exportOnly: boolean): Promise<'saved' | 'exported' | 'conflict' | 'denied'> {
+  async function saveView(
+    name: string, destination: SmartFolderDestination,
+  ): Promise<'saved' | 'exported' | 'conflict' | 'denied'> {
     if (!data) throw new Error('Smart folders unavailable')
     const draft = createSavedViewDraft(name, views, current, viewState, query, randomSeed)
-    if (canWrite && !exportOnly) {
+    if (canWrite && destination === 'workspace') {
       // Keep one ID for retries. Two editors may independently choose names
       // with the same slug, even when their smart folders are distinct.
       if (attempt.current?.name !== name) {
@@ -57,7 +60,7 @@ export function useSmartFolders({
       const { id } = attempt.current
       const origin = navigation.current
       try {
-        await saveSharedFolder(client, { ...draft.payload, id })
+        await saveSharedFolder(client, { ...draft, id })
         attempt.current = null
         if (origin === navigation.current) setActive(id)
         return 'saved'
@@ -71,18 +74,19 @@ export function useSmartFolders({
       }
     }
 
-    const file = buildSmartFolderNoWriteExport(draft.id, draft.nextViews)
+    const file = buildSmartFolderExport(draft)
     downloadBlob(new Blob([file.json], { type: file.type }), file.filename)
     return 'exported'
   }
 
   function activateView(view: SavedView) {
+    const state = normalizeSavedView(view.view)
+    if (!state) return onInvalidOrder()
     navigation.current++
-    clearSimilarity()
     setActive(view.id)
     setQuery(view.query ?? '')
     if (view.randomSeed !== undefined) setRandomSeed(view.randomSeed)
-    setViewState(normalizeViewState(view.view))
+    setViewState(state)
     openFolder(view.pool.path)
   }
 
@@ -92,7 +96,7 @@ export function useSmartFolders({
     activateView,
     clearActiveView: () => { navigation.current++; setActive(null) },
     saveView,
-    sharing: () => smartFolderSharing(current, viewState, query),
+    sharing: (destination: SmartFolderDestination) => smartFolderSharing(current, viewState, query, destination),
     canWrite,
     retained,
     loading: isError ? isFetching : !data,

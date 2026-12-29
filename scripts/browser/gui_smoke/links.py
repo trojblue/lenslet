@@ -230,6 +230,14 @@ def _check_recursive_image_link(sender: Page, ordered: str, marker: str) -> None
     result.locator('img[data-viewer-image="full"][data-current-path="/beta/beta_0599.jpg"]').wait_for()
     result.keyboard.press("Escape")
     result.locator('[data-grid-loaded-count="3"] [aria-selected="true"][id="cell-%2Fbeta%2Fbeta_0599.jpg"]').wait_for()
+    # A shared photo may no longer belong to a live filter. It can still
+    # open, but only its full-folder link offers navigation to the recipient.
+    result.goto(f"{filtered}{marker}#!0/alpha/alpha_0000.jpg", wait_until="domcontentloaded")
+    result.locator(".viewer-progress").get_by_text("Outside results").wait_for()
+    result.get_by_role("button", name="Image actions").click()
+    result.get_by_role("menuitem", name="Copy image link in full folder", exact=True).wait_for()
+    if result.get_by_role("menuitem", name="Copy image link in results", exact=True).count():
+        raise SmokeFailure("A filtered-out photo offered a link into the results.")
     result.close()
     sender.bring_to_front()
     sender.keyboard.press("Escape")

@@ -70,8 +70,7 @@
 :where(.rail-button, .tree-row, .tree-row button, .saved-view, .gallery-tool,
   .sync-indicator-button, .filter-chip, .setting-switch, .settings-details summary,
   .settings-theme-options button, .facet-option, .rating-filter-options button,
-  .inspector-copy-value, .inspector-filename-toggle, .inspector-star-button,
-  .grid-item-action-btn) {
+  .inspector-copy-value, .inspector-filename-toggle, .inspector-star-button) {
   transition: var(--control-feedback);
 }
 

@@ -74,7 +74,7 @@ export function usePresenceActivity(visibleItemPaths: string[]): UsePresenceActi
   const [highlightedPaths, setHighlightedPaths] = useState<Map<string, string>>(new Map())
   const highlightTimersRef = useRef<Map<string, number>>(new Map())
   const seenHighlightEventIdsRef = useRef<Set<number>>(new Set())
-  const visibleFilteredPathsRef = useRef<Set<string>>(new Set())
+  const visibleFilteredPathsRef = useRef(visibleItemPaths)
   const visibleViewportPathsRef = useRef<Set<string>>(new Set())
 
   useEffect(() => {
@@ -88,7 +88,7 @@ export function usePresenceActivity(visibleItemPaths: string[]): UsePresenceActi
   }, [])
 
   useEffect(() => {
-    visibleFilteredPathsRef.current = new Set(visibleItemPaths)
+    visibleFilteredPathsRef.current = visibleItemPaths
     setOffViewActivity((previous) =>
       pruneVisibleEntries(previous, visibleViewportPathsRef.current),
     )
@@ -140,8 +140,8 @@ export function usePresenceActivity(visibleItemPaths: string[]): UsePresenceActi
   const markRecentActivity = useCallback((path: string, kind: RecentActivityKind, eventId: number | null) => {
     const now = Date.now()
     const inVisibleViewport =
-      visibleFilteredPathsRef.current.has(path) &&
-      visibleViewportPathsRef.current.has(path)
+      visibleViewportPathsRef.current.has(path) &&
+      visibleFilteredPathsRef.current.includes(path)
     if (!inVisibleViewport) {
       setOffViewActivity((previous) =>
         trimAndUpsert(previous, path, now, kind, MAX_OFF_VIEW_ACTIVITY),

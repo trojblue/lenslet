@@ -80,9 +80,21 @@ describe('metrics histogram model utilities', () => {
   })
 
   it('shows distinct bounds even when the compact labels would coincide', () => {
+    expect(formatHistogramBounds({ min: 1.9141123275e-7, max: 0.999999999 }))
+      .toEqual(['1.915e-7', '0.9999'])
+    expect(formatHistogramBounds({ min: -0.999999999, max: -1.9141123275e-7 }))
+      .toEqual(['-0.9999', '-1.915e-7'])
     expect(formatHistogramBounds({ min: 1e-8, max: 2e-8 })).toEqual(['1e-8', '2e-8'])
     expect(formatHistogramBounds({ min: 1732300000000, max: 1732300000002 }))
       .toEqual(['1732300000000', '1732300000002'])
+  })
+
+  it('uses enough inward digits for narrow score previews without rounding singletons', () => {
+    const min = 0.7057091952398952
+    const max = 0.7359379967027408
+    expect(formatHistogramBounds({ min, max })).toEqual(['0.70571', '0.73593'])
+    expect(formatHistogramBounds({ min: -max, max: -min })).toEqual(['-0.73593', '-0.70571'])
+    expect(formatHistogramBounds({ min, max: min })).toEqual([String(min), String(min)])
   })
 
   it('keeps displayed values within their domain and resolves nearby points on the same plot', () => {

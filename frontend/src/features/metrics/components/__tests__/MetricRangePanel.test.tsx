@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import type { BrowseItemPayload } from '../../../../lib/types'
 import MetricRangePanel from '../MetricRangePanel'
 
-const SINGLE_METRIC_DEMAND = { showAll: false, schemaRevision: 0, visibleKeys: [] }
+const SINGLE_METRIC_DEMAND = { showAll: false, schemaRevision: 0, startIndex: 0, visibleKeys: [] }
 
 function makeItem(
   path: string,

@@ -1,10 +1,12 @@
-import { fetchJSON, fetchBlob } from '../lib/fetcher'
-import { fileCache, thumbCache } from '../lib/blobCache'
-import type { BrowseEndpoint } from '../lib/browseHotpath'
+import { fetchJSON, fetchBlob, isCompactThumbnail, isNoStoreBlob } from '../lib/fetcher'
+import { isDerivedMetricKey } from '../lib/metrics'
+import { metricSortKeys } from '../lib/sort'
+import { fileCache, previewCache, thumbCache } from '../lib/blobCache'
+import type { BrowseEndpoint, RequestPriority } from '../lib/browseHotpath'
+import type { PreviewSize } from '../lib/previewSize'
 import {
   cancelBrowseRequests as cancelBudgetedBrowseRequests,
   getBrowseRequestBudgetSnapshot,
-  type RequestPriority,
   runWithRequestBudget,
   resetBrowseRequestBudgetForTests,
 } from './requestBudget'
@@ -36,21 +38,26 @@ import type {
   TableSourceColumnsPayload,
   TableSourceRefreshPayload,
 } from '../lib/types'
-import { notifyWorkspaceChanged, type RequestScope } from '../lib/workspace'
+import { notifyWorkspaceChanged } from '../lib/workspace'
 import { apiUrl, workspaceResourceUrl } from './base'
 
 const MAX_PREFETCH_SIZE = 40 * 1024 * 1024
 const THUMB_PREFETCH_MAX_QUEUED = 256
 // Allow the remote source's 30s read timeout plus connection and decode time.
-const THUMB_TIMEOUT_MS = 40_000
+const PREVIEW_TIMEOUT_MS = 40_000
 export type FullFilePrefetchContext = 'viewer' | 'compare'
+export type HoverPreviewRequest = {
+  promise: Promise<Blob>
+  abort?: () => void
+  claimForViewer?: () => void
+}
 
 function isFullFilePrefetchContext(value: unknown): value is FullFilePrefetchContext {
   return value === 'viewer' || value === 'compare'
 }
 
-function thumbUrl(path: string): string {
-  return apiUrl(`/thumb?path=${encodeURIComponent(path)}`)
+function thumbUrl(path: string, compact: boolean): string {
+  return apiUrl(`/thumb?path=${encodeURIComponent(path)}${compact ? '&compact=1' : ''}`)
 }
 
 function fileUrl(path: string): string {
@@ -438,12 +445,15 @@ function postPresenceJSON<TResponse>(path: string, payload: unknown): Promise<TR
   }).promise
 }
 
+type FolderPriority = 'demand' | 'visible'
+
 export type GetFolderOptions = {
   recursive?: boolean
   countOnly?: boolean
   offset?: number
   limit?: number
   signal?: AbortSignal
+  priority?: FolderPriority
 }
 
 export type ApiRequestOptions = {
@@ -492,8 +502,45 @@ function folderRequest<T>(task: ReturnType<typeof runWithRequestBudget<T>>, sign
   return task.promise.finally(() => signal.removeEventListener('abort', abortTask))
 }
 
-function fetchThumbnail(path: string, priority: RequestPriority) {
-  return runWithRequestBudget('thumb', () => fetchBlob(thumbUrl(path), { timeoutMs: THUMB_TIMEOUT_MS }), priority)
+function fetchThumbnail(path: string, intent?: RequestPriority | 'idle', compact = false) {
+  return runWithRequestBudget('thumb', priority => {
+    const url = thumbUrl(path, compact)
+    // Only grid cells supply an explicit priority. A queued neighbor can
+    // become the keyboard destination before its transfer starts.
+    const focused = intent !== undefined && intent !== 'idle' && priority === 'demand'
+      && typeof window !== 'undefined' && new URL(url, window.location.origin).origin === window.location.origin
+    return fetchBlob(url, {
+      timeoutMs: PREVIEW_TIMEOUT_MS,
+      priority: intent === 'idle' ? 'low' : 'auto',
+      ...(focused && { mode: 'same-origin', headers: { 'x-lenslet-focus': '1' } }),
+    })
+  }, intent === 'idle' ? 'prefetch' : intent)
+}
+
+// Share the active transfer, even if a resize changes the fit. A later
+// large view can replace a compact copy, never the other way around.
+const compactPreviews = new WeakSet<Blob>()
+
+function fetchPreview(path: string, priority: RequestPriority, size: PreviewSize) {
+  const edge = size === 'compact' ? '&edge=1280' : ''
+  const url = apiUrl(`/preview?path=${encodeURIComponent(path)}${edge}`)
+  const read = runWithRequestBudget('file', () => fetchBlob(url, {
+    timeoutMs: PREVIEW_TIMEOUT_MS,
+    redirect: 'error',
+    headers: priority === 'prefetch' ? { 'x-lenslet-prefetch': 'viewer' } : undefined,
+  }), priority)
+  if (!edge) return read
+  return { ...read, promise: read.promise.then(blob => {
+    compactPreviews.add(blob)
+    return blob
+  }) }
+}
+
+function getPreview(path: string, signal?: AbortSignal, size: PreviewSize = 'standard'): Promise<Blob> {
+  if (!signal?.aborted) previewCache.prioritize(path)
+  return previewCache.getOrFetch(path, () => fetchPreview(path, 'demand', size), {
+    signal, acceptCached: size === 'standard' ? blob => !compactPreviews.has(blob) : undefined,
+  })
 }
 
 export const api = {
@@ -503,6 +550,7 @@ export const api = {
         signal: options?.signal,
         scope: 'image-column',
       }),
+      options?.priority,
     )
     return folderRequest(task, options?.signal)
   },
@@ -513,6 +561,7 @@ export const api = {
         apiUrl(`/folders?${buildFolderQuery(path, { recursive: true, countOnly: true })}`),
         { scope: 'image-column' },
       ),
+      'visible',
     ).promise.then(folderPayloadCount)
   },
 
@@ -534,7 +583,7 @@ export const api = {
   },
 
   queryFolderFacets: (body: BrowseQueryRequest, options?: ApiRequestOptions): Promise<BrowseFacetsPayload> => {
-    const task = runWithRequestBudget('folders', () =>
+    const task = runWithRequestBudget('facets', () =>
       fetchJSON<BrowseFacetsPayload>(apiUrl('/folders/facets'), {
         scope: 'image-column',
         method: 'POST',
@@ -549,7 +598,10 @@ export const api = {
     return folderRequest(task, options?.signal)
   },
 
-  queryFolder: (body: BrowseQueryRequest, options?: ApiRequestOptions): Promise<BrowseQueryResponse> => {
+  queryFolder: (
+    body: BrowseQueryRequest,
+    options?: ApiRequestOptions & { priority?: FolderPriority },
+  ): Promise<BrowseQueryResponse> => {
     const task = runWithRequestBudget('folders', () =>
       fetchJSON<BrowseQueryResponse>(apiUrl('/folders/query'), {
         scope: 'image-column',
@@ -561,8 +613,24 @@ export const api = {
         body: JSON.stringify(body),
         signal: options?.signal,
       }),
+      options?.priority,
     )
-    return folderRequest(task, options?.signal)
+    return folderRequest(task, options?.signal).then(page => {
+      // Scored pages are sparse. Only the server's confirmed projection
+      // can distinguish an absent value from a field we haven't read.
+      const score = page.derived_metric_status
+      const order = metricSortKeys(body.sort).filter(key => !isDerivedMetricKey(key))
+      if (score?.status === 'applied' && score.key) order.push(score.key)
+      for (const key of order) {
+        if (!key || !body.projection.metric_keys.includes(key) || !page.metric_keys.includes(key)) continue
+        for (const item of page.items) {
+          if (!Object.prototype.hasOwnProperty.call(item.metrics ?? {}, key)) {
+            item.metrics = { ...item.metrics, [key]: null }
+          }
+        }
+      }
+      return page
+    })
   },
 
   getFolderPaths: (): Promise<BrowseFolderPathsPayload> => {
@@ -597,8 +665,10 @@ export const api = {
     }).promise
   },
 
-  getSidecar: (path: string, options?: { scope?: RequestScope; signal?: AbortSignal }): Promise<Sidecar> => {
-    return fetchJSON<Sidecar>(apiUrl(`/item?path=${encodeURIComponent(path)}`), options).promise
+  getSidecar: (path: string, signal?: AbortSignal): Promise<Sidecar> => {
+    return fetchJSON<Sidecar>(apiUrl(`/item?path=${encodeURIComponent(path)}`), {
+      signal, scope: 'image-column',
+    }).promise
   },
 
   getSyncState: (): Promise<LabelPersistenceState> => {
@@ -616,7 +686,13 @@ export const api = {
   patchSidecar: (
     path: string,
     body: SidecarPatch,
-    opts?: { idempotencyKey?: string; ifMatch?: number }
+    opts?: {
+      signal?: AbortSignal
+      idempotencyKey?: string
+      ifMatch?: number
+      publication?: string | null
+      before?: Pick<BrowseItemPayload, 'notes' | 'star' | 'tags'>
+    }
   ): Promise<SidecarMutationResponse> => {
     const idempotencyKey = opts?.idempotencyKey ?? makeIdempotencyKey('patch')
     const headers: Record<string, string> = {
@@ -624,10 +700,13 @@ export const api = {
       'Idempotency-Key': idempotencyKey,
     }
     if (opts?.ifMatch != null) headers['If-Match'] = String(opts.ifMatch)
+    if (opts?.publication) headers['X-Lenslet-Image-Publication'] = opts.publication
     return fetchJSON<SidecarMutationResponse>(apiUrl(`/item?path=${encodeURIComponent(path)}`), {
       method: 'PATCH',
+      scope: 'image-column',
+      signal: opts?.signal,
       headers,
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, before: opts?.before }),
     }).promise
   },
 
@@ -640,6 +719,7 @@ export const api = {
   putSidecar: (path: string, body: Sidecar): Promise<Sidecar> => {
     return fetchJSON<Sidecar>(apiUrl(`/item?path=${encodeURIComponent(path)}`), {
       method: 'PUT',
+      scope: 'image-column',
       headers: {
         'Content-Type': 'application/json',
       },
@@ -682,28 +762,62 @@ export const api = {
     })
   },
 
-  getThumb: (path: string, signal?: AbortSignal, priority: RequestPriority = 'demand'): Promise<Blob> => {
-    if (priority === 'demand' && !signal?.aborted) thumbCache.prioritize(path)
-    return thumbCache.getOrFetch(path, () => fetchThumbnail(path, priority), { signal })
+  getThumb: (
+    path: string, signal?: AbortSignal, gridPriority?: RequestPriority, size?: 'compact' | 'standard',
+  ): Promise<Blob> => {
+    if ((gridPriority ?? 'demand') === 'demand' && !signal?.aborted) thumbCache.prioritize(path)
+    return thumbCache.getOrFetch(path, () => fetchThumbnail(path, gridPriority, size === 'compact'), {
+      signal, acceptCached: size === 'standard' ? blob => !isCompactThumbnail(blob) : undefined,
+    })
   },
 
-  // Uncached hover fetches stay outside fileCache so hover cancellation cannot
-  // abort viewer/compare loads sharing that cache's in-flight request.
-  getHoverPreview: (path: string): { promise: Promise<Blob>; abort?: () => void } => {
+  getPreview,
+
+  prefetchPreview: (path: string, signal?: AbortSignal, size: PreviewSize = 'standard'): Promise<void> =>
+    previewCache.prefetch(path, () => fetchPreview(path, 'prefetch', size), { signal }),
+
+  // An unused hover must never displace a downloaded original.
+  getHoverPreview: (path: string, preview?: PreviewSize): HoverPreviewRequest => {
+    if (preview) {
+      const request = new AbortController()
+      return { promise: getPreview(path, request.signal, preview), abort: () => request.abort() }
+    }
     const cached = fileCache.get(path)
     if (cached) return { promise: Promise.resolve(cached) }
-    return runWithRequestBudget('file', () =>
-      fetchBlob(fileUrl(path)),
-    )
+    const transfer = runWithRequestBudget('file', () => fetchBlob(fileUrl(path)))
+    const hover = new AbortController()
+    let claimed = false
+    let reusable = true
+    return {
+      promise: transfer.promise.then(blob => {
+        // A restricted response can serve overlapping readers only.
+        reusable = !isNoStoreBlob(blob)
+        return blob
+      }),
+      claimForViewer() {
+        if (claimed || !reusable) return
+        // Only activation offers the live transfer to the viewer. The cache
+        // owns cancellation once it accepts, even as the hover disappears.
+        void fileCache.getOrFetch(path, () => {
+          claimed = true
+          return transfer
+        }, { signal: hover.signal, handoff: true }).catch(() => {})
+      },
+      abort() {
+        hover.abort()
+        if (!claimed) transfer.abort?.()
+      },
+    }
   },
 
-  prefetchThumb: (path: string, signal?: AbortSignal): void => {
+  prefetchThumb: async (path: string, signal?: AbortSignal, compact = false): Promise<void> => {
     const budget = getBrowseRequestBudgetSnapshot()
     if (budget.queued.thumb >= THUMB_PREFETCH_MAX_QUEUED) return
-    void thumbCache.prefetch(path, () => fetchThumbnail(path, 'prefetch'), { signal })
+    await thumbCache.prefetch(path, () => fetchThumbnail(path, 'idle', compact), { signal })
   },
 
   getFile: (path: string, signal?: AbortSignal): Promise<Blob> => {
+    if (!signal?.aborted) fileCache.prioritize(path)
     return fileCache.getOrFetch(
       path,
       () => runWithRequestBudget('file', () => fetchBlob(fileUrl(path))),
@@ -731,14 +845,16 @@ export const api = {
     }).promise
   },
 
-  // Full-file prefetch is restricted to viewer/compare contexts and capped at
-  // 40MB so scroll/hover behavior cannot fill the shared cache with huge originals.
+  // Viewer checks reported bytes before scheduling neighbors. The cache
+  // limit below also checks the actual blob size after a transfer.
   prefetchFile: async (path: string, context: FullFilePrefetchContext, signal?: AbortSignal): Promise<void> => {
     if (!isFullFilePrefetchContext(context)) return
     await fileCache.prefetch(
       path,
-      () => runWithRequestBudget('file', () =>
-        fetchBlob(fileUrl(path), { headers: { 'x-lenslet-prefetch': context } }),
+      () => runWithRequestBudget(
+        'file',
+        () => fetchBlob(fileUrl(path), { headers: { 'x-lenslet-prefetch': context } }),
+        context === 'viewer' ? 'prefetch' : 'demand',
       ),
       { cacheLimit: MAX_PREFETCH_SIZE, signal },
     )

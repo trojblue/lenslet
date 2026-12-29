@@ -5,7 +5,14 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
-from ..browse.query import BrowseFolderKind, BuiltinSortKey, parse_query_date_bound
+from ..browse.query import (
+    DERIVED_METRIC_ID_RE,
+    DERIVED_METRIC_PREFIX,
+    BrowseFolderKind,
+    BuiltinSortKey,
+    derived_metric_key,
+    parse_query_date_bound,
+)
 from ..media_policy import MediaSourceKind, OriginalMediaPolicyMode
 from ..storage.image_media import ImageMime
 
@@ -20,7 +27,6 @@ BROWSE_QUERY_MAX_LIMIT = BROWSE_QUERY_DEFAULT_LIMIT
 BROWSE_PROJECTION_MAX_METRICS = 64
 BROWSE_PROJECTION_MAX_CATEGORICALS = 32
 BROWSE_FACET_MAX_FIELDS = 24
-DERIVED_METRIC_KEY_PREFIX = "@derived/"
 
 
 class StrictModel(BaseModel):
@@ -143,6 +149,10 @@ class BrowseQueryMetricRangePayload(StrictModel):
         return self
 
 
+class BrowseQueryMetricMissingPayload(StrictModel):
+    key: str = Field(strict=True, pattern=r"\S")
+
+
 class BrowseQueryCategoricalInPayload(StrictModel):
     key: str
     values: list[str] = Field(default_factory=list)
@@ -203,6 +213,10 @@ class BrowseQueryMetricRangeClausePayload(StrictModel):
     metricRange: BrowseQueryMetricRangePayload
 
 
+class BrowseQueryMetricMissingClausePayload(StrictModel):
+    metricMissing: BrowseQueryMetricMissingPayload
+
+
 class BrowseQueryCategoricalInClausePayload(StrictModel):
     categoricalIn: BrowseQueryCategoricalInPayload
 
@@ -220,6 +234,7 @@ BrowseQueryFilterClausePayload = (
     | BrowseQueryWidthCompareClausePayload
     | BrowseQueryHeightCompareClausePayload
     | BrowseQueryMetricRangeClausePayload
+    | BrowseQueryMetricMissingClausePayload
     | BrowseQueryCategoricalInClausePayload
 )
 
@@ -228,15 +243,45 @@ class BrowseQueryFilterAstPayload(StrictModel):
     and_: list[BrowseQueryFilterClausePayload] = Field(default_factory=list, alias="and")
 
 
-class BrowseQueryBuiltinSortPayload(StrictModel):
+class BrowseQuerySortTermPayload(StrictModel):
+    kind: Literal["builtin", "metric"]
+    key: str
+    dir: BrowseQuerySortDirection
+
+
+class _BrowseQuerySortPayload(BrowseQuerySortTermPayload):
+    then_by: list[BrowseQuerySortTermPayload] = Field(
+        default_factory=list, alias="thenBy", min_length=1, max_length=3,
+        strict=True, exclude_if=lambda terms: not terms,
+    )
+
+    @model_validator(mode="after")
+    def validate_terms(self) -> "_BrowseQuerySortPayload":
+        if not self.then_by:
+            return self
+        if "dir" not in self.model_fields_set:
+            raise ValueError("specify a direction for every sort field")
+        seen: set[tuple[str, str]] = set()
+        for term in (self, *self.then_by):
+            if term.kind == "builtin" and term.key != "rating":
+                raise ValueError("only star rating and metrics can be sorted together")
+            if not term.key or term.key != term.key.strip():
+                raise ValueError("sort keys must be non-empty and trimmed")
+            identity = (term.kind, term.key)
+            if identity in seen:
+                raise ValueError("sort fields must be unique")
+            seen.add(identity)
+        return self
+
+
+class BrowseQueryBuiltinSortPayload(_BrowseQuerySortPayload):
     kind: Literal["builtin"]
     key: BuiltinSortKey
     dir: BrowseQuerySortDirection = "desc"
 
 
-class BrowseQueryMetricSortPayload(StrictModel):
+class BrowseQueryMetricSortPayload(_BrowseQuerySortPayload):
     kind: Literal["metric"]
-    key: str
     dir: BrowseQuerySortDirection = "asc"
 
     @field_validator("key")
@@ -262,7 +307,7 @@ class BrowseQueryDerivedMetricNumericTermPayload(StrictModel):
         key = value.strip()
         if not key:
             raise ValueError("derived metric numeric term key must be non-empty")
-        if key.startswith(DERIVED_METRIC_KEY_PREFIX):
+        if key.startswith(DERIVED_METRIC_PREFIX):
             raise ValueError("derived metric numeric term key cannot be another derived metric")
         return value
 
@@ -285,7 +330,7 @@ class BrowseQueryDerivedMetricCategoricalTermPayload(StrictModel):
         key = value.strip()
         if not key:
             raise ValueError("derived metric categorical term key must be non-empty")
-        if key.startswith(DERIVED_METRIC_KEY_PREFIX):
+        if key.startswith(DERIVED_METRIC_PREFIX):
             raise ValueError("derived metric categorical term key cannot be another derived metric")
         return value
 
@@ -395,6 +440,12 @@ class BrowseFacetFieldsPayload(StrictModel):
         return self
 
 
+class BrowseOrderEdit(StrictModel):
+    index: int = Field(strict=True, ge=0)
+    path: str = Field(min_length=1)
+    insert: bool = Field(strict=True)
+
+
 class BrowseQueryRequest(StrictModel):
     path: str = "/"
     recursive: bool = False
@@ -414,6 +465,17 @@ class BrowseQueryRequest(StrictModel):
     anchor_before: int | None = Field(None, strict=True, ge=0)
     anchor_value: float | None = Field(None, strict=True, allow_inf_nan=False)
     window_paths: list[str] | None = Field(None, min_length=1, max_length=BROWSE_QUERY_MAX_LIMIT)
+    order_check: list[BrowseOrderEdit] | None = Field(None, min_length=1, max_length=BROWSE_QUERY_MAX_LIMIT)
+
+    @model_validator(mode="after")
+    def validate_derived_sort(self) -> "BrowseQueryRequest":
+        for term in (self.sort, *self.sort.then_by):
+            if not term.key.startswith(DERIVED_METRIC_PREFIX):
+                continue
+            metric_id = self.derived_metric.id.strip() if self.derived_metric else ""
+            if not DERIVED_METRIC_ID_RE.fullmatch(metric_id) or term.key != derived_metric_key(metric_id):
+                raise ValueError("the derived sort field must match the applied score")
+        return self
 
     @model_validator(mode="after")
     def validate_window(self) -> "BrowseQueryRequest":
@@ -476,6 +538,8 @@ class BrowseQueryResponse(BaseModel):
     path: str
     generated_at: str
     generation_token: str
+    order_token: str
+    adjusted_order_token: str | None = Field(None, exclude_if=lambda token: token is None)
     request_token: str
     analysis_query_key: str | None = None
     scope_total: int
@@ -606,6 +670,7 @@ class TableSourceColumnsPayload(BaseModel):
     enabled: bool
     current: str | None = None
     source_column_id: str | None = None
+    source_publication: str | None = None
     columns: list[TableSourceColumnOptionPayload] = Field(default_factory=list)
     warning: str | None = None
 
@@ -648,6 +713,10 @@ class LabelPersistenceStatePayload(BaseModel):
     deadline_breach_total: int = 0
 
 
+class SyncStatePayload(LabelPersistenceStatePayload):
+    restored_watermarks: list[AcceptedEventPayload]
+
+
 class SidecarMutationResponse(BaseModel):
     sidecar: Sidecar
     mutation_id: str
@@ -656,8 +725,15 @@ class SidecarMutationResponse(BaseModel):
     durable_watermark: AcceptedEventPayload
 
 
+class SidecarBaseline(StrictModel):
+    notes: str = ""
+    tags: list[str] = Field(default_factory=list)
+    star: StarRating | None = None
+
+
 class SidecarPatch(BaseModel):
     base_version: int | None = None
+    before: SidecarBaseline | None = None
     set_star: StarRating | None = None
     set_notes: str | None = None
     set_tags: list[str] | None = None
@@ -826,6 +902,8 @@ class TableSourceRefreshPayload(BaseModel):
 class TableLaunchStatusPayload(BaseModel):
     source_column: str | None = None
     source_column_id: str | None = None
+    source_publication: str | None = None
+    can_switch_source: bool
     path_column: str | None = None
     path_mode: str
     root_policy: str

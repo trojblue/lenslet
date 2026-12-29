@@ -2,11 +2,25 @@ import { describe, expect, it } from 'vitest'
 import {
   filterDropdownOptions,
   findNextEnabledOption,
+  findOptionByPrefix,
   flattenDropdownOptions,
   getDropdownHighlight,
 } from '../dropdownSearch'
 
 describe('dropdownSearch', () => {
+  it('cycles by initial and refines a typed label without selecting a disabled entry', () => {
+    const choices = [
+      { value: 'c0', label: 'Confidence 0', disabled: true },
+      { value: 'c1', label: 'Color' },
+      { value: 'c2', label: 'Confidence' },
+    ]
+    expect(findOptionByPrefix(choices, null, 'c')?.value).toBe('c1')
+    expect(findOptionByPrefix(choices, 'c1', 'co')?.value).toBe('c1')
+    expect(findOptionByPrefix(choices, 'c1', 'con')?.value).toBe('c2')
+    expect(findOptionByPrefix(choices, 'c2', 'c')?.value).toBe('c1')
+    expect(findOptionByPrefix(choices, 'c2', 'z')).toBeUndefined()
+  })
+
   it('matches labels, values, and keywords with all query tokens', () => {
     const result = filterDropdownOptions([
       { value: 'metric:l0p_style_family', label: 'Style family', keywords: ['l0p_style_family'] },

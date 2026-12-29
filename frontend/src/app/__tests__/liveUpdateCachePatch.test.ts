@@ -54,6 +54,7 @@ function makeBrowseQueryPages(items: BrowseItemPayload[]) {
       path: '/shots',
       generated_at: '2026-03-07T00:00:00Z',
       generation_token: 'gen',
+      order_token: 'order',
       request_token: 'req',
       scope_total: items.length,
       filtered_total: items.length,

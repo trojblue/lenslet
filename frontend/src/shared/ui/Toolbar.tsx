@@ -2,12 +2,12 @@ import { MediaNavigation, MediaZoom } from './MediaControls'
 import FitImageButton from './FitImageButton'
 import type { ViewerZoom } from '../../lib/imageTransform'
 import { usePopoverDismiss } from '../hooks/usePopoverDismiss'
-import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef } from 'react'
-import { Calculator, ChartColumn, Check, FolderTree, LayoutGrid, ListChecks, Menu, PanelLeft, PanelRight, RefreshCw, Search, SearchCheck, X } from 'lucide-react'
+import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
+import { Calculator, ChartColumn, Check, Ellipsis, FolderTree, LayoutGrid, ListChecks, Menu, PanelLeft, PanelRight, RefreshCw, Search, SearchCheck, X } from 'lucide-react'
 import GalleryScope, { type GalleryNavigation } from './toolbar/GalleryScope'
 import SearchField, { useSearchFocus } from './toolbar/SearchField'
 import SyncIndicator, { type SyncIndicatorData } from './SyncIndicator'
-import type { ViewMode } from '../../lib/types'
+import type { ContextMenuAnchor, SortTerm, ViewerPosition, ViewMode } from '../../lib/types'
 import { LAYOUT_MEDIA_QUERIES } from '../../lib/breakpoints'
 import { useMediaQuery } from '../hooks/useMediaQuery'
 import SortControls, { type SortControlsProps } from './toolbar/SortControls'
@@ -53,13 +53,17 @@ function PanelButton({ tool, open = false, onToggle, compact = false }: {
   )
 }
 
-export interface ToolbarProps extends Omit<SortControlsProps, 'disabled' | 'drawer'> {
+export interface ToolbarProps extends Omit<SortControlsProps, 'disabled' | 'drawer' | 'draft'> {
   rootRef?: React.RefObject<HTMLDivElement>
   viewerNameRef?: React.Ref<HTMLDivElement>
+  onViewerActions?: (anchor: ContextMenuAnchor) => void
+  viewerMenuOpen?: boolean
   focusSearchRef?: React.Ref<() => void>
   onSearch: (q: string) => void
   onSubmitSearch: (input: HTMLInputElement) => void
   viewerActive?: boolean
+  viewerPreview?: boolean
+  viewerPosition?: ViewerPosition
   backLabel?: string
   onBack?: () => void
   zoom?: ViewerZoom | null
@@ -106,10 +110,14 @@ export interface ToolbarProps extends Omit<SortControlsProps, 'disabled' | 'draw
 export default function Toolbar({
   rootRef,
   viewerNameRef,
+  onViewerActions,
+  viewerMenuOpen,
   focusSearchRef,
   onSearch,
   onSubmitSearch,
   viewerActive,
+  viewerPreview,
+  viewerPosition,
   backLabel = 'Back to grid',
   onBack,
   zoom,
@@ -226,9 +234,11 @@ export default function Toolbar({
     drawerToggle.current?.focus({ preventScroll: true })
   }
 
+  // The same unfinished order can move between the toolbar and drawer.
+  const draft = useState<SortTerm[]>()
   const sortControls = {
     sortSpec, pendingSort, tableOrder, metricKeys, metricDisplayNames, onSortChange, similarityActive,
-    disabled: similarityPending,
+    disabled: similarityPending, draft,
   }
   const starsInFilterList = starsInFilter ?? []
   const totalFilterCount = getTotalFilterCount(filterCount, starsInFilterList.length)
@@ -308,7 +318,31 @@ export default function Toolbar({
             next={canNextImage ? onNextImage : undefined}
           />
         )}
-        {viewerActive && <div ref={viewerNameRef} className="media-name-slot" />}
+        {viewerActive && (
+          <div className="viewer-caption">
+            {viewerPosition === 'outside' ? (
+              <span className="viewer-progress"><span>Outside results</span></span>
+            ) : viewerPosition && (
+              <button type="button" className="viewer-progress" data-image-navigation
+                data-total={viewerPosition.total.toLocaleString()}
+                aria-label={navigation?.onGoToPosition
+                  ? `Go to position${viewerPosition.previousOrder ? ' in previous order' : ''}, image ${viewerPosition.current.toLocaleString()} of ${viewerPosition.total.toLocaleString()}`
+                  : undefined}
+                aria-haspopup="dialog" aria-keyshortcuts="G"
+                aria-disabled={!navigation?.onGoToPosition || undefined}
+                tabIndex={navigation?.onGoToPosition ? undefined : -1}
+                title={viewerPosition.previousOrder
+                  ? 'These positions follow the previous order. Return to the grid for the new order.'
+                  : navigation?.onGoToPosition ? 'Go to position (G)' : undefined}
+                onClick={navigation?.onGoToPosition}>
+                <span>{viewerPosition.previousOrder && <small>Previous order</small>}
+                  <span className="sr-only">Image </span><b>{viewerPosition.current.toLocaleString()}</b>
+                  {' of '}{viewerPosition.total.toLocaleString()}</span>
+              </button>
+            )}
+            <div ref={viewerNameRef} className="media-name-slot" />
+          </div>
+        )}
       </div>
 
       <div className="toolbar-center">
@@ -328,9 +362,14 @@ export default function Toolbar({
             />
             <MediaZoom
               actual={zoom?.actual}
+              preview={viewerPreview}
               toggleActualSize={zoom && onZoomPercentChange ? () => onZoomPercentChange(zoom.actual ? 'fit' : 100) : undefined}
             >
-              <FitImageButton percent={zoom?.percent ?? null} onFit={() => onZoomPercentChange?.('fit')} />
+              <FitImageButton
+                percent={zoom?.percent ?? null}
+                preview={viewerPreview}
+                onFit={() => onZoomPercentChange?.('fit')}
+              />
             </MediaZoom>
           </>
         ) : (
@@ -377,6 +416,15 @@ export default function Toolbar({
               <PanelButton tool="inspector" open={rightOpen} onToggle={onToggleRight} compact />
             )}
           </div>
+        )}
+        {viewerActive && (
+          <button type="button" className="viewer-actions gallery-tool" aria-label="Image actions"
+            title="Download original or copy image link" aria-haspopup="menu"
+            aria-expanded={!!viewerMenuOpen} disabled={!onViewerActions}
+            data-toolbar-control="viewer-actions"
+            onClick={event => onViewerActions?.({ trigger: event.currentTarget })}>
+            <Ellipsis size={17} aria-hidden />
+          </button>
         )}
         {topToolbarActionsVisible && (
           <div className="toolbar-panels" role="group" aria-label="Panels">

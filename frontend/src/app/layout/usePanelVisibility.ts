@@ -13,12 +13,17 @@ function panelLayout(width: number, height: number) {
   return width <= sizes.narrowMaxWidth ? 'single' : 'docked'
 }
 
-// Folder commands render outside the pane. Keep the opener visible for
-// dismissal while the keyboard stays on the current command.
+// A popup can own focus outside its pane. Keep the opener visible without
+// taking focus from a folder command, dropdown list or search field.
 function panelOrigin(control: Element | null) {
-  return control?.closest('.context-menu-panel')
-    ? document.querySelector('.tree-row:has(.tree-row-action-btn[aria-expanded="true"])')
-    : control
+  const popup = control?.closest('.dropdown-panel')
+  if (!popup) return control
+  if (popup.matches('.context-menu-panel')) {
+    return document.querySelector('.tree-row:has(.tree-row-action-btn[aria-expanded="true"])')
+  }
+  const listId = popup.querySelector('[role="listbox"]')?.id
+  if (!listId) return control
+  return document.querySelector(`[aria-haspopup="listbox"][aria-controls="${CSS.escape(listId)}"]`) ?? control
 }
 
 function activePanelControl(action: 'resize' | 'toggle'): PanelFocus | null {

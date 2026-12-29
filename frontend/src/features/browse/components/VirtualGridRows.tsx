@@ -1,7 +1,10 @@
 import React, { type CSSProperties, type Key } from 'react'
 import type { ImageLabel } from '../../../lib/imageLabels'
 import type { BrowseItemPayload } from '../../../lib/types'
+import { ThumbnailPriorityContext } from '../hooks/useThumbnailResource'
 import { rowThumbnailPriority, type VisibleRowRange } from '../model/virtualGridPrefetch'
+import { thumbnailSize } from '../model/thumbnailSize'
+import { paintedRowStart } from '../model/virtualGridSession'
 import { createGridTabStop } from '../model/gridFocus'
 import type { VirtualGridLayout } from '../model/virtualGridLayout'
 import GalleryCell, { type CaptionOrder, type CellActions } from './GalleryCell'
@@ -13,13 +16,14 @@ type VirtualGridVirtualRow = {
 }
 
 type VirtualGridRowItem = {
-  item: BrowseItemPayload
+  originalIndex: number
   displayW: number
   displayH: number
   fit?: 'contain'
 }
 
 type VirtualGridRowsProps = CellActions & {
+  origin: number
   imageLabel: ImageLabel
   virtualRows: readonly VirtualGridVirtualRow[]
   layout: VirtualGridLayout
@@ -27,7 +31,9 @@ type VirtualGridRowsProps = CellActions & {
   gap: number
   visibleRange: VisibleRowRange | null
   suppressSelectionHighlight: boolean
-  focused: string | null
+  tabStopPath: string | null
+  demandPath: string | null
+  menuPath?: string
   selectedSet: ReadonlySet<string>
   selectionOrderByPath: ReadonlyMap<string, number>
   recentlyUpdated?: ReadonlyMap<string, string>
@@ -63,8 +69,8 @@ function getRowItems({
 
   const start = rowIndex * layout.columns
   return {
-    items: items.slice(start, start + layout.columns).map((item) => ({
-      item,
+    items: items.slice(start, start + layout.columns).map((_, index) => ({
+      originalIndex: start + index,
       displayW: layout.cellW,
       displayH: layout.mediaH,
     })),
@@ -110,6 +116,7 @@ function getRowLayoutStyle({
 }
 
 export default function VirtualGridRows({
+  origin,
   imageLabel,
   virtualRows,
   layout,
@@ -117,7 +124,9 @@ export default function VirtualGridRows({
   gap,
   visibleRange,
   suppressSelectionHighlight,
-  focused,
+  tabStopPath,
+  demandPath,
+  menuPath,
   selectedSet,
   selectionOrderByPath,
   recentlyUpdated,
@@ -134,20 +143,22 @@ export default function VirtualGridRows({
   React.useLayoutEffect(() => { actions.current = handlers })
 
   const [tabStop] = React.useState(createGridTabStop)
-  const pixelRatio = typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1
+  const pixelRatio = globalThis.devicePixelRatio || 1
 
   return (
     <>
       {virtualRows.map((row) => {
         const rowData = getRowItems({ layout, items, rowIndex: row.index })
         if (!rowData) return null
+        const visible = visibleRange != null
+          && row.index >= visibleRange.startIndex && row.index <= visibleRange.endIndex
         const rowPriority = rowThumbnailPriority(row.index, visibleRange, !suppressSelectionHighlight)
 
         const { className, style } = getRowLayoutStyle({
           layout,
           // Translating a composited row by a fraction of a device pixel
           // blurs both photo and caption. Keep the virtual heights exact.
-          rowStart: Math.round(row.start * pixelRatio) / pixelRatio,
+          rowStart: paintedRowStart(row.start) - origin,
           rowHeight: rowData.height,
           gap,
         })
@@ -160,39 +171,43 @@ export default function VirtualGridRows({
             data-adaptive-image-height={rowData.imageHeight}
             style={style}
           >
-            {rowData.items.map(({ item, displayW, displayH, fit }) => {
-              const selected = selectedSet.has(item.path)
-              const isVisuallySelected = !suppressSelectionHighlight && selected
-              // A viewer can return outside the viewport. Ordinary keyboard
-              // focus only takes priority once its row enters the window.
-              const target = suppressSelectionHighlight
-                ? selectedSet.size === 1 && selected
-                : rowPriority === 'visible' && focused === item.path
-              const selectionOrder = isVisuallySelected && selectedSet.size > 1
-                ? selectionOrderByPath.get(item.path) ?? null : null
-              return (
-                <GalleryCell
-                  key={item.path}
-                  item={item}
-                  label={imageLabel(item.path)}
-                  displayW={displayW}
-                  displayH={displayH}
-                  fit={fit}
-                  adaptive={layout.mode === 'adaptive'}
-                  selected={isVisuallySelected}
-                  selectionOrder={selectionOrder}
-                  recentUpdateKey={recentlyUpdated?.get(item.path) ?? null}
-                  tabStop={focused === item.path ? tabStop : undefined}
-                  pauseThumbnails={pauseThumbnails}
-                  priority={target ? 'demand' : rowPriority}
-                  highlight={highlight}
-                  multiSelectMode={multiSelectMode}
-                  captionOrder={captionOrder}
-                  showMagnifier={showMagnifier}
-                  actions={actions}
-                />
-              )
-            })}
+            <ThumbnailPriorityContext.Provider value={rowPriority}>
+              {rowData.items.map(({ originalIndex, displayW, displayH, fit }) => {
+                // Geometry belongs to the order. Labels and annotations stay live.
+                const item = items[originalIndex]
+                const selected = selectedSet.has(item.path)
+                const isVisuallySelected = !suppressSelectionHighlight && selected
+                // A viewer can return outside the viewport. Ordinary keyboard
+                // focus only takes priority once its row enters the window.
+                const target = (suppressSelectionHighlight || visible) && demandPath === item.path
+                const selectionOrder = isVisuallySelected && selectedSet.size > 1
+                  ? selectionOrderByPath.get(item.path) ?? null : null
+                return (
+                  <GalleryCell
+                    key={item.path}
+                    item={item}
+                    label={imageLabel(item.path)}
+                    displayW={displayW}
+                    displayH={displayH}
+                    size={thumbnailSize(item, displayW, displayH, fit, pixelRatio)}
+                    fit={fit}
+                    adaptive={layout.mode === 'adaptive'}
+                    selected={isVisuallySelected}
+                    menuOpen={menuPath === item.path}
+                    selectionOrder={selectionOrder}
+                    recentUpdateKey={recentlyUpdated?.get(item.path) ?? null}
+                    tabStop={tabStopPath === item.path ? tabStop : undefined}
+                    pauseThumbnails={pauseThumbnails}
+                    demandThumbnail={target}
+                    highlight={highlight}
+                    multiSelectMode={multiSelectMode}
+                    captionOrder={captionOrder}
+                    showMagnifier={showMagnifier}
+                    actions={actions}
+                  />
+                )
+              })}
+            </ThumbnailPriorityContext.Provider>
           </div>
         )
       })}

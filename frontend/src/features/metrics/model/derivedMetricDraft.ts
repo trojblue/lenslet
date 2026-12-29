@@ -6,10 +6,9 @@ import type {
   DerivedMetricNumericTerm,
   DerivedMetricSpec,
 } from '../../../lib/types'
+import { DERIVED_METRIC_PREFIX, isDerivedMetricKey } from '../../../lib/metrics'
 import {
-  DERIVED_METRIC_PREFIX,
   evaluateDerivedMetric,
-  isDerivedMetricKey,
   type DerivedMetricEvaluation,
 } from './derivedMetric'
 
@@ -132,16 +131,23 @@ export function createDerivedMetricDraft(
     id: DEFAULT_DERIVED_METRIC_ID,
     name: DEFAULT_DERIVED_METRIC_NAME,
     intercept: '0',
-    numericTerms: metricKeys[0]
-      ? [{ key: metricKeys[0], weight: DEFAULT_WEIGHT, missing: 'invalid', zNormalize: false }]
-      : [],
+    numericTerms: metricKeys.length ? [createNumericDraftTerm(metricKeys)] : [],
     categoricalTerms: [],
   }
 }
 
-export function createNumericDraftTerm(metricKeys: readonly string[]): DerivedMetricNumericDraftTerm {
+// Defaults follow menu order. Repetition is valid, e.g. a raw and a normalized term.
+function preferUnused(options: readonly string[], used: string[]): string {
+  const selected = new Set(used)
+  return options.find(option => !selected.has(option)) ?? options[0] ?? ''
+}
+
+export function createNumericDraftTerm(
+  metricKeys: readonly string[],
+  terms: readonly DerivedMetricNumericDraftTerm[] = [],
+): DerivedMetricNumericDraftTerm {
   return {
-    key: metricKeys[0] ?? '',
+    key: preferUnused(metricKeys, terms.map(term => term.key)),
     weight: DEFAULT_WEIGHT,
     missing: 'invalid',
     zNormalize: false,
@@ -151,13 +157,23 @@ export function createNumericDraftTerm(metricKeys: readonly string[]): DerivedMe
 export function createCategoricalDraftTerm(
   categoricalKeys: readonly string[],
   categoricalValuesByKey: ReadonlyMap<string, readonly string[]>,
+  terms: readonly DerivedMetricCategoricalDraftTerm[] = [],
 ): DerivedMetricCategoricalDraftTerm {
-  const key = categoricalKeys[0] ?? ''
+  const key = preferUnused(categoricalKeys, terms.map(term => term.key))
   return {
     key,
-    value: categoricalValuesByKey.get(key)?.[0] ?? '',
+    value: suggestBonusValue(key, categoricalValuesByKey, terms),
     weight: DEFAULT_WEIGHT,
   }
+}
+
+export function suggestBonusValue(
+  key: string,
+  valuesByKey: ReadonlyMap<string, readonly string[]>,
+  terms: readonly DerivedMetricCategoricalDraftTerm[],
+): string {
+  const used = terms.filter(term => term.key === key).map(term => term.value.trim())
+  return preferUnused(valuesByKey.get(key) ?? [], used)
 }
 
 export function derivedFacetFieldsFromDraft(draft: DerivedMetricDraft): BrowseFacetFields {
@@ -373,7 +389,7 @@ export function applyDerivedMetricFormulaCode(
 }
 
 export function evaluateDerivedMetricDraft(
-  draft: DerivedMetricDraft,
+  build: DerivedMetricDraftBuild,
   params: {
     items: BrowseItemPayload[]
     metricKeys: readonly string[]
@@ -381,7 +397,6 @@ export function evaluateDerivedMetricDraft(
     rankDisabledReason?: string | null
   },
 ): DerivedMetricDraftRankState {
-  const build = buildDerivedMetricSpecFromDraft(draft)
   if (!build.spec) {
     return {
       disabledReason: Object.values(build.errors)[0] ?? 'Score definition is invalid.',
@@ -402,6 +417,15 @@ export function evaluateDerivedMetricDraft(
   if (evaluation.status === 'invalid') return { disabledReason: evaluation.invalidReasons[0] ?? 'Score definition is invalid.', evaluation }
   if (evaluation.validCount <= 0) return { disabledReason: 'Score has no valid values.', evaluation }
   return { disabledReason: null, evaluation }
+}
+
+/** A partial list can suggest a spelling, never invalidate a literal bonus. */
+export function suggestCategoricalCase(value: string, known: readonly string[]): string | undefined {
+  const typed = value.trim()
+  if (!typed || known.includes(typed)) return
+  const folded = typed.toLowerCase()
+  const matches = known.filter(option => option.toLowerCase() === folded)
+  return matches.length === 1 ? matches[0] : undefined
 }
 
 export function collectCategoricalValuesByKey(

@@ -1016,6 +1016,60 @@ def test_workspace_dimension_cache_is_namespaced_by_source_column(tmp_path: Path
     assert len(list(dimension_cache_dir.rglob("*.json"))) == 2
 
 
+@pytest.mark.parametrize(
+    ("cache", "probe", "measure_startup", "measure_switch"),
+    [
+        ("workspace", False, False, False),
+        ("workspace", True, True, True),
+        ("source", False, True, False),
+    ],
+)
+def test_table_launch_cache_honors_remote_probe_policy_across_column_switches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cache: str,
+    probe: bool,
+    measure_startup: bool,
+    measure_switch: bool,
+) -> None:
+    _make_image(tmp_path / "local.jpg")
+    parquet_path = tmp_path / "items.parquet"
+    http = "https://images.example.test/cat.jpg"
+    s3 = "s3://images/dog.jpg"
+    alternate = "https://images.example.test/portrait.jpg"
+    _write_parquet(parquet_path, {
+        "path": ["a.jpg", "b.jpg", "c.jpg"],
+        "source": ["local.jpg", http, s3],
+        "alternate": [alternate] * 3,
+    })
+    reads: list[str] = []
+
+    def measure(
+        _self: MediaReadService, source: str, _name: str, *, path: str | None = None,
+    ) -> tuple[tuple[int, int], int]:
+        reads.append(source)
+        return ((9, 12) if source == alternate else (18, 16)), 123
+
+    monkeypatch.setattr(MediaReadService, "remote_header_info", measure)
+    storage = prepare_table_launch(TableLaunchRequest(
+        parquet_path=parquet_path,
+        base_dir=str(tmp_path),
+        source_column="source",
+        path_column="path",
+        cache_dimensions=cache == "source",
+        dimension_cache_dir=tmp_path / "dimensions" if cache == "workspace" else None,
+        skip_dimension_probe=not probe,
+    )).storage
+    assert reads == ([http, s3] if measure_startup else [])
+    assert storage.row_dimensions() == [(8, 6)] + [(18, 16) if measure_startup else (0, 0)] * 2
+    reads.clear()
+    storage.switch_source_column("alternate")
+    assert reads == ([alternate] if measure_switch else [])
+    assert storage.row_dimensions() == [(9, 12) if measure_switch else (0, 0)] * 3
+    assert storage.load_dimensions("/a.jpg") == (9, 12)
+    assert reads == [alternate]
+
+
 def test_prepare_table_launch_caches_extensionless_remote_dimensions(
     tmp_path: Path,
     monkeypatch,
@@ -1026,9 +1080,9 @@ def test_prepare_table_launch_caches_extensionless_remote_dimensions(
 
     monkeypatch.setattr(TableStorage, "_source_header_is_image", lambda self, source: True)
     monkeypatch.setattr(
-        TableStorage,
-        "_get_remote_header_info",
-        lambda self, url, name: ((21, 13), 456),
+        MediaReadService,
+        "remote_header_info",
+        lambda self, url, name, *, path=None: ((21, 13), 456),
     )
 
     launch_result = prepare_table_launch(

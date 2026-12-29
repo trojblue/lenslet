@@ -1,27 +1,48 @@
-import { useCallback, useState, type MutableRefObject } from 'react'
+import { useState } from 'react'
 import {
   MouseSensor,
   TouchSensor,
   useSensor,
   useSensors,
+  type CollisionDetection,
   type DndContextProps,
   type DragEndEvent,
   type DragOverEvent,
   type DragStartEvent,
+  type Modifier,
 } from '@dnd-kit/core'
 import { getEventCoordinates } from '@dnd-kit/utilities'
 import type { RankingBoardState } from '../model/board'
 import {
-  UNRANKED_CONTAINER_ID,
+  dropIndex,
   findContainerForImage,
   itemsForContainer,
   parseContainerId,
   rankIndexForContainerId,
   type RankingContainerId,
 } from '../model/containers'
-import type { InstanceSession } from '../model/session'
-import type { RankingInstance } from '../types'
 import type { MoveRankOptions } from './useRankingSession'
+
+// Keep the photo clear of both the fingertip and the rank under it. An
+// enlarged tray thumbnail can otherwise cover several entire rank columns.
+const previewSize = 72
+const positionPreview: Modifier = ({ activatorEvent, transform }) => {
+  const start = activatorEvent && getEventCoordinates(activatorEvent)
+  if (!start) return transform
+  const x = start.x + transform.x
+  const y = start.y + transform.y
+  const gap = activatorEvent.type === 'touchstart' ? 32 : 14
+  return {
+    ...transform,
+    x: Math.max(4, Math.min(x - previewSize / 2, window.innerWidth - previewSize - 4)),
+    y: Math.max(4, y - previewSize - gap),
+  }
+}
+const overlay = {
+  modifiers: [positionPreview],
+  style: { top: 0, left: 0, width: previewSize, height: previewSize, pointerEvents: 'none' as const },
+  dropAnimation: null,
+}
 
 function destinationName(over: DragOverEvent['over']) {
   const id = over?.data.current?.containerId as RankingContainerId | undefined
@@ -48,132 +69,84 @@ export const rankingDragAccessibility: DndContextProps['accessibility'] = {
 }
 
 type UseRankingDragParams = {
-  currentInstance: RankingInstance | null
-  currentSession: InstanceSession | null
+  board: RankingBoardState
   moveCurrentImageToRank: (
     imageId: string,
     rankIndex: number | null,
     options?: MoveRankOptions,
   ) => void
   selectCurrentImage: (imageId: string) => void
-  sessionsRef: MutableRefObject<Record<string, InstanceSession>>
 }
 
 export function useRankingDrag({
-  currentInstance,
-  currentSession,
+  board,
   moveCurrentImageToRank,
   selectCurrentImage,
-  sessionsRef,
 }: UseRankingDragParams) {
   const [activeDragImageId, setActiveDragImageId] = useState<string | null>(null)
   const [dragOverContainerId, setDragOverContainerId] = useState<RankingContainerId | null>(null)
-  const clearDragState = useCallback(() => {
+
+  function clearDragState() {
     setDragOverContainerId(null)
     setActiveDragImageId(null)
-  }, [])
+  }
 
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: { distance: 5 } }),
     useSensor(TouchSensor, { activationConstraint: { delay: 240, tolerance: 6 } }),
   )
 
-  const resolveContainerId = useCallback(
-    (board: RankingBoardState, rawId: string | null): RankingContainerId | null => {
-      if (!rawId) return null
-      const parsedContainer = parseContainerId(rawId, board.rankColumns.length)
-      if (parsedContainer) return parsedContainer
-      return findContainerForImage(board, rawId)
-    },
-    [],
-  )
+  // Hidden ranks can overlap the tray and vice versa. Hit-test the visible
+  // panel, then use dnd-kit's original slots as the cards slide aside.
+  const targets: CollisionDetection = ({ active, pointerCoordinates: point, droppableRects }) => {
+    if (!point) return []
+    const hit = document.elementFromPoint(point.x, point.y)
+    const column = hit?.closest<HTMLElement>('[data-ranking-container]')
+    const containerId = parseContainerId(column?.dataset.rankingContainer ?? '', board.rankColumns.length)
+    if (!containerId) return []
 
-  const handleDragStart = useCallback(
-    (event: DragStartEvent) => {
-      if (!currentSession) return
-      const activeId = String(event.active.id)
-      if (!findContainerForImage(currentSession.board, activeId)) return
-      setActiveDragImageId(activeId)
-      selectCurrentImage(activeId)
-    },
-    [currentSession, selectCurrentImage],
-  )
+    const items = itemsForContainer(board, containerId)
+    const targetInsertIndex = hit?.closest('.ranking-column-cards')
+      ? dropIndex(containerId, items, String(active.id), point, droppableRects)
+      : items.length
+    const id = items[targetInsertIndex] ?? containerId
+    return [{ id, data: { containerId, targetInsertIndex } }]
+  }
 
-  const handleDragOver = useCallback(
-    (event: DragOverEvent) => {
-      if (!currentInstance) return
-      const current = sessionsRef.current[currentInstance.instance_id]
-      if (!current) return
-      const overId = event.over ? String(event.over.id) : null
-      setDragOverContainerId(resolveContainerId(current.board, overId))
-    },
-    [currentInstance, resolveContainerId, sessionsRef],
-  )
+  function handleDragStart({ active }: DragStartEvent) {
+    const id = String(active.id)
+    if (!findContainerForImage(board, id)) return
+    setActiveDragImageId(id)
+    selectCurrentImage(id)
+  }
 
-  const handleDragEnd = useCallback(
-    (event: DragEndEvent) => {
-      if (!currentInstance) {
-        clearDragState()
-        return
-      }
-      const current = sessionsRef.current[currentInstance.instance_id]
-      clearDragState()
-      if (!current || !event.over) return
+  function handleDragOver({ over }: DragOverEvent) {
+    setDragOverContainerId(over?.data.current?.containerId ?? null)
+  }
 
-      const activeId = String(event.active.id)
-      const overId = String(event.over.id)
-      const board = current.board
-      const activeContainerId = resolveContainerId(board, activeId)
-      const overContainerId = resolveContainerId(board, overId)
-      if (!activeContainerId || !overContainerId) return
-
-      const activeItems = itemsForContainer(board, activeContainerId)
-      const activeIndex = activeItems.indexOf(activeId)
-      if (activeIndex < 0) return
-
-      const overItems = itemsForContainer(board, overContainerId)
-      if (
-        activeContainerId === overContainerId &&
-        overId === overContainerId &&
-        activeIndex === activeItems.length - 1
-      ) {
-        return
-      }
-      let targetInsertIndex: number
-      if (overId === overContainerId) {
-        targetInsertIndex = overItems.length
-      } else {
-        const overIndex = overItems.indexOf(overId)
-        if (overIndex < 0) return
-        if (activeContainerId === overContainerId) {
-          if (activeIndex === overIndex) return
-          targetInsertIndex = overIndex
-        } else {
-          // The dragged thumbnail can be much larger than its destination.
-          // Decide before/after from the pointer, independent of the grab offset.
-          const start = getEventCoordinates(event.activatorEvent)
-          const rect = event.over.rect
-          const after = start && (overContainerId === UNRANKED_CONTAINER_ID
-            ? start.x + event.delta.x > rect.left + rect.width / 2
-            : start.y + event.delta.y > rect.top + rect.height / 2)
-          targetInsertIndex = overIndex + (after ? 1 : 0)
-        }
-      }
-
-      moveCurrentImageToRank(activeId, rankIndexForContainerId(overContainerId), {
-        targetInsertIndex,
-      })
-    },
-    [clearDragState, currentInstance, moveCurrentImageToRank, resolveContainerId, sessionsRef],
-  )
+  function handleDragEnd({ active, collisions }: DragEndEvent) {
+    clearDragState()
+    // Commit the same slot used for the preview. Event delta includes
+    // auto-scroll, so adding it to the starting pointer can miss the slot.
+    const drop = collisions?.[0]?.data
+    if (!drop) return
+    moveCurrentImageToRank(String(active.id), rankIndexForContainerId(drop.containerId), {
+      targetInsertIndex: drop.targetInsertIndex,
+    })
+  }
 
   return {
     activeDragImageId,
+    // Scroll at a panel edge. Crossing the divider should not scroll the
+    // source list, which dnd-kit otherwise uses when there is no target.
+    autoScroll: { enabled: !!dragOverContainerId, threshold: { x: 0.08, y: 0.08 }, interval: 20 },
     clearDragState,
     dragOverContainerId,
     handleDragEnd,
     handleDragOver,
     handleDragStart,
+    overlay,
     sensors,
+    targets,
   }
 }

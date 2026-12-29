@@ -135,7 +135,10 @@ def test_comparison_keeps_one_image_column_during_switch(
             {"path": "a.png", "original": "red.png", "alternate": "blue.png"},
             {"path": "b.png", "original": "blue.png", "alternate": "red.png"},
         ],
-        options=TableAppOptions(base_dir=str(tmp_path), source_column="original", path_column="path"),
+        options=TableAppOptions(
+            base_dir=str(tmp_path), source_column="original", path_column="path",
+            trusted_write_origins=("http://test",),
+        ),
     )
     started, release = Event(), Event()
     read_bytes = TableStorage.read_bytes
@@ -153,7 +156,7 @@ def test_comparison_keeps_one_image_column_during_switch(
 
     async def check() -> None:
         async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test",
+            transport=httpx.ASGITransport(app=app), base_url="http://test", headers={"Origin": "http://test"},
         ) as client:
             payload = _export_payload(output_format=fmt)
             pending = asyncio.create_task(client.post("/export-comparison", json=payload))

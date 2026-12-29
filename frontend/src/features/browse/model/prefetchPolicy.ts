@@ -1,8 +1,27 @@
-export const VIEWER_FILE_PREFETCH_OFFSETS = [-2, -1, 1, 2] as const
+import { networkHints } from '../../../lib/networkHints'
+
+export const VIEWER_FILE_PREFETCH_OFFSETS = [1, -1, 2, -2] as const
 export const COMPARE_FILE_PREFETCH_OFFSETS = [-2, -1, 0, 1, 2, 3] as const
 
 export const MAX_VIEWER_FILE_PREFETCH = VIEWER_FILE_PREFETCH_OFFSETS.length
 export const MAX_COMPARE_FILE_PREFETCH = COMPARE_FILE_PREFETCH_OFFSETS.length
+
+// A viewer window has four neighbors. Spend at most 4 MiB of reported
+// original bytes and never probe a source just to discover its size.
+const MAX_VIEWER_ORIGINAL_BYTES = 1024 * 1024
+
+export function canPrefetchMedia(connection = networkHints()): boolean {
+  return !connection?.saveData && !['slow-2g', '2g', '3g'].includes(connection?.effectiveType ?? '')
+}
+
+export function canPrefetchViewerFile(
+  context: 'viewer' | 'preview',
+  size = 0,
+  connection = networkHints(),
+): boolean {
+  if (!canPrefetchMedia(connection)) return false
+  return context === 'preview' || (Number.isSafeInteger(size) && size > 0 && size <= MAX_VIEWER_ORIGINAL_BYTES)
+}
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max)
@@ -28,12 +47,10 @@ function collectPrefetchPaths(
 
 export function getViewerFilePrefetchPaths(
   itemPaths: readonly string[],
-  viewerPath: string | null,
+  index: number,
 ): string[] {
-  if (!viewerPath) return []
-  const idx = itemPaths.indexOf(viewerPath)
-  if (idx < 0) return []
-  return collectPrefetchPaths(itemPaths, idx, VIEWER_FILE_PREFETCH_OFFSETS)
+  if (index < 0 || index >= itemPaths.length) return []
+  return collectPrefetchPaths(itemPaths, index, VIEWER_FILE_PREFETCH_OFFSETS)
 }
 
 export function getCompareFilePrefetchPaths(

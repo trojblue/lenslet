@@ -8,13 +8,14 @@ import {
   createNumericDraftTerm,
   derivedFacetFieldsFromDraft,
   derivedMetricEditorResetToken,
+  suggestBonusValue,
   type DerivedMetricCategoricalDraftTerm,
   type DerivedMetricDraft,
   type DerivedMetricFormulaDiagnostics,
 } from '../model/derivedMetricDraft'
 
 type Row = { rowId: number }
-type Bonus = DerivedMetricCategoricalDraftTerm & { chooseFirst?: boolean }
+type Bonus = DerivedMetricCategoricalDraftTerm & { chooseValue?: boolean }
 type Formula = { text: string; diagnostics?: DerivedMetricFormulaDiagnostics }
 
 function sameFields(a: { key: string }[], b: { key: string }[]) {
@@ -71,12 +72,12 @@ export function useDerivedScoreDraft({
     // A restored or cleared score changes the draft before paint without
     // unmounting the focused controls or discarding settled previews.
     setEditor(initial(draft))
-  } else if (draft.categoricalTerms.some((term) => term.chooseFirst && categoricalValues.get(term.key)?.[0])) {
-    // A newly requested field can arrive after Add. Choose its first known
-    // value before paint, without overriding a value the user entered or cleared.
+  } else if (draft.categoricalTerms.some((term) => term.chooseValue && categoricalValues.get(term.key)?.[0])) {
+    // A requested field can arrive after Add. Use the same default before
+    // paint, without overriding a value the user entered or cleared.
     const categoricalTerms = draft.categoricalTerms.map((term) => {
-      const value = term.chooseFirst && categoricalValues.get(term.key)?.[0]
-      return value ? { ...term, value, chooseFirst: false } : term
+      const value = term.chooseValue && suggestBonusValue(term.key, categoricalValues, draft.categoricalTerms)
+      return value ? { ...term, value, chooseValue: false } : term
     })
     setEditor({ ...editor, draft: { ...draft, categoricalTerms } })
   }
@@ -108,15 +109,15 @@ export function useDerivedScoreDraft({
   }
 
   function addNumericTerm() {
-    const numericTerms = [...draft.numericTerms, createNumericDraftTerm(metricKeys)]
+    const numericTerms = [...draft.numericTerms, createNumericDraftTerm(metricKeys, draft.numericTerms)]
     setDraft({ ...draft, numericTerms: rows(numericTerms, draft.numericTerms) })
   }
 
   function addCategoricalTerm() {
-    const bonus = createCategoricalDraftTerm(categoricalKeys, categoricalValues)
+    const bonus = createCategoricalDraftTerm(categoricalKeys, categoricalValues, draft.categoricalTerms)
     const categoricalTerms = [
       ...draft.categoricalTerms,
-      { ...bonus, chooseFirst: !bonus.value },
+      { ...bonus, chooseValue: !bonus.value },
     ]
     setDraft({ ...draft, categoricalTerms: rows(categoricalTerms, draft.categoricalTerms) })
   }
@@ -125,8 +126,8 @@ export function useDerivedScoreDraft({
     if (patch.key !== undefined && patch.key === draft.categoricalTerms[index]?.key) return
     const categoricalTerms = draft.categoricalTerms.map((term, position) => {
       if (position !== index) return term
-      if (patch.key !== undefined) return { ...term, key: patch.key, value: '', chooseFirst: true }
-      return { ...term, ...patch, chooseFirst: patch.value === undefined && term.chooseFirst }
+      if (patch.key !== undefined) return { ...term, key: patch.key, value: '', chooseValue: true }
+      return { ...term, ...patch, chooseValue: patch.value === undefined && term.chooseValue }
     })
     setDraft({ ...draft, categoricalTerms })
   }

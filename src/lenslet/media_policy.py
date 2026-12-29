@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 from urllib.parse import ParseResult, urlparse
 
@@ -46,43 +46,45 @@ class OriginalMediaPolicy:
         }
 
 
+_LOCAL_STREAM = OriginalMediaPolicy(
+    mode="local_streaming",
+    source_kind="local",
+    proxy_available=True,
+    direct_allowed_reason="served by backend local file stream",
+    redacted_origin="[local path]",
+)
+
+
 def classify_media_source(source: str | None) -> MediaSourceKind:
-    value = (source or "").strip()
-    if not value:
-        return "unknown"
-    parsed = _safe_urlparse(value)
-    if parsed is None:
-        return "unknown" if _looks_like_url(value) else "local"
-    if parsed.scheme in {"http", "https"} and parsed.netloc:
-        return "http"
-    if parsed.scheme == "s3" and parsed.netloc:
-        return "s3"
-    return "local"
+    return _media_identity(source)[0]
 
 
 def redacted_media_origin(source: str | None) -> str | None:
+    return _media_identity(source)[1]
+
+
+def _media_identity(source: str | None) -> tuple[MediaSourceKind, str | None]:
+    """Classify and redact in a single parse, skipping ordinary file paths."""
     value = (source or "").strip()
     if not value:
-        return None
-    parsed = _safe_urlparse(value)
-    if parsed is None:
-        return "[redacted source]" if _looks_like_url(value) else "[local path]"
+        return "unknown", None
+    if ":" not in value:
+        return "local", "[local path]"
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        if "://" in value:
+            return "unknown", "[redacted source]"
+        return "local", "[local path]"
     if parsed.scheme in {"http", "https"} and parsed.netloc:
         host = parsed.hostname or parsed.netloc
         port = _safe_port(parsed)
         if port is not None:
             host = f"{host}:{port}"
-        return f"{parsed.scheme}://{host}/[redacted]"
+        return "http", f"{parsed.scheme}://{host}/[redacted]"
     if parsed.scheme == "s3" and parsed.netloc:
-        return f"s3://{parsed.netloc}/[redacted]"
-    return "[local path]"
-
-
-def _safe_urlparse(value: str) -> ParseResult | None:
-    try:
-        return urlparse(value)
-    except ValueError:
-        return None
+        return "s3", f"s3://{parsed.netloc}/[redacted]"
+    return "local", "[local path]"
 
 
 def _safe_port(parsed: ParseResult) -> int | None:
@@ -90,10 +92,6 @@ def _safe_port(parsed: ParseResult) -> int | None:
         return parsed.port
     except ValueError:
         return None
-
-
-def _looks_like_url(value: str) -> bool:
-    return "://" in value
 
 
 def build_original_media_policy(
@@ -106,7 +104,7 @@ def build_original_media_policy(
     show_source: bool = True,
     warnings: tuple[str, ...] = (),
 ) -> OriginalMediaPolicy:
-    source_kind = classify_media_source(source)
+    source_kind, origin = _media_identity(source)
     if source_kind == "unknown":
         return OriginalMediaPolicy(
             mode="unsupported",
@@ -117,14 +115,7 @@ def build_original_media_policy(
             warnings=warnings,
         )
     if source_kind == "local" and local_streaming_available:
-        return OriginalMediaPolicy(
-            mode="local_streaming",
-            source_kind=source_kind,
-            proxy_available=True,
-            direct_allowed_reason="served by backend local file stream",
-            redacted_origin=redacted_media_origin(source),
-            warnings=warnings,
-        )
+        return replace(_LOCAL_STREAM, warnings=warnings) if warnings else _LOCAL_STREAM
     if direct_browser_allowed and show_source:
         mode: OriginalMediaPolicyMode = (
             "browser_direct_preferred_with_proxy_fallback"
@@ -136,7 +127,7 @@ def build_original_media_policy(
             source_kind=source_kind,
             proxy_available=proxy_available,
             direct_allowed_reason="explicit media policy allows browser handoff",
-            redacted_origin=redacted_media_origin(source),
+            redacted_origin=origin,
             warnings=warnings,
         )
     if proxy_available:
@@ -145,7 +136,7 @@ def build_original_media_policy(
             source_kind=source_kind,
             proxy_available=True,
             direct_allowed_reason="browser direct handoff is not allowed",
-            redacted_origin=redacted_media_origin(source) if show_source else None,
+            redacted_origin=origin if show_source else None,
             warnings=warnings,
         )
     return OriginalMediaPolicy(
@@ -153,6 +144,6 @@ def build_original_media_policy(
         source_kind=source_kind,
         proxy_available=False,
         direct_allowed_reason="no safe direct or proxy path",
-        redacted_origin=redacted_media_origin(source),
+        redacted_origin=origin,
         warnings=warnings,
     )

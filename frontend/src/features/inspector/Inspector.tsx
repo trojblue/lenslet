@@ -5,8 +5,10 @@ import {
   type CollisionDetection, type DragEndEvent,
 } from '@dnd-kit/core'
 import { SortableContext, sortableKeyboardCoordinates, verticalListSortingStrategy } from '@dnd-kit/sortable'
-import type { BrowseItemPayload, MetricDisplayNames, Sidecar, SortSpec, StarRating } from '../../lib/types'
+import type { BrowseItemPayload, MetricDisplayNames, ScoreProjectionStatus, Sidecar, SortSpec } from '../../lib/types'
 import MediaErrorMessage from '../../shared/ui/MediaErrorMessage'
+import { isDerivedMetricKey } from '../../lib/metrics'
+import { withAppliedScore } from '../metrics/model/derivedMetric'
 import { copyToClipboard } from '../../shared/ui/toolbar/clipboard'
 import {
   buildMetadataPathCopyPayload,
@@ -25,12 +27,14 @@ import {
   buildQuickViewRows,
   shouldShowQuickViewSection,
 } from './model/quickViewFields'
+import { useEditorInterruption } from './hooks/useEditorInterruption'
 import { EmptyInspector } from './sections/EmptyInspector'
 import { InspectorCopyFallback } from './sections/InspectorCopyFallback'
 import { InspectorFilename } from './sections/InspectorFilename'
 import './inspector.css'
 import { INSPECTOR_WIDGETS, type InspectorWidgetContext } from './inspectorWidgets'
 import { resolveCompareMetadataTargets } from './hooks/metadataRequestGuards'
+import { NeighborDetails } from './NeighborDetails'
 import { useInspectorCompareExport } from './hooks/useInspectorCompareExport'
 import { useInspectorCompareMetadata } from './hooks/useInspectorCompareMetadata'
 import { useInspectorSidecarWorkflow } from './hooks/useInspectorSidecarWorkflow'
@@ -67,16 +71,18 @@ interface InspectorProps extends InspectorPresentationProps {
   selectionBlocked?: boolean
   comparePaths?: string[]
   items?: BrowseItemPayload[]
+  nextDetails?: BrowseItemPayload
   presentationScopeKey: string
   presentationResetKey?: string
   sourceKey: string
   visible?: boolean
   canWrite?: boolean
   ratingTarget: React.Ref<InspectorRatingTarget | null>
-  onRate: (value: StarRating) => void
+  onRate: InspectorWidgetContext['basicsProps']['onSelectStar']
   reviewPath: string | null
   onReviewed: () => void
   sortSpec?: SortSpec
+  projectionStatus?: ScoreProjectionStatus
   metricDisplayNames?: MetricDisplayNames | null
   onFindSimilar?: () => void
   embeddingsAvailable?: boolean
@@ -94,6 +100,7 @@ const INSPECTOR_WIDGET_MAP = new Map(
 
 export default function Inspector({
   path,
+  nextDetails,
   imageColumn,
   columnIssue,
   similarityScores,
@@ -117,6 +124,7 @@ export default function Inspector({
   reviewPath,
   onReviewed,
   sortSpec,
+  projectionStatus,
   metricDisplayNames,
   onFindSimilar,
   embeddingsAvailable = false,
@@ -169,10 +177,11 @@ export default function Inspector({
   const comparisonPathsKey = JSON.stringify(presentedComparePaths)
 
   // Get star from item list (optimistic local value) or sidecar
-  const itemStarFromList = useMemo(
-    () => presentedItems.find((i) => i.path === presentedPath)?.star,
+  const presentedRow = useMemo(
+    () => presentedItems.find((i) => i.path === presentedPath),
     [presentedItems, presentedPath],
   )
+  const itemStarFromList = presentedRow?.star
 
 
   const compareTargets = useMemo(
@@ -231,6 +240,7 @@ export default function Inspector({
   })
   const star = pendingStar !== undefined ? pendingStar : itemStarFromList ?? data?.star ?? null
   const [inlineReviewPath, setInlineReviewPath] = useState<string | null>(null)
+  const { onEditorRemoved, editNotice } = useEditorInterruption(visible)
 
   const metaRaw = presentation?.metadata.raw ?? null
   const metaError = presentation?.metadata.error ?? null
@@ -289,7 +299,11 @@ export default function Inspector({
   )
 
   const filename = presentedPath ? galleryPathLabel(presentedPath) : ''
-  const currentItem = presentation?.item ?? presentedItems.find((i) => i.path === presentedPath) ?? null
+  const scoreKey = Object.keys(metricDisplayNames ?? {}).find(isDerivedMetricKey)
+  const currentItem = useMemo(() => {
+    if (!presentation?.item) return presentedRow ?? null
+    return withAppliedScore(presentation.item, presentedRow, scoreKey)
+  }, [presentation?.item, presentedRow, scoreKey])
   const sourceValue = useMemo(() => {
     if (!presentedPath) return ''
     return currentItem?.source ?? presentedPath
@@ -356,7 +370,7 @@ export default function Inspector({
       copyTrigger.current = null
     }
   }, [copyIdentity, presentationResetKey])
-  const copyText = useCallback(async (text: string, onCopied: () => void) => {
+  const copyText = useCallback(async (text: string, onCopied: () => void, isCurrent?: () => boolean) => {
     const trigger = copyTrigger.current
     if (!copyIdentity || !text || !trigger) return
     const focus = document.activeElement
@@ -368,9 +382,10 @@ export default function Inspector({
     const copied = await write
     if (pendingCopy.current !== request) return
     pendingCopy.current = null
+    if (!trigger.isConnected || (isCurrent && !isCurrent())) return
     // Never steal focus back from an editor after a delayed denial.
     if (copied) onCopied()
-    else if (focus === document.activeElement && trigger === copyTrigger.current && trigger.isConnected) {
+    else if (focus === document.activeElement && trigger === copyTrigger.current) {
       setManualCopy({ text, trigger })
     }
   }, [copyIdentity, onActionStart])
@@ -422,8 +437,8 @@ export default function Inspector({
     })
   }, [compareMetaState, normalizedCompareMatrixInputs, compareIncludePilInfo])
 
-  const copyInfo = useCallback((key: string, text: string) => {
-    void copyText(text, () => markInfoCopied(key))
+  const copyInfo = useCallback((key: string, text: string, isCurrent?: () => boolean) => {
+    void copyText(text, () => markInfoCopied(key), isCurrent)
   }, [copyText, markInfoCopied])
 
   const handleToggleShowPilInfo = useCallback(() => {
@@ -518,6 +533,7 @@ export default function Inspector({
       mixedRatings,
       ratingUnavailable: !multi && !!presentation?.sidecarError && itemStarFromList === undefined,
       onSelectStar: onRate,
+      readDecision: () => [star, ...notesState.readDecision()],
       ratingReview,
       onReviewEdits: notesState.showConflictBanner ? () => setInlineReviewPath(presentedPath) : undefined,
       onApplyConflict: retry,
@@ -526,7 +542,15 @@ export default function Inspector({
       sourceValue,
       imageColumn,
       similarityScore: presentation?.similarityScore,
-      sortSpec,
+      // Only the presented projection can confirm that a score is missing.
+      // An unprojected key or a detail response alone cannot.
+      activeMetric: sortSpec?.kind === 'metric' ? {
+        key: sortSpec.key,
+        missing: presentedRow?.metrics?.[sortSpec.key] === null,
+      } : undefined,
+      scoreProjection: scoreKey && projectionStatus && presentedPath === path
+        ? { key: scoreKey, status: projectionStatus }
+        : undefined,
       metricDisplayNames,
       copiedField,
       onCopyInfo: copyInfo,
@@ -563,6 +587,7 @@ export default function Inspector({
     },
     notesProps: {
       ...notesState,
+      onEditorRemoved,
       open: openSections.notes,
       onToggle: toggleNotesSection,
       sortableId: 'notes',
@@ -783,9 +808,19 @@ export default function Inspector({
   return (
     <>
       {panel}
+      {visible && presentedViewer && !columnIssue && (
+        <NeighborDetails
+          key={presentationResetKey}
+          scope={presentationResetKey}
+          path={path}
+          next={nextDetails}
+          metadata={autoloadImageMetadata}
+        />
+      )}
       <div role="status" className="inspector-progress" hidden={!visible}>
         {path && !columnIssue && showLoadingCopy && (metadataPending ? 'Loading metadata…' : 'Loading details…')}
       </div>
+      {editNotice}
     </>
   )
 }

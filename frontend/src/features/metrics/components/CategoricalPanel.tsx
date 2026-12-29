@@ -4,7 +4,7 @@ import {
   collectCategoricalBucketsByKey,
   getCategoricalBuckets,
 } from '../model/categoricalValues'
-import { filteredCountState, type FilteredCountState } from '../model/metricValues'
+import { facetScope, type FacetScope } from '../model/metricValues'
 import {
   facetFieldQueryState,
   resolveFacetFieldState,
@@ -15,13 +15,9 @@ import {
   type FacetSelectionSize,
   type FacetQueryState,
 } from '../model/facetPresentation'
-import {
-  facetSchemaKey,
-  type MetricsFacetDemand,
-  type MetricsFacetDemandAction,
-} from '../model/facetDemand'
+import type { MetricsFacetDemand, MetricsFacetDemandAction } from '../model/facetDemand'
 import Dropdown from '../../../shared/ui/Dropdown'
-import FacetHeading, { FacetViewToggle, type FacetRetry } from './FacetHeading'
+import FacetHeading, { FacetViewToggle, useFacetTitles, type FacetRetry } from './FacetHeading'
 import CategoricalCard from './CategoricalCard'
 import type { FacetPositions } from './FacetOptions'
 import VirtualFieldList from './VirtualFieldList'
@@ -44,14 +40,14 @@ interface CategoricalPanelProps {
   filters: FilterAST
   demand: MetricsFacetDemand['categorical']
   presentationResetKey?: string
+  resultKey?: string
   onChangeValues: (key: string, values: string[] | null) => void
   onDemandAction: (action: MetricsFacetDemandAction) => void
 }
 
 type CategoricalFieldValue = {
-  selectionSize?: FacetSelectionSize
   buckets: ReturnType<typeof getCategoricalBuckets>
-  filteredState: FilteredCountState
+  scope?: FacetScope
 }
 
 export default function CategoricalPanel({
@@ -72,6 +68,7 @@ export default function CategoricalPanel({
   filters,
   demand,
   presentationResetKey = 'default',
+  resultKey = presentationResetKey,
   onChangeValues,
   onDemandAction,
 }: CategoricalPanelProps) {
@@ -86,15 +83,15 @@ export default function CategoricalPanel({
   const filtered = filteredItemsComplete ? filteredItems : filteredFacets
   const bucketsByKey = useMemo(
     () => active && facets
-      ? collectCategoricalBucketsByKey(facets, filtered, selectedItems, scopedCategoricalKeys)
+      ? collectCategoricalBucketsByKey(facets, filtered, scopedCategoricalKeys)
       : new Map(),
-    [active, facets, filtered, selectedItems, scopedCategoricalKeys],
+    [active, facets, filtered, scopedCategoricalKeys],
   )
   const localBucketsByKey = useMemo(
     () => active && populationItemsComplete
-      ? collectCategoricalBucketsByKey(items, filtered, selectedItems, scopedCategoricalKeys)
+      ? collectCategoricalBucketsByKey(items, filtered, scopedCategoricalKeys)
       : new Map(),
-    [active, filtered, items, populationItemsComplete, scopedCategoricalKeys, selectedItems],
+    [active, filtered, items, populationItemsComplete, scopedCategoricalKeys],
   )
   const categoricalOptions = useMemo(() => (
     categoricalKeys.map((key) => ({
@@ -111,7 +108,7 @@ export default function CategoricalPanel({
     if (!active) {
       return {
         state: 'pending',
-        value: { buckets: [], filteredState: 'unknown' },
+        value: { buckets: [] },
       }
     }
     const hasFacet = Object.prototype.hasOwnProperty.call(facets?.categoricals ?? {}, key)
@@ -133,9 +130,8 @@ export default function CategoricalPanel({
         queryState,
       }),
       value: {
-        selectionSize,
         buckets: hasFacet ? facetBuckets : localBuckets,
-        filteredState: filteredCountState(filtered, queryState),
+        scope: facetScope(hasFacet || !populationItemsComplete ? facets : items, filtered, queryState),
       },
     }
   }, [
@@ -145,8 +141,8 @@ export default function CategoricalPanel({
     facets,
     facetsState,
     filtered,
+    items,
     localBucketsByKey,
-    selectionSize,
     populationItemsComplete,
   ])
   const requestedField = useMemo(() => ({
@@ -155,7 +151,7 @@ export default function CategoricalPanel({
   }), [activeCategorical, categoricalFieldValue])
   const { presentation: presentedField, retained } = useFacetFieldPresentation(
     requestedField,
-    presentationResetKey,
+    resultKey,
   )
   const cachedCategoricalKeys = useMemo(() => Array.from(new Set([
     ...scopedCategoricalKeys,
@@ -168,23 +164,14 @@ export default function CategoricalPanel({
   const cachedCategoricalPresentations = useFacetFieldPresentations(
     cachedCategoricalCandidates,
     categoricalKeys,
+    resultKey,
     presentationResetKey,
   )
 
-  const handleVisibleKeysChange = useCallback((keys: string[]) => {
-    if (!keys.length) return
-    onDemandAction({
-      type: 'set-visible-keys',
-      kind: 'categorical',
-      schemaKey: facetSchemaKey(categoricalKeys),
-      schemaRevision: demand.schemaRevision,
-      keys,
-    })
-  }, [categoricalKeys, demand.schemaRevision, onDemandAction])
+  const titleFor = useFacetTitles(demand.showAll, categoricalOptions)
 
   const renderCategoricalCard = (
     key: string,
-    showTitle = false,
     field = categoricalFieldValue(key),
     fieldRetained = false,
     requestedKey = fieldRetained ? activeCategorical : key,
@@ -203,12 +190,13 @@ export default function CategoricalPanel({
         <CategoricalCard
           categoricalKey={key}
           positions={positions}
-          selectionSize={field.value.selectionSize}
+          selectionSize={selectionSize}
+          selectedItems={selectedItems}
           buckets={field.value.buckets}
           filters={filters}
           onChangeValues={onChangeValues}
-          showTitle={showTitle}
-          filteredState={field.value.filteredState}
+          title={titleFor(key)}
+          scope={field.value.scope}
           state={field.state}
         />
       </div>
@@ -225,8 +213,9 @@ export default function CategoricalPanel({
         <FacetHeading title={demand.showAll ? 'Categories' : 'Category'} folder={populationFolder} retry={retry}>
           <FacetViewToggle
             kind="categorical"
-            count={categoricalKeys.length}
-            showAll={demand.showAll}
+            fields={categoricalKeys}
+            selected={presentedField.key}
+            demand={demand}
             listId={listId}
             onDemandAction={onDemandAction}
           />
@@ -261,17 +250,16 @@ export default function CategoricalPanel({
         ref={(element) => element?.toggleAttribute('inert', !demand.showAll)}
       >
         <VirtualFieldList
-          key={presentationResetKey}
+          key={`${presentationResetKey}:${demand.schemaRevision}:${demand.startIndex}`}
           keys={categoricalKeys}
           kind="categorical"
-          schemaRevision={demand.schemaRevision}
+          demand={demand}
           active={active && demand.showAll}
-          onVisibleKeysChange={handleVisibleKeysChange}
+          onDemandAction={onDemandAction}
           renderCard={(key) => {
             const cached = cachedCategoricalPresentations.get(key)
             return renderCategoricalCard(
               key,
-              true,
               cached
                 ? { state: cached.presentation.state, value: cached.presentation.value }
                 : categoricalFieldValue(key),
@@ -283,7 +271,6 @@ export default function CategoricalPanel({
       </div>
       {!demand.showAll && renderCategoricalCard(
         presentedField.key,
-        false,
         presentedField,
         retained,
       )}

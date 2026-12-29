@@ -57,12 +57,14 @@ type ZoomProps = {
   steps?: { zoomOut?: () => void; zoomIn?: () => void }
   toggleActualSize?: () => void
   actual?: boolean
+  preview?: boolean
   side?: string
 }
 
-export function MediaZoom({ children, steps, toggleActualSize, actual = false, side }: ZoomProps) {
+export function MediaZoom({ children, steps, toggleActualSize, actual = false, preview, side }: ZoomProps) {
   const ratio = side ? `${side} 1:1` : '1:1'
-  const hint = side ? `Actual size of image ${side}` : 'Actual size'
+  const source = preview ? ' of preview' : ''
+  const hint = side ? `Actual size of image ${side}` : `Actual size${source}`
   return (
     <div className="media-zoom">
       {steps && (
@@ -79,7 +81,7 @@ export function MediaZoom({ children, steps, toggleActualSize, actual = false, s
         </button>
       )}
       <button type="button" className="btn btn-ghost media-actual" onClick={toggleActualSize}
-        aria-disabled={!toggleActualSize} aria-pressed={actual} aria-label={`${ratio} actual size`}
+        aria-disabled={!toggleActualSize} aria-pressed={actual} aria-label={`${ratio} actual size${source}`}
         title={actual ? 'Return to fit (Z)' : `${hint} (Z)`} aria-keyshortcuts="Z">
         {ratio}
       </button>

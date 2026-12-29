@@ -12,7 +12,7 @@ export type SyncIndicatorData = {
   viewerCount?: number
   syncStatus: SyncStatus
   readOnly: boolean
-  review?: { path: string; onReview: () => void }
+  review?: { path: string; label: string; detail: string; onReview: () => void }
   connectionLabel: string
   lastEditedLabel: string
   hasEdits: boolean
@@ -194,7 +194,7 @@ export default function SyncIndicator({
         >
           <div id={summaryId}>
             <div className="flex justify-between items-start gap-3">
-              <strong>{syncLabel}</strong><span className="text-muted">{connectionLabel}</span>
+              <strong>{syncLabel}</strong><span className="shrink-0 text-muted">{connectionLabel}</span>
             </div>
             {!readOnly && <div className="text-muted mt-1 min-h-[1lh]">{viewing}</div>}
             {hasEdits && !recentTouches.length && <div className="text-muted">Last edited {lastEditedLabel}</div>}
@@ -211,8 +211,8 @@ export default function SyncIndicator({
                 review.onReview()
               }}
             >
-              <span className="shrink-0 text-accent">Review</span>
-              <bdi className="min-w-0 break-all whitespace-pre-wrap">{review.path}</bdi>
+              <span className="shrink-0 text-accent">{review.label}</span>
+              <bdi className="min-w-0 break-all whitespace-pre-wrap">{review.detail}</bdi>
             </button>
           )}
           {recentTouches.length > 0 && <RecentEdits entries={recentTouches} />}

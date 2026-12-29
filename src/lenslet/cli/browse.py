@@ -29,7 +29,7 @@ from ..web.app.launch_session import (
     workspace_detail_label,
 )
 from ..web.models import LaunchSessionPayload
-from ..workspace import Workspace
+from ..workspace import Workspace, acquire_workspace_lock
 
 
 class BrowseCliError(CliError):
@@ -436,6 +436,14 @@ def _warn_multi_worker_mode() -> None:
             return
 
 
+def _local_workspace(args: BrowseCliArgs, target: Path, *, table_file: bool) -> Workspace:
+    if args.no_write:
+        return Workspace.for_temp_dataset(target)
+    if table_file:
+        return Workspace.for_parquet(target, can_write=True)
+    return Workspace.for_dataset(str(target), can_write=True)
+
+
 def _prepare_dataset_workspace_or_exit(
     args: BrowseCliArgs,
     target_info: BrowseTarget,
@@ -444,10 +452,7 @@ def _prepare_dataset_workspace_or_exit(
         return None, None
 
     target = _local_browse_target_or_exit(target_info)
-    if args.no_write:
-        dataset_workspace = Workspace.for_temp_dataset(str(target))
-    else:
-        dataset_workspace = Workspace.for_dataset(str(target), can_write=True)
+    dataset_workspace = _local_workspace(args, target, table_file=False)
     preindex_signature = None
     if args.share:
         # Share mode needs a stable preindex; keep its image-scan stack out of normal CLI startup.
@@ -470,10 +475,8 @@ def _prepare_dataset_workspace_or_exit(
             preindex_signature = preindex_result.signature
             dataset_workspace = preindex_result.workspace
     if args.no_write:
-        print(
-            f"[lenslet] No-write: using temp workspace {dataset_workspace.root} "
-            "(thumb cache cap 200 MB)."
-        )
+        cache = f"{args.thumb_cache_mib} MiB" if args.thumb_cache_mib else "off"
+        print(f"[lenslet] No-write: using temp workspace {dataset_workspace.root} (thumbnail disk cache {cache}).")
     return dataset_workspace, preindex_signature
 
 
@@ -485,7 +488,7 @@ def _build_browse_runtime_options(
     browse_options = server_api.BrowseAppOptions(
         thumb_size=args.thumb_size,
         thumb_quality=args.thumb_quality,
-        thumb_cache=args.thumb_cache,
+        thumb_cache_mib=args.thumb_cache_mib,
         indexing_listener=indexing_reporter.handle_update,
     )
     embedding_options = server_api.EmbeddingAppOptions(
@@ -542,28 +545,36 @@ def _create_remote_table_app_or_exit(plan: BrowseLaunchPlan) -> object:
     )
 
 
-def _create_table_file_app_or_exit(plan: BrowseLaunchPlan, target: Path) -> object:
-    args = plan.args
-    workspace = (
-        Workspace.for_temp_dataset(str(target))
-        if args.no_write
-        else Workspace.for_parquet(target, can_write=True)
-    )
-    launch_result = prepare_table_launch(
+def _launch_local_table(
+    args: BrowseCliArgs,
+    path: Path,
+    workspace: Workspace | None,
+    embedding_config: EmbeddingConfig,
+    *,
+    standalone: bool,
+) -> TableLaunchResult:
+    return prepare_table_launch(
         TableLaunchRequest(
-            parquet_path=target,
-            base_dir=args.base_dir,
+            parquet_path=path,
+            base_dir=args.base_dir if standalone else args.base_dir or str(path.parent),
             source_column=args.source_column,
             path_column=args.path_column,
             cache_dimensions=args.cache_dimensions,
-            dimension_cache_dir=_dimension_cache_dir_for_launch(args, workspace),
+            dimension_cache_dir=None if args.preparation else _dimension_cache_dir_for_launch(args, workspace),
             skip_dimension_probe=args.skip_dimension_probe,
-            embedding_config=plan.embedding_config,
-            auto_detect_root=True,
+            allow_remote_source_probe=args.preparation is None,
+            embedding_config=embedding_config,
+            auto_detect_root=standalone,
             thumb_size=args.thumb_size,
             thumb_quality=args.thumb_quality,
         )
     )
+
+
+def _create_table_file_app_or_exit(plan: BrowseLaunchPlan, target: Path) -> object:
+    args = plan.args
+    workspace = _local_workspace(args, target, table_file=True)
+    launch_result = _launch_local_table(args, target, workspace, plan.embedding_config, standalone=True)
     _emit_table_launch_notices(launch_result)
     _emit_table_launch_summary(launch_result, workspace=workspace)
     return server_api.create_app_from_storage(
@@ -594,23 +605,11 @@ def _create_directory_app_or_exit(plan: BrowseLaunchPlan, target: Path) -> objec
     items_path = target / "items.parquet"
     table_launch = None
     if items_path.is_file():
-        launch_result = prepare_table_launch(
-            TableLaunchRequest(
-                parquet_path=items_path,
-                base_dir=args.base_dir or str(target),
-                source_column=args.source_column,
-                path_column=args.path_column,
-                cache_dimensions=args.cache_dimensions,
-                dimension_cache_dir=_dimension_cache_dir_for_launch(args, plan.dataset_workspace),
-                skip_dimension_probe=args.skip_dimension_probe,
-                embedding_config=plan.embedding_config,
-                thumb_size=args.thumb_size,
-                thumb_quality=args.thumb_quality,
-            )
+        table_launch = _launch_local_table(
+            args, items_path, plan.dataset_workspace, plan.embedding_config, standalone=False,
         )
-        _emit_table_launch_notices(launch_result)
-        _emit_table_launch_summary(launch_result, workspace=plan.dataset_workspace)
-        table_launch = launch_result
+        _emit_table_launch_notices(table_launch)
+        _emit_table_launch_summary(table_launch, workspace=plan.dataset_workspace)
     options = server_api.LocalAppOptions(
         browse=plan.browse_options,
         embedding=plan.embedding_options,
@@ -760,7 +759,60 @@ def _plan_browse_launch_or_exit(args: BrowseCliArgs) -> BrowseLaunchPlan:
     )
 
 
+def _prepare_thumbnails_or_exit(args: BrowseCliArgs) -> None:
+    assert args.preparation is not None
+    info = _resolve_browse_target_or_exit(args.directory)
+    if info.target is None:
+        raise BrowseCliError("--prepare-thumbnails requires a local directory or Parquet file")
+    target = info.target
+    workspace = _local_workspace(args, target, table_file=info.is_table_file)
+    table = target if info.is_table_file else target / "items.parquet"
+    try:
+        from ..web.app.local import ensure_preindex_storage
+        from ..web.app.shared import thumb_cache_from_workspace
+        from .prepare import prepare_thumbnails
+
+        cache = thumb_cache_from_workspace(workspace, args.thumb_cache_mib)
+        if cache is None:
+            raise BrowseCliError("Thumbnail preparation requires a writable cache")
+        if args.no_write:
+            print(f"[lenslet] No-write: using temp workspace {workspace.root}.")
+        # Each pass accounts for existing files once. Two writers would
+        # allocate the same free space, even when preparing different folders.
+        cache.root.mkdir(parents=True, exist_ok=True)
+        with acquire_workspace_lock(
+            cache.root / "prepare.lock",
+            busy_message=(
+                "Another process is preparing thumbnails in this workspace. "
+                "Wait for it to finish and retry."
+            ),
+        ):
+            if table.is_file():
+                launch = _launch_local_table(
+                    args, table, workspace, _resolve_embedding_config_or_exit(args),
+                    standalone=info.is_table_file,
+                )
+                storage = launch.storage
+            else:
+                storage, _, _ = ensure_preindex_storage(
+                    str(target), workspace, thumb_size=args.thumb_size,
+                    thumb_quality=args.thumb_quality, skip_dimension_probe=True,
+                )
+                if storage is None:
+                    raise BrowseCliError("No readable images to prepare")
+            prepare_thumbnails(storage, cache, args.preparation)
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
+    except CliError:
+        raise
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        raise BrowseCliError(f"Could not prepare thumbnails: {exc}") from exc
+
+
 def _run_browse(args: BrowseCliArgs) -> None:
+    if args.preparation is not None:
+        _prepare_thumbnails_or_exit(args)
+        return
     plan = _plan_browse_launch_or_exit(args)
     _print_browse_banner(plan.args, plan.target_info, plan.port)
     _warn_multi_worker_mode()

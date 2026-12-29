@@ -5,7 +5,6 @@ export type AdaptiveRow = {
   height: number // Total row height including caption/gap
   imageH: number // Just the image height
   items: {
-    item: BrowseItemPayload
     displayW: number
     displayH: number
     fit?: 'contain'
@@ -13,7 +12,7 @@ export type AdaptiveRow = {
   }[]
 }
 
-type RowItem = { item: BrowseItemPayload; aspect: number; originalIndex: number }
+type RowItem = { aspect: number; originalIndex: number }
 
 const DEFAULT_ASPECT = 1.333
 const MIN_ROW_HEIGHT_FACTOR = 0.65
@@ -45,7 +44,6 @@ export function computeAdaptiveRows({
     height: height + captionH + gap,
     imageH: height,
     items: rowItems.map((rowItem) => ({
-      item: rowItem.item,
       displayW: rowItem.aspect * height,
       displayH: height,
       originalIndex: rowItem.originalIndex,
@@ -63,7 +61,6 @@ export function computeAdaptiveRows({
       height: height + captionH + gap,
       imageH: height,
       items: [{
-        item: rowItem.item,
         displayW: containerWidth,
         displayH: height,
         fit: 'contain',
@@ -131,7 +128,7 @@ export function computeAdaptiveRows({
     const item = items[i]
 
     const aspect = item.width > 0 && item.height > 0 ? item.width / item.height : DEFAULT_ASPECT
-    const rowItem = { item, aspect, originalIndex: i }
+    const rowItem = { aspect, originalIndex: i }
 
     if (shouldContainSingleItem(rowItem)) {
       pushTrailingRows(currentRowItems)

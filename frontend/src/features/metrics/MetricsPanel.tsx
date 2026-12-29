@@ -1,6 +1,6 @@
 import './metrics.css'
 import { useMemo, useRef } from 'react'
-import type { FilterAST, BrowseFacetsPayload, BrowseItemPayload, MetricBounds, MetricDisplayNames } from '../../lib/types'
+import type { FilterAST, BrowseFacetsPayload, BrowseItemPayload, MetricFilter, MetricDisplayNames } from '../../lib/types'
 import { useDelayedVisibility } from '../../shared/hooks/useDelayedVisibility'
 import { LAZY_SURFACE_LOADING_COPY_DELAY_MS } from '../../shared/ui/lazySurface'
 import AttributesPanel from './components/AttributesPanel'
@@ -16,6 +16,7 @@ import {
   type FacetFieldQueryStates,
   type FacetGroup,
   type FacetQueryState,
+  type FacetResultKey,
   type FacetSchemaRequest,
   type FacetSelection,
 } from './model/facetPresentation'
@@ -25,6 +26,7 @@ import type {
 } from './model/facetDemand'
 import { resolveMetricsFacetFields } from './model/facetDemand'
 import { revealFocusedField } from './model/fieldNavigation'
+import { useMetricPanelScroll } from './hooks/useMetricPanelScroll'
 
 interface MetricsPanelProps {
   active?: boolean
@@ -42,20 +44,23 @@ interface MetricsPanelProps {
   onRetry?: () => void
   populationItemsComplete?: boolean
   filteredItemsComplete?: boolean
-  selectedItems?: FacetSelection
+  selection?: FacetSelection
   selectedMetric?: string
+  validScoreKey?: string | null
+  resultCount?: number | null
   facetDemand: MetricsFacetDemand
   presentationResetKey?: string
+  resultKey?: FacetResultKey
   onSelectMetric: (key: string) => void
   filters: FilterAST
-  onChangeRange: (key: string, range: MetricBounds | null) => void
+  onChangeRange: (key: string, range: MetricFilter) => void
   onChangeCategoricalValues: (key: string, values: string[] | null) => void
   onChangeFilters: (filters: FilterAST) => void
   onFacetDemandAction: (action: MetricsFacetDemandAction) => void
 }
 
-function usePanelPosition(retrying: boolean) {
-  const panel = useRef<HTMLDivElement>(null)
+function usePanelPosition(active: boolean, scope: string, retrying: boolean) {
+  const panel = useMetricPanelScroll(active, scope)
   const attributesTop = useRef<number>()
   usePrepaintEffect(() => {
     const before = attributesTop.current
@@ -68,7 +73,7 @@ function usePanelPosition(retrying: boolean) {
     if (before != null && attributes?.contains(document.activeElement)) {
       root.scrollTop += attributes.offsetTop - before
     }
-  }, [retrying])
+  }, [panel, retrying])
   return panel
 }
 
@@ -88,10 +93,13 @@ export default function MetricsPanel({
   onRetry,
   populationItemsComplete = true,
   filteredItemsComplete = true,
-  selectedItems: selection,
+  selection,
   selectedMetric,
+  validScoreKey,
+  resultCount,
   facetDemand,
   presentationResetKey = 'default',
+  resultKey = { rows: presentationResetKey, score: presentationResetKey },
   onSelectMetric,
   filters,
   onChangeRange,
@@ -99,13 +107,13 @@ export default function MetricsPanel({
   onChangeFilters,
   onFacetDemandAction,
 }: MetricsPanelProps) {
-  const panel = usePanelPosition(schemaRequest?.state === 'error' && schemaRequest.retrying)
-  const selectedItems = Array.isArray(selection) ? selection : undefined
+  const panel = usePanelPosition(active, presentationResetKey, schemaRequest?.state === 'error' && schemaRequest.retrying)
+  const selectedItems = typeof selection === 'object' ? selection.items : undefined
   // The marker follows the displayed photo, including a peer update from
   // another run. The histogram still describes the open folder.
   const populationFolder = folder && selectedItems?.length === 1 && !folderContains(folder)(selectedItems[0].path)
     ? folder : undefined
-  const selectionSize = Array.isArray(selection) ? selection.length : selection
+  const selectionSize = typeof selection === 'object' ? selection.items.length : selection
   const waitingForFields = schemaRequest?.state === 'pending'
   const showLoading = useDelayedVisibility(active && waitingForFields, LAZY_SURFACE_LOADING_COPY_DELAY_MS)
   const selectedValuesByKey = useMemo(() => (
@@ -128,7 +136,7 @@ export default function MetricsPanel({
     value: populationItemsComplete && filteredItemsComplete ? null
       : failed('metrics', requestedFacetFields.metric_keys) ? 'metrics'
         : failed('categoricals', requestedFacetFields.categorical_keys) ? 'categoricals' : null,
-  }, presentationResetKey)
+  }, resultKey.score)
   const retry = onRetry ? { run: onRetry, retained, retrying: facetFieldStates?.retrying } : undefined
   // With no schema there is no presentation to retain. Mount both field
   // panels only once they can request a real key, even when hidden.
@@ -151,6 +159,7 @@ export default function MetricsPanel({
       filters={filters}
       demand={facetDemand.categorical}
       presentationResetKey={presentationResetKey}
+      resultKey={resultKey.rows}
       onChangeValues={onChangeCategoricalValues}
       onDemandAction={onFacetDemandAction}
     />
@@ -199,9 +208,13 @@ export default function MetricsPanel({
           selectedItems={selectedItems}
           selectionSize={selectionSize}
           selectedValuesByKey={selectedValuesByKey}
+          scoreStatus={typeof selection === 'object' ? selection.scoreStatus : undefined}
           selectedMetric={selectedMetric}
+          validScoreKey={validScoreKey}
+          resultCount={resultCount}
           demand={facetDemand.metric}
           presentationResetKey={presentationResetKey}
+          resultKey={resultKey}
           onSelectMetric={onSelectMetric}
           filters={filters}
           onChangeRange={onChangeRange}

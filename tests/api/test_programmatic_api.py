@@ -2,11 +2,59 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from multiprocessing.reduction import ForkingPickler
+from pathlib import Path
 from typing import Any
 
 import lenslet.api as api
 import lenslet.server as server
 import pytest
+
+
+@pytest.mark.parametrize("probe", [False, True])
+def test_python_launchers_can_defer_remote_measurements_without_losing_local_sizes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: bool,
+) -> None:
+    from fastapi import FastAPI
+    from PIL import Image
+
+    from lenslet.storage.source.media import MediaReadService
+    from lenslet.web.context import get_app_context
+
+    local = tmp_path / "local.jpg"
+    Image.new("RGB", (32, 20)).save(local)
+    remote = "s3://images/remote.jpg"
+    reads: list[str] = []
+
+    def measure(
+        _self: MediaReadService, source: str, _name: str, *, path: str | None = None,
+    ) -> tuple[tuple[int, int], int]:
+        reads.append(source)
+        return (24, 16), 123
+
+    def inspect_app(app: FastAPI, **_kwargs: Any) -> None:
+        context = get_app_context(app)
+        storage = context.storage
+        assert reads == ([remote] if probe else [])
+        if context.storage_mode == "table":
+            assert storage.get_dimensions("/local.jpg") == (32, 20)
+            path = "/remote.jpg"
+        else:
+            path = next(item.path for item in storage.load_index("/demo").items if item.name == "remote.jpg")
+        assert storage.get_dimensions(path) == ((24, 16) if probe else (0, 0))
+        assert storage.load_dimensions(path) == (24, 16)
+        assert reads == [remote]
+        reads.clear()
+
+    monkeypatch.setattr(MediaReadService, "remote_header_info", measure)
+    monkeypatch.setattr("lenslet.web.serve.run_browse_server", inspect_app)
+    opts = {"probe_remote_dimensions": True} if probe else {}
+    api.launch({"demo": [str(local), remote]}, api.LaunchOptions(blocking=True, **opts))
+    api.launch_table(
+        [{"source": str(local), "path": "local.jpg"}, {"source": remote, "path": "remote.jpg"}],
+        api.TableLaunchOptions(
+            blocking=True, source_column="source", path_column="path", base_dir=str(tmp_path), **opts,
+        ),
+    )
 
 
 def test_nonblocking_workers_can_start_without_fork(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Container, Iterable
 import os
 from pathlib import Path, PurePosixPath
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 
 class LocalSourcePathError(ValueError):
@@ -17,7 +17,7 @@ def is_s3_uri(path: str) -> bool:
 
 
 def is_http_url(path: str) -> bool:
-    return path.startswith("http://") or path.startswith("https://")
+    return path.startswith(("http://", "https://"))
 
 
 def is_supported_image(name: str, image_exts: tuple[str, ...]) -> bool:
@@ -26,16 +26,10 @@ def is_supported_image(name: str, image_exts: tuple[str, ...]) -> bool:
 
 def extract_name(value: str) -> str:
     if is_s3_uri(value) or is_http_url(value):
-        cleaned = value.split("?", 1)[0].split("#", 1)[0].rstrip("/")
-        scheme_sep = cleaned.find("://")
-        if scheme_sep < 0:
-            return ""
-        rest = cleaned[scheme_sep + 3:]
-        path_start = rest.find("/")
-        if path_start < 0:
-            return ""
-        path = rest[path_start + 1:].rstrip("/")
-        return path.rsplit("/", 1)[-1] if path else ""
+        cleaned = value.partition("?")[0].partition("#")[0].rstrip("/")
+        # An authority without a path has no image filename.
+        path = cleaned.partition("://")[2].partition("/")[2]
+        return path.rpartition("/")[2]
     return os.path.basename(str(value).rstrip("/\\"))
 
 
@@ -67,17 +61,17 @@ def dedupe_path(path: str, seen: Container[str], *, next_suffix: dict[str, int] 
     return f"{stem}-{index}{ext}"
 
 
-def _s3_key_parts(raw: object) -> tuple[str, list[str]] | None:
-    if raw is None:
-        return None
-    if isinstance(raw, os.PathLike):
+def _prefix_path_text(raw: object) -> str:
+    if not isinstance(raw, str) and isinstance(raw, os.PathLike):
         raw = os.fspath(raw)
-    if not isinstance(raw, str):
-        return None
-    uri = raw.strip()
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def _s3_key_parts(raw: object) -> tuple[str, list[str]] | None:
+    uri = _prefix_path_text(raw)
     if not uri.startswith("s3://"):
         return None
-    parsed = urlparse(uri)
+    parsed = urlsplit(uri)
     bucket = parsed.netloc
     parts = [part for part in parsed.path.lstrip("/").split("/") if part]
     if not bucket or not parts:
@@ -85,104 +79,53 @@ def _s3_key_parts(raw: object) -> tuple[str, list[str]] | None:
     return bucket, parts
 
 
-def _common_path_parts(paths: list[list[str]]) -> list[str]:
-    common = paths[0]
-    for parts in paths[1:]:
-        idx = 0
-        max_len = min(len(common), len(parts))
-        while idx < max_len and common[idx] == parts[idx]:
-            idx += 1
-        common = common[:idx]
-        if not common:
-            break
-    return common
-
-
-def _s3_prefix(paths: list[list[str]]) -> str:
-    common = _common_path_parts(paths)
-    prefix = "/".join(common)
-    return prefix.rstrip("/") + "/" if prefix else ""
+def _common_parts(left: list[str], right: list[str]) -> list[str]:
+    for index, (a, b) in enumerate(zip(left, right)):
+        if a != b:
+            return left[:index]
+    return left if len(left) <= len(right) else right
 
 
 def compute_s3_prefixes(values: Iterable[object]) -> tuple[dict[str, str], bool]:
-    buckets: dict[str, list[list[str]]] = {}
+    # Keep only the current common prefix per bucket, even for large tables.
+    buckets: dict[str, list[str]] = {}
     for raw in values:
         parsed = _s3_key_parts(raw)
         if parsed is not None:
             bucket, parts = parsed
-            buckets.setdefault(bucket, []).append(parts)
-
-    if not buckets:
-        return {}, False
-
-    prefixes: dict[str, str] = {}
-    for bucket, bucket_paths in buckets.items():
-        if bucket_paths:
-            prefixes[bucket] = _s3_prefix(bucket_paths)
-
-    use_bucket = len(prefixes) > 1
-    return prefixes, use_bucket
+            common = buckets.get(bucket)
+            buckets[bucket] = parts if common is None else _common_parts(common, parts)
+    prefixes = {bucket: "/".join(parts) + "/" if parts else "" for bucket, parts in buckets.items()}
+    return prefixes, len(prefixes) > 1
 
 
 def _absolute_local_source(raw: object) -> str | None:
-    if raw is None:
-        return None
-    if isinstance(raw, os.PathLike):
-        raw = os.fspath(raw)
-    if not isinstance(raw, str):
-        return None
-    value = raw.strip()
-    if not value or is_s3_uri(value) or is_http_url(value) or not Path(value).is_absolute():
-        return None
-    return os.path.normpath(value)
-
-
-def _absolute_local_sources(values: Iterable[object]) -> list[str]:
-    local_paths: list[str] = []
-    for raw in values:
-        local_path = _absolute_local_source(raw)
-        if local_path is not None:
-            local_paths.append(local_path)
-    return local_paths
-
-
-def _common_local_path(paths: list[str]) -> str | None:
-    if not paths:
-        return None
-    # A single source (or the same file in several rows) must retain its filename.
-    common_parts = _common_path_parts([list(Path(path).parent.parts) for path in paths])
-    if not common_parts:
-        return None
-    return str(Path(*common_parts))
-
-
-def _visible_local_prefix(common: str, local_paths: list[str]) -> str:
-    common_path = Path(common)
-    if common_path.parent == common_path:
-        return common
-    if any(Path(path).parent == common_path for path in local_paths):
-        parent = common_path.parent
-        if parent != common_path:
-            return str(parent)
-    return common
+    value = _prefix_path_text(raw)
+    absolute = os.path.isabs(value) if os.name == "posix" else Path(value).is_absolute()
+    return os.path.normpath(value) if absolute else None
 
 
 def compute_local_prefix(values: Iterable[object]) -> str | None:
-    local_paths = _absolute_local_sources(values)
-    if not local_paths:
+    # Rows often share a handful of folders. The common prefix only needs
+    # each unique parent once, irrespective of the number of photographs.
+    parents = {os.path.dirname(path) for value in values if (path := _absolute_local_source(value))}
+    if not parents:
         return None
-
-    common = _common_local_path(local_paths)
-    if common is None:
-        return None
-
-    # If files sit directly under the common prefix, step up one level
-    # so the prefix folder itself stays visible in the UI.
-    return _visible_local_prefix(common, local_paths)
+    parts = (list(Path(parent).parts) for parent in parents)
+    common = next(parts)
+    for path in parts:
+        common = _common_parts(common, path)
+        if not common:
+            return None
+    prefix = Path(*common)
+    # Show the containing folder if any images sit directly inside it.
+    if any(Path(parent) == prefix for parent in parents):
+        return str(prefix.parent)
+    return str(prefix)
 
 
 def _derive_s3_logical_path(source: str, *, s3_prefixes: dict[str, str], s3_use_bucket: bool) -> str:
-    parsed = urlparse(source)
+    parsed = urlsplit(source)
     bucket = parsed.netloc
     path = parsed.path.lstrip("/")
     prefix = s3_prefixes.get(bucket, "")
@@ -285,9 +228,7 @@ def resolve_local_source(
         return source
 
     root_abs = os.path.abspath(root)
-    source_path = Path(source)
-    candidate = str(source_path if source_path.is_absolute() else Path(root_abs) / source)
-    candidate = os.path.abspath(candidate)
+    candidate = os.path.abspath(os.path.join(root_abs, source))
     try:
         lexical_common = os.path.commonpath([root_abs, candidate])
     except ValueError as exc:

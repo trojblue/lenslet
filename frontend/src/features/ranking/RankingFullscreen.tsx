@@ -35,7 +35,7 @@ export default function RankingFullscreen({
   const retryRef = useMediaControlRef<HTMLButtonElement>()
   const {
     containerRef, imgRef, scale, base, tx, ty, dragging, prepareImagePromotion, resetView,
-    actual, toggleActualSize, zoomToPercent, handleImageKey, handlePointerDown, handlePointerMove, handlePointerUp, handlePointerCancel,
+    actual, toggleActualSize, zoomBy, handleImageKey, handlePointerDown, handlePointerMove, handlePointerUp, handlePointerCancel,
   } = useZoomPan()
   const [presented, setPresented] = useState<LabeledImage | null>(null)
   const [failed, setFailed] = useState<LabeledImage | null>(null)
@@ -153,8 +153,8 @@ export default function RankingFullscreen({
         </div>
         <MediaZoom
           steps={{
-            zoomOut: presented && scale > MIN_IMAGE_SCALE ? () => zoomToPercent(zoom / 1.25) : undefined,
-            zoomIn: presented && scale < maxImageScale(base) ? () => zoomToPercent(zoom * 1.25) : undefined,
+            zoomOut: presented && scale > MIN_IMAGE_SCALE ? () => zoomBy(-1) : undefined,
+            zoomIn: presented && scale < maxImageScale(base) ? () => zoomBy(1) : undefined,
           }}
           actual={actual}
           toggleActualSize={presented ? toggleActualSize : undefined}

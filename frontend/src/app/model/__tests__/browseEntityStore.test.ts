@@ -36,6 +36,41 @@ describe('BrowseEntityStore', () => {
     expect(onB).not.toHaveBeenCalled()
   })
 
+  it('extends both edges and releases displaced rows without evicting overlapping or selected ones', () => {
+    const store = new BrowseEntityStore(() => 0, 0, 0)
+    const notify = vi.fn()
+    const gallery = store.observe(notify)
+    const releaseSelection = store.subscribe(['/b.jpg'])
+    gallery.replace(['/a.jpg', '/b.jpg', '/c.jpg'])
+    store.ingest([item('/a.jpg', 3), item('/b.jpg'), item('/c.jpg')])
+    expect(gallery.replace(['/a.jpg', '/b.jpg', '/c.jpg', '/d.jpg'])).toEqual(['/d.jpg'])
+    const paths = ['/z.jpg', '/a.jpg', '/b.jpg', '/c.jpg', '/d.jpg']
+    expect(gallery.replace(paths)).toEqual(['/z.jpg'])
+    expect(gallery.replace([...paths])).toEqual([])
+    store.ingest([item('/z.jpg'), item('/d.jpg')])
+    expect(store.size()).toBe(5)
+
+    const refreshed = ['/z.jpg', '/a.jpg', '/e.jpg', '/d.jpg', '/f.jpg']
+    expect(gallery.replace(refreshed)).toBe(refreshed)
+    expect(store.get('/a.jpg')?.star).toBe(3)
+    expect(store.get('/c.jpg')).toBeUndefined()
+    notify.mockClear()
+    store.patch({ path: '/b.jpg', star: 5 })
+    store.patch({ path: '/d.jpg', star: 2 })
+    expect(notify).toHaveBeenCalledExactlyOnceWith(['/d.jpg'])
+    gallery.replace([])
+    expect(store.size()).toBe(1)
+    releaseSelection()
+    expect(store.size()).toBe(0)
+
+    gallery.replace(paths)
+    store.ingest([item('/d.jpg')])
+    expect(store.size()).toBe(1)
+    gallery.release()
+    gallery.release()
+    expect(store.size()).toBe(0)
+  })
+
   it('ingests duplicate paths deterministically with last value winning', () => {
     const store = new BrowseEntityStore()
 

@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 
 from ...media_errors import MediaError
 from ...storage.base import MediaStorage, TotalItemsStorage
+from ...storage.thumbnail_cache import REMOTE_IDENTITY_PREFIX
 from ...workspace import Workspace
 from .. import og
 from ..browse import read_storage_from_request
@@ -39,7 +40,10 @@ def _preview_sample(
     # Revalidate only the sampled sources, using the same identities as /thumb.
     paths = cache.sample_paths(sample_key, collect)
     identities = tuple(storage.thumbnail_cache_key(entry) for entry in paths)
-    return paths, repr((sample_key, identities)) if all(identities) else None
+    # A remote tile can expire independently of its URL or its gallery row.
+    if any(not key or key.startswith(REMOTE_IDENTITY_PREFIX) for key in identities):
+        return paths, None
+    return paths, repr((sample_key, identities))
 
 
 def _og_path_from_request(path: str | None, request: Request | None) -> str:
@@ -157,4 +161,5 @@ def register_og_routes(app: FastAPI, enabled: bool) -> None:
             and signature == build_browse_generation_token(context.storage)
         ):
             og_cache.set(cache_key, data)
-        return Response(content=data, media_type="image/png")
+        headers = {"cache-control": "no-store"} if cache_key is None else None
+        return Response(content=data, media_type="image/png", headers=headers)

@@ -40,17 +40,10 @@ from ..runtime import (
 )
 from ..sidecars import sidecar_payload
 from ..sync.events import IdempotencyCache, SyncEventName
-from ..sync.labels import (
-    LabelPersistenceError,
-    LoadedLabelState,
-    load_label_state,
-    persistable_sidecar,
-    should_persist_sidecar,
-)
+from ..sync.labels import LabelPersistenceError
 from ..sync.persistence import LabelWriteBuffer
 
 _BYTES_PER_MIB = 1024 * 1024
-DEFAULT_THUMB_CACHE_CAP_BYTES = 200 * _BYTES_PER_MIB
 
 _PARQUET_SCHEMA_ERRORS = (ArrowException, ImportError, OSError, ValueError)
 _EMBEDDING_DETECTION_ERRORS = (ArrowException, AttributeError, TypeError, ValueError)
@@ -63,13 +56,16 @@ def mutation_policy_for_workspace(
     trusted_write_origins: tuple[str, ...] = (),
     allow_remote_writes: bool = False,
 ) -> MutationPolicy:
-    if not workspace.can_write:
-        return READ_ONLY_MUTATION_POLICY
-    if allow_remote_writes:
+    if workspace.can_write and allow_remote_writes:
         return PUBLIC_WRITE_MUTATION_POLICY
     if not trusted_write_origins:
         return READ_ONLY_MUTATION_POLICY
-    return trusted_local_mutation_policy(trusted_write_origins)
+    local = trusted_local_mutation_policy(trusted_write_origins)
+    if workspace.can_write:
+        return local
+    # Notebook owners can choose the displayed image column without opening
+    # the workspace for annotations or starting a label writer.
+    return replace(READ_ONLY_MUTATION_POLICY, trusted_origins=local.trusted_origins)
 
 
 def resolve_embedding_detection(
@@ -128,6 +124,7 @@ def build_record_update(
         commit: Callable[[], None],
         *,
         mutation_id: str | None = None,
+        mutation_fingerprint: str | None = None,
         changed_fields: tuple[str, ...] = (),
         mutation_sidecar_payload: dict | None = None,
     ) -> RecordUpdateResult:
@@ -158,7 +155,11 @@ def build_record_update(
             "id": event_id,
             "type": event_type,
             **payload,
-            "mutation_result": {"status": 200, "payload": mutation_payload},
+            "mutation_result": {
+                "status": 200,
+                "payload": mutation_payload,
+                "fingerprint": mutation_fingerprint,
+            },
         }
         try:
             with request_phase("writer"):
@@ -190,38 +191,31 @@ def runtime_for_workspace(
     workspace: Workspace,
     storage: BrowseAppStorage,
     *,
-    thumb_cache_enabled: bool,
+    thumb_cache_mib: int,
 ) -> AppRuntime:
     runtime.label_writer.flush_all()
-    loaded = load_label_state(storage, workspace)
-    migrated_items = {
-        path: persistable_sidecar(sidecar)
-        for path, sidecar in storage.sidecar_items()
-        if should_persist_sidecar(sidecar)
-    }
-    loaded = LoadedLabelState(
-        last_event_id=loaded.last_event_id,
-        items=migrated_items,
-        mutations=loaded.mutations,
-    )
-    idempotency_cache = IdempotencyCache(ttl_seconds=600, max_entries=10_000)
-    idempotency_cache.seed(loaded.mutations)
-    label_writer = LabelWriteBuffer(
+    thumb_cache = thumb_cache_from_workspace(workspace, thumb_cache_mib)
+    idempotency_cache = IdempotencyCache()
+    label_writer = LabelWriteBuffer.open(
         workspace,
-        loaded,
+        storage,
         broker=runtime.broker,
         idempotency_cache=idempotency_cache,
+        migrate=True,
     )
-    runtime.broker.set_next_id(loaded.last_event_id + 1)
-    label_writer.persist_state()
-    label_writer.start()
-    register_lifecycle_handlers(app, shutdown=label_writer.close)
-    return replace(
-        runtime,
-        idempotency_cache=idempotency_cache,
-        label_writer=label_writer,
-        thumb_cache=thumb_cache_from_workspace(workspace, thumb_cache_enabled),
-    )
+    try:
+        updated = replace(
+            runtime,
+            idempotency_cache=idempotency_cache,
+            label_writer=label_writer,
+            thumb_cache=thumb_cache,
+        )
+        label_writer.start()
+        register_lifecycle_handlers(app, shutdown=label_writer.close)
+        return updated
+    except BaseException:
+        label_writer.close()
+        raise
 
 
 def initialize_runtime(
@@ -229,7 +223,7 @@ def initialize_runtime(
     *,
     storage: BrowseAppStorage,
     workspace: Workspace,
-    thumb_cache: bool,
+    thumb_cache_mib: int,
     presence_view_ttl: float,
     presence_edit_ttl: float,
     presence_prune_interval: float,
@@ -243,7 +237,7 @@ def initialize_runtime(
                 presence_view_ttl=presence_view_ttl,
                 presence_edit_ttl=presence_edit_ttl,
                 presence_prune_interval=presence_prune_interval,
-                thumb_cache_enabled=thumb_cache,
+                thumb_cache_mib=thumb_cache_mib,
                 thumb_worker_count=thumb_worker_count(),
             ),
             hooks=AppRuntimeHooks(
@@ -261,13 +255,15 @@ def register_static_refresh_route(app: FastAPI, note: str) -> None:
         return RefreshResponse(ok=True, note=note)
 
 
-def thumb_cache_from_workspace(workspace: Workspace, enabled: bool) -> ThumbCache | None:
-    if not enabled or not workspace.can_write:
+def thumb_cache_from_workspace(workspace: Workspace, budget_mib: int) -> ThumbCache | None:
+    if budget_mib < 0:
+        raise ValueError("Thumbnail disk budget cannot be negative.")
+    if not budget_mib or not workspace.can_write:
         return None
     cache_dir = workspace.thumb_cache_dir()
     if cache_dir is None:
         return None
-    return ThumbCache(cache_dir, max_disk_bytes=DEFAULT_THUMB_CACHE_CAP_BYTES)
+    return ThumbCache(cache_dir, max_disk_bytes=budget_mib * _BYTES_PER_MIB)
 
 
 def embedding_cache_from_workspace(

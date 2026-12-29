@@ -1,5 +1,7 @@
-import { originalImageDimensions } from '../../../lib/fetcher'
+import { thumbCache, type BlobLRUCache } from '../../../lib/blobCache'
+import { isCompactThumbnail, isNoStoreBlob, originalImageDimensions } from '../../../lib/fetcher'
 import type { MediaResourceError } from '../../../lib/mediaResourceState'
+import { decodeThumbnailBeforeReveal } from './thumbnailReveal'
 
 export type ThumbnailObjectUrlLease = {
   readonly url: string
@@ -42,11 +44,23 @@ export class ThumbnailObjectUrlCache {
   constructor(
     private readonly limits: { maxEntries: number; maxBytes: number },
     private readonly objectUrls: ObjectUrlApi,
+    private readonly blobs: Pick<BlobLRUCache, 'discard' | 'notifyAvailable'>,
   ) {}
 
   peekUrl(key: string): string | null {
     const entry = this.entries.get(key)
     return entry && 'url' in entry ? entry.url : null
+  }
+
+  isNoStore(key: string): boolean {
+    const entry = this.entries.get(key)
+    return !!entry && 'blob' in entry && isNoStoreBlob(entry.blob)
+  }
+
+  canEnlarge(key: string, url: string): boolean {
+    const entry = this.entries.get(key)
+    return !!entry && 'blob' in entry && entry.url === url
+      && isCompactThumbnail(entry.blob) && !isNoStoreBlob(entry.blob)
   }
 
   peekDimensions(key: string, url?: string) {
@@ -60,12 +74,22 @@ export class ThumbnailObjectUrlCache {
     return entry && 'error' in entry ? entry.error : null
   }
 
+  // A late decode can race a new photo or a sharper thumbnail for the same
+  // path. Retire only the failed URL and the exact bytes that produced it.
+  discard(key: string, url: string): void {
+    const entry = this.entries.get(key)
+    if (!entry || !('url' in entry) || entry.url !== url) return
+    this.retire(entry)
+    this.blobs.discard(key, entry.blob)
+  }
+
   // A terminal decode failure must survive a row remount. It shares the
   // thumbnail entry limit and is retired on folder or source refresh.
   recordFailure(key: string, error: MediaResourceError): void {
     if (error.status !== 422 || error.retryable || this.entries.has(key)) return
     this.entries.set(key, { key, error })
     this.trim()
+    if (this.peekFailure(key)) this.blobs.notifyAvailable(key)
   }
 
   acquireExisting(key: string): ThumbnailObjectUrlLease | null {
@@ -81,12 +105,35 @@ export class ThumbnailObjectUrlCache {
       this.touch(current)
       return this.lease(current)
     }
-    if (current) this.retire(current)
+    return this.install(key, blob, this.objectUrls.createObjectURL(blob))
+  }
 
+  // Keep the compact lease and its decoded pixels available throughout a
+  // resize. A failed decode or a concurrent refresh must leave them alone.
+  async enlarge(key: string, url: string, blob: Blob, signal: AbortSignal) {
+    if (signal.aborted || isCompactThumbnail(blob) || !this.canEnlarge(key, url)) return
+    const next = this.objectUrls.createObjectURL(blob)
+    try {
+      const image = new Image()
+      image.src = next
+      await decodeThumbnailBeforeReveal(image)
+      if (!signal.aborted && this.canEnlarge(key, url)) {
+        return { lease: this.install(key, blob, next), image }
+      }
+    } catch {
+      this.blobs.discard(key, blob)
+    } finally {
+      if (this.peekUrl(key) !== next) this.objectUrls.revokeObjectURL(next)
+    }
+  }
+
+  private install(key: string, blob: Blob, url: string): ThumbnailObjectUrlLease {
+    const current = this.entries.get(key)
+    if (current) this.retire(current)
     const entry: CacheEntry = {
       key,
       blob,
-      url: this.objectUrls.createObjectURL(blob),
+      url,
       bytes: blob.size,
       refs: 0,
       retired: false,
@@ -124,6 +171,10 @@ export class ThumbnailObjectUrlCache {
         released = true
         entry.refs = Math.max(0, entry.refs - 1)
         if (entry.retired && entry.refs === 0) this.finalize(entry)
+        else if (!entry.refs && isNoStoreBlob(entry.blob)) {
+          // A layout change can move the same active photo to another row.
+          queueMicrotask(() => { if (!entry.refs) this.retire(entry) })
+        }
         this.trim()
       },
     }
@@ -171,4 +222,5 @@ export const thumbnailObjectUrlCache = new ThumbnailObjectUrlCache(
     createObjectURL: (blob) => URL.createObjectURL(blob),
     revokeObjectURL: (url) => URL.revokeObjectURL(url),
   },
+  thumbCache,
 )

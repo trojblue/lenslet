@@ -117,6 +117,47 @@ def test_absolute_sources_keep_filenames_and_virtual_paths_keep_their_folders(tm
     assert remote.row_index_map() == virtual.row_index_map()
 
 
+def test_explicit_gallery_paths_distinguish_sibling_folders_from_aliases(tmp_path: Path) -> None:
+    root = tmp_path / "run"
+    root.mkdir()
+    Image.new("RGB", (12, 8)).save(root / "photo.png")
+    sibling = tmp_path / "run-2" / "海" / "frame.png"
+    paths = [str(root / "海" / "frame.png"), f"{root}/./海//frame.png", str(sibling)]
+    storage = TableStorage(
+        [{"source": "photo.png", "path": path} for path in paths],
+        options=TableStorageOptions(root=str(root), source_column="source", path_column="path"),
+    )
+    assert storage.row_index_map() == {
+        0: "run/海/frame.png",
+        1: "run/海/frame-2.png",
+        2: sibling.as_posix().lstrip("/"),
+    }
+
+
+def test_s3_folders_follow_the_common_prefix_of_each_bucket_and_keep_source_names() -> None:
+    storage = TableStorage(
+        [
+            {"source": "s3://east/gallery/海.png?version=1"},
+            {"source": "s3://west/archive/fall/hill.webp"},
+            {"source": "s3://east/gallery/keeps/海.png#detail"},
+            {"source": "s3://west/archive/spring/field.webp"},
+            {"source": "s3://east/gallery/海.png?version=2"},
+            {"source": "s3://west/current/view.jpg"},
+        ],
+        options=TableStorageOptions(source_column="source", skip_dimension_probe=True),
+    )
+    assert storage.row_index_map() == {
+        0: "east/海.png",
+        1: "west/archive/fall/hill.webp",
+        2: "east/keeps/海.png",
+        3: "west/archive/spring/field.webp",
+        4: "east/海-2.png",
+        5: "west/current/view.jpg",
+    }
+    alias = storage.get_browse_item("east/海-2.png")
+    assert (alias.name, alias.source) == ("海.png", "s3://east/gallery/海.png?version=2")
+
+
 def test_http_filename_and_url_search_follow_the_source_after_disambiguation() -> None:
     red = "https://images.test/red.png?token=signed-secret"
     blue = "https://images.test/blue.png"

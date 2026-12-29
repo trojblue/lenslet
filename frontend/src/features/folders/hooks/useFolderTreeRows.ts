@@ -14,7 +14,7 @@ export type TreeFolder = TreeRoot & {
   kind: 'folder'
   depth: number
   position: number
-  siblings: number
+  siblings: readonly { name: string }[]
   expanded?: boolean
   count?: number
 }
@@ -56,7 +56,7 @@ export function shouldObserveFolderNode(
 
 function buildFolderRows(roots: TreeRoot[], branches: Map<string, Branch>): TreeRow[] {
   const rows: TreeRow[] = []
-  function add(path: string, label: string, depth: number, position: number, siblings: number, knownLeaf = false) {
+  function add(path: string, label: string, depth: number, position: number, siblings: TreeFolder['siblings'], knownLeaf = false) {
     const branch = branches.get(path)
     const data = branch?.data
     // Expanded rows can discover new children before the parent refreshes.
@@ -74,10 +74,11 @@ function buildFolderRows(roots: TreeRoot[], branches: Map<string, Branch>): Tree
       return
     }
     data.folders.forEach(({ name, kind }, index) => {
-      add(joinPath(path, name), name, depth + 1, index + 1, data.folders.length, kind === 'leaf')
+      add(joinPath(path, name), name, depth + 1, index + 1, data.folders, kind === 'leaf')
     })
   }
-  roots.forEach(({ path, label }, i) => add(path, label, 0, i + 1, roots.length))
+  const rootNames = roots.map(({ label }) => ({ name: label }))
+  roots.forEach(({ path, label }, i) => add(path, label, 0, i + 1, rootNames))
   return rows
 }
 
@@ -126,7 +127,14 @@ export function useFolderTreeRows(
   ))
   const enabled = paths.map(path => shouldObserveFolderNode(active, path, !!expanded.get(path), current === path))
   const folders = useQueries({
-    queries: paths.map((path, i) => folderQueryOptions(path, polling, { ...TREE_LISTING, enabled: enabled[i] })),
+    queries: paths.map((path, i) => {
+      // Ancestors reveal the active row on a deep link. Other tree reads
+      // yield the two folder slots to the gallery and its field schema.
+      const ancestor = path !== current && (path === '/' || current.startsWith(path + '/'))
+      return folderQueryOptions(path, polling, {
+        ...TREE_LISTING, enabled: enabled[i], priority: ancestor ? 'demand' : 'visible',
+      })
+    }),
   })
   const payloads = paths.map((path, i) => path === initial?.path ? initial : folders[i].data)
   // Collapsed branches still display their totals. Refresh those counts

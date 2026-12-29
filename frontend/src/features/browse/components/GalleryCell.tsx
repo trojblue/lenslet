@@ -1,24 +1,16 @@
 import React from 'react'
 import { EllipsisVertical, Search, Star } from 'lucide-react'
 import { useDelayedVisibility } from '../../../shared/hooks/useDelayedVisibility'
+import { CompactLabel, selectedLabelParts } from '../../../shared/ui/CompactLabel'
 import { FilenameText } from '../../../shared/ui/FilenameText'
 import { LAZY_SURFACE_LOADING_COPY_DELAY_MS } from '../../../shared/ui/lazySurface'
 import type { ImageDimensions } from '../../../lib/fetcher'
 import { finiteMetricValue } from '../../../lib/metrics'
-import type { BrowseItemPayload } from '../../../lib/types'
+import type { BrowseItemPayload, ContextMenuAnchor } from '../../../lib/types'
 import { formatGalleryScore } from '../model/metricRail'
-import type { ThumbnailPriority } from '../model/virtualGridPrefetch'
 import { gridCellId, isGridCellPending, type GridTabStop } from '../model/gridFocus'
 import ThumbCard from './ThumbCard'
-
-// Tabular digits let the caption reserve a complete number without measuring
-// hundreds of thumbnails on every resize. Include ≈, signs and exponents.
-function scoreLength(text: string) {
-  if (text.length <= 6) return 'brief'
-  if (text.length <= 9) return 'short'
-  if (text.length <= 15) return 'medium'
-  return 'long'
-}
+import type { ThumbnailSize } from '../model/thumbnailSize'
 
 export type CellActions = {
   onCellFocus: (path: string) => void
@@ -27,28 +19,48 @@ export type CellActions = {
   onPointerUp: (event: React.PointerEvent<HTMLDivElement>) => void
   onPointerCancel: (event: React.PointerEvent<HTMLDivElement>) => void
   onContextMenuItem?: (event: React.MouseEvent, path: string) => void
-  onOpenItemActions: (path: string, anchor: { x: number; y: number }) => void
+  onOpenItemActions: (path: string, anchor: ContextMenuAnchor) => void
   onOpenViewer: (path: string) => void
   onClearPreview: () => void
   onSchedulePreview: (path: string) => void
   onItemClick: (path: string, event: React.MouseEvent) => void
 }
 
-export type CaptionOrder = 'rating' | { key: string; label: string; digits: number } | undefined
+export type CaptionOrder = 'rating' | {
+  key: string
+  label: string
+  name: React.ReactElement
+  digits: number
+} | undefined
+
+// Match the sort picker. Even a short name can overflow beside a score,
+// so fall back to the trailing run number as in FolderName.
+export function metricCaptionName(label: string, fields?: readonly { label: string }[]) {
+  const parts = fields && selectedLabelParts(label, fields)
+  const number = fields && /\p{Nd}{1,8}$/u.exec(label.slice(0, parts?.end))
+  const keep = parts ?? (number ? { start: number.index, end: label.length } : undefined)
+  return (
+    <bdi className="thumb-metric-name" data-number={number ? true : undefined}>
+      {keep ? <CompactLabel text={label} parts={keep} /> : label}
+    </bdi>
+  )
+}
 
 type GalleryCellProps = {
   item: BrowseItemPayload
   label: string
   displayW: number
   displayH: number
+  size: ThumbnailSize
   fit?: 'contain'
   adaptive: boolean
   selected: boolean
+  menuOpen?: boolean
   selectionOrder: number | null
   recentUpdateKey: string | null
   tabStop?: GridTabStop
   pauseThumbnails: boolean
-  priority?: ThumbnailPriority
+  demandThumbnail: boolean
   highlight?: string
   multiSelectMode: boolean
   captionOrder: CaptionOrder
@@ -64,8 +76,8 @@ function PendingPhoto({ id }: { id: string }) {
 }
 
 export default React.memo(function GalleryCell({
-  item, label, displayW, displayH, fit, adaptive, selected, selectionOrder, recentUpdateKey,
-  tabStop, pauseThumbnails, priority,
+  item, label, displayW, displayH, size, fit, adaptive, selected, menuOpen = false, selectionOrder, recentUpdateKey,
+  tabStop, pauseThumbnails, demandThumbnail,
   highlight, multiSelectMode, captionOrder, showMagnifier, actions,
 }: GalleryCellProps) {
   const cellId = gridCellId(item.path)
@@ -84,8 +96,10 @@ export default React.memo(function GalleryCell({
   )
   const labelIds = `status-${cellId} name-${cellId}${dimensions ? ` dimensions-${cellId}` : ''}`
   const ratingOrder = captionOrder === 'rating'
-  const rating = ratingOrder ? item.star : null
+  const rating = item.star || null
   const metric = ratingOrder ? undefined : captionOrder
+  const ratingId = rating || ratingOrder ? `rating-${cellId}` : undefined
+  const metricId = metric ? `metric-${cellId}` : undefined
   const value = metric ? finiteMetricValue(item.metrics?.[metric.key]) : null
   const score = metric && value !== null ? formatGalleryScore(value, metric.digits) : '—'
   const description = metric ? `${metric.label} ${value ?? 'missing'}` : undefined
@@ -100,7 +114,7 @@ export default React.memo(function GalleryCell({
       className="gallery-cell relative min-w-0"
       role="gridcell"
       aria-labelledby={progressId ? `${progressId} ${labelIds}` : labelIds}
-      aria-describedby={ratingOrder ? `rating-${cellId}` : metric ? `metric-${cellId}` : undefined}
+      aria-describedby={[metricId, ratingId].filter(Boolean).join(' ') || undefined}
       aria-disabled={progressId ? true : undefined}
       aria-keyshortcuts={progressId ? undefined : 'Enter Space Shift+F10'}
       data-adaptive-fit={fit}
@@ -148,11 +162,11 @@ export default React.memo(function GalleryCell({
           tabIndex={tabIndex}
           aria-label={`Open actions for ${label}`}
           aria-haspopup="menu"
+          aria-expanded={menuOpen}
           onPointerDown={(event) => event.stopPropagation()}
           onClick={(event) => {
             event.stopPropagation()
-            const rect = event.currentTarget.getBoundingClientRect()
-            actions.current.onOpenItemActions(item.path, { x: rect.right - 4, y: rect.bottom - 4 })
+            actions.current.onOpenItemActions(item.path, { trigger: event.currentTarget })
           }}
         >
           <EllipsisVertical size={14} aria-hidden />
@@ -170,9 +184,10 @@ export default React.memo(function GalleryCell({
             onReveal={onReveal}
             displayW={displayW}
             displayH={displayH}
+            size={size}
             fit={fit}
             paused={pauseThumbnails}
-            priority={priority}
+            demand={demandThumbnail}
           />
           {progressId && <PendingPhoto id={progressId} />}
         </div>
@@ -187,12 +202,11 @@ export default React.memo(function GalleryCell({
             onPointerDown={(event) => event.stopPropagation()}
             onClick={(event) => {
               event.stopPropagation()
-              actions.current.onClearPreview()
               actions.current.onOpenViewer(item.path)
             }}
           >
             <span className="grid-item-preview-corner" aria-hidden>
-              <Search size={11} />
+              <Search size={13} />
             </span>
           </button>
         )}
@@ -201,24 +215,24 @@ export default React.memo(function GalleryCell({
         <span id={`name-${cellId}`} className="thumb-filename" title={item.path} aria-label={label}>
           <FilenameText name={label} highlight={highlight} keepQualifier={displayW >= 210} thumbnail />
         </span>{' '}
-        {metric ? (
-          <span className="thumb-details thumb-metric" title={description}
-            data-length={scoreLength(score)}
+        {metric || rating ? (
+          <span className={metric ? 'thumb-details thumb-metric' : 'thumb-details'} title={description}
+            data-long-score={score.length > 15 || undefined}
           >
-            <bdi className="thumb-score" aria-hidden>{score}</bdi>
-            <bdi className="thumb-metric-name" aria-hidden>{metric.label}</bdi>
+            {rating && <span className="thumb-rating" aria-hidden>{rating}<Star size={11} fill="currentColor" /></span>}
+            {metric && (
+              <span className="thumb-measurement" aria-hidden>
+                {metric.name}
+                <bdi className="thumb-score">{score}</bdi>
+              </span>
+            )}
             {dimensions}
-          </span>
-        ) : rating ? (
-          <span className="thumb-details">
-            {dimensions}
-            <span className="thumb-rating" aria-hidden>{rating}<Star size={11} fill="currentColor" /></span>
           </span>
         ) : dimensions}
       </div>
-      {metric && <span id={`metric-${cellId}`} hidden>{description}</span>}
-      {ratingOrder && (
-        <span id={`rating-${cellId}`} hidden>
+      {metricId && <span id={metricId} hidden>{description}</span>}
+      {ratingId && (
+        <span id={ratingId} hidden>
           {rating ? `${rating} ${rating === 1 ? 'star' : 'stars'}` : 'Unrated'}
         </span>
       )}

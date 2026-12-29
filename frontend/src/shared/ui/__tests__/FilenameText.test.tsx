@@ -27,6 +27,31 @@ describe('filename truncation', () => {
     expect(filenameParts('long_experiment_cafe\u0301.png').ending).toBe('cafe\u0301')
   })
 
+  it('keeps the sample identifier ahead of a long generated suffix in the grid and Inspector', () => {
+    const folder = 'Very long set name for crops/'
+    const suffix = '_' + 'render'.repeat(17)
+    const path = folder + 'sample_12000' + suffix + '.jpg'
+    expect(filenameParts(path, true)).toEqual({
+      start: folder, ending: 'sample_12000' + suffix, extension: '.jpg',
+    })
+    const html = renderToStaticMarkup(<FilenameText name={path} thumbnail highlight="sample_12000_re" />)
+    const plain = html.replace(/<\/?mark[^>]*>/g, '')
+    expect(plain).toContain('<span>/sample_</span>')
+    expect(plain).toContain('<span class="filename-ending">12000</span>')
+    expect(plain.replace(/<[^>]+>/g, '')).toBe(path)
+    const marked = Array.from(html.matchAll(/<mark[^>]*>([^<]*)<\/mark>/g), match => match[1])
+    expect(marked.join('')).toBe('sample_12000_re')
+  })
+
+  it.each([
+    ['2020 Winter morning near the valley.jpg', 'valley'],
+    ['2022- Sunset on a tropical beach.jpg', 'beach'],
+    ['0004_Sunrise_over_the_Pacific_Ocean.jpg', 'Ocean'],
+    ['Camera/0004_Sunrise_over_the_Pacific_Ocean.jpg', ''],
+  ])('leaves a leading number in the title of %s', (filename, ending) => {
+    expect(filenameParts(filename).ending).toBe(ending)
+  })
+
   it.each([
     ['Run 2/prediction_102.jpg', '2/', '102'],
     ['baseline 10/img_36.png', '10/', '36'],

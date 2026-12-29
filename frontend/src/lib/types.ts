@@ -58,6 +58,8 @@ export type BrowseFolderPayload = {
   limit?: number | null
 }
 
+export type BrowseOrderEdit = { index: number; path: string; insert: boolean }
+
 export type BrowseQueryRequest = {
   path: string
   recursive: boolean
@@ -75,6 +77,7 @@ export type BrowseQueryRequest = {
   anchor_before?: number
   anchor_value?: number
   window_paths?: string[]
+  order_check?: BrowseOrderEdit[]
 }
 
 export type BrowseWindowProjection = {
@@ -101,6 +104,8 @@ export type BrowseQueryResponse = {
   path: string
   generated_at: string
   generation_token: string
+  order_token: string
+  adjusted_order_token?: string
   request_token: string
   analysis_query_key?: string | null
   scope_total: number
@@ -127,6 +132,9 @@ export type DerivedMetricZStatPayload = {
   std: number
   count: number
 }
+
+// An image can remain open after a sort or filter moves it off the loaded page.
+export type ScoreProjectionStatus = 'pending' | 'error' | 'excluded'
 
 export type DerivedMetricStatusPayload = {
   key?: string | null
@@ -240,6 +248,7 @@ export type TableSourceColumnsPayload = {
   enabled: boolean
   current?: string | null
   source_column_id?: string | null
+  source_publication?: string | null
   columns: TableSourceColumnOption[]
   warning?: string | null
 }
@@ -253,6 +262,8 @@ export type TableSourceRefreshPayload = {
 export type TableLaunchStatusPayload = {
   source_column?: string | null
   source_column_id?: string | null
+  source_publication?: string | null
+  can_switch_source: boolean
   path_column?: string | null
   path_mode: string
   root_policy: string
@@ -323,6 +334,7 @@ export type LabelPersistenceState = {
   boot_epoch: string
   state: 'disabled' | 'saved' | 'pending' | 'failed'
   durable_watermark: AcceptedEventIdentity
+  restored_watermarks?: AcceptedEventIdentity[]
   pending_count: number
   pending_bytes: number
   max_pending_count: number
@@ -488,9 +500,11 @@ export type ExportComparisonRequest = ExportComparisonRequestV2
 export type ViewMode = 'grid' | 'adaptive'
 export type CompareOrderMode = 'gallery' | 'selection'
 
-export type SortSpec =
+export type SortTerm =
   | { kind: 'builtin'; key: BuiltinSortKey; dir: 'asc' | 'desc' }
   | { kind: 'metric'; key: string; dir: 'asc' | 'desc' }
+
+export type SortSpec = SortTerm & { thenBy?: SortTerm[] }
 
 export type DerivedMetricNumericMissingPolicy = 'zero' | 'invalid'
 
@@ -521,6 +535,7 @@ export type DerivedMetricViewSpec = DerivedMetricSpec | Record<string, unknown>
 export type MetricDisplayNames = Record<string, string>
 
 export type MetricBounds = { min: number; max?: number } | { min?: number; max: number }
+export type MetricFilter = MetricBounds | 'missing' | null
 
 export type RatingClause =
   | { starsIn: { values: number[] } }
@@ -538,6 +553,7 @@ export type FilterClause =
   | { widthCompare: { op: '<' | '<=' | '>' | '>='; value: number } }
   | { heightCompare: { op: '<' | '<=' | '>' | '>='; value: number } }
   | { metricRange: { key: string } & MetricBounds }
+  | { metricMissing: { key: string } }
   | { categoricalIn: { key: string; values: string[] } }
 
 export type FilterAST = {
@@ -573,6 +589,8 @@ export type OpenFolderActions = (path: string, anchor: ContextMenuAnchor, clippe
 
 export type ContextMenuState =
   | { kind: 'tree'; anchor: ContextMenuAnchor; payload: { path: string; clippedLabel?: string } }
-  | { kind: 'grid'; anchor: ContextMenuAnchor; payload: { paths: string[] } }
+  | { kind: 'grid'; anchor: ContextMenuAnchor; payload: { paths: string[]; triggerPath?: string } }
+  | { kind: 'viewer'; anchor: ContextMenuAnchor; payload: { paths: [string] } }
 
+export type ViewerPosition = { current: number; total: number; previousOrder?: boolean } | 'outside' | null
 export type StarRating = 0 | 1 | 2 | 3 | 4 | 5 | null

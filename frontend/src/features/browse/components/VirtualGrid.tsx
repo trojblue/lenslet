@@ -1,11 +1,12 @@
 import React, { useRef, useState, useEffect, useLayoutEffect, useMemo, useCallback } from 'react'
 import { createPortal, flushSync } from 'react-dom'
-import type { BrowseItemPayload, ViewMode } from '../../../lib/types'
+import type { BrowseItemPayload, ContextMenuAnchor, ViewMode } from '../../../lib/types'
 import VirtualGridRows from './VirtualGridRows'
-import type { CaptionOrder } from './GalleryCell'
+import { metricCaptionName, type CaptionOrder } from './GalleryCell'
 import { galleryScorePrecision } from '../model/metricRail'
 import MetricRailSlot, { type MetricRailSettings } from './MetricScrollbar'
 import { api } from '../../../api/client'
+import { thumbCache } from '../../../lib/blobCache'
 import { getBrowseHotpathSnapshot, markFirstGridItemVisible } from '../../../lib/browseHotpath'
 import { cssVars } from '../../../lib/cssVars'
 import {
@@ -15,10 +16,12 @@ import { getVisibleViewportBounds } from '../../../lib/menuPosition'
 import type { ImageLabel } from '../../../lib/imageLabels'
 import { FilenameText } from '../../../shared/ui/FilenameText'
 import { useVirtualGrid } from '../hooks/useVirtualGrid'
+import { useNearbyThumbnails } from '../hooks/useNearbyThumbnails'
 import { useGridReflow } from '../hooks/useGridReflow'
-import { getGridHeight, getRevealViewport } from '../model/virtualGridLayout'
+import { gridScrollTop, MAX_GRID_HEIGHT, setGridScrollTop } from '../model/gridScroll'
+import { getRevealViewport } from '../model/virtualGridLayout'
 import { PreparedThumbnails, usePrepareGridMedia, type GridMedia } from '../hooks/useGridMedia'
-import { getGridRestoreTop } from '../model/gridMediaWindow'
+import { getGridRestoreTop, type GridOrder } from '../model/gridMediaWindow'
 import { useHoverPreviewDismiss } from '../hooks/useHoverPreviewDismiss'
 import {
   findVisibleGridCell, gridCell, gridCellPath, gridNeighbors, isGridCellPending, KEYBOARD_FOCUS, restoreGridFocusAfterLayout,
@@ -43,8 +46,11 @@ import { cancelPendingScrollAnimationFrame } from '../model/virtualGridScrollLif
 import { LongPressController } from '../../../lib/touch'
 import { shouldOpenOnTap } from '../../../lib/mobileSelection'
 import { directOriginalImageUrl } from '../../media/originalImageResource'
+import { discardFailedImage } from '../../media/useDisplayImage'
+import type { Size } from '../../../lib/imageTransform'
+import { previewSizeFor } from '../../../lib/previewSize'
+import { useLatestRef } from '../../../shared/hooks/useLatestRef'
 import {
-  browserDecodeMediaError,
   mediaErrorSummary,
   type MediaResourceError,
 } from '../../../lib/mediaResourceState'
@@ -104,11 +110,31 @@ function toLongPressEvent(ev: React.PointerEvent<HTMLDivElement>) {
   }
 }
 
+// After rating or sorting, resume on the photo beside the docked tool.
+// Other controls, including a temporary pane, keep their own keys.
+function gridAnchorFromTool(event: KeyboardEvent, grid: HTMLElement, path: string) {
+  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Escape') return
+  if (event.shiftKey || hasShortcutModifier(event) || event.keyCode === 229) return
+  const button = event.target
+  if (!(button instanceof HTMLButtonElement) || button !== document.activeElement || button.disabled
+    || !button.closest('[data-temporary="false"]') || button.closest('[inert]')) return
+  if (!button.matches('[data-viewer-step][data-sorted]')) {
+    const panel = button.closest<HTMLElement>('[data-inspector-panel]')
+    if (!button.matches('[data-image-rating] [aria-pressed]') || panel?.dataset.inspectorPresentedPath !== path) return
+  }
+  const cell = findVisibleGridCell(grid, 'selection')
+  if (cell && gridCellPath(cell) === path && !cell.closest('[inert]') && !isGridCellPending(cell)) return cell
+}
+
 interface VirtualGridProps {
+  order: GridOrder
   media?: GridMedia
   metricRail?: MetricRailSettings
+  captionFields?: readonly { label: string }[]
   imageLabel: ImageLabel
   orderKey?: string
+  jumpTarget?: string | null
+  viewerPath?: string | null
   startAtTop?: boolean
   onGoToStart?: () => void
   items: BrowseItemPayload[]
@@ -126,11 +152,14 @@ interface VirtualGridProps {
   compactCaptions?: boolean
   ratingOrder?: boolean
   showMagnifier?: boolean
+  preloadThumbnails?: boolean
   onSelectionChange: (paths: string[], range: GridRange, repeating?: boolean) => void
   onOpenViewer: (path: string) => void
   onCompare?: () => void
+  onGoToPosition?: () => void
   onContextMenuItem?: (e: React.MouseEvent, path: string) => void
-  onOpenItemActions?: (path: string, anchor: { x: number; y: number }) => void
+  onOpenItemActions?: (path: string, anchor: ContextMenuAnchor) => void
+  menuPath?: string
   highlight?: string
   recentlyUpdated?: Map<string, string>
   onVisiblePathsChange?: (paths: Set<string>) => void
@@ -149,12 +178,17 @@ interface VirtualGridProps {
   isLoadingMore?: boolean
   onLoadMore?: () => void
   proxyHttpOriginals?: boolean
+  previewFrame?: Size
 }
 
 export default function VirtualGrid({
+  order,
   media,
   metricRail,
+  captionFields,
   orderKey,
+  jumpTarget,
+  viewerPath,
   startAtTop = false,
   onGoToStart,
   items,
@@ -173,11 +207,14 @@ export default function VirtualGrid({
   compactCaptions = false,
   ratingOrder = false,
   showMagnifier = true,
+  preloadThumbnails = false,
   onSelectionChange,
   onOpenViewer,
   onCompare,
+  onGoToPosition,
   onContextMenuItem,
   onOpenItemActions,
+  menuPath,
   highlight,
   recentlyUpdated,
   onVisiblePathsChange,
@@ -196,10 +233,11 @@ export default function VirtualGrid({
   isLoadingMore = false,
   onLoadMore,
   proxyHttpOriginals = false,
+  previewFrame,
 }: VirtualGridProps) {
+  const compressedPreviews = !!previewFrame
   const [previewFor, setPreviewFor] = useState<string | null>(null)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
-  const [previewDirectPath, setPreviewDirectPath] = useState<string | null>(null)
   const [previewFailure, setPreviewFailure] = useState<{ error: MediaResourceError; retrying: boolean } | null>(null)
   const previewError = previewFailure?.error
   const [previewPosition, setPreviewPosition] = useState<{ x: number; y: number } | null>(null)
@@ -208,10 +246,12 @@ export default function VirtualGrid({
   const [directPreviewFailures, setDirectPreviewFailures] = useState<Set<string>>(() => new Set())
   const [focused, setFocused] = useState<string | null>(null)
   const previewTimerRef = useRef<number | null>(null)
+  const previewSession = useRef({ previewResetToken, compressedPreviews })
   const previewControllerRef = useRef<HoverPreviewRequestController | null>(null)
   const previewCandidateRef = useRef<{
     path: string
     url: string
+    blob?: Blob
     image: HTMLImageElement | null
   } | null>(null)
   const internalRef = useRef<HTMLDivElement | null>(null)
@@ -234,26 +274,34 @@ export default function VirtualGrid({
   const TARGET_CELL = targetCellSize
   const { ref: captionMeasure, height: captionHeight } = useCaptionHeight(compactCaptions)
 
+  const hoverRequest = useLatestRef((path: string) => {
+    if (!previewFrame) return api.getHoverPreview(path)
+    const index = order.pathToIndex.get(path)
+    const item = index === undefined ? null : items[index]
+    // The magnifier can extend across both sidebars. Size one copy for
+    // the larger of the hover image and the viewer it can hand off to.
+    const hover = previewSize && { width: previewSize.width, height: previewSize.height - HOVER_PREVIEW_CAPTION_HEIGHT_PX }
+    const compact = hover && previewSizeFor(item, hover) === 'compact' && previewSizeFor(item, previewFrame) === 'compact'
+    return api.getHoverPreview(path, compact ? 'compact' : 'standard')
+  })
   if (previewControllerRef.current === null) {
     previewControllerRef.current = new HoverPreviewRequestController(
-      (path) => api.getHoverPreview(path),
+      path => hoverRequest.current(path),
       {
         createObjectURL: (blob) => URL.createObjectURL(blob),
         revokeObjectURL: (url) => URL.revokeObjectURL(url),
       },
       {
-        onReady: ({ path, url }) => {
-          previewCandidateRef.current = { path, url, image: null }
+        onReady: ({ path, url, blob }) => {
+          previewCandidateRef.current = { path, url, blob, image: null }
           setPreviewFor(path)
           setPreviewUrl(url)
-          setPreviewDirectPath(null)
           setPreviewDecoded(false)
         },
         onError: ({ path, error }) => {
           previewCandidateRef.current = null
           setPreviewFor(path)
           setPreviewUrl(null)
-          setPreviewDirectPath(null)
           setPreviewFailure({ error, retrying: false })
           setPreviewDecoded(false)
         },
@@ -270,10 +318,13 @@ export default function VirtualGrid({
   }), [TARGET_CELL, captionHeight, viewMode])
   const selectedSet = useMemo(() => new Set(selected), [selected])
   const reflow = useGridReflow(parentRef, selectedSet, suppressSelectionHighlight ? null : focused, syncScroll)
-  const { geometry, rowVirtualizer, virtualRows, restoreOffset, visibleRange, targetTop } = useVirtualGrid(
-    parentRef, items, options, reflow.resizeTarget, media?.range,
-  )
+  const {
+    geometry, rowVirtualizer, virtualRows, restoreOffset, visibleRange, targetTop, origin, height,
+  } = useVirtualGrid(parentRef, order, options, reflow.resizeTarget, media?.range)
   const { width, layout, pathToIndex, adaptiveRowMeta } = geometry
+  useNearbyThumbnails(
+    preloadThumbnails && !interactionDisabled, geometry, visibleRange, rowVirtualizer.isScrolling,
+  )
 
   const statusAction = useRef<HTMLButtonElement | null>(null)
   const parkedAction = useRef(false)
@@ -308,7 +359,7 @@ export default function VirtualGrid({
   const scrollRowIntoView = (el: HTMLElement, top: number, immediate: boolean) => {
     try {
       cancelScroll()
-      const start = el.scrollTop
+      const start = gridScrollTop(el)
       const delta = top - start
       if (Math.abs(delta) < 1) return
       if (immediate || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
@@ -322,11 +373,11 @@ export default function VirtualGrid({
       const step = (now: number) => {
         const p = Math.min(1, (now - t0) / D)
         const eased = easeOutCubic(p)
-        el.scrollTop = start + delta * eased
+        setGridScrollTop(el, start + delta * eased)
         if (p < 1) { scrollAnimRef.current = requestAnimationFrame(step) } else { scrollAnimRef.current = null }
       }
       scrollAnimRef.current = requestAnimationFrame(step)
-    } catch { el.scrollTop = top }
+    } catch { setGridScrollTop(el, top) }
   }
 
   useEffect(() => cancelScroll, [cancelScroll])
@@ -393,7 +444,6 @@ export default function VirtualGrid({
     previewControllerRef.current?.clear()
     setPreviewFor(null)
     setPreviewUrl(null)
-    setPreviewDirectPath(null)
     setPreviewFailure(null)
     setPreviewDecoded(false)
     previewCandidateRef.current = null
@@ -411,17 +461,17 @@ export default function VirtualGrid({
     dismiss: clearPreview,
   })
 
-  const previewSession = useRef(previewResetToken)
   useLayoutEffect(() => {
     // The hover portal can outlive its card. Even the same logical path
     // may resolve to a different original after an image column change.
-    if (previewSession.current !== previewResetToken) {
-      previewSession.current = previewResetToken
+    const last = previewSession.current
+    if (last.previewResetToken !== previewResetToken || last.compressedPreviews !== compressedPreviews) {
+      previewSession.current = { previewResetToken, compressedPreviews }
       setDirectPreviewFailures((failed) => failed.size ? new Set() : failed)
     } else if (!interactionDisabled && !suppressSelectionHighlight && showMagnifier) return
     longPressControllerRef.current?.cancelFromScroll()
     clearPreview()
-  }, [clearPreview, interactionDisabled, previewResetToken, showMagnifier, suppressSelectionHighlight])
+  }, [clearPreview, compressedPreviews, interactionDisabled, previewResetToken, showMagnifier, suppressSelectionHighlight])
 
   const schedulePreview = (path: string) => {
     // Each scroll cancels pending previews. A real pointer move immediately
@@ -430,7 +480,7 @@ export default function VirtualGrid({
     clearPreview()
     const itemIndex = pathToIndex.get(path)
     const item = itemIndex === undefined ? null : items[itemIndex]
-    const directUrl = directOriginalImageUrl(item, proxyHttpOriginals, directPreviewFailures)
+    const directUrl = compressedPreviews ? null : directOriginalImageUrl(item, proxyHttpOriginals, directPreviewFailures)
     const viewport = getVisibleViewportBounds()
     const surfaceSize = getHoverPreviewSurfaceSize(viewport)
     const position = getHoverPreviewPosition({
@@ -449,7 +499,6 @@ export default function VirtualGrid({
       if (directUrl) {
         previewCandidateRef.current = { path, url: directUrl, image: null }
         setPreviewUrl(directUrl)
-        setPreviewDirectPath(path)
         return
       }
       previewControllerRef.current?.begin(path)
@@ -468,21 +517,20 @@ export default function VirtualGrid({
     ) return
     previewCandidateRef.current = null
     setPreviewDecoded(false)
-    if (!previewDirectPath || previewDirectPath !== previewFor) {
+    setPreviewUrl(null)
+    if (candidate.blob) {
+      const error = discardFailedImage(candidate.path, candidate.blob, compressedPreviews)
       previewControllerRef.current?.clear()
-      setPreviewUrl(null)
-      setPreviewFailure({ error: browserDecodeMediaError(), retrying: false })
+      setPreviewFailure({ error, retrying: false })
       return
     }
-    const failedPath = previewDirectPath
+    const failedPath = candidate.path
     setDirectPreviewFailures((prev) => {
       if (prev.has(failedPath)) return prev
       const next = new Set(prev)
       next.add(failedPath)
       return next
     })
-    setPreviewDirectPath(null)
-    setPreviewUrl(null)
     previewControllerRef.current?.begin(failedPath)
   }
 
@@ -538,7 +586,7 @@ export default function VirtualGrid({
   }, [effectiveColumns, hasMore, interactionDisabled, isLoadingMore, items.length, layout,
     onLoadMore, rowVirtualizer, virtualRows])
 
-  const openActionsForPath = useCallback((path: string, anchor: { x: number; y: number }) => {
+  const openActionsForPath = useCallback((path: string, anchor: ContextMenuAnchor) => {
     if (interactionDisabled) return
     onOpenItemActions?.(path, anchor)
   }, [interactionDisabled, onOpenItemActions])
@@ -610,20 +658,43 @@ export default function VirtualGrid({
     gridCell(path)?.focus({ preventScroll: true })
   }
 
+  const openFromCell = useCallback((path: string) => {
+    if (interactionDisabled) return
+    if (path === previewFor) previewControllerRef.current?.claimForViewer()
+    onOpenViewer(path)
+  }, [interactionDisabled, onOpenViewer, previewFor])
+
   useEffect(() => {
     const el = parentRef.current
     if (!el) return
     const onKey = (e: KeyboardEvent) => {
       if (interactionDisabled || suppressSelectionHighlight || e.defaultPrevented || e.isComposing) return
-      if (e.target !== document.body && (!(e.target instanceof Node) || !el.contains(e.target))) return
+      let toolCell: HTMLElement | undefined
+      if (e.target !== document.body && (!(e.target instanceof Node) || !el.contains(e.target))) {
+        if (multiSelectMode || selected.length !== 1 || targetSelection.length !== 1
+          || selected[0] !== targetSelection[0]) return
+        if (presentationPhase !== 'steady' || jumpTarget || pendingFirstPhoto.current || pendingKeyboardFocus.current) return
+        toolCell = gridAnchorFromTool(e, el, selected[0])
+        if (!toolCell) return
+      } else if (isKeyboardControlTarget(e.target)) return
       const boundary = !e.altKey && (e.ctrlKey || e.metaKey) && (e.key === 'Home' || e.key === 'End')
       const modifiedArrow = !e.altKey && (e.ctrlKey || e.metaKey) && e.key.startsWith('Arrow')
       if (hasShortcutModifier(e) && !boundary && !modifiedArrow) return
-      if (isKeyboardControlTarget(e.target) || el.closest('[inert]') || hasActiveShortcutPopup()) return
+      if (el.closest('[inert]') || hasActiveShortcutPopup()) return
+      if (toolCell && e.key === 'Escape') {
+        e.preventDefault()
+        toolCell.focus(KEYBOARD_FOCUS)
+        return
+      }
       const menu = e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')
       // Only a focused gallery owns C. In particular, leave Ctrl/Cmd+C
       // and typing in any of the panels alone.
       const compare = e.target !== document.body && !e.shiftKey && e.key.toLowerCase() === 'c'
+      if (onGoToPosition && !e.shiftKey && e.key.toLowerCase() === 'g') {
+        e.preventDefault()
+        if (!e.repeat) onGoToPosition()
+        return
+      }
       const activate = e.key === ' ' || e.key === 'Enter' || menu || compare
       // A second command can arrive before a virtual jump commits. The old
       // selection still owns the DOM and must not receive the next rating.
@@ -639,10 +710,10 @@ export default function VirtualGrid({
       // Wheel scrolling can leave focus on the body or on an overscan row.
       // Use the same visible photo as Tab. A second arrow during an animated
       // scroll continues from the destination we just focused.
-      const anchor = scrollAnimRef.current !== null && e.target instanceof HTMLElement
+      const anchor = toolCell ?? (scrollAnimRef.current !== null && e.target instanceof HTMLElement
         && e.target.matches('[role="gridcell"][id]')
         ? e.target
-        : findVisibleGridCell(el, 'tab')
+        : findVisibleGridCell(el, 'tab'))
       if (!anchor) return
       const current = gridCellPath(anchor)
       const index = pathToIndex.get(current)
@@ -669,7 +740,7 @@ export default function VirtualGrid({
       }
       if (e.key === 'Enter') {
         e.preventDefault()
-        if (!e.repeat) onOpenViewer(current)
+        if (!e.repeat) openFromCell(current)
         return
       }
       // A shared link may have opened in the middle of the dataset.
@@ -698,37 +769,52 @@ export default function VirtualGrid({
       const target = getRestoreScrollTopForPath({
         path: nextPath, pathToIndex, layout, adaptiveRowMeta, revealWithin: getRevealViewport(el),
       })
-      if (target !== null) scrollRowIntoView(el, target, e.repeat || !cell)
+      // Focus leaving the tool must land in view on the first frame.
+      if (target !== null) scrollRowIntoView(el, target, !!toolCell || e.repeat || !cell)
       cell?.focus(KEYBOARD_FOCUS)
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
   }, [items, changeSelection, multiSelectMode, interactionDisabled, suppressSelectionHighlight,
-    onOpenViewer, onCompare, openActionsForPath, onGoToStart, layout, adaptiveRowMeta, pathToIndex])
+    selected, targetSelection, jumpTarget, presentationPhase,
+    openFromCell, onCompare, onGoToPosition, openActionsForPath, onGoToStart, layout, adaptiveRowMeta, pathToIndex])
+
+  // Retain the field with its photos. Its label must still adapt when
+  // a resize moves the sort control into the drawer during a request.
+  const caption = {
+    rating: ratingOrder,
+    metricKey: metricRail?.metricKey,
+    metricLabel: metricRail?.metricLabel,
+    digits: galleryScorePrecision(metricRail?.histogram),
+  }
+  const presentedOrder = useRef({ orderKey, previewResetToken, highlight, caption })
+  const { rating, metricKey, metricLabel, digits } = interactionDisabled ? presentedOrder.current.caption : caption
+  const captionOrder = useMemo<CaptionOrder>(() => {
+    if (rating) return 'rating'
+    if (!metricKey) return
+    const label = metricLabel ?? metricKey
+    return { key: metricKey, label, name: metricCaptionName(label, captionFields), digits }
+  }, [rating, metricKey, metricLabel, captionFields, digits])
 
   // A new order normally reveals its first match. Keep a visible comparison
   // together if it fits, without loading distant pages to find every pick.
-  const metricKey = metricRail?.metricKey
-  const metricLabel = metricRail?.metricLabel
-  const digits = galleryScorePrecision(metricRail?.histogram)
-  const captionOrder = useMemo<CaptionOrder>(() => {
-    if (ratingOrder) return 'rating'
-    if (metricKey) return { key: metricKey, label: metricLabel ?? metricKey, digits }
-  }, [ratingOrder, metricKey, metricLabel, digits])
-  const presentedOrder = useRef({ orderKey, previewResetToken, highlight, captionOrder })
   const wasCovered = useRef(suppressSelectionHighlight)
   const orderChanged = presentedOrder.current.previewResetToken === previewResetToken
     && presentedOrder.current.orderKey !== orderKey
-  const visibleSelection = orderChanged && !startAtTop && targetSelection.length > 1
+  // A history visit owns the viewport, even when its picks are off screen.
+  // An explicit selection request in the same frame still takes precedence.
+  const resumeOnly = (restoreToTopAnchorToken ?? 0) !== appliedTopAnchorRestoreTokenRef.current
+    && (restoreToSelectionToken ?? 0) === appliedSelectionRestoreTokenRef.current
+  const visibleSelection = orderChanged && !startAtTop && !resumeOnly && targetSelection.length > 1
     ? { paths: [...lastVisiblePathsRef.current].filter(path => selectedSet.has(path)), active: focused }
     : undefined
   const restore = {
     orderChanged,
-    metricTarget: metricRail?.targetPath,
+    jumpTarget,
     selectionToken: restoreToSelectionToken,
     appliedSelectionToken: appliedSelectionRestoreTokenRef.current,
     // The visible selection can still belong to the folder we are leaving.
-    selectedPath: orderChanged && startAtTop ? null : targetSelection[0] ?? null,
+    selectedPath: resumeOnly || (orderChanged && startAtTop) ? null : targetSelection[0] ?? null,
     visibleSelection,
     topAnchorToken: restoreToTopAnchorToken,
     appliedTopAnchorToken: appliedTopAnchorRestoreTokenRef.current,
@@ -751,7 +837,7 @@ export default function VirtualGrid({
     // An error without rows has no order to restore. A successful retry
     // still needs the requested destination, including its decoded media.
     if (gridStatus.kind === 'failed' && !items.length) return null
-    presentedOrder.current = { orderKey, previewResetToken, highlight, captionOrder }
+    presentedOrder.current = { orderKey, previewResetToken, highlight, caption }
     if (pendingFirstPhoto.current && (orderChanged || !startAtTop)) {
       pendingFirstPhoto.current = false
       // Only normal browsing selects the destination. Select mode and the
@@ -789,6 +875,11 @@ export default function VirtualGrid({
     if (interactionDisabled) return
     return trackViewportPhotos(items, layout, virtualRows, captionHeight + GAP, (paths) => {
       if (arePathSetsEqual(lastVisiblePathsRef.current, paths)) return
+      // A small scroll can expose a photo without changing the virtual rows.
+      // Promote its pending transfer even if the row never rerenders.
+      for (const path of paths) {
+        if (!lastVisiblePathsRef.current.has(path)) thumbCache.prioritize(path, 'visible')
+      }
       lastVisiblePathsRef.current = paths
       onVisiblePathsChange?.(paths)
     })
@@ -845,9 +936,9 @@ export default function VirtualGrid({
   // A click can scroll a mounted overscan row into view before the scroll
   // event. Resolve the tab stop against that viewport as soon as focus moves.
   const tabStop = useMemo(() => {
-    const paths = getDemandThumbPaths(
-      virtualRows, layout, items, targetTop ?? parentRef.current?.scrollTop ?? 0, parentRef.current?.clientHeight ?? 0,
-    )
+    const grid = parentRef.current
+    const top = targetTop ?? (grid ? gridScrollTop(grid) : 0)
+    const paths = getDemandThumbPaths(virtualRows, layout, items, top, grid?.clientHeight ?? 0)
     if (focused && paths.includes(focused)) return focused
     if (selected.length === 1 && paths.includes(selected[0])) return selected[0]
     if (focused && !pathToIndex.has(focused)) {
@@ -856,18 +947,29 @@ export default function VirtualGrid({
     }
     return leadingPath && visiblePaths.has(leadingPath) ? leadingPath : paths[0] ?? null
   }, [focused, items, layout, leadingPath, parentRef, pathToIndex, selected, targetTop, virtualRows, visiblePaths])
+  // A wheel scroll moves the fallback Tab stop along the outgoing edge.
+  // Reserve the next thumbnail slot for an explicit destination.
+  const singlePick = selected.length === 1 ? selected[0] : null
+  const tabTarget = tabStop === focused || tabStop === singlePick ? tabStop : null
+  const demandPath = jumpTarget ?? viewerPath ?? (suppressSelectionHighlight ? singlePick : tabTarget)
+  // The virtualizer starts at the outgoing scroll offset. Wait for it to
+  // center a covered jump before spending transfers on the surrounding rows.
+  const landing = !!viewerPath && !!jumpTarget
   // A pasted viewer can close before the gallery arrives. A paged reorder
   // can also restore focus before the virtualizer updates the tab stop.
   // Prefer the selected photo while the grid or its landmark owns focus.
   useLayoutEffect(() => {
     const grid = parentRef.current
-    if (!grid || pendingKeyboardFocus.current || metricRail?.targetPath) return
+    if (!grid || pendingKeyboardFocus.current || jumpTarget) return
     if (interactionDisabled || suppressSelectionHighlight || presentationPhase !== 'steady') return
-    const parked = selected.length === 1 && focused === selected[0]
+    // Select mode keeps picks across position and score jumps. Even a
+    // single pick there is independent of the navigation destination.
+    const restoreSingle = !multiSelectMode && selected.length === 1
+    const parked = restoreSingle && focused === selected[0]
       && document.activeElement === grid.closest('[data-browse-shell]')
     if (document.activeElement !== grid && !parked) return
-    restoreGridFocusAfterLayout(grid, selected.length === 1)
-  }, [focused, interactionDisabled, metricRail?.targetPath, parentRef, presentationPhase, selected,
+    restoreGridFocusAfterLayout(grid, restoreSingle)
+  }, [focused, interactionDisabled, jumpTarget, multiSelectMode, parentRef, presentationPhase, selected,
     suppressSelectionHighlight, visiblePaths])
 
   const gridBusy = presentationPhase !== 'steady' || gridStatus.kind === 'loading'
@@ -924,22 +1026,25 @@ export default function VirtualGrid({
       style={cssVars({ '--gap': `${GAP}px` })}
     >
       <span ref={captionMeasure} className="gallery-caption-measure" aria-hidden />
-      <div className="relative w-full" style={{ height: getGridHeight(layout, adaptiveRowMeta) }}>
+      <div className="relative w-full" style={height > MAX_GRID_HEIGHT
+        ? { height: MAX_GRID_HEIGHT, overflowY: 'clip' } : { height }}>
         <PreparedThumbnails.Provider value={media?.thumbnails ?? null}>
           <VirtualGridRows
             virtualRows={renderedRows}
+            origin={origin}
             imageLabel={imageLabel}
             layout={layout}
             items={items}
             gap={GAP}
-            visibleRange={visibleRange}
+            visibleRange={landing ? null : visibleRange}
             suppressSelectionHighlight={suppressSelectionHighlight}
-            focused={tabStop}
+            tabStopPath={tabStop}
+            demandPath={demandPath}
             selectedSet={selectedSet}
             selectionOrderByPath={selectionOrderByPath}
             recentlyUpdated={recentlyUpdated}
             highlight={interactionDisabled ? presentedOrder.current.highlight : highlight}
-            captionOrder={interactionDisabled ? presentedOrder.current.captionOrder : captionOrder}
+            captionOrder={captionOrder}
             pauseThumbnails={interactionDisabled}
             multiSelectMode={multiSelectMode}
             showMagnifier={showMagnifier}
@@ -950,7 +1055,8 @@ export default function VirtualGrid({
             onPointerCancel={handleItemPointerCancel}
             onContextMenuItem={interactionDisabled ? undefined : onContextMenuItem}
             onOpenItemActions={openActionsForPath}
-            onOpenViewer={(path) => { if (!interactionDisabled) onOpenViewer(path) }}
+            menuPath={menuPath}
+            onOpenViewer={openFromCell}
             onClearPreview={() => { if (!previewError) clearPreview() }}
             onSchedulePreview={schedulePreview}
             onItemClick={handleItemClick}

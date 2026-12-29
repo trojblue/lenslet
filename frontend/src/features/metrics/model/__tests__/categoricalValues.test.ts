@@ -3,6 +3,7 @@ import type { BrowseItemPayload } from '../../../../lib/types'
 import {
   collectCategoricalBucketsByKey,
   getCategoricalBuckets,
+  withCategoricalSelection,
 } from '../categoricalValues'
 
 function makeItem(categoricals?: Record<string, string>): BrowseItemPayload {
@@ -30,13 +31,15 @@ describe('categorical value utilities', () => {
       [
         makeItem({ style: 'anime' }),
       ],
-      [
-        makeItem({ style: 'photographic' }),
-      ],
       ['style'],
     )
 
-    expect(getCategoricalBuckets(bucketsByKey, 'style')).toEqual([
+    const distribution = getCategoricalBuckets(bucketsByKey, 'style')
+    const selection = withCategoricalSelection(distribution, 'style', [
+      makeItem({ style: 'photographic' }),
+    ])
+    expect(distribution.map(bucket => bucket.selectedCount)).toEqual([0, 0])
+    expect(selection).toEqual([
       { value: 'anime', populationCount: 2, filteredCount: 1, selectedCount: 0 },
       { value: 'photographic', populationCount: 1, filteredCount: 0, selectedCount: 1 },
     ])

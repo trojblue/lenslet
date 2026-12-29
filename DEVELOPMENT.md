@@ -93,14 +93,9 @@ Open the URL Vite prints, usually `http://localhost:5173`. Leave `VITE_API_BASE`
 
 The proxy preserves the browser’s origin. Lenslet’s default write policy treats the Vite port as read-only for workspace edits. To test saves, [build and mirror the frontend](#update-the-frontend) and open the URL printed by Lenslet.
 
-#### UI controls (current UX shortcuts)
-- View mode defaults to **Adaptive**; switch via the toolbar dropdown.
-- Thumbnail size slider in the toolbar persists; `Ctrl + mouse wheel` over the gallery adjusts the same size (prevents browser zoom).
-- Sidebar visibility: `Ctrl+B` toggles the left folder tree; `Ctrl+Alt+B` toggles the right inspector. The same toggles exist as small icon buttons beside the search box.
-- Search focus: `/` focuses the search box when not already in an input field.
-- Touch open behavior: on touch/pen input, first tap selects and second tap on the same selected item opens the viewer.
-- Mobile multi-select: on narrow mobile widths (`<=767px`), use the toolbar drawer `Select` toggle for explicit multi-select mode (no Shift/Ctrl requirement).
-- Viewer nav on phones: toolbar nav is shown on narrow viewer layouts except very small phone widths (`<=480px`), where in-viewer `Prev/Next` controls are shown.
+#### UI controls
+
+See [Review a dataset](README.md#review-a-dataset) and [Work from the keyboard](README.md#work-from-the-keyboard) for the gallery and viewer controls. Check both docked and temporary panels against the [presentation contract](docs/DESIGN_SYSTEM.md).
 
 ### Running the Backend
 
@@ -125,7 +120,7 @@ python -m lenslet.cli /path/to/images --reload
 - `web/app/builder.py`, `web/app/base.py`, and `web/app/runtime.py` assemble FastAPI routes and shared runtime state.
 - `web/browse.py`, `web/media.py`, `web/metadata.py`, and `web/og/` own browse payloads, file/thumb responses, image metadata parsing, and OG data/style helpers with lazy rendering.
 - `web/routes/` owns route registration by domain.
-- `web/sync/labels.py`, `web/sync/events.py`, `web/sync/presence.py`, and `web/sync/helpers.py` own label mutation, event replay, presence, and shared sync helpers.
+- `web/sync/labels.py` and `web/sync/persistence.py` restore and save annotations. `web/sync/events.py` and `web/sync/presence.py` handle event replay and presence.
 
 **Storage Layer** (`storage/`)
 - `LocalStorage`: Read-only filesystem access with path security
@@ -139,16 +134,31 @@ python -m lenslet.cli /path/to/images --reload
   - Recursive mode uses `recursive=1` and returns the full recursive payload in one response.
   - `count_only=1` returns the recursive count without materializing the item payload.
   - The active folder query contract is `path`, `recursive`, and `count_only`.
-- `GET /item?path=<path>` - Get item metadata
-- `PUT /item?path=<path>` - Update item metadata
-- `GET /thumb?path=<path>` - Get/generate thumbnail
-- `GET /file?path=<path>` - Get original file
-  - Local-backed sources are served via streaming responses
-  - Non-local sources use byte-response fallback behavior
+- `GET /table/source-columns` - Read the active image column and available choices. Check `table_launch_status.can_switch_source` in `GET /health` before offering a change.
+- `POST /table/source-column` - Set `source_column` for everyone viewing this table. Workspace editors and browsers matching a configured `trusted_write_origins` entry can switch. This lets local notebook owners choose images while annotations stay read-only.
+- `GET /item?path=<path>` - Read an image’s annotations, metadata and current `version`.
+- `PATCH /item?path=<path>` - Edit annotations in a shared review.
+  - Send the version you read in `If-Match` or `base_version`. Change only the intended fields with `set_star`, `set_notes`, `set_tags`, `add_tags` or `remove_tags`.
+  - Give each edit a unique `Idempotency-Key`. Retry a lost response with the same key, path, body and preconditions. Reusing a cached key for a different edit returns HTTP 400.
+  - A stale version or mismatched `before` value returns HTTP 409 with the conflicting annotations in `current`. Check for competing edits before applying your changes to that version with a new key.
+  - A successful response includes the updated `sidecar` and its `persistence` status. A pending edit has reached the workspace log and still needs a disk sync. Check `GET /sync/state` for durable progress.
+- `PUT /item?path=<path>` - Replace the rating, notes and tags together. Supply `If-Match` or the original `version` to detect a concurrent edit. Omitting both skips the version check.
+- `GET /thumb?path=<path>` - Get or generate a thumbnail. A small tile can request `compact=1`. See [Preparing thumbnails](#preparing-thumbnails) for the size and reuse rules.
+- `GET /preview?path=<path>` - Get a still image up to 2,048 pixels on the long edge for compressed viewing. Keep downloads on `/file`.
+  - Supply one `edge` value, either `1280` or `2048` (default). The browser chooses the smaller copy for originals longer than 2,048 pixels when the fitted photo needs at most 896 physical pixels on its long edge. For hover, both the magnifier and the viewer must qualify.
+  - The viewer can prepare up to two images on each side when their reported originals are at most 1 MiB each. For larger or unknown sizes it can prepare one compressed preview in the direction of travel. Loading a preview can require a full source read.
+  - With a live connection and an open Inspector, Lenslet also prepares the next small local photo’s details. The same subscriptions receive peer edits before that photo appears.
+- `GET /file?path=<path>` - Get the original file. Lenslet serves local files directly and streams supported remote responses. Other storage backends can return the original bytes.
   - Prefetch callers must use `x-lenslet-prefetch: viewer|compare`
 - `GET /search?q=<query>` - Search items
 - `GET /health` - Health check
   - Includes hotpath counters/timers under `hotpath.counters` and `hotpath.timers_ms`
+
+#### Protecting edits across column changes and restarts
+
+For table edits, read `source_column_id` and `source_publication` together from `GET /table/source-columns`. Send the ID when present as `X-Lenslet-Image-Column` and the publication as `X-Lenslet-Image-Publication` on PATCH and PUT. The ID stays stable for links. The publication changes on restart and on every switch, even when returning to the original column. If HTTP 409 reports `image_column_changed`, refresh the column and let the reviewer decide what to save.
+
+After a storage failure, another edit can reuse an unflushed revision number. For PATCH, include the original values of the fields being edited in `before`, such as `{"before":{"notes":"Clouds"},"set_notes":"Rain","base_version":3}`. For `set_tags`, include the entire original list. For `add_tags` and `remove_tags`, include only the affected tags that were originally present. The browser sends these optional checks automatically.
 
 ### Frontend
 
@@ -224,7 +234,17 @@ The browse route reads the manifest to preload the gallery. Ranking uses the
 generic shell. If a review tool fails to load, Retry checks the running shell
 against the manifest before requesting its stylesheet and script again. A
 different build requires a page reload. Keep the manifest in release packages
-and verify the gallery through the packaged server.
+and verify the gallery through the packaged server. Browsers can reuse the
+versioned scripts, styles and font under `/assets/` for a year. Keep the
+content hash in their names when changing the build configuration.
+
+The UI preloads one local font. Lenslet Sans is a subset of IBM Plex Sans
+3.201 with the comparison signs used by filters, approximate scores and
+the arrows used to review whitespace edits. Vite builds the font from
+`frontend/src/assets/lenslet-sans.woff2`. Its OFL license ships from
+`frontend/public/fonts/OFL.txt`. To regenerate the font, follow
+[`scripts/subset_ui_font.py`](scripts/subset_ui_font.py). Normal builds
+use the checked-in WOFF2 file.
 
 ### Acceptance Matrix (S7 Baseline)
 
@@ -254,13 +274,72 @@ python -m scripts.browser.gui_smoke.acceptance
 python -m build
 ```
 
+### Measuring filters on wide Parquet tables
+
+```bash
+python -m scripts.perf.table_intervals --rows 250000 --repetitions 20 --expanded --page-size 256 --output-json /tmp/intervals.json
+```
+
+The probe builds a temporary gallery with 90 numeric fields and 10 strings, including eight text fields varying from 5 to 500 characters. It moves an inclusive 118-row window, narrows a metric interval, combines the interval with a category and exercises a four-field sort with ties. `--expanded` also tests 23 charts and one category in a single request.
+
+Each sample times two consecutive in-process requests for the page and its distributions. A Python reference checks the returned paths, projected values, match counts, category totals and every histogram bin outside the timer. Compare `latency_ms.combined` across runs on the same machine. Startup and the first request pair for each case are reported separately. Network transfer, image decoding and browser rendering need a live browser run.
+
+Use 256 to measure the first page after a fresh metric or category filter in an open gallery of more than 1,000 images with no selected photo or saved position. Omit `--page-size` to measure a full 1,000-item page. Both sizes use the entire filtered population for counts and charts.
+
+## Preparing thumbnails
+
+Start Lenslet with enough disk space to cover the images you plan to revisit. The default budget is 200 MiB per workspace. To estimate a larger budget, multiply the average size of a representative thumbnail by the number of images. At 25 KiB each, 250,000 thumbnails take about 6 GiB plus filesystem overhead. The first new thumbnail write after startup checks existing files and trims the cache to fit. Opening the gallery and reading hits can leave it above a newly lowered budget.
+
+Prepare the first images people will see before starting the server. Keep the same workspace, source column, thumbnail settings and budget in both commands.
+
+```bash
+lenslet review.parquet --prepare-thumbnails 500 --folder '/Run 2' --thumb-cache-mib 8192
+lenslet review.parquet --thumb-cache-mib 8192
+```
+
+The first command prepares a directory, a directory with `items.parquet` or a local Parquet file and exits. The count covers gallery rows, including descendants, in default **Date added** order with the newest first. Aliases share a thumbnail. For the next window add `--offset 500`. For a temporary workspace include `--no-write` in both commands.
+
+Preparation reuses existing thumbnails and stops before evicting any. Only one preparation command can use a thumbnail cache at a time. Finish preparing before serving because a running gallery can evict entries independently.
+
+If the cache fills, increase the budget and resume at the printed offset. If the order changed, start at zero. Ctrl-C prints the retry offset while active reads finish. An interruption or failure returns a nonzero status and keeps completed thumbnails. Lenslet checks each disk record as it reads it and regenerates damaged entries on demand.
+
+By default preparation skips HTTP and S3 images. Adding `--remote-limit 20` permits up to 20 remote rows within the window. Each can transfer an entire original. Lenslet excludes HTTP responses with a finite lifetime or restrictions on shared reuse from the disk cache. A running server can reuse a time-limited response in memory while it remains fresh. For mutable sources without a lifetime, change the source URL when replacing the image.
+
+Some tables need a remote header sample to identify images with no file extension. That sample can fall outside the requested window. In this case use the running server instead. A recognized `s3key` column can skip that sample.
+
+The standard profile produces WebP thumbnails up to 384 pixels on the short edge at quality 70. At the default settings, a grid tile needing up to 205 physical pixels on that edge can request `/thumb?path=…&compact=1`. Lenslet reuses a warm standard image or generates a 256-pixel WebP at quality 80 from the source. Only compact responses include `X-Lenslet-Thumbnail: compact`. Both renditions share the workspace budget. Offline preparation uses the standard profile.
+
+To measure a running server from a source checkout, use `python -m scripts.perf.warm_thumbnails --port 7070 --folder '/Run 2' --limit 500`. This sends live requests and can evict older entries.
+
+The grid normally allows six simultaneous thumbnail requests. While scrolling quickly it can use up to ten on HTTP/2 or HTTP/3 if a batch of six transfers shows spare bandwidth and most of the wait occurs on the network. This requires same-origin resource timing, the server's `Server-Timing` headers and a browser reporting a fast connection with data saving off. Once the limit increases, overlapping transfers can keep the extra slots if they sustain over 12 Mbit/s and network wait still dominates. Requests already in flight can finish as the limit drops. A proxy can omit these headers without affecting correctness.
+
+For HTTP and S3 tables with a live event stream, the grid also accounts for the cost of reading originals. On HTTP/1.1 a thumbnail that takes at least 90 ms of server work and 80% of the transfer time on the server reduces the budget to four. This leaves room for the event stream and a foreground request such as opening a photo or saving an edit.
+
+Four consecutive expensive reads trigger a smaller lookahead on any protocol. Each must take at least 150 ms of server work and 60% of the total request time on the server, with at least one taking 350 ms. During fast scrolling the grid lets current requests finish and keeps one incoming thumbnail in flight. When scrolling settles it loads visible rows at normal priority and prefetches one row ahead. A cache hit or a fast response restores the usual lookahead. Keyboard jumps and explicit image requests keep their priority.
+
+### Optional PNG acceleration
+
+When large RGB PNGs dominate the first visit to a folder, a [source checkout](native/png/README.md) includes a separate Rust extension. Install it in Lenslet's environment with `python -m pip install ./native/png` and start the server with `LENSLET_NATIVE_PNG=1`. This is opt-in. The standard Lenslet wheel and source distribution have no Rust build step. Other formats, transparency and animated PNGs use Pillow as usual. Cached thumbnails can be reused in either mode.
+
 ## Gallery reads and live updates
 
 - Page through `/folders/query` for ordered folder exports. Keep the sort and image column fixed through the last page. Use count-only reads for totals and `/folders/facets` for distributions.
+- Advance by the number of returned items. Join consecutive pages only when the offsets meet and both `order_token` and `filtered_total` agree. If a collaborator changes the order between requests, the grid keeps the settled window and refreshes it once. A second change during recovery leaves a manual retry.
+- In a partial viewer visit, a local rating can remove a photo from the filtered grid at the same time as a peer changes other rows. The viewer checks this with a one-item query and `order_check`. Each entry describes an insertion or removal at a zero-based position in the current order before any changes. The server returns `adjusted_order_token` for the reconstructed sequence. Extend the visit only if the current and reconstructed tokens match the grid and viewer respectively. This check never writes to the gallery.
 - Key recursive reads separately from direct folder reads. Limit full-file prefetch to Viewer and Compare. Thumbnails and visible file details can supply dimensions for the matching image column.
+- The CLI and Python launchers defer remote dimensions by default. The workspace cache can fill missing local dimensions on launch. Explicit Parquet writes measure the initial column, while `--probe-dimensions` applies to every selected column. When embedding the lower-level table or dataset app directly, use `probe_remote_dimensions=False` for on-demand remote reads.
+- Group header probes by exact source within one index build. Thumbnails, previews and metadata can share an active download within the same image column. Keep signed query parameters distinct and release the original bytes when the readers finish.
+- Without a reusable header or active download, `/metadata` requests the first 16 KiB of a remote JPEG larger than 16 KiB or of unknown size. If the server ignores `Range`, Lenslet uses that full response. If the range is invalid or the JPEG header extends beyond it, Lenslet reads the original from byte zero. PNG and WebP metadata can require the entire file.
+- Direct browser loads and `/file` use separate streams. With `Cache-Control: no-store`, Lenslet discards the image and metadata after the active reads finish. If the origin also ignores `Range`, opening an original from the grid with the Inspector visible can transfer the full file three times, once each for the thumbnail, original and metadata.
 - Read `/health` before the first gallery query. Start `/events` with the returned `presence.replay_epoch` as `epoch` and `presence.replay_newest_event_id` as `last_event_id` (zero for an empty stream). Keep that cursor in the page. Another tab can be ahead of this one.
 - A reconnect replays later events in order. If the server restarted or the cursor fell behind the buffer, `sync-required` supplies the new position. Refresh the visible queries, expire inactive results and keep local drafts. Check the [presentation contract](docs/DESIGN_SYSTEM.md) before changing this transition.
 - Use `web.serve.run_browse_server` for CLI and notebook galleries. It ends open event streams before Uvicorn waits for requests to finish so the label writer can flush on shutdown.
+- Run one editable server per workspace. Connect all reviewers to that server. A second editable app fails to open because each writer would allocate its own event IDs. Read-only apps can still load saved annotations. `--no-write` uses a separate temporary workspace.
+- The app locks `.lenslet/labels.lock` for folders or `<table>.lenslet.labels.lock` for Parquet files before loading annotations. The OS releases the lock when the handle closes. Leave the file in place. When embedding Lenslet, run the app's ASGI lifespan through shutdown before creating its replacement.
+- The writer appends each accepted edit to the log before returning success. It normally syncs after one idle second and starts a sync after 13 seconds of continuous edits. A machine or storage failure can still lose pending changes.
+- Keep a pending edit until `/sync/state` reports a `durable_watermark` with the same `boot_epoch` and an equal or higher `event_id`. After a restart, editors can also check `restored_watermarks` for an exact epoch match. The server reports up to eight previous sessions represented in its restored log and snapshot. Recheck any unconfirmed edits against the current annotations before offering recovery.
+- In a newly opened writable tab, show **Saving…** while the workspace writer reports a positive `pending_count`, even when those edits predate the replay cursor. The count alone cannot identify paths to recover after a restart.
+- On page exit, a writable tab can pass unresolved edits to the next load in `sessionStorage`. The tab consumes the recovery record once. It holds up to 1,000,000 UTF-16 code units. Shared notes use one copy of each distinct text, with an 8,000,000-unit limit across expanded note values. Each photo keeps its own previous values for conflict checks. It needs a matching workspace and image column. A killed tab can miss the exit event and the browser may deny storage.
 
 
 ## Development Philosophy

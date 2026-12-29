@@ -63,6 +63,32 @@ describe('ranking thumbnail layout', () => {
     }
   })
 
+  it('keeps a seven-photo set visible on a phone or a short window unless the user enlarges it', () => {
+    const phone = { width: 376, height: 713, fixedTray: 440 }
+    const short = { width: 620, height: 318, fixedTray: 157 }
+    for (const size of [phone, short]) {
+      const { columns, thumb } = trayLayout(size, 7, null, null)
+      expect((thumb + 30) * Math.ceil(7 / columns) + 2).toBeLessThanOrEqual(size.fixedTray)
+      expect(thumb).toBeGreaterThanOrEqual(80)
+    }
+    expect(trayLayout(phone, 7, null, 176)).toMatchObject({ columns: 2, thumb: 176 })
+  })
+
+  it('uses the compact review height for larger photos without clipping tied ranks', () => {
+    const phone = { width: 376, height: 713, compactReview: true }
+    expect(boardColumns(phone, 5, true)).toBe(2)
+    expect(boardColumns(phone, 7, true)).toBe(3)
+    expect(boardColumns({ ...phone, width: 306, height: 437 }, 10, true)).toBe(4)
+  })
+
+  it('keeps two complete rows when one more photo overflows a split window', () => {
+    const split = { width: 880, height: 508, fixedTray: 0 }
+    const { columns, thumb, height } = trayLayout(split, 17, null, null)
+    expect(columns).toBe(8)
+    expect(thumb).toBeGreaterThanOrEqual(96)
+    expect((thumb + 30) * 2 + 2).toBeLessThanOrEqual(height)
+  })
+
   it('grows sparse sets on a larger screen and fits dense sets without tiny thumbnails', () => {
     const wide = { width: 1900, height: 986, fixedTray: 0 }
     expect(trayLayout(wide, 2, null, null).thumb).toBeGreaterThan(trayLayout(laptop, 2, null, null).thumb)

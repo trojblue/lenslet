@@ -6,7 +6,20 @@ import {
   evaluateDerivedMetric,
   normalizeDerivedMetricSpec,
   normalizeViewState,
+  withAppliedScore,
 } from '../derivedMetric'
+
+it('keeps the applied score with its own photo and leaves raw details intact', () => {
+  const key = derivedMetricKey('review')
+  const details = makeItem('/current', { metrics: { quality: 0.91 } })
+  const row = makeItem('/current', { metrics: { [key]: 0, quality: 0.7 } })
+  expect(withAppliedScore(details, row, key).metrics).toEqual({ quality: 0.91, [key]: 0 })
+  expect(withAppliedScore(details, row, derivedMetricKey('other'))).toBe(details)
+  const unscored = makeItem('/current', { metrics: { [key]: null } })
+  expect(withAppliedScore(details, unscored, key).metrics).toEqual({ quality: 0.91, [key]: null })
+  expect(withAppliedScore(details, { ...row, path: '/old' }, key)).toBe(details)
+  expect(details.metrics).toEqual({ quality: 0.91 })
+})
 
 function makeSpec(overrides: Partial<DerivedMetricSpec> = {}): DerivedMetricSpec {
   return {

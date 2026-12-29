@@ -16,7 +16,7 @@ _PATH = "/alpha/alpha_1512.jpg"
 
 
 def check_search_return(browser: Browser, base_url: str, timeout_ms: float) -> None:
-    """Revisit four cached pages after a disjoint search evicts some of their rows."""
+    """Restore the starting row without replaying four pages after a disjoint search."""
     page = browser.new_page(viewport={"width": 1160, "height": 670})
     page.set_default_timeout(timeout_ms)
     try:
@@ -43,11 +43,13 @@ def check_search_return(browser: Browser, base_url: str, timeout_ms: float) -> N
             const count = Number(grid?.dataset.gridLoadedCount);
             const phase = grid?.dataset.gridPresentationPhase;
             const name = first?.querySelector('.thumb-filename')?.textContent;
-            const previous = count === 1000 && name === 'item_4000.jpg';
-            const next = count === 4000 && name === 'item_0000.jpg' && phase === 'steady';
-            if (!image?.naturalWidth || image.dataset.thumbnailReveal !== 'decoded'
+            const total = document.querySelector('.toolbar-count')?.textContent.trim();
+            const previous = name === 'item_4000.jpg' && total === '1,000 / 5,006 items';
+            const next = name === 'item_0000.jpg' && total === '5,006 items'
+                && grid.scrollTop === 0 && phase === 'steady';
+            if (count !== 1000 || !image?.naturalWidth || image.dataset.thumbnailReveal !== 'decoded'
                 || !first.id.endsWith(name) || (!previous && !next) || (check.ready && !next)) {
-              check.failure = {count, name, phase, cell: first?.id, image: image?.dataset.thumbnailReveal};
+              check.failure = {count, total, name, phase, cell: first?.id, image: image?.dataset.thumbnailReveal};
               return;
             }
             if (previous && phase !== 'steady') check.held++;
@@ -57,6 +59,9 @@ def check_search_return(browser: Browser, base_url: str, timeout_ms: float) -> N
           requestAnimationFrame(sample);
         }""")
         pending: list[Route] = []
+        offsets: list[int] = []
+        page.on("request", lambda req: offsets.append(req.post_data_json["offset"])
+                if urlsplit(req.url).path == "/folders/query" else None)
         page.route("**/folders/query", lambda route: pending.append(route), times=1)
         with page.expect_request("**/folders/query"):
             search.fill("")
@@ -67,6 +72,12 @@ def check_search_return(browser: Browser, base_url: str, timeout_ms: float) -> N
         check = page.evaluate("searchReturn")
         if check.get("failure") or check["held"] < 3:
             raise SmokeFailure(f"Search re-entry exposed a partial window: {check}")
+        if offsets != [0]:
+            raise SmokeFailure(f"Clearing search replayed old pages: {offsets}")
+        grid.evaluate("el => el.scrollTop = el.scrollHeight")
+        page.locator('[role=grid][data-grid-loaded-count="2000"]').wait_for()
+        if offsets != [0, 1000]:
+            raise SmokeFailure(f"Unexpected pages after scrolling the restored result: {offsets}")
     finally:
         page.close()
 

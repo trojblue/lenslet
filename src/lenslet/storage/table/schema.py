@@ -1,9 +1,24 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, TypeVar
 
 from .source_detection import best_source_column_name, normalized_source_text
+
+_Column = TypeVar("_Column")
+
+
+def query_column_names(columns: Iterable[_Column]) -> dict[str, _Column]:
+    """Map trimmed query keys to source names without renaming the underlying table.
+
+    An exact spelling wins over padded aliases. Otherwise keep schema order.
+    """
+    names: dict[str, _Column] = {}
+    for column in columns:
+        key = str(column).strip()
+        if key and (key not in names or column == key):
+            names[key] = column
+    return names
 
 
 def resolve_named_column(columns: list[str], candidates: tuple[str, ...]) -> str | None:
@@ -12,6 +27,12 @@ def resolve_named_column(columns: list[str], candidates: tuple[str, ...]) -> str
         if column.lower() in candidates_lower:
             return column
     return None
+
+
+def resolve_metrics_column(columns: list[str]) -> str | None:
+    return resolve_named_column(columns, ("metrics",)) or next(
+        (column for column in columns if column.strip().lower() == "metrics"), None
+    )
 
 
 def resolve_column(columns: list[str], name: str) -> str | None:
@@ -126,12 +147,16 @@ def coerce_int(value: object) -> int | None:
             return None
     if isinstance(value, int):
         return value
-    if isinstance(value, float):
-        return int(value)
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         return None
+
+
+def coerce_dimension(value: object) -> int:
+    # Tables can use negative sentinels or NaN for an unmeasured size.
+    size = coerce_int(value)
+    return size if size is not None and size > 0 else 0
 
 
 def coerce_timestamp(value: object) -> float | None:

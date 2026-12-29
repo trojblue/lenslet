@@ -33,7 +33,7 @@ interface UseMetricHistogramInteractionArgs {
 interface UseMetricHistogramInteractionResult {
   svgRef: MutableRefObject<SVGSVGElement | null>
   hoverValue: number | null
-  displayRange: MetricBounds | null
+  dragRange: Range | null
   onPointerDown: (event: ReactPointerEvent<SVGSVGElement>) => void
   onPointerMove: (event: ReactPointerEvent<SVGSVGElement>) => void
   onPointerUp: (event: ReactPointerEvent<SVGSVGElement>) => void
@@ -85,8 +85,6 @@ export function useMetricHistogramInteraction({
   const svgRef = useRef<SVGSVGElement | null>(null)
   const [hoverValue, setHoverValue] = useState<number | null>(null)
 
-  const displayRange = dragRange ?? activeRange
-
   const cancelDrag = useCallback(() => {
     const drag = dragRef.current
     dragRef.current = null
@@ -99,6 +97,11 @@ export function useMetricHistogramInteraction({
   }, [])
 
   usePrepaintEffect(cancelDrag, [cancelDrag, metricKey, domain?.min, domain?.max])
+  usePrepaintEffect(() => {
+    if (!dragging) return
+    window.addEventListener('blur', cancelDrag)
+    return () => window.removeEventListener('blur', cancelDrag)
+  }, [dragging, cancelDrag])
 
   useEscapeCancel(dragging, cancelDrag)
 
@@ -156,7 +159,7 @@ export function useMetricHistogramInteraction({
   return {
     svgRef,
     hoverValue,
-    displayRange,
+    dragRange,
     onPointerDown,
     onPointerMove,
     onPointerUp,

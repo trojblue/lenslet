@@ -1,5 +1,6 @@
-import { useMemo } from 'react'
+import { useLayoutEffect, useMemo } from 'react'
 import type { QueryClient } from '@tanstack/react-query'
+import { setLiveRemoteThumbnails } from '../../api/requestBudget'
 import type { ConnectionStatus } from '../../api/client'
 import type {
   HealthMode,
@@ -91,6 +92,13 @@ export function useAppPresenceSync({
     markRecentTouch,
     updateLastEdited,
   })
+
+  const source = tableLaunchStatus?.media_source_kind
+  useLayoutEffect(() => {
+    if (connectionStatus !== 'live' || (source !== 'http' && source !== 's3')) return
+    setLiveRemoteThumbnails(true)
+    return () => setLiveRemoteThumbnails(false)
+  }, [connectionStatus, source])
 
   const viewerCount = usePresenceLeaseLifecycle({
     enabled: persistenceEnabled,

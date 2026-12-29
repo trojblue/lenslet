@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 import math
 import numbers
 from typing import Any, TypeAlias
@@ -19,7 +20,7 @@ from .index_types import (
     TableSourceResolver,
 )
 from ...metrics import coerce_finite_metric_value
-from .schema import coerce_float
+from .schema import coerce_float, query_column_names
 from .source_detection import normalized_source_text
 
 __all__ = [
@@ -33,6 +34,7 @@ __all__ = [
     "extract_row_display_fields",
     "extract_row_metrics",
     "extract_row_metrics_map",
+    "metric_map_values",
 ]
 
 
@@ -74,7 +76,10 @@ def build_index_columns(
         return [value if keep else None for keep, value in zip(same_file, values, strict=True)]
 
     numeric, exact = _split_numeric_columns(context)
+    names = query_column_names(numeric)
+    sources_for_metrics = frozenset(names.values())
     metrics = values_for(table.metrics_column)
+    nested, exact_nested = _metric_map_schema(metrics if table.metrics_column else ())
     return IndexColumns(
         source_values=sources,
         path_values=values_for(table.path_column),
@@ -85,9 +90,12 @@ def build_index_columns(
         size_values=file_values_for(table.size_column),
         mtime_values=file_values_for(table.mtime_column),
         metrics_values=metrics,
-        metric_columns=numeric,
+        metric_columns=tuple((key, numeric[column]) for key, column in names.items()),
+        metric_sources=sources_for_metrics,
+        other_numeric_columns=tuple(column for column in numeric if column not in sources_for_metrics),
+        nested_metric_keys=nested,
         exact_columns=exact,
-        exact_metric_keys=_exact_metric_keys(metrics) if table.metrics_column else frozenset(),
+        exact_metric_keys=exact_nested,
     )
 
 
@@ -205,26 +213,35 @@ def _needs_exact_column(values: Any) -> bool:
 
 def _split_numeric_columns(
     context: TableIndexInput,
-) -> tuple[tuple[tuple[str, list[Any]], ...], tuple[str, ...]]:
-    numeric: list[tuple[str, list[Any]]] = []
+) -> tuple[dict[str, list[Any]], tuple[str, ...]]:
+    numeric: dict[str, list[Any]] = {}
     exact: list[str] = []
     for column in _metric_candidate_columns(context):
         values = context.table.column_values[column]
         if _needs_exact_column(values):
             exact.append(column)
         else:
-            numeric.append((column, values))
-    return tuple(numeric), tuple(exact)
+            numeric[column] = values
+    return numeric, tuple(exact)
 
 
-def _exact_metric_keys(values: list[Any]) -> frozenset[str]:
-    return frozenset(
-        str(key)
-        for entry in values
-        if isinstance(metrics := _coerce_scalar(entry), dict)
-        for key, value in metrics.items()
-        if needs_exact_text(_coerce_scalar(value))
+def _metric_map_schema(values: Iterable[object]) -> tuple[dict[object, str], frozenset[str]]:
+    # Pick one source per metric for the entire table, even when a dictionary
+    # omits that field on some rows. Shadowed spellings stay inspectable.
+    keys: dict[object, None] = {}
+    exact: set[str] = set()
+    for entry in values:
+        metrics = _coerce_scalar(entry)
+        if not isinstance(metrics, dict):
+            continue
+        for key, value in metrics.items():
+            keys[key] = None
+            if needs_exact_text(_coerce_scalar(value)):
+                exact.add(str(key))
+    names = query_column_names(
+        key for key in keys if not is_internal_metric_key(key) and str(key) not in exact
     )
+    return {source: key for key, source in names.items()}, frozenset(exact)
 
 
 def _duplicate_display_columns(context: TableIndexInput) -> set[str]:
@@ -246,14 +263,14 @@ def _duplicate_display_columns(context: TableIndexInput) -> set[str]:
 
 
 def extract_row_metrics(context: TableIndexInput, row_idx: int) -> dict[str, float]:
-    metric_columns, _ = _split_numeric_columns(context)
+    numeric, _ = _split_numeric_columns(context)
 
     metrics: dict[str, float] = {}
-    for column, values in metric_columns:
-        num = coerce_finite_metric_value(values[row_idx])
+    for key, column in query_column_names(numeric).items():
+        num = coerce_finite_metric_value(numeric[column][row_idx])
         if num is None:
             continue
-        metrics[column] = num
+        metrics[key] = num
     return metrics
 
 
@@ -263,19 +280,19 @@ def extract_row_metrics_map(context: TableIndexInput, row_idx: int) -> dict[str,
         return {}
 
     values = table.column_values[table.metrics_column]
-    raw = _coerce_scalar(values[row_idx])
+    names, _ = _metric_map_schema(values)
+    return metric_map_values(values[row_idx], names)
+
+
+def metric_map_values(value: object, keys: Mapping[object, str]) -> dict[str, float]:
+    raw = _coerce_scalar(value)
     if not isinstance(raw, dict):
         return {}
-
-    exact = _exact_metric_keys(values)
     result: dict[str, float] = {}
-    for key, value in raw.items():
-        if is_internal_metric_key(key) or str(key) in exact:
-            continue
-        num = coerce_finite_metric_value(value)
-        if num is None:
-            continue
-        result[str(key)] = num
+    for source, item in raw.items():
+        key = keys.get(source)
+        if key is not None and (number := coerce_finite_metric_value(item)) is not None:
+            result[key] = number
     return result
 
 
@@ -288,14 +305,13 @@ def extract_row_display_fields(
 ) -> dict[str, Any]:
     table = context.table
     columns = columns or build_index_columns(context)
-    metric_columns = {column for column, _ in columns.metric_columns}
     duplicate_columns = _duplicate_display_columns(context)
     # The lazy Parquet field provider omits numeric columns. Exact identifiers
     # are already resident in the index, so don't issue another Parquet read.
     if projected is None:
         fields = table.columns
     else:
-        fields = [*projected, *columns.exact_columns]
+        fields = [*projected, *columns.exact_columns, *columns.other_numeric_columns]
         if columns.exact_metric_keys and table.metrics_column and table.metrics_column not in projected:
             fields.append(table.metrics_column)
     display_fields: dict[str, Any] = {}
@@ -310,9 +326,11 @@ def extract_row_display_fields(
         else:
             raw_value = table.column_values[column][row_idx]
         if column == table.metrics_column:
-            display_value = normalize_metrics_display_value(raw_value, exact_keys=columns.exact_metric_keys)
+            display_value = normalize_metrics_display_value(
+                raw_value, exact_keys=columns.exact_metric_keys, metric_sources=columns.nested_metric_keys,
+            )
         else:
-            if column in metric_columns and coerce_float(raw_value) is not None:
+            if column in columns.metric_sources and coerce_float(raw_value) is not None:
                 continue
             display_value = normalize_display_value(raw_value)
         if display_value is None:

@@ -1,22 +1,22 @@
-import React, { useMemo, useRef, useState } from 'react'
+import React, { useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { useMediaQuery } from '../../../shared/hooks/useMediaQuery'
 import { fieldKeyboardTarget, revealFocusedField } from '../model/fieldNavigation'
-import { alignedFacetBatchKeys, facetSchemaKey } from '../model/facetDemand'
-import { usePrepaintEffect } from '../model/facetPresentation'
-
-export {
-  alignedFacetBatchKeys,
-  initialFacetBatchKeys,
-  resolveVisibleFacetBatch,
+import {
+  facetSchemaKey,
+  facetViewportBatchKeys,
+  type FacetDemandKind,
+  type FacetListDemand,
+  type MetricsFacetDemandAction,
 } from '../model/facetDemand'
+import { usePrepaintEffect } from '../model/facetPresentation'
 
 interface VirtualFieldListProps {
   keys: readonly string[]
-  kind: 'metric' | 'categorical'
-  schemaRevision: number
+  kind: FacetDemandKind
+  demand: FacetListDemand
   active?: boolean
-  onVisibleKeysChange?: (keys: string[]) => void
+  onDemandAction: (action: MetricsFacetDemandAction) => void
   renderCard: (key: string) => React.ReactNode
 }
 
@@ -24,10 +24,12 @@ const CARD_GAP = 12
 
 // Keep the field and fractional offset, since hiding the list can reset
 // scrollTop and resizing can clamp it before ResizeObserver runs.
-function useFieldViewport(scrollRef: React.RefObject<HTMLDivElement>, active: boolean, cardLimit: number) {
+function useFieldViewport(
+  scrollRef: React.RefObject<HTMLDivElement>, active: boolean, cardLimit: number, start: number | 'end',
+) {
   const [viewport, setViewport] = useState(cardLimit)
   const height = Math.min(viewport, cardLimit)
-  const position = useRef<number | 'end'>(0)
+  const position = useRef(start)
   const currentHeight = React.useCallback(() => {
     const next = scrollRef.current?.clientHeight
     if (!next || next === viewport) return height
@@ -55,62 +57,41 @@ function useFieldViewport(scrollRef: React.RefObject<HTMLDivElement>, active: bo
 export default function VirtualFieldList({
   keys,
   kind,
-  schemaRevision,
+  demand,
   active = true,
-  onVisibleKeysChange,
+  onDemandAction,
   renderCard,
 }: VirtualFieldListProps): JSX.Element {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   // Match the single-field plot and fit whole option rows in either input mode.
   const cardLimit = useMediaQuery('(pointer: coarse)') ? 262 : 244
-  const { height: estimateSize, viewport, position, currentHeight } = useFieldViewport(scrollRef, active, cardLimit)
-  const schemaKey = facetSchemaKey(keys)
-  const [ownedRange, setOwnedRange] = useState(() => ({
-    schemaKey,
-    schemaRevision,
-    indices: virtualFieldViewportIndices(0, estimateSize, keys.length, estimateSize),
-  }))
-  const rangeCompatible = ownedRange.schemaKey === schemaKey
-    && ownedRange.schemaRevision === schemaRevision
-  const visibleIndices = useMemo(() => resolveVirtualFieldIndices(
-    ownedRange.schemaKey,
-    ownedRange.schemaRevision,
-    ownedRange.indices,
-    schemaKey,
-    schemaRevision,
-    keys.length,
-    estimateSize,
-  ), [
-    estimateSize,
-    keys.length,
-    ownedRange.indices,
-    ownedRange.schemaKey,
-    ownedRange.schemaRevision,
-    schemaKey,
-    schemaRevision,
-  ])
-  usePrepaintEffect(() => {
-    if (!rangeCompatible && scrollRef.current) {
-      position.current = 0
-      scrollRef.current.scrollTop = 0
-    }
-  })
+  const { startIndex, visibleKeys } = demand
+  const { height: estimateSize, viewport, position, currentHeight } = useFieldViewport(
+    scrollRef, active, cardLimit, startIndex === keys.length - 1 ? 'end' : startIndex,
+  )
   const stride = estimateSize + CARD_GAP
+  // Both the first rendered rows and their data are seeded by the expansion
+  // action. Later scrolling stays local until a different batch is needed.
+  const [visibleIndices, setVisibleIndices] = useState(() => virtualFieldViewportIndices(
+    startIndex * stride, estimateSize, keys.length, estimateSize,
+  ))
   const totalSize = keys.length ? keys.length * stride - CARD_GAP : 0
   const renderedKeys = active ? visibleIndices.map((index) => keys[index]) : []
 
-  const publishVisibleIndices = (indices: readonly number[]) => {
+  const publishVisibleIndices = (indices: number[]) => {
+    if (indices.length === visibleIndices.length && indices.every((index, i) => index === visibleIndices[i])) return
     flushSync(() => {
-      const nextKeys = alignedFacetBatchKeys(keys, indices)
-      if (nextKeys.length) onVisibleKeysChange?.(nextKeys)
-      setOwnedRange((current) => (
-        current.schemaKey === schemaKey
-        && current.schemaRevision === schemaRevision
-        && current.indices.length === indices.length
-        && current.indices.every((index, offset) => index === indices[offset])
-          ? current
-          : { schemaKey, schemaRevision, indices: [...indices] }
-      ))
+      const next = facetViewportBatchKeys(keys, indices, visibleKeys)
+      if (next.length && next !== visibleKeys) {
+        onDemandAction({
+          type: 'set-visible-keys',
+          kind,
+          schemaKey: facetSchemaKey(keys),
+          schemaRevision: demand.schemaRevision,
+          keys: next,
+        })
+      }
+      setVisibleIndices(indices)
     })
   }
 
@@ -227,21 +208,4 @@ export function virtualFieldViewportIndices(
   const viewportBottom = scrollTop + Math.max(clientHeight, estimateSize)
   const last = Math.min(count - 1, Math.ceil(viewportBottom / stride) + overscan)
   return Array.from({ length: last - first + 1 }, (_, offset) => first + offset)
-}
-
-export function resolveVirtualFieldIndices(
-  ownedSchemaKey: string,
-  ownedSchemaRevision: number,
-  ownedIndices: readonly number[],
-  schemaKey: string,
-  schemaRevision: number,
-  count: number,
-  estimateSize: number,
-): number[] {
-  const retained = ownedSchemaKey === schemaKey && ownedSchemaRevision === schemaRevision
-    ? ownedIndices.filter((index) => index < count)
-    : []
-  return retained.length
-    ? retained
-    : virtualFieldViewportIndices(0, estimateSize, count, estimateSize)
 }

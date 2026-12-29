@@ -2,22 +2,25 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from dataclasses import dataclass, field
+from functools import partial
 import hashlib
 from typing import Callable
 
 from ...browse.names import natural_name_key
+from ...browse.query import BrowseQueryFolderEntry
 from ..base import SidecarState
 from ..image_media import ImageMime
 from ..progress import ProgressTicker
 from ..search_text import normalize_search_path
 from ..source.backed import SourceBackedConfig, SourceBackedServices
 from ..source.media import MediaReadService
+from ..source.probe import RemoteDimensionTask
 from ..source.paths import (
     extract_name,
     is_http_url,
     normalize_item_path,
 )
-from .schema import coerce_int, coerce_timestamp
+from .schema import coerce_dimension, coerce_int, coerce_timestamp
 from .row_scan import (
     IndexColumns,
     LocalSkipCounts,
@@ -165,7 +168,7 @@ class TableRowStore:
     row_to_path: list[str | None]
     row_to_slot: list[int] | None
     folder_rows: dict[str, tuple[int, ...]]
-    folder_children: dict[str, tuple[str, ...]]
+    folder_children: dict[str, tuple[BrowseQueryFolderEntry, ...]]
     row_dimensions: list[tuple[int, int] | None]
     paths_disambiguated: bool
     dimensions: dict[str, tuple[int, int]] = field(default_factory=dict)
@@ -247,9 +250,11 @@ class TableRowStore:
     def item_fields_for_row(
         self,
         row_idx: int,
+        *,
+        dimensions: tuple[int, int] | None = None,
     ) -> tuple[str, str, ImageMime, int, int, int, float, str | None, str]:
         slot = self._slot_for_row(row_idx)
-        width, height = self.dimensions_for_row(row_idx)
+        width, height = dimensions or self.dimensions_for_row(row_idx)
         return (
             self.paths[slot],
             self.names[slot],
@@ -314,7 +319,7 @@ class TableRowStore:
         self.row_dimensions[row_idx] = (width, height)
         self.size_overrides[row_idx] = size
 
-    def folder_dirs(self, path: str) -> tuple[str, ...]:
+    def folder_entries(self, path: str) -> tuple[BrowseQueryFolderEntry, ...]:
         return self.folder_children.get(normalize_search_path(path), ())
 
     def direct_rows(self, path: str) -> tuple[int, ...]:
@@ -353,9 +358,9 @@ class TableRowStore:
         sidecar_snapshot: SidecarState | None = None,
         mutable_metric_keys: tuple[str, ...] = (),
     ) -> TableRowViewItem:
-        path, name, mime, width, height, size, mtime, url, source = self.item_fields_for_row(row_idx)
-        if dimensions is not None:
-            width, height = dimensions
+        path, name, mime, width, height, size, mtime, url, source = self.item_fields_for_row(
+            row_idx, dimensions=dimensions,
+        )
         self.materialized_item_count += 1
         return TableRowViewItem(
             path=path,
@@ -371,28 +376,14 @@ class TableRowStore:
             metrics_provider=metrics_provider,
             sidecar_snapshot=sidecar_snapshot,
             mutable_metric_keys=mutable_metric_keys,
-            media_update=lambda new_width, new_height, new_size: self._update_materialized_media(
-                row_idx,
-                path,
-                new_width,
-                new_height,
-                new_size,
-            ),
+            media_update=partial(self._update_materialized_media, row_idx, path),
         )
-
-
-@dataclass(frozen=True, slots=True)
-class TableRowRemoteDimensionTask:
-    row_idx: int
-    path: str
-    source: str
-    name: str
 
 
 @dataclass(slots=True)
 class TableRowStoreBuildResult:
     store: TableRowStore
-    remote_tasks: list[TableRowRemoteDimensionTask]
+    remote_tasks: list[RemoteDimensionTask]
     skipped_local_disabled: int
     skipped_local_outside_root: int
     skipped_local_resolved_outside_root: int
@@ -416,19 +407,23 @@ def _record_folder_children(
         dir_children.setdefault(parent, set()).add(child)
 
 
+def _folder_entries(children: dict[str, set[str]]) -> dict[str, tuple[BrowseQueryFolderEntry, ...]]:
+    # Every terminal directory was introduced by an indexed image. Once all
+    # rows are known, order and leaf status belong to this row store.
+    entries: dict[str, tuple[BrowseQueryFolderEntry, ...]] = {}
+    for parent, names in children.items():
+        prefix = f"{parent}/" if parent else ""
+        entries[parent] = tuple(
+            BrowseQueryFolderEntry(name=name, kind="branch" if prefix + name in children else "leaf")
+            for name in sorted(names, key=natural_name_key)
+        )
+    return entries
+
+
 def _folder_norm(logical_path: str) -> str:
     if "/" not in logical_path:
         return ""
     return logical_path.rsplit("/", 1)[0]
-
-
-def _int_or_zero(value: object) -> int:
-    if value is None:
-        return 0
-    try:
-        return int(value)
-    except (TypeError, ValueError, OverflowError):
-        return 0
 
 
 def _remember_row_slot(
@@ -502,7 +497,7 @@ def _finish_row_store(
         row_to_path=row_to_path,
         row_to_slot=row_to_slot,
         folder_rows={key: tuple(value) for key, value in folder_rows.items()},
-        folder_children={key: tuple(sorted(value, key=natural_name_key)) for key, value in dir_children.items()},
+        folder_children=_folder_entries(dir_children),
         row_dimensions=row_dimensions,
         paths_disambiguated=paths_disambiguated,
     )
@@ -519,7 +514,7 @@ def build_table_row_store(
     table = context.table
     policy = context.policy
     skipped = LocalSkipCounts()
-    remote_tasks: list[TableRowRemoteDimensionTask] = []
+    remote_tasks: list[RemoteDimensionTask] = []
 
     paths: list[str] = []
     sources: list[str] = []
@@ -583,15 +578,8 @@ def build_table_row_store(
             seen_folders=seen_folders,
             dir_children=dir_children,
         )
-        if (identity.is_s3 or identity.is_http) and (width == 0 or height == 0) and not policy.skip_dimension_probe:
-            remote_tasks.append(
-                TableRowRemoteDimensionTask(
-                    row_idx=row_idx,
-                    path=identity.logical_path,
-                    source=identity.source,
-                    name=identity.name,
-                )
-            )
+        if policy.probe_remote_dimensions and (identity.is_s3 or identity.is_http) and (width == 0 or height == 0):
+            remote_tasks.append(RemoteDimensionTask(identity.logical_path, identity.source, identity.name))
         progress.step()
 
     progress.finish()
@@ -633,7 +621,7 @@ def _build_uniform_http_row_store(
     policy = context.policy
     row_count = table.row_count
     row_paths = RowPaths(context, columns.path_values)
-    remote_tasks: list[TableRowRemoteDimensionTask] = []
+    remote_tasks: list[RemoteDimensionTask] = []
 
     paths: list[str] = []
     sources: list[str] = []
@@ -698,8 +686,8 @@ def _build_uniform_http_row_store(
         mime = _row_mime(context, mime_values[row_idx], source_name, logical_path, image_name)
         size = (coerce_int(size_values[row_idx]) or 0) if has_size_column else 0
         mtime = (coerce_timestamp(mtime_values[row_idx]) or 0.0) if has_mtime_column else 0.0
-        width = _int_or_zero(width_values[row_idx]) if has_width_column else 0
-        height = _int_or_zero(height_values[row_idx]) if has_height_column else 0
+        width = coerce_dimension(width_values[row_idx]) if has_width_column else 0
+        height = coerce_dimension(height_values[row_idx]) if has_height_column else 0
         cached_dims = None
         if width <= 0 or height <= 0:
             cached_dims = _cached_dimensions_for_row(context.table, row_idx, source, logical_path)
@@ -730,15 +718,8 @@ def _build_uniform_http_row_store(
             seen_folders=seen_folders,
             dir_children=dir_children,
         )
-        if (width == 0 or height == 0) and not policy.skip_dimension_probe:
-            remote_tasks.append(
-                TableRowRemoteDimensionTask(
-                    row_idx=row_idx,
-                    path=logical_path,
-                    source=source,
-                    name=image_name,
-                )
-            )
+        if policy.probe_remote_dimensions and (width == 0 or height == 0):
+            remote_tasks.append(RemoteDimensionTask(logical_path, source, image_name))
 
     remainder = row_count % progress_batch_size
     if remainder:

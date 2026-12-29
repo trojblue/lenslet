@@ -1,0 +1,52 @@
+.dropdown-panel.sort-fields {
+  --field-height: 32px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: 8px;
+  padding: 10px;
+  font-size: 13px;
+}
+
+.sort-field-list {
+  display: grid;
+  gap: 6px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 3px;
+  margin: -3px;
+  scroll-padding: 3px;
+}
+
+.sort-field-row {
+  display: grid;
+  grid-template-columns: 1ch minmax(0, 1fr) 8em var(--field-height);
+  align-items: center;
+  gap: 6px;
+}
+
+.sort-field-row > .relative { min-width: 0; }
+.sort-field-row > .relative:last-child { grid-column: 2 / -1; }
+.sort-field-row .dropdown-trigger { width: 100%; justify-content: space-between; }
+.sort-field-row .btn { padding-inline: 4px; gap: 3px; }
+.sort-fields :is(.dropdown-trigger, .btn) { min-height: var(--field-height); height: var(--field-height); }
+.sort-field-actions { display: flex; align-items: center; gap: 6px; }
+.sort-field-actions p { margin-inline-end: auto; line-height: 1.3; }
+.sort-field-actions button { flex: none; }
+
+@media (pointer: coarse), (max-width: 639px) {
+  .dropdown-panel.sort-fields { --field-height: 44px; }
+}
+
+@media (max-width: 355px) {
+  .sort-field-row { grid-template-columns: 1ch minmax(0, 1fr) repeat(2, var(--field-height)); }
+  .sort-field-row .btn span { display: none; }
+}
+
+@media (max-height: 375px) {
+  .dropdown-panel.sort-fields { padding-block: 4px; gap: 4px; }
+  .sort-field-list { gap: 4px; }
+  @media (pointer: coarse), (max-width: 639px) {
+    .dropdown-panel.sort-fields { --field-height: 40px; }
+  }
+}

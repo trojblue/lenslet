@@ -14,15 +14,15 @@ from scripts.browser.gui_jitter.grid_dom import (
     snapshot_grid,
     visible_grid_paths,
 )
-from scripts.browser.gui_jitter.grid_filters import exercise_filter_chips
+from scripts.browser.gui_jitter.grid_filters import exercise_filter_chips, exercise_page_retry
 from scripts.browser.gui_jitter.grid_folders import exercise_folder_switch
 from scripts.browser.gui_jitter.grid_hover_preview import exercise_hover_preview_continuity
 from scripts.browser.gui_jitter.grid_image_column import check_column_review, choose_image_column, prepare_column_review
 from scripts.browser.gui_jitter.grid_media_window import exercise_anchor_refill, exercise_grid_media_window
 from scripts.browser.gui_jitter.grid_order import exercise_grid_order
-from scripts.browser.gui_jitter.grid_sort import exercise_review_order
+from scripts.browser.gui_jitter.grid_sort import exercise_compound_order, exercise_review_order
 from scripts.browser.gui_jitter.grid_preferences import exercise_grid_preferences
-from scripts.browser.gui_jitter.grid_resize import exercise_grid_resize, exercise_picker_resize
+from scripts.browser.gui_jitter.grid_resize import exercise_grid_resize, exercise_picker_resize, exercise_thumbnail_resize
 from scripts.browser.gui_jitter.grid_selection import (
     exercise_anchor_removal,
     exercise_filtered_viewer_paging,
@@ -57,7 +57,7 @@ from scripts.browser.gui_jitter.sprint6_evidence import (
 from scripts.smoke_harness import SmokeFailure, import_playwright
 
 SORT_PANEL_SELECTOR = '.dropdown-panel[aria-label="Sort by"]'
-BUILTIN_SORT_OPTIONS = {"Date added", "Filename", "Table order", "Star rating", "Random"}
+NON_METRIC_SORT_OPTIONS = {"Date added", "Filename", "Table order", "Star rating", "Random", "Multiple fields…"}
 
 
 class GridProbeFailure(SmokeFailure):
@@ -124,7 +124,7 @@ def open_sort_panel(page: Any, browser_timeout_ms: float) -> tuple[Any, Any]:
 def list_metric_sort_labels(page: Any, browser_timeout_ms: float) -> list[str]:
     trigger, panel = open_sort_panel(page, browser_timeout_ms)
     option_labels = [label.strip() for label in panel.locator("button.dropdown-item").all_inner_texts()]
-    metric_labels = [label for label in option_labels if label and label not in BUILTIN_SORT_OPTIONS]
+    metric_labels = [label for label in option_labels if label and label not in NON_METRIC_SORT_OPTIONS]
     trigger.click()
     return metric_labels
 
@@ -348,7 +348,7 @@ def exercise_top_rail(
         ),
     )
     selected_cell.click(button="right")
-    page.get_by_role("menuitem", name="Download", exact=True).click()
+    page.get_by_role("menuitem", name="Download original", exact=True).click()
     page.wait_for_selector('[data-grid-top-action]', timeout=config.browser_timeout_ms)
     action = snapshot_grid(page)
     page.locator('[data-grid-top-action] button[aria-label="Dismiss action status"]').click()
@@ -678,7 +678,8 @@ def exercise_atomic_browse_continuity(
     current_source = source_trigger.get_attribute("title")
     next_source = "source_alt" if current_source != "source_alt" else "source"
     source_request_count = browse_query_request_count(page)
-    configure_browse_queries(page, pathDelays={"/": 450})
+    # Cover both the silent interval after a hard reset and the delayed status.
+    configure_browse_queries(page, pathDelays={"/": 1200})
     start_browse_frame_trace(page)
     page.wait_for_timeout(50)
     source_trigger.click()
@@ -1019,18 +1020,27 @@ def _reset_transition_violations(
     frames: list[dict[str, Any]],
 ) -> list[str]:
     violations: list[str] = []
-    if _phase_frames(frames, "grace"):
-        violations.append(f"{name}: retained incompatible prior membership")
+    grace = _phase_frames(frames, "grace")
     loading = _phase_frames(frames, "loading")
-    if not loading:
-        violations.append(f"{name}: never painted target-owned loading")
-    elif any(
+    if not grace or not loading:
+        violations.append(f"{name}: missed silent or delayed phase of a cold presentation")
+    elif loading[0]["now"] - grace[0]["now"] < 750:
+        violations.append(f"{name}: showed loading copy before the quiet interval")
+    if any(frame.get("statusTitle") for frame in grace):
+        violations.append(f"{name}: visible loading copy during the quiet interval")
+    if not any(frame.get("statusTitle") == "Loading images…" for frame in loading):
+        violations.append(f"{name}: missing delayed loading copy")
+    if any(
         frame.get("cellCount")
+        or frame.get("loadedCount")
+        or frame.get("decodedPhoto")
+        or frame.get("inspectorPath")
+        or frame.get("selectedPaths")
         or frame.get("countLabel")
         or frame.get("presentedTarget")
-        for frame in loading
+        for frame in grace + loading
     ):
-        violations.append(f"{name}: loading mixed prior membership, counts, or identity")
+        violations.append(f"{name}: cold presentation retained prior rows, selection, counts, or pixels")
     last_loading_index = max(
         (index for index, frame in enumerate(frames) if frame.get("phase") == "loading"),
         default=-1,
@@ -1322,6 +1332,7 @@ def grid_result(snapshots: GridProbeSnapshots, config: GridProbeConfig) -> Probe
         "filtered_counts": snapshots.filtered_counts,
         "browse_continuity": browse_continuity_summary(snapshots.continuity),
         "folder_switch": snapshots.continuity.get("folder_switch"),
+        "thumb_resize": snapshots.continuity.get("thumb_resize"),
         "grid_resize": snapshots.continuity.get("grid_resize"),
         "grid_preferences": snapshots.continuity.get("grid_preferences"),
         "similarity_comparison": snapshots.continuity.get("similarity_comparison"),
@@ -1688,7 +1699,17 @@ def run_table_grid_probe(config: GridProbeConfig) -> ProbeResult:
             try:
                 page = context.new_page()
                 page.set_default_timeout(config.browser_timeout_ms)
-                checks = exercise_table_grid_probe(page, config)
+                # Run before other checks rate photos in the generated table.
+                checks = {}
+                if config.generated_fixture:
+                    for direction in ("previous", "next"):
+                        with browser.new_page(viewport={"width": 960, "height": 590}) as visit:
+                            visit.set_default_timeout(config.browser_timeout_ms)
+                            checks[f"retry_{direction}"] = exercise_page_retry(
+                                visit, config.base_url, previous=direction == "previous",
+                            )
+                    checks["compound_order"] = exercise_compound_order(browser, config.base_url, config.browser_timeout_ms)
+                checks.update(exercise_table_grid_probe(page, config))
                 checks["selection"] = exercise_off_page_selection(page, config.base_url)
                 checks["media_window"] = exercise_grid_media_window(page, config.base_url)
                 checks["grid_order"] = exercise_grid_order(page, config.base_url)
@@ -1724,6 +1745,10 @@ def run_grid_probe(config: GridProbeConfig) -> ProbeResult:
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
+            thumb_resize = (
+                exercise_thumbnail_resize(browser, config.base_url, config.browser_timeout_ms)
+                if config.generated_fixture else None
+            )
             folder_switch = (
                 exercise_folder_switch(browser, config.base_url, config.browser_timeout_ms)
                 if config.generated_fixture else None
@@ -1761,6 +1786,7 @@ def run_grid_probe(config: GridProbeConfig) -> ProbeResult:
             page = context.new_page()
             page.set_default_timeout(config.browser_timeout_ms)
             snapshots = exercise_grid_probe(page, config, playwright_error)
+            snapshots.continuity["thumb_resize"] = thumb_resize
             snapshots.continuity["folder_switch"] = folder_switch
             snapshots.continuity["similarity_comparison"] = exercise_similarity_comparison(page, config.base_url)
             context.close()

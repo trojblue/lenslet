@@ -3,9 +3,9 @@ import { useItemDetail, useSidecar } from '../../../api/items'
 import { api } from '../../../api/client'
 import { thumbCache } from '../../../lib/blobCache'
 import {
-  browserDecodeMediaError,
   mediaErrorFromUnknown,
   mediaErrorSummary,
+  thumbnailDecodeError,
 } from '../../../lib/mediaResourceState'
 import type { BrowseItemPayload, Sidecar } from '../../../lib/types'
 import { decodeThumbnailBeforeReveal } from '../../browse/model/thumbnailReveal'
@@ -113,10 +113,10 @@ function useDecodedInspectorPreview(
       path: stage.path,
       status: 'error',
       resourceKey: stage.resourceKey,
-      message: mediaErrorSummary(browserDecodeMediaError()),
-      retry: null,
+      message: mediaErrorSummary(thumbnailDecodeError),
+      retry,
     })
-  }, [])
+  }, [retry])
 
   const decodeStage = useCallback((image: HTMLImageElement, stage: InspectorPreviewStage) => {
     void decodeThumbnailBeforeReveal(image).then(() => {
@@ -131,9 +131,7 @@ function useDecodedInspectorPreview(
     if (candidate.status !== 'error') return
     const failedLease = leasesRef.current.get(candidate.resourceKey)
     if (!failedLease) return
-    if (thumbnailObjectUrlCache.peekUrl(candidate.path) === failedLease.url) {
-      thumbnailObjectUrlCache.evictPrefix(candidate.path)
-    }
+    thumbnailObjectUrlCache.discard(candidate.path, failedLease.url)
     failedLease.release()
     leasesRef.current.delete(candidate.resourceKey)
   }, [candidate])
@@ -166,6 +164,13 @@ function useDecodedInspectorPreview(
       })
       return
     }
+    // A 422 describes the source itself. Reopening its Inspector should
+    // reuse the grid's terminal result until the next source refresh.
+    const failure = thumbnailObjectUrlCache.peekFailure(path)
+    if (failure) {
+      setCandidate({ path, status: 'error', resourceKey, message: mediaErrorSummary(failure), retry: null })
+      return
+    }
     const request = new AbortController()
     setCandidate({ path, status: 'pending', resourceKey })
 
@@ -177,6 +182,7 @@ function useDecodedInspectorPreview(
     }).catch((error) => {
       if (request.signal.aborted) return
       const mediaError = mediaErrorFromUnknown(error, 'Preview failed to load.')
+      thumbnailObjectUrlCache.recordFailure(path, mediaError)
       setCandidate({
         path,
         status: 'error',
@@ -196,11 +202,10 @@ function useDecodedInspectorPreview(
   const candidateMatchesTarget = candidate.status !== 'idle'
     && candidate.path === path
     && candidate.resourceKey === resourceKey
+  const recover = candidateMatchesTarget && candidate.status === 'error' ? candidate.retry : null
   useEffect(() => {
-    if (enabled && path && candidateMatchesTarget && candidate.status === 'error') {
-      return thumbCache.onAvailable(path, retry)
-    }
-  }, [candidate.status, candidateMatchesTarget, enabled, path, retry])
+    if (enabled && path && recover) return thumbCache.onAvailable(path, recover)
+  }, [recover, enabled, path])
 
   const projectedCandidate: PreviewCandidate = !path || !resourceKey
     ? { path: null, status: 'idle' }
@@ -244,7 +249,9 @@ export function useInspectorPresentation({
   const deferred = repeatFrom && repeatFrom !== retained?.path && !multi
     && (!retained || retained.resetKey === resetKey)
   const enabled = visible && !deferred
-  const sidecarQuery = useSidecar(path ?? '', enabled && !multi, resetKey, fallbackItem)
+  // The first path can stay selected in a group. Release its single-image
+  // query so a failed read cannot keep retrying during bulk edits.
+  const sidecarQuery = useSidecar(multi ? '' : path ?? '', enabled, resetKey, fallbackItem)
   const itemDetailQuery = useItemDetail(path ?? '', enabled, resetKey)
   const metadataTarget = useInspectorSingleMetadata({
     path,

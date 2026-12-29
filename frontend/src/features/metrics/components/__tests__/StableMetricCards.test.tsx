@@ -80,6 +80,18 @@ describe('stable metric card regions', () => {
     expect(render([-1, 2])).not.toContain('data-histogram-series="selection"')
   })
 
+  it('marks sparse selected bins without scaling their heights up to the selection', () => {
+    const values = [...Array(10000).fill(0), 1]
+    const render = (selectedValues: number[]) => renderToStaticMarkup(
+      <MetricHistogramCard metricKey="quality" populationValues={values} filteredValues={values}
+        selectedValues={selectedValues} filters={{ and: [] }} onChangeRange={() => {}} />,
+    )
+    const sparse = render([0, 1]).split('data-histogram-series="selection"')[1]
+    expect(sparse).toContain('data-selection-ticks')
+    expect(sparse).toContain('height="1.5"')
+    expect(render(values.slice(0, 2000))).not.toContain('data-selection-ticks')
+  })
+
   it('distinguishes missing, zero, and partially populated selections in one summary', () => {
     const render = (selectionSize: number, selectedValues: number[]) => renderToStaticMarkup(
       <MetricHistogramCard
@@ -95,7 +107,9 @@ describe('stable metric card regions', () => {
     expect(render(0, [])).toContain('No selection')
     expect(render(1, [])).toContain('Value: Missing')
     for (const value of [0, 0.24016, -0.62022, 1.0000000000000002]) {
-      expect(render(1, [value])).toContain(`<bdi dir="ltr">${value}</bdi>`)
+      // A clipped middle may span inline elements. Its text remains exact.
+      const text = render(1, [value]).replace(/<span class="sr-only[^"]*">[^<]*<\/span>/g, '').replace(/<[^>]*>/g, '')
+      expect(text).toContain(`Value:${value}`)
     }
     expect(render(2, [0, 1])).toContain('2 selected')
     const partial = render(2, [1])
@@ -137,6 +151,9 @@ describe('stable metric card regions', () => {
     expect(render('error')).toContain('Value unavailable')
     expect(render(1)).toContain('Value: Missing')
     expect(render(1, 1)).toContain('1 selected')
+    expect(render(1, 1)).toContain('title="Selected value: gt"')
+    expect(render(2, 1)).not.toContain('Selected value: gt')
+    expect(render('pending', 1)).not.toContain('Selected value: gt')
     expect(render(4, 2)).toContain('4 selected, 2 missing')
   })
 
@@ -206,6 +223,25 @@ describe('stable metric card regions', () => {
     expect(html).toContain('data-card-action="clear"')
   })
 
+  it('marks only rounded ticks and keeps the selected score and actual endpoints exact', () => {
+    const max = 0.9999849576361131
+    const html = renderToStaticMarkup(
+      <MetricHistogramCard
+        metricKey="score"
+        populationValues={[0, max]}
+        filteredValues={[max]}
+        selectedValues={[max]}
+        filters={{ and: [{ metricRange: { key: 'score', min: 0.3 } }] }}
+        onChangeRange={() => {}}
+      />,
+    )
+    expect(html).toContain(`Selected value: ${max}`)
+    expect(html).toContain(`score distribution from 0 to ${max}`)
+    const footer = html.split('data-histogram-footer')[1]
+    expect(footer).toContain(`title="${max}"`)
+    expect(footer.replace(/<[^>]+>/g, '')).toContain('0.000≈0.9999')
+  })
+
   it('uses the supplied bin count for the plot, overlays and selection marker', () => {
     const html = renderToStaticMarkup(
       <MetricHistogramCard
@@ -251,7 +287,7 @@ describe('stable metric card regions', () => {
           { value: 'gt', populationCount: 10, filteredCount: 0, selectedCount: 0 },
         ]}
         filters={{ and: [] }}
-        filteredState="unknown"
+        scope={{ filtered: 'unknown' }}
         onChangeValues={() => {}}
       />,
     )

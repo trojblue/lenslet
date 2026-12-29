@@ -36,6 +36,12 @@
   -webkit-touch-callout: none;
   user-select: none;
 }
+.media-preview-label {
+  display: block;
+  font-size: 11px;
+  line-height: 1.1;
+}
+.media-fit-button:has(.media-preview-label) { line-height: 1.1; }
 .media-zoom .media-actual {
   padding-inline: 5px;
   gap: 3px;

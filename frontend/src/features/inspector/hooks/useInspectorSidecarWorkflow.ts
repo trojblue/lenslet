@@ -4,13 +4,17 @@ import { useUnsavedChangesWarning } from '../../../shared/hooks/useUnsavedChange
 import {
   applyTagChanges,
   bulkUpdateSidecars,
+  currentSidecarColumn,
   discardSidecarEdit,
-  queueSidecarUpdate,
+  holdSidecarWrites,
+  pendingSidecarEdit,
+  registerSidecarDraft,
   retrySidecarEdit,
   sidecarQueryKey,
   splitSidecarConflict,
   usePendingSidecarEdits,
   type PendingSidecarEdit,
+  type SidecarDraftBatch,
 } from '../../../api/items'
 import type { BrowseItemPayload, Sidecar } from '../../../lib/types'
 import {
@@ -20,6 +24,7 @@ import {
   editsForReview,
   hasSemanticTagsChange,
   mergeAuthoritativeSidecarDraft,
+  previousValues,
   sharedAnnotations,
   sharedTagChanges,
   type BulkDraftItem,
@@ -42,6 +47,7 @@ type Props = {
 
 type Draft = {
   owner: string
+  column: ReturnType<typeof currentSidecarColumn>
   sourceKey: string
   paths: string[]
   baseline: SidecarDraft
@@ -105,7 +111,7 @@ export function useInspectorSidecarWorkflow({
     return fields
   }, [authoritative.notes, authoritative.tags, draft, multi, owner])
   const hasDraft = Object.keys(patch).length > 0
-  useUnsavedChangesWarning(hasDraft)
+  useUnsavedChangesWarning(hasDraft, holdSidecarWrites)
   useLayoutEffect(() => {
     if (!hasDraft) return
     onDraftChange?.(true)
@@ -113,6 +119,7 @@ export function useInspectorSidecarWorkflow({
   }, [hasDraft, onDraftChange])
 
   const problems = useMemo(() => editsForReview(blocked), [blocked])
+  const previous = useMemo(() => previousValues(problems), [problems])
   const problem = problems[0]?.[1]
   const textBlocked = Boolean(problem && (
     multi || problem.fields.notes !== undefined || problem.fields.tags !== undefined
@@ -121,7 +128,7 @@ export function useInspectorSidecarWorkflow({
   function change(field: keyof SidecarDraft, value: string) {
     if (!path) return
     const current = active ?? {
-      owner, sourceKey, paths, baseline: authoritative, dirty: clean, sidecar, items: projected,
+      owner, sourceKey, column: currentSidecarColumn(), paths, baseline: authoritative, dirty: clean, sidecar, items: projected,
     }
     setDraft({
       ...current,
@@ -130,29 +137,35 @@ export function useInspectorSidecarWorkflow({
     })
   }
 
-  const commit = useCallback(() => {
-    if (!draft) return
+  const prepare = useCallback((): SidecarDraftBatch | null => {
+    if (!draft || draft.sourceKey !== sourceKey || draft.column !== currentSidecarColumn() || !hasDraft) return null
     const { paths, baseline, dirty } = draft
-    setDraft(null)
     // Back/Forward can retire the folder before blur. The original paths
     // still own this edit unless the workspace or image source changed.
-    if (draft.sourceKey !== sourceKey || !Object.keys(patch).length) return
-    onActionStart?.()
     if (paths.length > 1) {
       const items = draft.owner === owner ? bulkDraftBaselines(draft.items, projected, dirty) : draft.items
-      void bulkUpdateSidecars(paths, patch, items)
-      return
+      return { paths, fields: patch, items }
     }
     // A previous save can finish while the next field has focus. Advance
     // only when the fields being edited still match their original values.
     const changed = (dirty.notes && baseline.notes !== authoritative.notes)
       || (dirty.tags && baseline.tags !== authoritative.tags)
     const base = draft.owner === owner && !changed ? sidecar : draft.sidecar
-    void queueSidecarUpdate(paths[0], patch, base)
+    return { paths, fields: patch, items: base ? [{ ...base, path: paths[0] }] : [] }
   }, [
-    authoritative.notes, authoritative.tags, draft, onActionStart,
+    authoritative.notes, authoritative.tags, draft, hasDraft,
     owner, patch, projected, sidecar, sourceKey,
   ])
+  useLayoutEffect(() => hasDraft ? registerSidecarDraft(prepare) : undefined, [hasDraft, prepare])
+
+  const commit = useCallback(() => {
+    if (!draft) return
+    const request = prepare()
+    setDraft(null)
+    if (!request) return
+    onActionStart?.()
+    void bulkUpdateSidecars(request.paths, request.fields, request.items)
+  }, [draft, onActionStart, prepare])
 
   // Navigation or a save error can replace or disable a focused field
   // without a blur event. Queue its draft before showing recovery actions.
@@ -160,14 +173,18 @@ export function useInspectorSidecarWorkflow({
     if (draft && (!active || textBlocked)) commit()
   }, [active, commit, draft, textBlocked])
 
-  function retry() {
-    onActionStart?.()
-    for (const [target] of problems) void retrySidecarEdit(target)
+  // Capture only on activation. A pending edit is immutable, and another
+  // failed save may have joined the group since the button was pressed.
+  function readDecision() {
+    const values = problems.length ? problems.flat() : projected.map(item => item.star)
+    return [sourceKey, owner, ...values]
   }
 
-  function discard() {
+  function resolve(action: (path: string) => void) {
+    // The queue can advance before React presents its next snapshot.
+    if (problems.some(([path, edit]) => pendingSidecarEdit(path) !== edit)) return
     onActionStart?.()
-    for (const [target] of problems) discardSidecarEdit(target)
+    for (const [target] of problems) action(target)
   }
 
   return {
@@ -176,10 +193,13 @@ export function useInspectorSidecarWorkflow({
     ratingReview: textBlocked ? undefined : problem,
     notesState: {
       editorKey: owner,
+      readDecision,
+      editing: !!active || selected.size > 0,
       notes: values.notes,
       tags: values.tags,
       showConflictBanner: textBlocked,
       saveFailed: Boolean(problem?.failed),
+      recovered: Boolean(problem?.recovered),
       mixedNotes: shared?.mixedNotes,
       mixedTags: shared?.mixedTags,
       onNotesChange: (value: string) => change('notes', value),
@@ -194,11 +214,13 @@ export function useInspectorSidecarWorkflow({
       review: textBlocked && problem ? {
         paths: multi ? problems.map(([path]) => path) : [],
         selection: paths,
+        remaining: blocked.length - problems.length,
         fields: splitSidecarConflict(problem).review,
+        previous,
         saved: problem.conflict,
       } : undefined,
     },
-    retry,
-    discard,
+    retry: () => resolve(retrySidecarEdit),
+    discard: () => resolve(discardSidecarEdit),
   }
 }

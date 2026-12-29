@@ -37,6 +37,8 @@ export type PersistedAppShellSettings = {
   compareOrderMode: CompareOrderMode
   compactCaptions: boolean
   showMagnifier: boolean
+  compressedPreviews: boolean
+  preloadThumbnails: boolean
   proxyHttpOriginals: boolean
 }
 
@@ -216,10 +218,23 @@ export function mutationAffectsDependencyManifest(
 const ANNOTATION_MUTATION_ID_LIMIT = 512
 const ANNOTATION_MUTATION_ID_TTL_MS = 10 * 60_000
 
-// A newer read with the same key may already include the edit. Cancel only
-// the superseded read when it settles so a burst gets one coalesced follow-up.
-const supersededReads = new WeakSet<Promise<unknown>>()
+// Project each edit immediately. Once a read is obsolete, let the next
+// request cover a burst of edits without starving a busy shared gallery.
+const ANNOTATION_QUIET_MS = 50
+const MAX_ANNOTATION_WAIT_MS = 500
+const supersededReads = new WeakMap<Promise<unknown>, number>()
 type Reconciliation = { queries: Query[], projected?: Query }
+
+async function waitForAnnotationBurst(read: Promise<unknown>, signal: AbortSignal): Promise<void> {
+  const deadline = performance.now() + MAX_ANNOTATION_WAIT_MS
+  while (!signal.aborted) {
+    const latest = supersededReads.get(read)
+    if (latest === undefined) return
+    const remaining = Math.min(deadline, latest + ANNOTATION_QUIET_MS) - performance.now()
+    if (remaining <= 0) return
+    await new Promise(resolve => setTimeout(resolve, Math.ceil(remaining)))
+  }
+}
 
 export async function guardBrowseRead<T>(
   { client, queryKey, signal }: Pick<QueryFunctionContext, 'client' | 'queryKey' | 'signal'>,
@@ -230,7 +245,12 @@ export async function guardBrowseRead<T>(
   } finally {
     if (!signal.aborted) {
       const query = client.getQueryCache().find({ queryKey, exact: true })
-      if (query?.promise && supersededReads.has(query.promise)) void query.cancel({ revert: true })
+      if (query?.promise && supersededReads.has(query.promise)) {
+        const read = query.promise
+        await waitForAnnotationBurst(read, signal)
+        // A newer read with the same key may already include the edit.
+        if (!signal.aborted && query.promise === read) void query.cancel({ revert: true })
+      }
     }
     signal.throwIfAborted()
   }
@@ -267,7 +287,7 @@ export class AnnotationReconciler {
     if (!first.queries.length) return true
     if (this.active) {
       for (const query of first.queries) {
-        if (query.state.fetchStatus === 'fetching' && query.promise) supersededReads.add(query.promise)
+        if (query.state.fetchStatus === 'fetching' && query.promise) supersededReads.set(query.promise, performance.now())
       }
     }
     for (const field of projection.changedFields) {

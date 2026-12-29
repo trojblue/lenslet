@@ -11,6 +11,7 @@ from PIL import Image
 from lenslet.server import create_app
 from lenslet.storage.dataset import DatasetStorage
 from lenslet.storage.memory import MemoryStorage
+from lenslet.storage.source import media
 from lenslet.storage.table import TableStorage, TableStorageOptions
 from lenslet.web.hotpath import HotpathTelemetry
 from lenslet.web.media import thumb_response_async
@@ -21,12 +22,6 @@ def _install_fake_boto(monkeypatch):
     counts = {"session": 0, "client": 0, "presign": 0}
 
     class FakeBotoCoreError(Exception):
-        pass
-
-    class FakeClientError(Exception):
-        pass
-
-    class FakeNoCredentialsError(Exception):
         pass
 
     class FakeS3Client:
@@ -46,17 +41,10 @@ def _install_fake_boto(monkeypatch):
         Session=lambda: _session_factory(counts, FakeSession),
     )
 
-    fake_botocore_exceptions = types.ModuleType("botocore.exceptions")
-    fake_botocore_exceptions.BotoCoreError = FakeBotoCoreError
-    fake_botocore_exceptions.ClientError = FakeClientError
-    fake_botocore_exceptions.NoCredentialsError = FakeNoCredentialsError
-
-    fake_botocore = types.ModuleType("botocore")
-    fake_botocore.exceptions = fake_botocore_exceptions
-
+    # Client creation imports boto3 lazily. The exception types have already
+    # been resolved when the storage module was imported, even without [s3].
     monkeypatch.setitem(sys.modules, "boto3", fake_boto3)
-    monkeypatch.setitem(sys.modules, "botocore", fake_botocore)
-    monkeypatch.setitem(sys.modules, "botocore.exceptions", fake_botocore_exceptions)
+    monkeypatch.setattr(media, "_S3_CLIENT_EXCEPTIONS", (FakeBotoCoreError,))
     return counts
 
 

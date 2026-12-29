@@ -35,15 +35,22 @@ export function useHoverPreviewDismiss({ path, visible, failed, selection, dismi
 
   useLayoutEffect(() => {
     if (!path) return
-    const outside = (event: Event) => {
-      if (event.type === 'focusin' && event.target === returnFocus.current) return
-      if (event.target instanceof Element && event.target.closest('.grid-hover-preview')) return
+    // Preserve the request through pointerdown and focus so activation
+    // can reuse the photo, even if the preview has already decoded.
+    const cell = failed ? null : gridCell(path)
+    const trigger = cell?.querySelector('.grid-item-preview-hotspot')
+    const outside = ({ type, target }: Event) => {
+      if (type === 'focusin' && target === returnFocus.current) return
+      if (target instanceof Element && (trigger?.contains(target) || target.closest('.grid-hover-preview'))) return
       dismiss()
     }
     const keydown = (event: KeyboardEvent) => {
       const retry = retryButton.current
-      if (retry && event.target === retry && (event.key === 'Enter' || event.key === ' ')) return
+      const activate = event.key === 'Enter' || event.key === ' '
+      if (activate && (event.target === retry || event.target === trigger)) return
       const shortcut = !event.isComposing && !hasShortcutModifier(event) && !isInputElement(event.target)
+      // A pointer hover leaves keyboard focus on the underlying photo.
+      if (shortcut && event.key === 'Enter' && event.target === cell && trigger?.matches(':hover')) return
       if (retry && shortcut && event.key === 'Tab' && !event.shiftKey
         && event.target !== retry && event.target instanceof HTMLElement) {
         event.preventDefault()

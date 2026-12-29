@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence, Sized
 from typing import Any, Protocol, TypeAlias, TypeGuard
 
+from .pyarrow_runtime import numeric_buffer
+
 
 class PyDictTableInput(Protocol):
     """Table-like input that can expose columns as Python lists."""
@@ -128,22 +130,23 @@ def _pydict_table_to_columns(
     return columns, data, table_input_length(table)
 
 
+_NUMERIC_FORMATS = {
+    "int8": "b", "uint8": "B", "int16": "h", "uint16": "H",
+    "int32": "i", "uint32": "I", "int64": "q", "uint64": "Q",
+    "float": "f", "double": "d",
+}
+
+
 def _startup_column_values(values: Any) -> Any:
-    if _null_free_numeric_arrow_column(values):
-        to_numpy = getattr(values, "to_numpy", None)
-        if callable(to_numpy):
-            try:
-                return to_numpy(zero_copy_only=False)
-            except Exception:
-                pass
+    # Widths, sizes and timestamps are indexed as individual Python numbers.
+    # Keep null-free metadata compact without a dataframe conversion.
+    code = _NUMERIC_FORMATS.get(str(getattr(values, "type", "")))
+    if code and getattr(values, "null_count", None) == 0 and len(values):
+        import pyarrow as pa
+
+        if isinstance(values, (pa.Array, pa.ChunkedArray)):
+            return numeric_buffer(values, code)
     return values.to_pylist()
-
-
-def _null_free_numeric_arrow_column(values: Any) -> bool:
-    if int(getattr(values, "null_count", 0) or 0) != 0:
-        return False
-    type_name = str(getattr(values, "type", "")).lower()
-    return type_name.startswith(("int", "uint", "float", "double"))
 
 
 def table_to_columns(

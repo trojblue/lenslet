@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import struct
 from io import BytesIO
 from pathlib import Path
 
@@ -22,6 +23,34 @@ def _plain_png(size: tuple[int, int]) -> bytes:
     output = BytesIO()
     Image.new("RGB", size, color=(10, 20, 30)).save(output, format="PNG")
     return output.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("mode", "order"), [("I;16", "<"), ("I;16L", "<"), ("I;16B", ">"), ("I;16N", "=")],
+)
+def test_grayscale_display_preserves_byte_order_and_exact_transparency(mode: str, order: str) -> None:
+    samples = (0, 255, 256, 16384, 32768, 32769, 49152, 65535)
+    raw = struct.pack(f"{order}8H", *samples)
+    image = Image.frombytes(mode, (8, 1), raw)
+    image.info["transparency"] = 32768
+    with image_media.copy_image_for_display(image) as displayed:
+        assert displayed.getchannel("L").tobytes() == bytes(value >> 8 for value in samples)
+        assert displayed.getchannel("A").tobytes() == bytes([255] * 4 + [0] + [255] * 3)
+    assert image.tobytes() == raw
+
+
+@pytest.mark.parametrize("mode", ["L", "I;16"])
+def test_png_grid_and_viewer_keep_black_to_white_range(mode: str) -> None:
+    ramp = bytes(range(256))
+    row = ramp if mode == "L" else struct.pack("<256H", *(sample << 8 for sample in ramp))
+    source = BytesIO()
+    Image.frombytes(mode, (256, 256), row * 256).save(source, format="PNG")
+    preview, _, _ = image_media.make_preview(source, source_size=source.tell())
+    thumbnail, _ = image_media.make_webp_thumbnail(source.getvalue(), thumb_size=384, thumb_quality=70)
+    for data, tolerance in [(preview, 0), (thumbnail, 3)]:
+        with Image.open(BytesIO(data)) as decoded:
+            samples = decoded.convert("L").crop((0, 128, 256, 129)).tobytes()
+            assert max(abs(a - b) for a, b in zip(ramp, samples)) <= tolerance
 
 
 @pytest.mark.parametrize(
@@ -55,9 +84,10 @@ def test_thumbnail_keeps_aspect_ratio_without_upscaling_or_overflow(
 )
 def test_resized_thumbnail_preserves_transparent_pixels(mode: str, fmt: str) -> None:
     # Opaque red in a preview would expose the hidden RGB of the first stripe.
-    photo = Image.new("RGBA", (120, 40), (255, 0, 0, 0))
-    photo.paste((0, 255, 0, 128), (40, 0, 80, 40))
-    photo.paste((0, 0, 255, 255), (80, 0, 120, 40))
+    # Odd dimensions exercise both the initial averaging and the final filter.
+    photo = Image.new("RGBA", (393, 131), (255, 0, 0, 0))
+    photo.paste((0, 255, 0, 128), (131, 0, 262, 131))
+    photo.paste((0, 0, 255, 255), (262, 0, 393, 131))
     output = BytesIO()
     if mode == "RGB":
         photo.convert(mode).save(output, format=fmt, transparency=(255, 0, 0))
@@ -192,7 +222,7 @@ def test_local_thumbnail_tracks_replaced_photo_live_and_on_reload(
     delta_ns: int,
 ) -> None:
     source = tmp_path / "photo.png"
-    rows = [{"path": "shot.png", "source": source.name}]
+    rows = [{"path": name, "source": source.name} for name in ("shot.png", "alias.png")]
     options = TableStorageOptions(
         root=str(tmp_path),
         source_column="source",
@@ -213,6 +243,8 @@ def test_local_thumbnail_tracks_replaced_photo_live_and_on_reload(
     red = storage.get_or_build_thumbnail("/shot.png")
     assert storage.get_cached_thumbnail("/shot.png") is red
     assert storage.get_cached_thumbnail("shot.png") is red
+    assert storage.get_cached_thumbnail("alias.png") is red
+    assert storage.get_dimensions("alias.png") == (31, 23)
 
     # A replacement can share the previous file's exact timestamp and size.
     replacement = tmp_path / "replacement.png"
@@ -223,5 +255,6 @@ def test_local_thumbnail_tracks_replaced_photo_live_and_on_reload(
     assert source.stat().st_size == size
     assert load().thumbnail_cache_key("/shot.png") not in (None, first)
     assert storage.get_cached_thumbnail("/shot.png") is None
+    assert storage.get_cached_thumbnail("/alias.png") is None
     with Image.open(BytesIO(storage.get_or_build_thumbnail("/shot.png"))) as decoded:
         assert decoded.getpixel((0, 0))[2] > 200

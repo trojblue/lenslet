@@ -14,6 +14,8 @@ describe('sidebarLayout helpers', () => {
     expect(results('?tool=metrics&metric=score&sort=builtin:row:asc')).toBe(false)
     expect(results('?tool=derived&filters=invalid&q=%20')).toBe(false)
     expect(results('?tool=metrics&q=prediction')).toBe(true)
+    expect(results('?tool=metrics&sort=metric:asc:quality')).toBe(true)
+    expect(results('?tool=derived&sort=metric:desc:@derived/score_v1')).toBe(true)
     const filters = JSON.stringify({ and: [{ metricRange: { key: 'score', max: 0.3 } }] })
     expect(results(`?tool=derived&filters=${encodeURIComponent(filters)}`)).toBe(true)
   })

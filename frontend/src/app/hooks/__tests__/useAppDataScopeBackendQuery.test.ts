@@ -15,13 +15,13 @@ const APP_SHELL_SOURCE = readFileSync(
 describe('useAppDataScope backend browse-query boundary', () => {
   it('keeps normal browse membership and ordering out of local loaded-page helpers', () => {
     expect(SOURCE).toContain('useBrowseQuery')
-    expect(SOURCE).toContain('fetchNextPage')
+    expect(SOURCE).toContain('fetchMore')
     expect(SOURCE).not.toContain('useSearch(')
     expect(SOURCE).not.toContain('applySort(')
     expect(SOURCE).not.toContain('api.getFolder(')
     expect(SOURCE).not.toContain('applyFilterAst(poolItems')
     expect(SOURCE).toContain('enabled: !similarityActive && browseQueryUnavailableReason === null')
-    expect(SOURCE).toContain('getBackendBrowseDerivedMetricUnsupportedReason(')
+    expect(SOURCE).toContain('sortUnavailableReason(')
     expect(SOURCE).toContain('sort: viewState.sort,')
     expect(SOURCE).not.toContain('backendBrowseSort')
     expect(SOURCE).not.toContain('scanStableMode')
@@ -39,7 +39,7 @@ describe('useAppDataScope backend browse-query boundary', () => {
 
   it('threads shared URL unsupported metric intent into backend analysis identity', () => {
     expect(APP_SHELL_SOURCE).toContain('urlUnsupportedMetricIntent')
-    expect(APP_SHELL_SOURCE).toContain('unsupportedMetricIntent: analysisUnsupportedMetricIntent')
+    expect(APP_SHELL_SOURCE).toContain('unsupportedMetricIntent: urlUnsupportedMetricIntent')
     expect(APP_SHELL_SOURCE).toContain('unsupportedToken: analysisUnsupportedMetricIntent')
     expect(SOURCE).toContain('analysisUnsupportedMetricIntent = browseQueryUnavailableReason')
     expect(SOURCE).toContain('unsupportedToken: analysisUnsupportedMetricIntent')

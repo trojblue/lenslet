@@ -5,15 +5,17 @@ import { Expand, ImageOff } from 'lucide-react'
 import ThumbnailImage from '../../shared/ui/ThumbnailImage'
 import { FilenameText } from '../../shared/ui/FilenameText'
 import type { LabeledImage } from './imageLabels'
-import type { RankingContainerId } from './model/containers'
+import { rankIndexForContainerId, type RankingContainerId } from './model/containers'
 
 type PreviewProps = {
   image: LabeledImage
+  over: RankingContainerId | null
   thumbnail: (id: string) => HTMLImageElement | null | undefined
 }
 
-export function RankingDragPreview({ image, thumbnail }: PreviewProps) {
+export function RankingDragPreview({ image, thumbnail, over }: PreviewProps) {
   const preview = useRef<HTMLCanvasElement>(null)
+  const rank = over && rankIndexForContainerId(over)
   useLayoutEffect(() => {
     const canvas = preview.current
     const source = thumbnail(image.image_id)
@@ -21,7 +23,7 @@ export function RankingDragPreview({ image, thumbnail }: PreviewProps) {
     // Draw the visible square once. Reloading the original for a drag overlay
     // can show a blank card under the pointer and repeat a large request.
     const crop = Math.min(source.naturalWidth, source.naturalHeight)
-    const size = Math.min(crop, Math.ceil(source.clientWidth * window.devicePixelRatio))
+    const size = Math.min(crop, Math.ceil(canvas.clientWidth * window.devicePixelRatio))
     canvas.width = canvas.height = size
     canvas.getContext('2d')?.drawImage(
       source, (source.naturalWidth - crop) / 2, (source.naturalHeight - crop) / 2, crop, crop, 0, 0, size, size,
@@ -30,7 +32,7 @@ export function RankingDragPreview({ image, thumbnail }: PreviewProps) {
   return (
     <div className="ranking-card ranking-card-overlay" aria-hidden>
       <span className="ranking-card-image-shell"><canvas ref={preview} /></span>
-      <span className="ranking-card-label"><FilenameText name={image.label} /></span>
+      {rank != null && <span className="ranking-drop-rank">Rank {rank + 1}</span>}
     </div>
   )
 }
@@ -67,17 +69,23 @@ export function RankingCard({
   const id = image.image_id
   const { label } = image
   const canDrag = draggable && decoded
-  const { listeners, setNodeRef, setActivatorNodeRef, transform, isDragging } = useSortable({
+  const { listeners, setNodeRef, setActivatorNodeRef, transform, isDragging, activeIndex, index, items, over } = useSortable({
     id,
     data: { containerId, label },
     disabled: !canDrag,
     transition: null,
     animateLayoutChanges: () => false,
   })
+  // Sorting within the same list already previews the new order.
+  const insert = activeIndex >= 0 ? undefined
+    : over?.id === id ? 'before'
+    : over?.id === containerId && index === items.length - 1 ? 'after'
+    : undefined
   return (
     <article
       className={`ranking-card${selected ? ' is-selected' : ''}${isDragging ? ' is-dragging' : ''}`}
       data-image-id={id}
+      data-insert={insert}
       ref={setNodeRef}
       style={{ transform: CSS.Transform.toString(transform) }}
     >
@@ -124,7 +132,7 @@ export function RankingCard({
             />
           )}
         </span>
-        <span className="ranking-card-label"><FilenameText name={label} /></span>
+        <span className="ranking-card-label"><FilenameText name={label} thumbnail /></span>
       </button>
       <button
         type="button"

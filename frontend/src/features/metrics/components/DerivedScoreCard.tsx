@@ -1,4 +1,4 @@
-import { Plus, Sigma, Trash2 } from 'lucide-react'
+import { Check, Plus, Sigma, Trash2 } from 'lucide-react'
 import React, { useCallback, useMemo, useRef } from 'react'
 import type {
   BrowseFacetsPayload,
@@ -7,9 +7,10 @@ import type {
   DerivedMetricSpec,
   MetricDisplayNames,
 } from '../../../lib/types'
+import { isDerivedMetricKey } from '../../../lib/metrics'
 import { getMetricDisplayName } from '../../../lib/metricDisplay'
 import {
-  isDerivedMetricKey,
+  derivedMetricDefinitionIdentity,
   type DerivedMetricEvaluation,
 } from '../model/derivedMetric'
 import {
@@ -18,6 +19,7 @@ import {
   collectCategoricalValuesByKey,
   derivedFacetFieldsFromDraft,
   evaluateDerivedMetricDraft,
+  suggestCategoricalCase,
   type DerivedMetricFormulaDiagnostics,
   type DerivedMetricCategoricalDraftTerm,
   type DerivedMetricNumericDraftTerm,
@@ -32,7 +34,7 @@ import { useDerivedScoreDraft } from '../hooks/useDerivedScoreDraft'
 import { useTermFocus } from '../hooks/useTermFocus'
 import Dropdown, { type DropdownOption } from '../../../shared/ui/Dropdown'
 import DerivedMetricMiniHistogram from './DerivedMetricMiniHistogram'
-import FacetHeading from './FacetHeading'
+import FacetHeading, { FacetRetryButton } from './FacetHeading'
 import ScoreFormula from './ScoreFormula'
 import {
   facetFieldQueryState,
@@ -56,10 +58,13 @@ interface DerivedScoreCardProps {
   onRetry?: () => void
   populationItemsComplete?: boolean
   presentationResetKey?: string
+  resultKey?: string
   draftResetKey?: string
   derivedMetric: DerivedMetricEvaluation
+  appliedScoreHistogram?: Histogram | null
   backendAuthoritative?: boolean
   rankDisabledReason?: string | null
+  sortedByScore?: boolean
   onApplyDerivedMetric: (spec: DerivedMetricSpec | null) => void
   onRankByDerivedMetric: (spec: DerivedMetricSpec) => void
   onFacetFieldsChange?: (fields: BrowseFacetFields) => void
@@ -87,9 +92,12 @@ function DerivedScoreCardEditor({
   onRetry,
   populationItemsComplete = true,
   presentationResetKey = 'default',
+  resultKey = presentationResetKey,
   derivedMetric,
+  appliedScoreHistogram,
   backendAuthoritative = false,
   rankDisabledReason = null,
+  sortedByScore = false,
   onApplyDerivedMetric,
   onRankByDerivedMetric,
   onFacetFieldsChange,
@@ -97,6 +105,7 @@ function DerivedScoreCardEditor({
   const sourceMetricKeys = useMemo(() => metricKeys.filter((key) => !isDerivedMetricKey(key)), [metricKeys])
   const nameRef = useRef<HTMLInputElement>(null)
   const results = useRef<HTMLDivElement>(null)
+  const scoreChart = useRef<HTMLDivElement>(null)
   const categoricalValuesByKey = useMemo(() => {
     if (!active) return new Map<string, string[]>()
     const values = populationItemsComplete
@@ -140,15 +149,21 @@ function DerivedScoreCardEditor({
   const generatedFormula = useMemo(() => buildDerivedMetricFormulaCode(draft), [draft])
   const formulaDiagnostics = formula?.diagnostics ?? null
   const draftBuild = useMemo(() => buildDerivedMetricSpecFromDraft(draft), [draft])
-  const draftRankState = useMemo(() => active
-    ? evaluateDerivedMetricDraft(draft, {
-        items,
-        metricKeys: sourceMetricKeys,
-        categoricalKeys,
-        rankDisabledReason,
-      })
-    : { disabledReason: rankDisabledReason, evaluation: null },
-  [active, categoricalKeys, draft, items, rankDisabledReason, sourceMetricKeys])
+  const draftIdentity = useMemo(() => derivedMetricDefinitionIdentity(draftBuild.spec), [draftBuild.spec])
+  const matchesApplied = draftIdentity !== null && draftIdentity === derivedMetric.definitionIdentity
+  // The saved definition and a new draft share a metric key. Only a matching
+  // definition may use the applied scores, normalized over the whole query.
+  const applied = backendAuthoritative && matchesApplied && derivedMetric.status === 'valid'
+    ? derivedMetric : null
+  const draftRankState = useMemo(() => {
+    if (!active || applied) return { disabledReason: rankDisabledReason, evaluation: applied }
+    return evaluateDerivedMetricDraft(draftBuild, {
+      items,
+      metricKeys: sourceMetricKeys,
+      categoricalKeys,
+      rankDisabledReason,
+    })
+  }, [active, applied, categoricalKeys, draftBuild, items, rankDisabledReason, sourceMetricKeys])
   const formulaDiagnosticText = useMemo(
     () => formatFormulaDiagnostics(formulaDiagnostics),
     [formulaDiagnostics],
@@ -187,19 +202,20 @@ function DerivedScoreCardEditor({
   const rankReason = backendAuthoritative
     ? rankDisabledReason ?? backendSchemaReason
     : draftRankState.disabledReason
-  const activeStatusText = draftRankState.evaluation?.definitionIdentity === derivedMetric.definitionIdentity
-    ? formatActiveDerivedMetricStatus(derivedMetric)
-    : null
+  // The applied histogram covers the same matches in any order. An
+  // unsaved draft can only use the rows that have been loaded.
+  const distribution = applied?.scoreScope === 'query_filtered' ? appliedScoreHistogram : null
   const scorePreview = useMemo(() => {
     if (!active) return null
     const evaluation = draftRankState.evaluation
     if (!evaluation?.key || evaluation.status !== 'valid') return null
-    const valuesByKey = collectMetricValuesByKey(evaluation.items, [evaluation.key])
+    if (distribution) return { key: evaluation.key, histogram: distribution }
+    const valuesByKey = collectMetricValuesByKey(applied ? items : evaluation.items, [evaluation.key])
     return {
       key: evaluation.key,
       histogram: computeHistogramFromValues(getMetricValues(valuesByKey, evaluation.key), 32),
     }
-  }, [active, draftRankState.evaluation])
+  }, [active, applied, draftRankState.evaluation, items, distribution])
   const categoricalTermStates = useMemo(() => new Map(categoricalTermKeys.map((key) => {
     const values = categoricalValuesByKey.get(key) ?? []
     return [key, resolveCategoricalTermState({
@@ -219,10 +235,11 @@ function DerivedScoreCardEditor({
     facetsState,
     populationItemsComplete,
   ])
+  const distributionFailed = !!applied?.key && facetFieldStates?.metrics[applied.key] === 'error'
   const scorePreviewState = resolveScorePreviewState({
     histogram: scorePreview?.histogram ?? null,
     populationItemsComplete,
-    projectionFailed: facetFieldStates?.projectionFailed,
+    projectionFailed: facetFieldStates?.projectionFailed || distributionFailed,
     requiredStates: [
       ...Array.from(histogramsByMetric.values(), (entry) => entry.state),
       ...categoricalTermKeys.map((key) => categoricalTermStates.get(key) ?? 'pending'),
@@ -239,11 +256,21 @@ function DerivedScoreCardEditor({
   const previewKey = scorePreview?.key ?? 'Derived score preview'
   const hasInputs = sourceMetricKeys.length > 0 || categoricalKeys.length > 0
   const canEdit = hasInputs || !!derivedMetric.spec || edited
+  // A sort can reuse every source histogram while the next page and its
+  // scores are still pending. Keep the old score and its status together.
+  const waitingForScores = backendAuthoritative && matchesApplied
+    && facetsState === 'pending' && !facetFieldStates?.retrying
+  const previewState = active && canEdit && !waitingForScores ? scorePreviewState : 'pending'
+  const sampleSize = populationItemsComplete || distribution || applied?.validCount === 0
+    || previewState === 'pending' || previewState === 'error' ? null : items.length
+  const activeStatusText = matchesApplied
+    ? formatActiveDerivedMetricStatus(derivedMetric, sampleSize, distribution?.count)
+    : null
   // Formula edits can change the name and several terms at once. Present the
   // inputs, labels, generated formula and distributions from a single response.
   const { presentation, retained } = useFacetFieldPresentation({
     key: previewKey,
-    state: active && canEdit ? scorePreviewState : 'pending',
+    state: previewState,
     value: {
       draft,
       histogramsByMetric,
@@ -253,16 +280,22 @@ function DerivedScoreCardEditor({
       categoricalKeyOptions,
       metricDisplayNames,
       rankReason,
+      ranked: sortedByScore && matchesApplied && derivedMetric.status === 'valid',
       histogram: scorePreview?.histogram ?? null,
+      verifiedScore: !!distribution && !distributionFailed && !facetFieldStates?.projectionFailed,
+      distributionFailed,
       generatedFormula,
       submission: formulaApplied ? formula : null,
       errors: draftBuild.errors,
       unavailableReason,
-      excluded: draftRankState.evaluation?.invalidCount ?? 0,
-      label: populationItemsComplete ? 'Score preview' : 'Preview of loaded images',
+      excluded: applied ? 0 : draftRankState.evaluation?.invalidCount ?? 0,
+      sampleSize,
+      emptyLabel: !items.length
+        ? matchesApplied ? 'No matching images' : 'No loaded images to preview'
+        : sampleSize != null ? 'No scores in loaded images' : 'No scores to preview',
       feedback: rankReason ?? activeStatusText,
     },
-  }, presentationResetKey)
+  }, resultKey)
   const preview = presentation.value
   const retry = presentation.state === 'error' && onRetry
     ? { run: onRetry, retained, retrying: facetFieldStates?.retrying }
@@ -277,6 +310,7 @@ function DerivedScoreCardEditor({
     : null
   const errors = Object.entries(preview.errors)
   const applyDisabledReason = errors[0]?.[1] ?? preview.unavailableReason ?? undefined
+  const ranked = preview.ranked && !formulaDirty
   const feedback = preview.unavailableReason ?? preview.feedback
   const numeric = useTermFocus('numeric', preview.draft.numericTerms.length, active)
   const categorical = useTermFocus('categorical', preview.draft.categoricalTerms.length, active)
@@ -313,9 +347,9 @@ function DerivedScoreCardEditor({
 
   return (
     <div className="ui-card" data-derived-score-card>
-      <FacetHeading title="Derived Score" retry={retry} />
+      <FacetHeading title="Derived Score" retry={preview.distributionFailed ? undefined : retry} />
 
-      <div className="space-y-2">
+      <div className="space-y-1">
         <div className="score-fields">
           <label htmlFor="derived-score-name">
             <span className="ui-label">Score name</span>
@@ -347,7 +381,7 @@ function DerivedScoreCardEditor({
           </label>
         </div>
 
-        <div className="space-y-1" ref={numeric.group}>
+        <div ref={numeric.group}>
           <div className="flex items-center justify-between gap-2">
             <div className="ui-subsection-title">Numeric terms</div>
             <button
@@ -367,7 +401,7 @@ function DerivedScoreCardEditor({
             </button>
           </div>
           {preview.draft.numericTerms.length ? (
-            <div className="space-y-2">
+            <div className="space-y-1">
               {preview.draft.numericTerms.map((term, index) => (
                 <DerivedNumericTermRow
                   key={term.rowId}
@@ -393,7 +427,7 @@ function DerivedScoreCardEditor({
           ) : null}
         </div>
 
-        <div className="space-y-1" ref={categorical.group}>
+        <div ref={categorical.group}>
           <div className="flex items-center justify-between gap-2">
             <div className="ui-subsection-title">Categorical bonuses</div>
             <button
@@ -413,7 +447,7 @@ function DerivedScoreCardEditor({
             </button>
           </div>
           {preview.draft.categoricalTerms.length ? (
-            <div className="space-y-2">
+            <div className="space-y-1">
               {preview.draft.categoricalTerms.map((term, index) => (
                 <DerivedCategoricalTermRow
                   key={term.rowId}
@@ -439,9 +473,11 @@ function DerivedScoreCardEditor({
           ) : null}
         </div>
 
-        <div className="space-y-2" ref={results}>
+        <div className="space-y-1" ref={results}>
           <ScoreFormula
+            active={active}
             code={formulaCode}
+            termCount={preview.draft.numericTerms.length + preview.draft.categoricalTerms.length}
             editing={formulaDirty}
             updating={formulaUpdating}
             invalid={formulaDirty && !!formulaDiagnostics?.errors.length}
@@ -463,15 +499,20 @@ function DerivedScoreCardEditor({
                 {formulaWarning}
               </span>
             )}
-            {formulaApplied && !formulaUpdating && <span className="block">Terms updated.</span>}
             {errors.length ? errors.map(([field, message]) => (
               <span key={field} id={`derived-${field}-error`} className="block text-danger">{message}</span>
-            )) : !formulaDirty && (feedback ?? preview.label)}
-            {!formulaDirty && !errors.length && !feedback && presentation.state === 'ready' && preview.excluded > 0 &&
-              <span className="block">{preview.excluded.toLocaleString()} unscored {preview.excluded === 1 ? 'image' : 'images'}</span>}
+            )) : !formulaDirty && (feedback ?? formatDraftPreviewStatus(
+              preview.sampleSize,
+              presentation.state === 'ready' ? preview.excluded : 0,
+              !!preview.submission && !formulaUpdating,
+            ))}
           </div>
           <div data-derived-score-preview-histogram>
             <div
+              ref={scoreChart}
+              tabIndex={-1}
+              role="group"
+              aria-label="Score distribution"
               data-derived-numeric-histogram-slot="score-preview"
               data-facet-requested-field={previewKey}
               data-facet-presented-field={presentation.key}
@@ -479,9 +520,16 @@ function DerivedScoreCardEditor({
             >
               <DerivedMetricMiniHistogram
                 metricKey={presentation.key}
+                label={preview.draft.name.trim() || 'Derived score'}
                 histogram={preview.histogram}
-                state={presentation.state}
-                emptyLabel={errors.length ? 'Complete the score to preview it.' : 'No scores to preview'}
+                state={presentation.state === 'error' && preview.verifiedScore ? 'ready' : presentation.state}
+                errorLabel={preview.distributionFailed && retry ? (
+                  <>
+                    <span>Chart unavailable</span>
+                    <FacetRetryButton retry={retry} target={scoreChart} label="Retry score distribution" />
+                  </>
+                ) : undefined}
+                emptyLabel={errors.length ? 'Complete the score to preview it.' : preview.emptyLabel}
               />
             </div>
           </div>
@@ -491,10 +539,11 @@ function DerivedScoreCardEditor({
               type="button"
               className="btn btn-sm"
               data-derived-score-apply
+              data-viewer-step
               aria-label="Apply score"
               disabled={!!applyDisabledReason || !!formulaDirty}
               aria-disabled={retained || undefined}
-              title={formulaWarning ?? applyDisabledReason ?? 'Apply score'}
+              title={formulaWarning ?? applyDisabledReason ?? 'Apply the formula. An open viewer keeps its current order.'}
               onClick={() => {
                 if (!retained && draftBuild.spec) onApplyDerivedMetric(draftBuild.spec)
               }}
@@ -503,16 +552,21 @@ function DerivedScoreCardEditor({
             </button>
             <button
               type="button"
-              className="btn btn-sm btn-primary"
+              className={`btn btn-sm${ranked ? '' : ' btn-primary'}`}
               data-derived-score-rank
+              data-viewer-step
+              data-sorted={ranked || undefined}
               disabled={!!applyDisabledReason || !!preview.rankReason || !!formulaDirty}
-              aria-disabled={retained || undefined}
-              title={formulaWarning ?? applyDisabledReason ?? preview.rankReason ?? 'Sort by this score'}
+              aria-disabled={retained || ranked || undefined}
+              aria-label={ranked ? 'Grid sorted by score, highest first' : undefined}
+              title={formulaWarning ?? applyDisabledReason ?? preview.rankReason
+                ?? (ranked ? 'Grid sorted by score, highest first' : 'Sort by this score, highest first')}
               onClick={() => {
-                if (!retained && draftBuild.spec) onRankByDerivedMetric(draftBuild.spec)
+                if (!retained && !ranked && draftBuild.spec) onRankByDerivedMetric(draftBuild.spec)
               }}
             >
-              Sort by score
+              <span className={ranked ? 'invisible' : undefined}>Sort by score</span>
+              {ranked && <span><Check size={14} aria-hidden />Sorted</span>}
             </button>
             <button
               type="button"
@@ -520,6 +574,7 @@ function DerivedScoreCardEditor({
               data-derived-score-clear
               disabled={!derivedMetric.spec}
               aria-label="Clear score"
+              title="Remove the score and any filters on it"
               onClick={() => {
                 nameRef.current?.focus()
                 onApplyDerivedMetric(null)
@@ -601,6 +656,7 @@ function valueControlPlaceholder(state: FacetFieldState): string {
 type DerivedHistogram = {
   histogram: Histogram | null
   state: FacetFieldState
+  emptyLabel?: string
 }
 
 function resolveCategoricalTermState({
@@ -682,6 +738,11 @@ function DerivedCategoricalTermRow({
 }): JSX.Element {
   const presentedKey = term.key.trim() || 'Unselected field'
   const valueHost = useRef<HTMLDivElement>(null)
+  const weight = useRef<HTMLInputElement>(null)
+  const hintId = React.useId()
+  const suggestion = candidate.state === 'ready' && !unavailable
+    ? suggestCategoricalCase(term.value, candidate.values)
+    : undefined
   function showPathEnd() {
     const input = valueHost.current?.querySelector('input')
     if (input && document.activeElement !== input && /[\\/]/.test(input.value)) {
@@ -717,7 +778,23 @@ function DerivedCategoricalTermRow({
           </div>
         </div>
         <div>
-          <span className="ui-label">Value</span>
+          <span className="ui-label bonus-value-label" aria-live="polite">
+            Value
+            {suggestion && (
+              <button
+                type="button"
+                id={hintId}
+                className="bonus-case-suggestion truncate"
+                title={`Values are case-sensitive. Use “${suggestion}”`}
+                onClick={() => {
+                  onChange({ value: suggestion })
+                  weight.current?.focus({ preventScroll: true })
+                }}
+              >
+                Use “{suggestion}”<span className="sr-only"> for case-sensitive bonus {index + 1}</span>
+              </button>
+            )}
+          </span>
           <div
             ref={valueHost}
             onBlur={showPathEnd}
@@ -734,6 +811,7 @@ function DerivedCategoricalTermRow({
                 label: value,
                 keywords: [value],
               }))}
+              aria-describedby={suggestion ? hintId : undefined}
               {...fieldValidation(errors, `categorical-${index}-value`)}
               aria-label={`Categorical value ${index + 1}`}
               title={candidate.state === 'pending'
@@ -753,6 +831,7 @@ function DerivedCategoricalTermRow({
         <label>
           <span className="ui-label">Bonus</span>
           <input
+            ref={weight}
             className="ui-input ui-number w-full"
             value={term.weight}
             {...fieldValidation(errors, `categorical-${index}-weight`)}
@@ -849,22 +928,21 @@ function DerivedNumericTermRow({
             onChange={(event) => onChange({ weight: event.currentTarget.value })}
           />
         </label>
-        <div>
-          <span className="ui-label">Missing</span>
-          <div data-derived-numeric-missing={index}>
-            <Dropdown
-              value={term.missing}
-              onChange={(nextValue) => onChange({
-                missing: nextValue === 'zero' ? 'zero' : 'invalid',
-              })}
-              options={MISSING_VALUE_OPTIONS}
-              {...fieldValidation(errors, `numeric-${index}-missing`)}
-              aria-label={`Numeric missing ${index + 1}`}
-              title={term.missing === 'zero' ? 'Missing = 0' : 'Require value'}
-              triggerClassName="w-full justify-between"
-              width="trigger"
-            />
-          </div>
+        <div data-derived-numeric-missing={index}>
+          <Dropdown
+            value={term.missing}
+            onChange={(nextValue) => onChange({
+              missing: nextValue === 'zero' ? 'zero' : 'invalid',
+            })}
+            options={MISSING_VALUE_OPTIONS}
+            {...fieldValidation(errors, `numeric-${index}-missing`)}
+            aria-label={`Missing values for term ${index + 1}`}
+            title={term.missing === 'zero'
+              ? 'This term adds zero when the value is missing.'
+              : 'Images without this value receive no score.'}
+            triggerClassName="w-full justify-between"
+            width="trigger"
+          />
         </div>
         <div className="term-actions">
           <button
@@ -891,7 +969,7 @@ function DerivedNumericTermRow({
         </div>
       </div>
       <div
-        className="mt-2"
+        className="mt-1"
         data-derived-numeric-histogram-slot={index}
         data-facet-requested-field={requestedKey}
         data-facet-presented-field={presentedKey}
@@ -901,6 +979,7 @@ function DerivedNumericTermRow({
           metricKey={presentedKey}
           histogram={candidate.histogram}
           state={candidate.state}
+          emptyLabel={candidate.emptyLabel}
         />
       </div>
     </DerivedTermSlot>
@@ -930,7 +1009,9 @@ function buildNumericTermHistograms({
   const localValues = populationItemsComplete
     ? collectMetricValuesByKey(items, metricKeys)
     : new Map<string, number[]>()
+  const noMatches = facets ? facets.total_items === 0 : populationItemsComplete && !items.length
   for (const key of metricKeys) {
+    const available = availableMetricKeys.includes(key)
     const hasFacet = Object.prototype.hasOwnProperty.call(facets?.metrics ?? {}, key)
     const facetHistogram = metricHistogramFromFacet(facets?.metrics[key]?.histogram)
     const localHistogram = populationItemsComplete
@@ -941,13 +1022,14 @@ function buildNumericTermHistograms({
       localDataState: !populationItemsComplete ? 'absent' : localHistogram ? 'ready' : 'empty',
       // Fields missing from the current schema have no per-field request.
       // They settle with the schema, including after history navigation.
-      queryState: availableMetricKeys.includes(key)
+      queryState: available
         ? facetFieldQueryState(facetFieldStates, 'metrics', key, facetsState)
         : facetsState,
     })
     histograms.set(key, {
       histogram: hasFacet ? facetHistogram : localHistogram,
       state,
+      emptyLabel: !available ? 'Metric unavailable' : noMatches ? 'No matching images' : undefined,
     })
   }
   return histograms
@@ -960,7 +1042,20 @@ function formatFormulaDiagnostics(diagnostics: DerivedMetricFormulaDiagnostics |
   return diagnostics.errors[0] ?? null
 }
 
-function formatActiveDerivedMetricStatus(derivedMetric: DerivedMetricEvaluation): string | null {
+function loadedPreviewLabel(size: number): string {
+  return `Preview of ${size.toLocaleString()} loaded ${size === 1 ? 'image' : 'images'}`
+}
+
+function formatDraftPreviewStatus(sampleSize: number | null, excluded: number, updated: boolean): string {
+  const scope = sampleSize ? loadedPreviewLabel(sampleSize) : 'Score preview'
+  if (!excluded) return updated ? `Terms updated.\n${scope}` : scope
+  const unit = sampleSize != null && updated ? 'in preview' : excluded === 1 ? 'image' : 'images'
+  return `${updated ? 'Terms updated.' : scope}\n${excluded.toLocaleString()} unscored ${unit}`
+}
+
+function formatActiveDerivedMetricStatus(
+  derivedMetric: DerivedMetricEvaluation, sampleSize: number | null, matchingCount?: number,
+): string | null {
   if (derivedMetric.status === 'none') return null
   if (derivedMetric.status === 'invalid') {
     return derivedMetric.invalidReasons[0] ?? 'Saved score definition is invalid.'
@@ -973,8 +1068,18 @@ function formatActiveDerivedMetricStatus(derivedMetric: DerivedMetricEvaluation)
     return `Unavailable inputs: ${missing.join(', ') || 'unknown inputs'}.`
   }
   const population = derivedMetric.scorePopulationCount ?? derivedMetric.totalItems
-  if (population != null && population !== derivedMetric.loadedCount) {
-    return `Score applied to ${population.toLocaleString()} ${population === 1 ? 'image' : 'images'}. Preview shows loaded images.`
+  if (population == null) return 'Score applied.'
+  const { validCount, invalidCount } = derivedMetric
+  const images = `${population.toLocaleString()} ${population === 1 ? 'image' : 'images'}`
+  const coverage = invalidCount
+    ? `Scored ${validCount.toLocaleString()} of ${population.toLocaleString()}.`
+    : `Scored ${images}.`
+  if (matchingCount != null) {
+    if (matchingCount === validCount) return invalidCount || population === 1 ? coverage : `Scored all ${images}.`
+    return `${coverage}\n${matchingCount.toLocaleString()} matching ${matchingCount === 1 ? 'score' : 'scores'}`
   }
-  return 'Score applied.'
+  if (sampleSize && population !== sampleSize && validCount) {
+    return `${coverage}\n${loadedPreviewLabel(sampleSize)}`
+  }
+  return coverage
 }

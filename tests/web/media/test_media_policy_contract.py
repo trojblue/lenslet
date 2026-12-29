@@ -60,6 +60,19 @@ def test_backend_proxy_policy_payload_is_explicit_and_redacted() -> None:
     }
 
 
+def test_local_media_warnings_do_not_carry_between_items() -> None:
+    local = build_original_media_policy(
+        "gallery/one.jpg", proxy_available=True, local_streaming_available=True,
+    )
+    warning = build_original_media_policy(
+        "gallery/two.jpg", proxy_available=True, local_streaming_available=True, warnings=("slow",),
+    )
+    assert local.mode == warning.mode == "local_streaming"
+    assert local.redacted_origin == warning.redacted_origin == "[local path]"
+    assert warning.warnings == ("slow",)
+    assert local.warnings == ()
+
+
 def test_direct_preferred_policy_requires_proxy_for_fallback_mode() -> None:
     with_fallback = build_original_media_policy(
         "https://cdn.example.test/a.jpg",

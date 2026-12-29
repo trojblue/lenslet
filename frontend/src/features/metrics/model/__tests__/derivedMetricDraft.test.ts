@@ -7,11 +7,25 @@ import {
   collectCategoricalValuesByKey,
   createCategoricalDraftTerm,
   createDerivedMetricDraft,
+  createNumericDraftTerm,
   derivedMetricDraftResetToken,
   derivedMetricEditorResetToken,
   evaluateDerivedMetricDraft,
+  suggestCategoricalCase,
 } from '../derivedMetricDraft'
 import { evaluateBackendDerivedMetric, evaluateDerivedMetric } from '../derivedMetric'
+
+describe('categorical bonus case', () => {
+  it('suggests only a unique known spelling for a case-only mismatch', () => {
+    expect(suggestCategoricalCase('yes', ['No', 'Yes'])).toBe('Yes')
+    expect(suggestCategoricalCase(' Yes ', ['No', 'Yes'])).toBeUndefined()
+    expect(suggestCategoricalCase('yes', ['yes', 'Yes'])).toBeUndefined()
+    expect(suggestCategoricalCase('yes', ['YES', 'Yes'])).toBeUndefined()
+    expect(suggestCategoricalCase('ye', ['Yes'])).toBeUndefined()
+    expect(suggestCategoricalCase('other', ['No', 'Yes'])).toBeUndefined()
+    expect(suggestCategoricalCase('yes', [])).toBeUndefined()
+  })
+})
 
 function makeItem(path: string, options: {
   metrics?: BrowseItemPayload['metrics']
@@ -32,6 +46,17 @@ function makeItem(path: string, options: {
 }
 
 describe('derived metric drafts', () => {
+  it('suggests unused metrics in menu order without excluding repeated terms', () => {
+    const keys = ['quality', 'alignment', 'detail']
+    const [quality] = createDerivedMetricDraft(null, keys).numericTerms
+    const alignment = createNumericDraftTerm(keys, [quality])
+    expect(alignment.key).toBe('alignment')
+    const repeated = [quality, { ...quality, zNormalize: true }, { ...quality, key: 'detail' }]
+    expect(createNumericDraftTerm(keys, repeated)).toEqual(alignment)
+    expect(createNumericDraftTerm(keys, [...repeated, alignment])).toEqual(quality)
+    expect(createNumericDraftTerm(keys, [alignment])).toEqual(quality)
+  })
+
   it('builds a valid spec and editable formula from the same draft', () => {
     const draft = createDerivedMetricDraft(null, ['q1'])
     draft.name = 'new_score'
@@ -230,7 +255,7 @@ describe('derived metric drafts', () => {
       makeItem('/b.jpg', { metrics: { q1: null } }),
     ]
 
-    const state = evaluateDerivedMetricDraft(draft, {
+    const state = evaluateDerivedMetricDraft(buildDerivedMetricSpecFromDraft(draft), {
       items,
       metricKeys: ['q1'],
       categoricalKeys: [],
@@ -249,10 +274,17 @@ describe('derived metric drafts', () => {
     const valuesByKey = collectCategoricalValuesByKey(items, ['dataset_from'])
 
     expect(valuesByKey.get('dataset_from')).toEqual(['gt', 'train'])
-    expect(createCategoricalDraftTerm(['dataset_from'], valuesByKey)).toEqual({
+    const keys = ['dataset_from', 'scene']
+    const first = createCategoricalDraftTerm(keys, valuesByKey)
+    expect(first).toEqual({
       key: 'dataset_from',
       value: 'gt',
       weight: '1',
+    })
+    const second = createCategoricalDraftTerm(keys, valuesByKey, [first])
+    expect(second).toEqual({ key: 'scene', value: '', weight: '1' })
+    expect(createCategoricalDraftTerm(keys, valuesByKey, [first, second])).toEqual({
+      key: 'dataset_from', value: 'train', weight: '1',
     })
   })
 

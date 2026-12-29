@@ -131,7 +131,9 @@ In **All images**, sort by **Table order** ascending, then [share the review](RE
 
 ## Options and remote files
 
-Both `LaunchOptions` and `TableLaunchOptions` default to `host="127.0.0.1"`, `port=7070`, `thumb_size=384` pixels on the short edge and `thumb_quality=70` for WebP. Set `verbose=True` for server logs.
+Both `LaunchOptions` and `TableLaunchOptions` default to `host="127.0.0.1"`, `port=7070`, `thumb_size=384` pixels on the short edge and `thumb_quality=70` for WebP. With those defaults, dense grids can use a smaller 256-pixel rendition. Changing either thumbnail setting fixes the server to the configured profile. Set `verbose=True` for server logs.
+
+Both launchers measure missing remote image sizes as you browse. For a large gallery, pass known `width` and `height` columns to `launch_table` to show those sizes immediately. Set `probe_remote_dimensions=True` in either options class to read missing sizes before the gallery opens. That can add a network request for every distinct remote image.
 
 You can mix local files, HTTP or HTTPS URLs and S3 URIs. For S3 images, configure AWS credentials and install the S3 extra. For remote Parquet or Hugging Face tables in the CLI, install the remote extra.
 

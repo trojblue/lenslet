@@ -57,6 +57,22 @@ describe('context menu actions', () => {
   }
   const grid = (...paths: string[]) => ({ kind: 'grid' as const, anchor: { x: 0, y: 0 }, payload: { paths } })
 
+  it('downloads the viewed photo outside the loaded selection without offering grid commands', () => {
+    const run = vi.fn()
+    const items = buildMenuItems({
+      ...options,
+      ctx: { kind: 'viewer', anchor: options.ctx.anchor, payload: { paths: ['/last.jpg'] } },
+      selectionReady: false, canOpenViewer: true, canGoToPosition: true,
+      filteredView: true, hasViewLink: true, run,
+    })
+    expect(items.map(item => item.label)).toEqual([
+      'Download original', 'Copy image link in results', 'Copy image link in full folder',
+    ])
+    expect(items.some(item => item.disabled)).toBe(false)
+    items[0].onClick()
+    expect(run).toHaveBeenCalledWith('download')
+  })
+
   it('omits inapplicable commands for static folders, missing embeddings and groups', () => {
     const folder = buildMenuItems({ ...options, refreshEnabled: false })
     expect(folder.map((item) => item.label)).toEqual([
@@ -69,7 +85,7 @@ describe('context menu actions', () => {
       .some(item => item.label.includes('link'))).toBe(false)
     single[0].onClick()
     expect(options.run).toHaveBeenCalledWith('similar')
-    expect(buildMenuItems({ ...options, ctx: grid('/a.jpg'), canFindSimilar: false })[0].label).toBe('Download')
+    expect(buildMenuItems({ ...options, ctx: grid('/a.jpg'), canFindSimilar: false })[0].label).toBe('Download original')
     expect(buildMenuItems({ ...options, ctx: grid('/a.jpg', '/b.jpg') })[0].label).toBe('Download ZIP (2)')
     expect(buildMenuItems({ ...options, ctx: grid() })).toEqual([])
   })
@@ -84,6 +100,18 @@ describe('context menu actions', () => {
     expect(batch.map(item => item.label)).not.toContain('Open in viewer')
   })
 
+  it('offers a position jump from photo actions while keeping ordered picks', () => {
+    const jump = { ...options, canGoToPosition: true, run: vi.fn() }
+    expect(buildMenuItems(jump).some(item => item.label === 'Go to position')).toBe(false)
+    for (const ctx of [grid('/one'), grid('/one', '/two')]) {
+      const item = buildMenuItems({ ...jump, ctx }).find(item => item.label === 'Go to position')
+      expect(item?.disabled).toBe(false)
+      item!.onClick()
+    }
+    expect(jump.run).toHaveBeenCalledTimes(2)
+    expect(jump.run).toHaveBeenCalledWith('position')
+  })
+
   it('names the full folder when a link omits active filters', () => {
     const filtered = { ...options, filteredView: true }
     const folder = buildMenuItems(filtered)
@@ -92,6 +120,18 @@ describe('context menu actions', () => {
       .toContain('Copy image link in full folder')
     const copied = buildMenuItems({ ...filtered, copied: 'copy-link' })
     expect(copied[1].label).toBe('Folder link copied')
+  })
+
+  it('identifies the grid order on the actual destination when the viewer follows an earlier sort', () => {
+    const viewer = {
+      ...options, previousOrder: true,
+      ctx: { kind: 'viewer' as const, anchor: options.ctx.anchor, payload: { paths: ['/last.jpg'] as [string] } },
+    }
+    const labels = (filteredView: boolean, hasViewLink: boolean) =>
+      buildMenuItems({ ...viewer, filteredView, hasViewLink }).slice(1).map(item => item.label)
+    expect(labels(false, false)).toEqual(['Copy image link in grid order'])
+    expect(labels(true, true)).toEqual(['Copy image link in grid order', 'Copy image link in full folder'])
+    expect(labels(true, false)).toEqual(['Copy image link in full folder'])
   })
 
   it('offers both destinations only for a single image in shareable results', () => {
@@ -299,7 +339,7 @@ describe('recursive folder metadata', () => {
   const order = { sort: { kind: 'builtin', key: 'row', dir: 'asc' }, randomSeed: 987 } as const
   const first = {
     version: 1 as const, path: '/', generated_at: 'v1', offset: 0, scope_total: limit + 1, filtered_total: limit + 1,
-    limit, generation_token: 'generation-1', request_token: 'first',
+    limit, generation_token: 'generation-1', order_token: 'alphabetical', request_token: 'first',
     dependency_manifest: { fields: [], metric_keys: [], categorical_keys: [], unknown: false },
     items: Array.from({ length: limit }, (_, i) => browseItem(`/${i}.jpg`)),
     folders: [], metric_keys: [], categorical_keys: [],

@@ -14,19 +14,23 @@ import { pendingSidecarEdit, subscribeSyncStatus } from '../../api/items'
 import { useBrowseEntities } from './useBrowseEntities'
 import { useEmbeddings } from '../../api/embeddings'
 import { cancelBrowseRequests } from '../../api/client'
-import { applyFilterAst } from '../../features/browse/model/filters'
+import { metricFilterKey } from '../../features/browse/model/filters'
 import { hasVisibleGridSelection } from '../../features/browse/model/gridFocus'
-import type { MetricJump } from './useMetricNavigation'
+import type { Destination, GalleryJump } from './useGalleryJump'
 import { closestMetricPathForValue } from '../../features/browse/model/metricRail'
 import type { GridScrollAnchor } from '../../features/browse/model/virtualGridSession'
+import { resumeFolderPosition } from '../model/folderPositions'
 import { BACKEND_BROWSE_PAGE_SIZE } from '../../lib/constants'
+import { metricSortKeys, sortsByRating } from '../../lib/sort'
+import { INVALID_SORT_ORDER } from '../routing/viewStateUrl'
 import { FetchError, isImageColumnError } from '../../lib/fetcher'
 import type { SimilarityState } from './useSimilarityState'
 import {
-  getBackendBrowseDerivedMetricUnsupportedReason,
+  evaluateSimilarityView,
   resolveCategoricalKeys,
   resolveMetricDisplayNames,
   resolveMetricKeys,
+  sortUnavailableReason,
 } from '../model/appShellSelectors'
 import {
   derivedMetricKey,
@@ -35,7 +39,7 @@ import {
   normalizeDerivedMetricSpec,
   type DerivedMetricEvaluation,
 } from '../../features/metrics/model/derivedMetric'
-import { usePanelFields, EMPTY_PANEL_FIELDS, type PanelRequest } from './usePanelFields'
+import { usePanelFields, EMPTY_PANEL_FIELDS, panelRowFields, type PanelRequest } from './usePanelFields'
 import type { FacetSchemaRequest } from '../../features/metrics/model/facetPresentation'
 import {
   completeBrowseLoad,
@@ -75,20 +79,24 @@ type BrowseWindowKey = {
   sessionResetToken: number
   viewerEntryToken: number
   positionToken?: number
+  initialLimit?: number
 }
 
 type BrowseAnchor = BrowseWindowKey & {
   path: string | null
-  value?: number
+  destination?: Destination
   before?: number
-  mode: 'entry' | 'reorder' | 'start' | 'metric'
+  fallbackOffset?: number
+  mode: 'entry' | 'reorder' | 'start' | 'jump'
   revision: number
 }
 
-type MetricJumpRequest = {
+type GalleryJumpRequest = {
   origin: BrowseAnchor
-  target: BrowseAnchor
+  destination: Destination
+  target: BrowseAnchor | null
   keepSelection: boolean
+  viewerOrder?: string
 }
 
 // Choose the destination before requesting page one. Selecting or opening
@@ -99,19 +107,23 @@ export function resolveBrowseAnchor(
   viewer: string | null,
   selection: readonly string[] | null,
   folderPosition: GridScrollAnchor | null,
+  latestRevision = 0,
 ): BrowseAnchor {
   const entering = previous?.sessionResetToken !== key.sessionResetToken
     || (key.positionToken != null && previous?.positionToken !== key.positionToken)
   const linked = !previous || previous.viewerEntryToken !== key.viewerEntryToken
   if (!entering && !linked && previous?.identity === key.identity) return previous
-  const next = { ...key, revision: (previous?.revision ?? 0) + 1 }
+  const next = { ...key, revision: Math.max(previous?.revision ?? 0, latestRevision) + 1 }
   if (key.identity === null) return { ...next, path: null, mode: 'entry' }
   if (linked && viewer) return { ...next, path: viewer, mode: 'entry' }
   if (entering) {
-    if (folderPosition && (folderPosition.index >= BACKEND_BROWSE_PAGE_SIZE || folderPosition.windowStart > 0)) {
+    // Even a photo on the first page can move beyond it after a peer edit.
+    // Only an unscrolled visit should always open on the first result.
+    if (folderPosition && (folderPosition.index > 0 || folderPosition.offset > 0)) {
       const { index, path, windowStart } = folderPosition
-      const before = windowStart > 0 ? index - windowStart : undefined
-      return { ...next, path, before, mode: 'entry' }
+      const before = index - windowStart < BACKEND_BROWSE_PAGE_SIZE ? index - windowStart : undefined
+      const fallbackOffset = before != null ? windowStart : Math.max(0, index - Math.floor(BACKEND_BROWSE_PAGE_SIZE / 2))
+      return { ...next, path, before, fallbackOffset, mode: 'entry' }
     }
     return { ...next, path: null, mode: 'entry' }
   }
@@ -162,6 +174,8 @@ function useRatingDestination(key: string | null, selection: string[] | null, or
   return { ratingRestoreToken: revision, missing }
 }
 
+export type PageFailure = { direction: -1 | 1; at: number; retry: () => void }
+
 type UseAppDataScopeResult = {
   panelFields: ReturnType<typeof usePanelFields>
   data: BrowseFolderPayload | undefined
@@ -171,6 +185,7 @@ type UseAppDataScopeResult = {
   isError: boolean
   selectionFailed: boolean
   selectionPending: boolean
+  viewerProjection?: { status: 'pending' | 'excluded' } | { status: 'error'; retry: () => void }
   offPageItems: BrowseItemPayload[]
   offPagePositions: ReadonlyMap<string, number>
   searching: boolean
@@ -193,8 +208,10 @@ type UseAppDataScopeResult = {
   filteredCount: number
   scopeTotal: number
   anchored: string | number | null
-  metricJump: MetricJump
+  galleryJump: GalleryJump
   windowRevision: number
+  orderToken?: string | null
+  resumePosition: GridScrollAnchor | null
   ratingRestoreToken: number
   startAtTop: boolean
   windowOffset: number
@@ -206,13 +223,16 @@ type UseAppDataScopeResult = {
     goToStart: () => void
   }
   hasMoreFolderItems: boolean
+  pageFailure: PageFailure | null
   isLoadingMoreFolderItems: boolean
   loadMoreFolderItems?: () => void
   retryBrowse: () => void
   browseQueryUnavailableReason: string | null
+  orderError: string | null
   analysisUnsupportedMetricIntent: string | null
   browseTargetIdentity: string
   browseTargetSettled: boolean
+  commitBrowseVisit: () => void
 }
 
 export type BrowseCapabilityKeys = {
@@ -339,12 +359,11 @@ export function browseProjectionForViewState(
     const normalized = key?.trim()
     if (normalized && !categoricalKeys.includes(normalized)) categoricalKeys.push(normalized)
   }
-  addMetric(viewState.selectedMetric)
-  if (viewState.sort.kind === 'metric') addMetric(viewState.sort.key)
+  for (const key of metricSortKeys(viewState.sort)) addMetric(key)
   const derived = normalizeDerivedMetricSpec(viewState.derivedMetric)
   if (derived) addMetric(derivedMetricKey(derived))
   for (const clause of viewState.filters.and) {
-    if ('metricRange' in clause) addMetric(clause.metricRange.key)
+    addMetric(metricFilterKey(clause))
     if ('categoricalIn' in clause) addCategorical(clause.categoricalIn.key)
   }
   // Active sort and filter fields have priority over optional chart overlays.
@@ -394,6 +413,7 @@ export function useAppDataScope({
     emptyBrowseCapabilityKeys(currentScopePath)
   ))
   const similarityActive = similarityState !== null
+  const similarityReady = similarityState?.status === 'ready'
   const searchRequest = useMemo(() => (
     similarityActive ? null : buildCanonicalSearchRequest(query, current)
   ), [similarityActive, query, current])
@@ -411,13 +431,14 @@ export function useAppDataScope({
   const browseProjection = useMemo(() => browseProjectionForViewState(
     viewState, columns.fields,
   ), [columns, viewState])
-  const browseQueryUnavailableReason = useMemo(() => (
-    getBackendBrowseDerivedMetricUnsupportedReason(
+  const orderError = similarityActive ? null : urlUnsupportedMetricIntent === INVALID_SORT_ORDER
+    ? INVALID_SORT_ORDER
+    : sortUnavailableReason(
       viewState.sort,
-      viewState.filters,
-      similarityActive,
-    ) ?? browseProjectionUnavailableReason(browseProjection)
-  ), [browseProjection, similarityActive, viewState.filters, viewState.sort])
+      viewState.derivedMetric,
+      effectiveBrowseCapabilityKeys.ready ? effectiveBrowseCapabilityKeys.metricKeys : undefined,
+    )
+  const browseQueryUnavailableReason = orderError ?? browseProjectionUnavailableReason(browseProjection)
   const analysisUnsupportedMetricIntent = browseQueryUnavailableReason
     ?? urlUnsupportedMetricIntent
   const browseQueryOptions = useMemo<BrowseQueryOptions>(() => ({
@@ -444,43 +465,66 @@ export function useAppDataScope({
     viewState.sort,
   ])
   const identity = JSON.stringify([sessionResetToken, analysisQueryKey(browseQueryOptions)])
-  const windowKey = { identity: similarityActive ? null : identity, sessionResetToken, viewerEntryToken, positionToken }
   const [previousAnchor, setAnchor] = useState<BrowseAnchor | null>(null)
-  const origin = resolveBrowseAnchor(previousAnchor, windowKey, initialViewerPath, gallerySelection, folderPosition)
-  if (previousAnchor !== origin) setAnchor(origin)
+  const [resumeWindow, setResumeWindow] = useState(false)
+  const presented = useRef<{ anchor: BrowseAnchor; key: string; path: string; scopeTotal: number } | null>(null)
+  // A fresh interval or category should paint the first screen promptly.
+  // Remember its page size for this visit so a later click cannot refetch
+  // or reset the window. Restores, jumps and continued scrolling use 1k.
+  const fastStart = presented.current?.path === current && presented.current.scopeTotal > BACKEND_BROWSE_PAGE_SIZE
+    && !initialViewerPath && !gallerySelection?.length && !folderPosition
+    && viewState.filters.and.some(clause => metricFilterKey(clause) || 'categoricalIn' in clause)
+  const windowKey = {
+    identity: similarityActive ? null : identity, sessionResetToken, viewerEntryToken, positionToken,
+    initialLimit: fastStart ? 256 : undefined,
+  }
+  const visibleAnchor = presented.current?.anchor
+  // Reselecting the visible order cancels a pending sort. Keep the exact
+  // window on screen, including pages loaded before the request began.
+  const resume = previousAnchor?.identity !== windowKey.identity && visibleAnchor?.identity === windowKey.identity
+    ? visibleAnchor : null
+  // A cancelled visit can already own a cached page. A subsequent
+  // attempt must await its own response, even if it has the same sort.
+  const latestRevision = useRef(0)
+  const origin = resolveBrowseAnchor(
+    resume ?? previousAnchor, windowKey, initialViewerPath, gallerySelection, folderPosition, latestRevision.current,
+  )
+  useLayoutEffect(() => {
+    latestRevision.current = Math.max(latestRevision.current, origin.revision)
+  }, [origin])
+  if (previousAnchor !== origin) {
+    setAnchor(origin)
+    if (origin === resume) setResumeWindow(true)
+  }
   // A seek requests a single window from the same order. Keep the origin
   // available until the new photo is decoded, including on failure or Escape.
-  const [request, setRequest] = useState<MetricJumpRequest | null>(null)
-  const jumpRevision = useRef(0)
-  const [resumeWindow, setResumeWindow] = useState(false)
+  const [request, setRequest] = useState<GalleryJumpRequest | null>(null)
   useEffect(() => { if (resumeWindow) setResumeWindow(false) }, [resumeWindow])
-  const jump = request?.origin === origin ? request.target : null
+  const jump = request?.origin === origin ? request : null
   if (request && !jump) setRequest(null)
-  const startJump = useCallback((value: number, keepSelection: boolean) => {
-    // A cancelled page may still be cached when trying the same score again.
-    jumpRevision.current = Math.max(jumpRevision.current, origin.revision) + 1
-    const target: BrowseAnchor = {
-      ...origin, mode: 'metric', value, path: null, before: undefined, revision: jumpRevision.current,
-    }
-    setRequest({ origin, target, keepSelection })
-  }, [origin])
-  const anchor = jump ?? origin
+  const anchor = jump?.target ?? origin
   const anchorPath = anchor.path
-  const goToStart = useCallback(() => setAnchor(prev => prev && { ...prev, path: null, before: undefined, value: undefined, mode: 'start' }), [])
-  // A prior visit to this image might have loaded many surrounding pages.
-  // Re-enter at its current position, without refetching that entire range.
-  const windowOptions = useMemo(() => anchorPath || anchor.value != null ? {
+  const fallbackOffset = anchor.mode === 'entry' ? anchor.fallbackOffset : undefined
+  const { destination } = anchor
+  const goToStart = useCallback(() => setAnchor(prev => prev && { ...prev, path: null, before: undefined, destination: undefined, mode: 'start' }), [])
+  // A new visit needs its own page boundaries even without a selected
+  // photo. Reusing the previous order's infinite query would refetch
+  // every page. Extra fields still belong to the current visit.
+  const windowOptions = useMemo(() => ({
     ...browseQueryOptions,
+    initialLimit: anchor.mode === 'reorder' ? anchor.initialLimit : undefined,
     anchorPath,
     anchorBefore: anchor.before,
-    anchorValue: anchor.value,
+    anchorOffset: fallbackOffset,
+    anchorValue: destination?.kind === 'score' ? destination.value : undefined,
+    anchorIndex: destination?.kind === 'position' ? destination.index : undefined,
     generationToken: `${browseQueryOptions.generationToken}:${anchor.revision}`,
-  } : browseQueryOptions, [browseQueryOptions, anchorPath, anchor.before, anchor.value, anchor.revision])
+  }), [browseQueryOptions, anchorPath, anchor.before, fallbackOffset, destination, anchor.revision, anchor.mode, anchor.initialLimit])
   const browseTargetIdentity = useMemo(() => (
     similarityState
-      ? JSON.stringify(['similarity', similarityState.createdAt, viewState.filters])
+      ? JSON.stringify(['similarity', similarityState.createdAt, viewState.filters, viewState.derivedMetric])
       : JSON.stringify(browseQueryKey(windowOptions))
-  ), [windowOptions, similarityState, viewState.filters])
+  ), [windowOptions, similarityState, viewState.filters, viewState.derivedMetric])
   // A settled schema, including an empty list, stays usable on a refetch.
   // During an explicit retry, keep the error action and gallery available.
   const metricsSchema: FacetSchemaRequest | undefined = similarityActive || effectiveBrowseCapabilityKeys.ready
@@ -492,9 +536,11 @@ export function useAppDataScope({
   // Avoid issuing a first page with an empty projection and replacing it
   // moments later. Ordinary folder browsing can still load both in parallel.
   const waitingForFields = panelRequest.tool !== 'folders' && metricsSchema?.state === 'pending'
-  const { query: browseQuery, data: browseData, refreshing } = useBrowseQuery({
+  const { query: browseQuery, data: browseData, refreshing, loadPrevious, fetchMore } = useBrowseQuery({
     ...windowOptions,
+    viewerEntry: !!initialViewerPath && anchor.mode === 'entry' && anchorPath === initialViewerPath,
     resumeWindow,
+    visibleKey: presented.current?.key,
     enabled: !similarityActive && browseQueryUnavailableReason === null && !waitingForFields,
   })
   const refetch = useCallback(() => browseQuery.refetch(), [browseQuery.refetch])
@@ -568,37 +614,33 @@ export function useAppDataScope({
   const sourceCategoricalKeys = useMemo(() => (
     resolveCategoricalKeys(effectiveBrowseCapabilityKeys.categoricalKeys, similarityActive, rawSimilarityItems)
   ), [effectiveBrowseCapabilityKeys.categoricalKeys, similarityActive, rawSimilarityItems])
-  const derivedMetric = useMemo(() => {
-    if (!similarityActive) {
-      return evaluateBackendDerivedMetric({
-        items: rawPoolItems,
-        metricKeys: sourceMetricKeys,
-        categoricalKeys: sourceCategoricalKeys,
-        spec: viewState.derivedMetric ?? null,
-        backendStatus: backendScore ?? null,
-        loadedCount: rawPoolItems.length,
-        totalItems: firstBrowsePage?.filtered_total ?? rawPoolItems.length,
-      })
-    }
-    const sourceItems = rawSimilarityItems
-    return evaluateDerivedMetric({
-      items: sourceItems,
+  const population = useMemo(() => {
+    const params = {
+      items: similarityActive ? rawSimilarityItems : rawPoolItems,
       metricKeys: sourceMetricKeys,
       categoricalKeys: sourceCategoricalKeys,
       spec: viewState.derivedMetric ?? null,
-      loadedCount: sourceItems.length,
-      totalItems: sourceItems.length,
-    })
+      totalItems: similarityActive ? rawSimilarityItems.length : firstBrowsePage?.filtered_total ?? rawPoolItems.length,
+    }
+    // Until the ranked population arrives, its empty schema cannot tell
+    // us that a linked formula is unavailable. Keep the pending score key.
+    if (similarityReady) return evaluateDerivedMetric(params)
+    return evaluateBackendDerivedMetric({ ...params, backendStatus: similarityActive ? null : backendScore })
   }, [
     backendScore,
     firstBrowsePage?.filtered_total,
     rawPoolItems,
     rawSimilarityItems,
     similarityActive,
+    similarityReady,
     sourceCategoricalKeys,
     sourceMetricKeys,
     viewState.derivedMetric,
   ])
+  const similarity = useMemo(() => similarityReady ? evaluateSimilarityView(
+    rawSimilarityItems, viewState.filters, viewState.derivedMetric, population,
+  ) : null, [population, rawSimilarityItems, similarityReady, viewState.derivedMetric, viewState.filters])
+  const derivedMetric = similarity?.derivedMetric ?? population
   const metricDisplayNames = useMemo(
     () => resolveMetricDisplayNames(derivedMetric, browseProjection),
     [derivedMetric, browseProjection],
@@ -607,39 +649,66 @@ export function useAppDataScope({
   // The server owns the applied score schema. Reconcile tool demand during
   // render, so the first committed query and its visible controls agree.
   const previous = columns.identity === identity ? columns.fields : EMPTY_PANEL_FIELDS
-  const requested = similarityActive ? EMPTY_PANEL_FIELDS : panelFields.panelFacetFields
+  const requested = similarityActive ? EMPTY_PANEL_FIELDS : panelRowFields(
+    panelRequest.tool, panelFields.panelFacetFields, viewState.filters,
+    gallerySelection?.length ?? 0, firstBrowsePage?.filtered_total,
+  )
   const numeric = retainPanelColumns(previous.metric_keys, requested.metric_keys)
   const categorical = retainPanelColumns(previous.categorical_keys, requested.categorical_keys)
   if (columns.identity !== identity || numeric !== previous.metric_keys || categorical !== previous.categorical_keys) {
     setColumns({ identity, fields: { metric_keys: numeric, categorical_keys: categorical } })
   }
   const poolItems = similarityActive ? rawPoolItems : derivedMetric.items
-  const similarityItems = similarityActive ? derivedMetric.items : rawSimilarityItems
+  const similarityItems = similarityActive ? population.items : rawSimilarityItems
   const metricKeys = panelFields.metricKeys
   const categoricalKeys = derivedMetric.categoricalKeys
 
-  const items = useMemo((): BrowseItemPayload[] => {
-    if (similarityState) {
-      return applyFilterAst(similarityItems, viewState.filters)
-    }
-    return poolItems
-  }, [similarityState, similarityItems, poolItems, viewState.filters])
+  const items = similarity?.items ?? population.items
 
   // Only the query knows the complete population across pages. A similarity
   // result is already complete and applies its filters locally.
   const filteredCount = similarityActive ? items.length : (firstBrowsePage?.filtered_total ?? 0)
   const scopeTotal = similarityActive ? similarityItems.length : (firstBrowsePage?.scope_total ?? 0)
+  const commitBrowseVisit = useCallback(() => {
+    presented.current = { anchor: origin, key: browseTargetIdentity, path: current, scopeTotal }
+  }, [origin, browseTargetIdentity, current, scopeTotal])
   // Only a server page can establish that another page exists.
   const hasMoreFolderItems = !similarityActive && browseQueryUnavailableReason === null && browseQuery.hasNextPage
   const windowOffset = similarityActive ? 0 : firstBrowsePage?.offset ?? 0
+  const resumePosition = useMemo(() => (
+    anchor.mode === 'entry' && !similarityActive && (!anchorPath || fallbackOffset != null)
+      ? resumeFolderPosition(folderPosition, browsePaths, windowOffset)
+      : folderPosition
+  ), [anchor.mode, similarityActive, anchorPath, fallbackOffset, folderPosition, browsePaths, windowOffset])
   const initialPage = browseData?.pages[browseData.pageParams.indexOf(0)]
-  const jumpPath = useMemo(() => (
-    jump?.value != null && viewState.sort.kind === 'metric' && initialPage
-      ? closestMetricPathForValue(items, viewState.sort.key, jump.value, viewState.sort.dir) : null
-  ), [initialPage, items, jump, viewState.sort])
+  const startJump = useCallback((destination: Destination, keepSelection: boolean) => {
+    // A loaded row can still have a cold thumbnail. Use the same media
+    // handoff for both jumps, and request a page only for a missing row.
+    const loaded = destination.kind === 'position'
+      ? !!items[destination.index - windowOffset] : items.length >= filteredCount
+    let target: BrowseAnchor | null = null
+    if (!loaded) {
+      target = { ...origin, mode: 'jump', destination, path: null, before: undefined, revision: ++latestRevision.current }
+    }
+    setRequest({
+      origin, destination, target, keepSelection,
+      viewerOrder: initialViewerPath ? firstBrowsePage?.order_token : undefined,
+    })
+  }, [origin, items, windowOffset, filteredCount, initialViewerPath, firstBrowsePage])
+  // A peer's rating can move a distant row without changing the count.
+  // Reject the new order before preparing a replacement grid or viewer.
+  const orderChanged = jump?.viewerOrder != null && !!initialPage
+    && jump.viewerOrder !== initialPage.order_token
+  const jumpPath = useMemo(() => {
+    if (!jump || orderChanged || (jump.target && !initialPage)) return null
+    const target = jump.destination
+    if (target.kind === 'position') return items[target.index - windowOffset]?.path ?? null
+    return viewState.sort.kind === 'metric'
+      ? closestMetricPathForValue(items, viewState.sort.key, target.value, viewState.sort.dir) : null
+  }, [initialPage, items, windowOffset, jump, viewState.sort, orderChanged])
   const finishJump = useCallback((accept: boolean) => {
-    if (accept && jump && jumpPath) setAnchor({ ...jump, path: jumpPath })
-    else if (jump) setResumeWindow(true)
+    if (accept && jump?.target && jumpPath) setAnchor({ ...jump.target, path: jumpPath })
+    else if (jump?.target) setResumeWindow(true)
     setRequest(null)
   }, [jump, jumpPath])
   // An anchored response either contains the linked image or establishes
@@ -649,34 +718,44 @@ export function useAppDataScope({
     excluded && gallerySelection ? gallerySelection.filter(path => path !== excluded) : gallerySelection
   ), [excluded, gallerySelection])
   const anchorChecked = initialPage && unchecked?.length === 1 && unchecked[0] === anchorPath
-  const checkSelection = (!jump || request?.keepSelection) && (hasMoreFolderItems || windowOffset > 0)
+  const checkSelection = (!jump?.target || jump.keepSelection) && (hasMoreFolderItems || windowOffset > 0)
     && browseQuery.isFetched && !anchorChecked
-  // Viewer return has an explicit destination even if a live reorder moved
-  // the photo out of the gallery while its selection was suppressed.
-  const lastViewer = useRef(initialViewerPath)
-  useLayoutEffect(() => { lastViewer.current = initialViewerPath }, [initialViewerPath])
-  const ratingOrder = !similarityActive && viewState.sort.kind === 'builtin' && viewState.sort.key === 'rating'
+  const ratingOrder = !similarityActive && sortsByRating(viewState.sort)
   const rating = useRatingDestination(ratingOrder ? browseTargetIdentity : null, gallerySelection, browsePaths)
   const single = checkSelection && unchecked?.length === 1 ? unchecked[0] : null
-  const loaded = useMemo(() => single !== null && browsePaths.includes(single), [single, browsePaths])
-  const follow = ratingOrder && single && !loaded && single !== anchorPath
-    && (single === lastViewer.current || single === rating.missing || hasVisibleGridSelection(single, true))
-  if (follow) setAnchor({ ...anchor, path: single, mode: 'reorder', revision: anchor.revision + 1 })
+  // The viewer can still follow the old order after a re-sort. A raw
+  // /item/detail cannot supply a score normalized over this new result.
+  const inspect = initialViewerPath && !similarityActive && backendScore?.status === 'applied'
+    ? initialViewerPath : null
+  const target = single ?? inspect
+  const loaded = useMemo(() => target !== null && browsePaths.includes(target), [target, browsePaths])
+  const offPage = !jump && single && !loaded && single !== anchorPath
+  const followRating = offPage && ratingOrder && (single === rating.missing || hasVisibleGridSelection(single, true))
   // Selected positions belong to the order and its generation. Moving
   // the viewport within that order does not change a verified position.
   const selectionIdentity = jump && !firstBrowsePage ? null
     : JSON.stringify([identity, browseProjection, firstBrowsePage?.generation_token, excluded])
+  const inspected = useMemo(() => inspect ? [inspect] : null, [inspect])
   const selectedWindow = useSelectedWindow(
     browseQueryOptions,
     selectionIdentity,
-    checkSelection && !loaded && !follow ? unchecked : null,
+    checkSelection && !loaded && !followRating ? inspected ?? unchecked : null,
     browsePaths,
   )
+  // When a filter changed during review, confirm membership before
+  // replacing the current page. A score lookup may already have done so.
+  // A missing image or a failed lookup must leave the grid intact.
+  const lastViewer = useRef(initialViewerPath)
+  const returning = offPage && single === lastViewer.current
+  useLayoutEffect(() => {
+    if (returning && (selectedWindow.pending || selectedWindow.failed)) return
+    lastViewer.current = initialViewerPath
+  }, [initialViewerPath, returning, selectedWindow.pending, selectedWindow.failed])
+  if (followRating || (returning && selectedWindow.positions.has(single))) {
+    const revision = Math.max(anchor.revision, latestRevision.current) + 1
+    setAnchor({ ...anchor, path: single, destination: undefined, mode: 'reorder', revision })
+  }
   const offPageItems = useBrowseEntities(selectedWindow.paths)
-  const { fetchNextPage, fetchPreviousPage } = browseQuery
-  const loadPrevious = useCallback(() => {
-    void fetchPreviousPage({ cancelRefetch: false })
-  }, [fetchPreviousPage])
   // Fill a small gap automatically. A distant image must never cause a
   // full scan, even when the user later pages back toward the beginning.
   const fillPrefix = anchor.mode === 'entry' && anchor.before == null && anchorPath !== null && windowOffset > 0
@@ -687,16 +766,14 @@ export function useAppDataScope({
   useEffect(() => {
     if (fillPrefix && !browseQuery.isFetching && !browseQuery.isError) loadPrevious()
   }, [fillPrefix, windowOffset, browseQuery.isFetching, browseQuery.isError, loadPrevious])
-  const fetchMore = useCallback(() => {
-    void fetchNextPage({ cancelRefetch: false })
-  }, [fetchNextPage])
   const rejected = isImageColumnError(browseQuery.error)
   const browseFailed = browseQuery.isError && !refreshing && !browseQuery.isFetchPreviousPageError && !rejected
   let jumpError = null
   if (jump && !rejected && !browseQuery.isFetching) {
     if (browseQuery.error) jumpError = browseQuery.error
     else if (selectedWindow.failed) jumpError = new Error('Couldn’t check the selection.')
-    else if (initialPage && !jumpPath) jumpError = new Error('No matching score is available.')
+    else if ((!jump.target || initialPage) && !jumpPath) jumpError = new Error(jump.destination.kind === 'position'
+      ? 'The number of results changed. Try another position.' : 'No matching score is available.')
   }
   const loadMoreFolderItems = hasMoreFolderItems && !browseQuery.isFetching && !browseFailed && !rejected
     ? fetchMore
@@ -709,8 +786,11 @@ export function useAppDataScope({
     isLoading: similarityState ? similarityState.status === 'pending' : browseQuery.isLoading || waitingForFields,
     isFetching: !similarityActive && browseQuery.isFetching && !browseQuery.isFetchingNextPage && !browseQuery.isFetchingPreviousPage,
     isError: similarityState ? similarityState.status === 'failed' : browseFailed && !jump,
-    selectionFailed: selectedWindow.failed,
-    selectionPending: selectedWindow.pending,
+    selectionFailed: !inspect && selectedWindow.failed,
+    selectionPending: !inspect && selectedWindow.pending,
+    viewerProjection: !inspect || loaded || selectedWindow.positions.has(inspect) ? undefined
+      : selectedWindow.pending ? { status: 'pending' }
+      : selectedWindow.failed ? { status: 'error', retry: selectedWindow.retry } : { status: 'excluded' },
     offPageItems,
     offPagePositions: selectedWindow.positions,
     searching,
@@ -732,9 +812,15 @@ export function useAppDataScope({
     items,
     filteredCount,
     scopeTotal,
-    anchored: anchor.value ?? anchorPath,
-    metricJump: { start: startJump, finish: finishJump, pending: !!jump, path: jumpPath, error: jumpError },
+    anchored: destination ? (destination.kind === 'score' ? destination.value : destination.index) : anchorPath,
+    galleryJump: {
+      kind: jump?.destination.kind, start: startJump, finish: finishJump,
+      pending: !!jump, path: jumpPath, error: jumpError, orderChanged,
+    },
     windowRevision: anchor.revision,
+    // A projected removal still carries the order token from before the edit.
+    orderToken: similarityActive ? undefined : excluded ? null : firstBrowsePage?.order_token,
+    resumePosition,
     ratingRestoreToken: rating.ratingRestoreToken,
     startAtTop: anchor.mode === 'start',
     windowOffset,
@@ -746,14 +832,20 @@ export function useAppDataScope({
       goToStart,
     },
     hasMoreFolderItems,
+    pageFailure: similarityActive || rejected ? null
+      : browseQuery.isFetchNextPageError ? { direction: 1, at: browseQuery.errorUpdatedAt, retry: fetchMore }
+      : browseQuery.isFetchPreviousPageError ? { direction: -1, at: browseQuery.errorUpdatedAt, retry: loadPrevious }
+      : null,
     isLoadingMoreFolderItems: !similarityActive && browseQuery.isFetchingNextPage,
     loadMoreFolderItems,
-    retryBrowse: selectedWindow.failed ? selectedWindow.retry : browseQuery.isFetchNextPageError ? fetchMore : refetch,
+    retryBrowse: !inspect && selectedWindow.failed ? selectedWindow.retry : browseQuery.isFetchNextPageError ? fetchMore : refetch,
     browseQueryUnavailableReason,
+    orderError,
     analysisUnsupportedMetricIntent,
     browseTargetIdentity,
+    commitBrowseVisit,
     browseTargetSettled: similarityState ? similarityState.status === 'ready' : (
-      firstBrowsePage !== undefined && browseQuery.isFetched && !refreshing && !rejected && !selectedWindow.pending
+      firstBrowsePage !== undefined && browseQuery.isFetched && !refreshing && !rejected && (!!inspect || !selectedWindow.pending)
       && !restoringPosition && (!jump || (!!jumpPath && !jumpError))
     ),
   }

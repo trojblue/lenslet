@@ -2,14 +2,14 @@ import { createContext, useEffect, useLayoutEffect, useMemo, useRef, useState } 
 import { api } from '../../../api/client'
 import { getBrowseRequestBudgetSnapshot } from '../../../api/requestBudget'
 import {
-  browserDecodeMediaError,
   mediaErrorFromUnknown,
+  thumbnailDecodeError,
   type MediaResourceError,
 } from '../../../lib/mediaResourceState'
-import type { BrowseItemPayload } from '../../../lib/types'
-import { getGridMediaWindow, type GridRestoreRequest, type GridMediaRange, type ReorderTop } from '../model/gridMediaWindow'
+import { getGridMediaWindow, type GridOrder, type GridRestoreRequest, type GridMediaRange, type ReorderTop } from '../model/gridMediaWindow'
 import { thumbnailObjectUrlCache, type ThumbnailObjectUrlLease } from '../model/thumbnailObjectUrlCache'
 import { decodeThumbnailBeforeReveal } from '../model/thumbnailReveal'
+import { canRequestCompact } from '../model/thumbnailSize'
 import type { GridOptions } from '../model/virtualGridLayout'
 
 type PreparedThumbnail = { image: HTMLImageElement } | { error: MediaResourceError }
@@ -24,7 +24,7 @@ export const PreparedThumbnails = createContext<ReadyWindow['thumbnails'] | null
 export type GridMedia = {
   candidate: {
     ticket: object
-    items: BrowseItemPayload[]
+    order: GridOrder
     offset: number
     waitForDetails: boolean
     publish: (window: ReadyWindow | null) => void
@@ -38,13 +38,13 @@ export type GridMedia = {
 export function useGridMedia(
   targetKey: string,
   resetKey: string,
-  items: BrowseItemPayload[],
+  order: GridOrder,
   offset: number,
   prepare: boolean,
   waitForDetails: boolean,
 ): GridMedia {
   // A peer can change the order twice before the first decode completes.
-  const ticket = useMemo(() => prepare ? {} : null, [targetKey, resetKey, items, offset, prepare])
+  const ticket = useMemo(() => prepare ? {} : null, [targetKey, resetKey, order, offset, prepare])
   const [ready, setReady] = useState<ReadyWindow | null>(null)
   // Stage thumbnails alongside the Inspector and Metrics. Keep the leases
   // until the visible panels can adopt the same result.
@@ -56,7 +56,7 @@ export function useGridMedia(
   }, [ready, held])
   const incoming = !held && ready?.ticket === ticket ? ready : null
   return {
-    candidate: ticket && !incoming ? { ticket, items, offset, waitForDetails, publish: setReady } : null,
+    candidate: ticket && !incoming ? { ticket, order, offset, waitForDetails, publish: setReady } : null,
     thumbnails: incoming?.thumbnails ?? null,
     range: incoming?.range ?? null,
   }
@@ -82,7 +82,7 @@ function mountedThumbnails(grid: HTMLElement, paths: string[]) {
 function prepareWindow(
   grid: HTMLElement,
   candidate: NonNullable<GridMedia['candidate']>,
-  { paths, range }: ReturnType<typeof getGridMediaWindow>,
+  { paths, range, geometry }: ReturnType<typeof getGridMediaWindow>,
 ) {
   const mounted = mountedThumbnails(grid, paths)
   if (mounted.size === paths.length) {
@@ -104,7 +104,8 @@ function prepareWindow(
     let lease = thumbnailObjectUrlCache.acquireExisting(path)
     if (!lease) {
       try {
-        const blob = await api.getThumb(path, signal)
+        const size = canRequestCompact(geometry, path) ? 'compact' : undefined
+        const blob = await api.getThumb(path, signal, undefined, size)
         if (signal.aborted) return null
         lease = thumbnailObjectUrlCache.acquire(path, blob)
       } catch (cause) {
@@ -127,7 +128,9 @@ function prepareWindow(
       if (signal.aborted) return null
       return { image }
     } catch {
-      return { error: browserDecodeMediaError() }
+      if (signal.aborted) return null
+      thumbnailObjectUrlCache.discard(path, lease.url)
+      return { error: thumbnailDecodeError }
     }
   }
 

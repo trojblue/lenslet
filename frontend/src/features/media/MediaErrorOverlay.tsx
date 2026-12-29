@@ -37,6 +37,7 @@ export default function MediaErrorOverlay({ side, message, preview, pending, ret
   const ref = useRef<HTMLDivElement | null>(null)
   const panelRef = useMediaControlRef(ref)
   const hasRetry = Boolean(onRetry)
+  const heading = side ? `Could not open image ${side}` : preview ? 'Could not load preview' : 'Could not open image'
   useLayoutEffect(() => {
     const panel = ref.current
     if (!panel || hasRetry) return
@@ -63,9 +64,9 @@ export default function MediaErrorOverlay({ side, message, preview, pending, ret
       role="alert"
     >
       <strong className={side ? undefined : 'media-error-title'}>
-        {preview
+        {side && preview
           ? <>Preview only<span className="sr-only"> for image {side}</span></>
-          : side ? `Could not open image ${side}` : 'Could not open image'}
+          : heading}
       </strong>
       <span className={side ? undefined : 'media-error-message'}>{message}</span>
       {onRetry && <MediaRetryButton side={side} pending={pending} retrying={retrying} onRetry={onRetry} />}

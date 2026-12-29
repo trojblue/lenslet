@@ -5,6 +5,7 @@ import {
   isAbortMediaError,
   mediaErrorFromUnknown,
   mediaErrorSummary,
+  thumbnailDecodeError,
 } from '../mediaResourceState'
 
 describe('media resource error state', () => {
@@ -51,9 +52,13 @@ describe('media resource error state', () => {
     const failure = (status: number, detail: string) => mediaErrorFromUnknown(new FetchError(status, detail, '/thumb'))
     expect(mediaErrorSummary(browserDecodeMediaError())).toBe(message)
     expect(mediaErrorSummary(failure(422, 'failed to decode source image'))).toBe(message)
-    const busy = failure(503, 'thumbnail_busy')
-    expect(busy.retryable).toBe(true)
-    expect(mediaErrorSummary(busy)).toBe('Try again in a moment.')
+    expect(thumbnailDecodeError.retryable).toBe(true)
+    expect(mediaErrorSummary(thumbnailDecodeError)).toBe('The thumbnail may be incomplete.')
+    for (const detail of ['thumbnail_busy', 'preview_busy']) {
+      const busy = failure(503, detail)
+      expect(busy.retryable).toBe(true)
+      expect(mediaErrorSummary(busy)).toBe('Try again in a moment.')
+    }
     expect(mediaErrorSummary(failure(503, 'Storage unavailable.'))).toBe('Storage unavailable.')
   })
 

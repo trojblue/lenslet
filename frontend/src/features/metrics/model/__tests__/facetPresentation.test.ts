@@ -4,6 +4,7 @@ import {
   resolveFacetFieldPresentation,
   resolveFacetFieldPresentations,
   resolveFacetFieldState,
+  sameFacetResult,
 } from '../facetPresentation'
 
 describe('facet field presentation', () => {
@@ -109,8 +110,9 @@ describe('facet field presentation', () => {
     const pendingB = { key: 'b', state: 'pending' as const, value: [] as string[] }
 
     const presentations = resolveFacetFieldPresentations(
-      new Map([['a', settledA]]),
+      new Map([['a', { scope: 'matching', field: settledA }]]),
       [pendingA, pendingB],
+      'matching',
     )
 
     expect(presentations.get('a')).toEqual({ presentation: settledA, retained: true })
@@ -122,11 +124,27 @@ describe('facet field presentation', () => {
     const pendingA = { key: 'a', state: 'pending' as const, value: [] as string[] }
 
     const presentations = resolveFacetFieldPresentations(
-      new Map([['a', settledA]]),
+      new Map([['a', { scope: 'matching', field: settledA }]]),
       [pendingA],
-      false,
+      'other',
     )
 
     expect(presentations.get('a')).toEqual({ presentation: pendingA, retained: false })
+  })
+
+  it('only reuses charts for the formula and matching rows the gallery is presenting', () => {
+    const raw = { key: 'quality', state: 'ready' as const, value: 0.4 }
+    const score = { key: '@derived/score', state: 'ready' as const, value: -0.4 }
+    const previous = { rows: 'same photos', score: 'quality * -1' }
+    const next = { rows: 'same photos', score: '5 - quality' }
+    const pending = [raw, score].map(({ key }) => ({ key, state: 'pending' as const, value: 0 }))
+    const fields = resolveFacetFieldPresentations(
+      new Map([[raw.key, { field: raw, scope: previous }], [score.key, { field: score, scope: previous }]]),
+      pending,
+      next,
+    )
+    expect(fields.get(raw.key)).toEqual({ presentation: raw, retained: true })
+    expect(fields.get(score.key)).toEqual({ presentation: pending[1], retained: false })
+    expect(sameFacetResult(previous, { ...previous, rows: 'different filters' }, raw.key)).toBe(false)
   })
 })

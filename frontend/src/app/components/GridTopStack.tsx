@@ -1,9 +1,13 @@
-import { useLayoutEffect, useRef } from 'react'
+import { useLayoutEffect, useMemo, useRef } from 'react'
 import { ArrowLeft, ArrowUpToLine, CircleAlert, EqualApproximately, Search, SlidersHorizontal, X } from 'lucide-react'
+import { KEYBOARD_FOCUS } from '../../features/browse/model/gridFocus'
+import { CompactLabel, compactLabelParts } from '../../shared/ui/CompactLabel'
 import { FilenameText } from '../../shared/ui/FilenameText'
 import { NumberText } from '../../shared/ui/NumberText'
+import { focusToolbarControl } from '../../shared/ui/toolbar/useToolbarFocus'
 import { useDelayedVisibility } from '../../shared/hooks/useDelayedVisibility'
 import { GRID_PRESENTATION_GRACE_MS } from '../hooks/useGridPresentation'
+import { nearest, observeGalleryRail, RailStep, revealFocusedButton } from './GalleryRail'
 import StatusBar, { ActionNotice, statusBarContentKey, useRailItemFocus, type StatusBarProps } from './StatusBar'
 import type { ActionFeedback } from '../model/actionFeedback'
 import type { FilterChip, FilterSummary } from '../model/filterChips'
@@ -14,7 +18,7 @@ function rangeSeparator(upper: string) {
 
 function filterAction({ summary, label }: FilterChip) {
   const title = `Clear filter ${label}`
-  if (!summary) return { title, 'aria-label': title }
+  if (!summary || 'term' in summary) return { title, 'aria-label': title }
   // Category names come from the visible options. Their number changes
   // with the width of the rail. Retain full paths and precision separately.
   if ('options' in summary) return { title, 'aria-description': label }
@@ -29,19 +33,48 @@ function filterAction({ summary, label }: FilterChip) {
   }
 }
 
-function FilterChipSummary({ summary }: { summary: FilterSummary }) {
+function FilterOptions({ options, more }: Extract<FilterSummary, { options: string[] }>) {
+  const parts = useMemo(() => compactLabelParts(options), [options])
+  return (
+    <span className="filter-options">
+      {options.map((option, index) => (
+        <span className="truncate" dir={/\.[a-z0-9]{1,12}$/i.test(option) ? 'rtl' : undefined} key={index}>
+          <bdi><CompactLabel text={option} parts={parts.get(option)} /></bdi>
+        </span>
+      ))}
+      {more > 0 && (
+        <>
+          <span>+{more}</span>
+          <span className="filter-remaining">+{options.length + more - 1}</span>
+        </>
+      )}
+    </span>
+  )
+}
+
+function FilterChipSummary({ summary, fields }: { summary: FilterSummary; fields: ReturnType<typeof compactLabelParts> }) {
+  if ('term' in summary) {
+    return (
+      <span className="filter-summary filter-text" aria-hidden>
+        <span className="filter-field">{summary.field}</span>{' '}
+        <span className="filter-term">“<bdi className="truncate">{summary.term}</bdi>”</span>
+      </span>
+    )
+  }
   const unavailable = 'unavailable' in summary && summary.unavailable
   return (
     <span className="filter-summary" aria-hidden={'bounds' in summary || undefined}>
       {'options' in summary && <span className="sr-only">Clear filter </span>}
       <span className="filter-field">
-        <span className={unavailable ? 'min-w-[10ch]' : undefined}>{summary.field}</span>
+        <span className={unavailable ? 'min-w-[10ch]' : undefined}>
+          <CompactLabel text={summary.field} parts={fields.get(summary.field)} />
+        </span>
         {unavailable && ' (unavailable)'}
       </span>{' '}
       {'bounds' in summary ? (
         <span className="filter-bounds">
           {summary.approximate && <EqualApproximately size={14} aria-hidden />}
-          {summary.operator && `${summary.operator} `}
+          {summary.operator && (summary.operator === '>=' ? '≥ ' : '≤ ')}
           <NumberText label={summary.bounds[0]} />
           {summary.bounds[1] && (
             <>
@@ -50,22 +83,37 @@ function FilterChipSummary({ summary }: { summary: FilterSummary }) {
             </>
           )}
         </span>
-      ) : (
-        <span className="filter-options">
-          {summary.options.map((option, index) => (
-            <span className="truncate" dir={/\.[a-z0-9]{1,12}$/i.test(option) ? 'rtl' : undefined} key={index}>
-              <bdi>{option}</bdi>
-            </span>
-          ))}
-          {summary.more > 0 && (
-            <>
-              <span>+{summary.more}</span>
-              <span className="filter-remaining">+{summary.options.length + summary.more - 1}</span>
-            </>
-          )}
-        </span>
-      )}
+      ) : <FilterOptions {...summary} />}
     </span>
+  )
+}
+
+function focusAfterRemovingFilter(chip: HTMLButtonElement) {
+  if (chip !== document.activeElement) return
+  const next = chip.nextElementSibling ?? chip.previousElementSibling
+  const target = chip.matches(':focus-visible') && next instanceof HTMLButtonElement && next.matches('.filter-chip')
+    ? next : chip.closest<HTMLElement>('[data-grid-top-rail]')
+  target?.focus({ preventScroll: true })
+}
+
+function restoreSearchFocus(chip: HTMLButtonElement) {
+  if (chip !== document.activeElement) return
+  const rail = chip.closest('[data-grid-top-rail]')
+  // WebKit can deliver the toolbar's media query after this resize.
+  requestAnimationFrame(() => {
+    if (rail?.isConnected && document.activeElement === document.body) focusToolbarControl('clear-search')
+  })
+}
+
+function FilterButton({ chip, fields }: { chip: FilterChip; fields: ReturnType<typeof compactLabelParts> }) {
+  const ref = useRailItemFocus(focusAfterRemovingFilter)
+  return (
+    <button ref={ref} type="button" className="filter-chip" {...filterAction(chip)} onClick={chip.onRemove}>
+      {chip.summary
+        ? <FilterChipSummary summary={chip.summary} fields={fields} />
+        : <span className="truncate">{chip.label}</span>}
+      <X size={15} aria-hidden />
+    </button>
   )
 }
 
@@ -108,7 +156,8 @@ function GalleryRange({ offset, loaded, pending, loadingPrevious, failed, loadPr
       </button>
       <button type="button" className="gallery-tool range-start" aria-label="Go to start" title="Go to start"
         aria-disabled={pending || undefined} onClick={pending ? undefined : goToStart}>
-        <ArrowUpToLine size={16} aria-hidden /><span>Go to start</span>
+        <ArrowUpToLine className="range-start-icon" size={16} aria-hidden />
+        <span className="range-start-label">Go to start</span>
       </button>
     </div>
   )
@@ -116,6 +165,9 @@ function GalleryRange({ offset, loaded, pending, loadingPrevious, failed, loadPr
 
 type GridTopStackProps = {
   statusBarProps: StatusBarProps
+  resultCount?: number | null
+  scopeTotal?: number | null
+  onGoToPosition?: () => void
   earlierImages?: EarlierImages | null
   onReturnToGrid: () => void
   actionFeedback: ActionFeedback | null
@@ -129,8 +181,33 @@ type GridTopStackProps = {
   onClearFilters: () => void
 }
 
+// The toolbar gives its count slot to selection. Keep the same jump action
+// beside the filters, outside the scrolling list.
+function GalleryResultCount({ resultCount, scopeTotal, onGoToPosition }: Pick<
+  GridTopStackProps, 'resultCount' | 'scopeTotal' | 'onGoToPosition'
+>) {
+  const ref = useRailItemFocus<HTMLButtonElement>()
+  if (resultCount == null) return null
+  const amount = resultCount.toLocaleString()
+  const scope = scopeTotal != null && scopeTotal !== resultCount
+    ? `of ${scopeTotal.toLocaleString()}` : resultCount === 1 ? 'item' : 'items'
+  const label = `${amount} ${scope}`
+  return (
+    <button type="button" ref={ref} className="gallery-result-count" data-gallery-result-count
+      aria-label={`${label}, Go to position`} aria-haspopup="dialog" aria-keyshortcuts="G"
+      title={`${label}\nGo to position (G)`}
+      tabIndex={onGoToPosition ? undefined : -1} aria-disabled={!onGoToPosition || undefined}
+      onClick={onGoToPosition}>
+      <span>{amount}</span>{' '}<span>{scope}</span>
+    </button>
+  )
+}
+
 export default function GridTopStack({
   statusBarProps,
+  resultCount,
+  scopeTotal,
+  onGoToPosition,
   earlierImages,
   onReturnToGrid,
   actionFeedback,
@@ -144,6 +221,11 @@ export default function GridTopStack({
   onClearFilters,
 }: GridTopStackProps): JSX.Element {
   const railRef = useRef<HTMLDivElement>(null)
+  const bindSearchChip = useRailItemFocus(restoreSearchFocus)
+  const reset = useRailItemFocus<HTMLButtonElement>()
+  const fields = useMemo(() => compactLabelParts(filterChips.flatMap(({ summary }) =>
+    summary && !('term' in summary) ? [summary.field] : [],
+  )), [filterChips])
   const previousContextRef = useRef({
     status: '',
     range: false,
@@ -168,6 +250,7 @@ export default function GridTopStack({
   useLayoutEffect(() => {
     const previous = previousContextRef.current
     const statusIntroduced = statusKey !== '' && statusKey !== previous.status
+    const rangeChanged = hasRange !== previous.range
     const actionIntroduced = actionKey !== null && actionKey !== previous.action
     const similarityIntroduced = (
       similarityKey !== null && similarityKey !== previous.similarity
@@ -195,12 +278,24 @@ export default function GridTopStack({
         ? rail.querySelector<HTMLElement>('[data-grid-top-action]')
         : null
     if (introducedContext) {
-      introducedContext.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      introducedContext.scrollIntoView(nearest)
       if (similarityIntroduced) introducedContext.querySelector('button')?.focus({ preventScroll: true })
-    } else if (statusIntroduced) {
+    } else if (statusIntroduced || (rangeChanged && !rail.contains(document.activeElement))) {
       rail.scrollLeft = 0
+    } else revealFocusedButton(rail)
+    // A new notice can push the focused paging or clear action out of sight.
+    const active = document.activeElement
+    if ((introducedContext || statusIntroduced) && active && active !== rail && rail.contains(active)) {
+      const button = active.getBoundingClientRect()
+      const view = rail.getBoundingClientRect()
+      if (button.left < view.left - 1 || button.right > view.right + 1) rail.focus({ preventScroll: true })
     }
-  }, [actionKey, hasContext, hasRange, onReturnToGrid, similarityKey, statusKey])
+  }, [actionKey, collapsedSearch?.value, filterChips.length, hasContext, hasRange, onReturnToGrid, similarityKey, statusKey])
+
+  useLayoutEffect(() => {
+    const rail = railRef.current
+    if (rail && hasContext) return observeGalleryRail(rail)
+  }, [actionKey, collapsedSearch?.value, filterChips, hasContext, hasRange, similarityKey, statusKey])
 
   const clear = (action: () => void) => {
     const rail = railRef.current
@@ -215,6 +310,11 @@ export default function GridTopStack({
       data-filter-count={filterChips.length}
       className="grid-top-stack"
     >
+      {hasContext && resultCount != null && (
+        <GalleryResultCount resultCount={resultCount} scopeTotal={scopeTotal} onGoToPosition={onGoToPosition} />
+      )}
+      {hasContext && <RailStep rail={railRef} previous />}
+      {hasContext && <RailStep rail={railRef} />}
       <div
         ref={railRef}
         data-grid-top-rail
@@ -222,9 +322,17 @@ export default function GridTopStack({
         role="region"
         aria-label="Gallery filters and status"
         tabIndex={hasContext ? 0 : -1}
-        onFocus={({ target }) => {
-          if (target.matches('.filter-chip:focus-visible')) {
-            target.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+        onFocus={({ currentTarget }) => revealFocusedButton(currentTarget)}
+        onKeyDown={(event) => {
+          // Holding Enter through a removal must not clear the next filter.
+          if (event.repeat && event.key === 'Enter') event.preventDefault()
+          // WebKit can resume Tab after a suppressed second tap, skipping the
+          // whole strip and landing on Clear all despite focus on the rail.
+          if (event.key === 'Tab' && event.target === event.currentTarget && event.currentTarget.scrollLeft > 0
+            && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+            const first = event.currentTarget.querySelector<HTMLButtonElement>('button:enabled')
+            first?.focus(KEYBOARD_FOCUS)
+            if (first === document.activeElement) event.preventDefault()
           }
         }}
       >
@@ -260,7 +368,7 @@ export default function GridTopStack({
                   onClick={onAdjustSearch}
                 >
                   <span className="gallery-seed-prefix">Similar to</span>
-                  <span className="gallery-seed-name"><FilenameText name={seed} /></span>
+                  <span className="gallery-seed-name"><FilenameText name={seed} thumbnail /></span>
                   <SlidersHorizontal size={15} aria-hidden />
                 </button>
               ) : 'Private vector search'}
@@ -275,34 +383,25 @@ export default function GridTopStack({
         )}
         {collapsedSearch && (
           <button
+            ref={bindSearchChip}
             type="button"
             className="filter-chip"
             aria-label={`Clear search for “${collapsedSearch.value}”`}
             title={`Clear search for “${collapsedSearch.value}”`}
-            onClick={() => clear(collapsedSearch.onClear)}
+            onClick={(event) => {
+              focusAfterRemovingFilter(event.currentTarget)
+              collapsedSearch.onClear()
+            }}
           >
             <Search size={15} aria-hidden />
             <span className="truncate">{collapsedSearch.value}</span>
             <X size={15} aria-hidden />
           </button>
         )}
-        {filterChips.map((chip) => (
-          <button
-            type="button"
-            key={chip.id}
-            className="filter-chip"
-            {...filterAction(chip)}
-            onClick={() => clear(chip.onRemove)}
-          >
-            {chip.summary
-              ? <FilterChipSummary summary={chip.summary} />
-              : <span className="truncate">{chip.label}</span>}
-            <X size={15} aria-hidden />
-          </button>
-        ))}
+        {filterChips.map(chip => <FilterButton key={chip.id} chip={chip} fields={fields} />)}
       </div>
       {filterChips.length > 1 && (
-        <button type="button" className="gallery-tool" onClick={() => clear(onClearFilters)}>
+        <button ref={reset} type="button" className="gallery-tool" onClick={() => clear(onClearFilters)}>
           {collapsedSearch ? 'Clear filters' : 'Clear all'}
         </button>
       )}

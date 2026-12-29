@@ -98,7 +98,7 @@ describe('Toolbar refresh trigger', () => {
     expect(html).toContain('aria-controls="sidebar-right" aria-expanded="true" aria-label="Hide inspector"')
   })
 
-  it.each([false, true])('keeps viewer endpoints focusable and hidden slots out of the tab order on phone=%s', (phone) => {
+  it.each([false, true])('shows one viewer position and keeps only visible controls in the tab order on phone=%s', (phone) => {
     mediaQueryMock.mockImplementation(() => phone)
     const html = renderToStaticMarkup(
       <Toolbar
@@ -107,6 +107,7 @@ describe('Toolbar refresh trigger', () => {
         onSearch={() => {}}
         onSubmitSearch={() => {}}
         viewerActive
+        viewerPosition={{ current: 12, total: 250000 }}
         onBack={() => {}}
         canNextImage
         onNextImage={() => {}}
@@ -116,6 +117,8 @@ describe('Toolbar refresh trigger', () => {
     )
 
     expect(html).toContain('data-toolbar-slot="back"')
+    expect(html.match(/class="viewer-progress"/g)).toHaveLength(1)
+    expect(html.replace(/<[^>]+>/g, '')).toContain(`Image 12 of ${(250000).toLocaleString()}`)
     expect(html).toMatch(/<div[^>]*data-toolbar-slot="nav"[^>]*data-image-navigation/)
     expect(html).toMatch(/aria-label="Next image"[^>]*aria-disabled="false"/)
     expect(html).toMatch(/aria-label="Previous image"[^>]*aria-disabled="true"/)
@@ -224,13 +227,15 @@ describe('Toolbar refresh trigger', () => {
 })
 
 describe('Gallery scope', () => {
-  const navigation = { onClearSelection: vi.fn(), onCompare: vi.fn(), selectionDisabled: false }
+  const navigation = { onClearSelection: vi.fn(), onCompare: vi.fn(), onGoToPosition: vi.fn(), selectionDisabled: false }
 
   it('keeps the full count and describes a partial selection against the matching items', () => {
     const html = renderToStaticMarkup(
       <GalleryScope navigation={navigation} count={12} total={80} selectedCount={10} />,
     )
-    expect(html).toContain('title="12 / 80 items"')
+    expect(html).toContain('title="12 / 80 items\nGo to position (G)"')
+    expect(html).toContain('aria-label="12 / 80 items, Go to position"')
+    expect(html).toContain('aria-keyshortcuts="G"')
     expect(html).toContain('aria-label="Clear selection, 10 selected"')
     expect(html).toContain('aria-description="12 matches"')
     expect(html).toContain('10 of 12 matches selected')

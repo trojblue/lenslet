@@ -1,14 +1,14 @@
-import type { Size } from '../../lib/imageTransform'
+import { maxImageScale, type ImageTransform, type Size } from '../../lib/imageTransform'
 
 export function buildComparePairKey(aPath: string | null, bPath: string | null): string | null {
   if (!aPath || !bPath) return null
   return `${aPath}\u0000${bPath}`
 }
 
-// Use the same bounds after a resize and during the next gesture. Otherwise
-// a horizontal pan can snap both photos vertically after a rotation.
-export function comparePanBounds(scale: number) {
-  return { panSlack: scale > 1 }
+// Use the same bounds after a resize and during the next gesture. Both
+// sides stop together even if one needs more than 8× fit to reach 1:1.
+export function comparePanBounds({ a, b }: { a: ImageTransform; b: ImageTransform }) {
+  return { panSlack: 'zoomed', maxScale: maxImageScale(Math.min(a.base, b.base)) } as const
 }
 
 // Use the original's coordinates for previews when the metadata is reliable.

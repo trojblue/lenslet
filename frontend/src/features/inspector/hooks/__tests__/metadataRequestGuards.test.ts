@@ -51,6 +51,10 @@ describe('inspector metadata request guards', () => {
     const partial = { ...payload.meta, found_text_chunks: [{ text: 'available' }] }
     expect(readMetadataResponse('/a.png', { ...payload, meta: partial })).toEqual(partial)
     expect(metadataErrorMessage(new FetchError(502, '<html>', '/metadata', '<html>'))).toBe('Could not load metadata.')
+    expect(metadataErrorMessage(new FetchError(422, 'failed to decode source image', '/metadata', {})))
+      .toBe('This file may be damaged or unsupported.')
+    expect(metadataErrorMessage(new FetchError(413, 'too large', '/metadata', {})))
+      .toBe('This image exceeds the download size limit.')
   })
 
   it('bounds metadata nesting before rendering or comparing an invalid response', () => {

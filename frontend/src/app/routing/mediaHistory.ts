@@ -6,10 +6,12 @@ const INTERVAL_MS = 140
 
 export function createMediaHistory() {
   let nextWrite = -Infinity
+  let returningUntil = -Infinity
   let pending: (() => void) | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
 
   function cancel() {
+    returningUntil = -Infinity
     clearTimeout(timer)
     timer = undefined
     pending = undefined
@@ -33,5 +35,18 @@ export function createMediaHistory() {
     else flush()
   }
 
-  return { schedule, flush, cancel }
+  function returning() {
+    return performance.now() < returningUntil
+  }
+
+  function back() {
+    // Traversals queue up, even within one click handler. Popstate calls
+    // cancel() to unlock. Allow a retry if the browser ignores the request.
+    if (returning()) return
+    flush()
+    returningUntil = performance.now() + 1000
+    window.history.back()
+  }
+
+  return { schedule, flush, cancel, back, returning }
 }

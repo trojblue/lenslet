@@ -16,6 +16,7 @@ from fastapi import FastAPI, Request
 from PIL import Image
 
 from lenslet.server import create_app
+from lenslet.storage.thumbnail_cache import ReducedImage
 from lenslet.web.context import get_app_runtime, replace_app_runtime
 
 
@@ -35,6 +36,8 @@ _QUERY_BODY = {
 
 
 class _InjectedSlowCache:
+    max_disk_bytes = 0
+
     def __init__(self, mode: Literal["hit", "miss"], content: bytes, delay_seconds: float) -> None:
         self.mode = mode
         self.content = content
@@ -42,15 +45,15 @@ class _InjectedSlowCache:
         self.started = threading.Event()
         self.finished = threading.Event()
 
-    def get(self, _key: str) -> bytes | None:
+    def get(self, _key: str) -> ReducedImage | None:
         if self.mode == "miss":
             return None
         self.started.set()
         time.sleep(self.delay_seconds)
         self.finished.set()
-        return self.content
+        return ReducedImage(self.content, (32, 24))
 
-    def set(self, _key: str, _content: bytes) -> bool:
+    def set(self, _key: str, _image: ReducedImage) -> bool:
         if self.mode == "hit":
             raise AssertionError("cache hit must not be persisted again")
         self.started.set()

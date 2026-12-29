@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, type MutableRefObject, type RefObject } from 'react'
 import { getGridWindow, type GridGeometry, type ReorderTop } from '../model/gridMediaWindow'
+import { gridScrollTop } from '../model/gridScroll'
 import { gridCell, gridNeighbors } from '../model/gridFocus'
 import { getDemandThumbPaths } from '../model/virtualGridPrefetch'
 import {
@@ -185,16 +186,21 @@ export function useGridReflow(
   useLayoutEffect(() => {
     const element = grid.current
     if (!element) return
-    const scroll = () => {
+    const capture = () => {
       const prior = previous.current
-      if (prior && prior.top !== element.scrollTop) {
-        prior.top = element.scrollTop
+      if (!prior) return
+      const top = gridScrollTop(element)
+      if (prior.top !== top) {
+        prior.top = top
         prior.onViewportChange?.(prior.top - prior.inset, prior.height)
         origin.current = null
-        remember(prior)
       }
+      remember(prior)
     }
-    if (syncScroll) syncScroll.current = scroll
+    const scroll = () => {
+      if (previous.current?.top !== gridScrollTop(element)) capture()
+    }
+    if (syncScroll) syncScroll.current = capture
     element.addEventListener('scroll', scroll, { passive: true })
     return () => {
       if (syncScroll) syncScroll.current = null
@@ -233,11 +239,11 @@ export function useGridReflow(
       const anchor = anchorFor(last)
       top = anchor && getReflowTop(anchor, frame, height, inset)
       origin.current = anchor
-    } else if (!sameStart || last.top !== element.scrollTop) {
+    } else if (!sameStart || last.top !== gridScrollTop(element)) {
       origin.current = null
     }
     if (top !== null) restore(element, top)
-    const current = { ...frame, inset, top: element.scrollTop, height, onPosition }
+    const current = { ...frame, inset, top: gridScrollTop(element), height, onPosition }
     previous.current = current
     if (last?.top !== current.top || last.height !== height || last.onViewportChange !== frame.onViewportChange) {
       current.onViewportChange?.(current.top - inset, height)

@@ -52,11 +52,16 @@ def _record_frames(page: Any) -> None:
         const label = filename?.parentElement.getBoundingClientRect();
         const basename = filename?.querySelector('.media-basename');
         const title = panel?.querySelector('.inspector-filename-copy')?.getBoundingClientRect();
+        const progress = panel?.parentElement.querySelector('.inspector-progress[role=status]');
+        const status = progress?.offsetWidth ? progress.innerText : '';
+        const box = status && progress.getBoundingClientRect();
         const close = panel?.parentElement.querySelector('.sidebar-close')?.getBoundingClientRect();
         const viewport = panel?.getBoundingClientRect();
         samples.push({
           elapsedMs: performance.now() - started,
-          status: panel?.parentElement.querySelector('.inspector-progress[role=status]:not([hidden])')?.innerText,
+          status, viewerLoading: Boolean(dialog?.querySelector('[data-viewer-loader=neutral]')?.offsetWidth),
+          coversTitle: Boolean(box && title?.width && box.left < title.right && box.right > title.left &&
+            box.top < title.bottom && box.bottom > title.top),
           target: dialog?.dataset.currentPath, shown: dialog?.dataset.presentedPath,
           filename: filename?.textContent,
           overImage: label && label.bottom > dialog?.getBoundingClientRect().top,
@@ -88,7 +93,13 @@ def _record_frames(page: Any) -> None:
 
 
 def _finish_frames(page: Any) -> list[dict[str, Any]]:
-    return page.evaluate("() => {cancelAnimationFrame(window.viewerInspectorFrame); return window.viewerInspectorFrames}")
+    frames = page.evaluate("() => {cancelAnimationFrame(window.viewerInspectorFrame); return window.viewerInspectorFrames}")
+    for index, frame in enumerate(frames):
+        if frame["coversTitle"]:
+            raise ViewerProbeFailure(f"Inspector progress obscured the filename at frame {index}")
+        if frame["viewerLoading"] and frame["status"]:
+            raise ViewerProbeFailure(f"Viewer and Inspector both reported loading at frame {index}")
+    return frames
 
 
 def _open_first_inspector(page: Any, cell: str, path: str, timeout_ms: float) -> dict[str, Any]:
@@ -173,6 +184,15 @@ def _refresh_open_image(page: Any, path: str, timeout_ms: float) -> list[dict[st
           img => img.currentSrc !== old && img.complete && img.naturalWidth > 0
         )""",
         arg=preview, timeout=timeout_ms,
+    )
+    # Hold the original through the Inspector's one-second loading threshold.
+    page.wait_for_function(
+        """() => {
+          const frames = window.viewerInspectorFrames;
+          const loading = frames.find(frame => frame.viewerLoading);
+          return loading && frames.at(-1).elapsedMs - loading.elapsedMs >= 1000;
+        }""",
+        timeout=timeout_ms,
     )
     wait_for_animation_frames(page, timeout_ms, frames=4)
     delaying = False
@@ -314,7 +334,15 @@ def _switch_inspector_layouts(page: Any, path: str, timeout_ms: float) -> list[d
     return [frame for frame in _finish_frames(page) if frame.get("temporary") is not None]
 
 
-def _resume_keyboard_ratings(page: Any, target: str, edits: list[str], timeout_ms: float) -> None:
+def _resume_keyboard_ratings(page: Any, opened: str, target: str, edits: list[str], timeout_ms: float) -> None:
+    # Focused stars handle digits locally. They must still hand navigation
+    # back to the viewer before the previous photo's controls are disabled.
+    page.get_by_role("button", name="2 stars", exact=True).press("ArrowRight")
+    wait_for_viewer_ready(page, target, timeout_ms)
+    if not page.locator('[data-toolbar-control="next-image"]:focus').count():
+        raise ViewerProbeFailure("Arrow navigation from a docked star lost focus.")
+    page.keyboard.press("a")
+    wait_for_viewer_ready(page, opened, timeout_ms)
     page.set_viewport_size({"width": 540, "height": 365})
     # Enter can arrive before the resize event. Wait for the drawer opener
     # instead of pressing the previous docked layout's Hide inspector button.
@@ -390,8 +418,6 @@ def run_inspector_probe(context: Any, base_url: str, timeout_ms: float) -> dict[
     page.goto(base_url, wait_until="domcontentloaded")
     wait_for_shell(page, timeout_ms)
     cells = wait_for_visible_grid_cell_ids(page, 5, timeout_ms)
-    if any(path_from_cell_id(cell).startswith(f"/{DEEP_FOLDER}/") for cell in cells):
-        _check_narrow_filenames(context, base_url.rstrip("/"), timeout_ms)
     first, opened, skipped, last = [path_from_cell_id(cells[i]) for i in (0, 2, 3, 4)]
     cold = _open_first_inspector(page, cells[0], first, timeout_ms)
     paths = (opened, skipped, last)
@@ -422,8 +448,11 @@ def run_inspector_probe(context: Any, base_url: str, timeout_ms: float) -> dict[
     refresh = _refresh_open_image(page, opened, timeout_ms) if opened.rsplit("/", 1)[-1] in FIXTURE_RGB else None
     pending_edits = edits.copy()
     if refresh:
-        _resume_keyboard_ratings(page, skipped, edits, timeout_ms)
+        _resume_keyboard_ratings(page, opened, skipped, edits, timeout_ms)
     page.close()
+    # Finish this page's deferred preferences before the narrow page seeds rightOpen.
+    if any(path_from_cell_id(cell).startswith(f"/{DEEP_FOLDER}/") for cell in cells):
+        _check_narrow_filenames(context, base_url.rstrip("/"), timeout_ms)
     return {
         "frames": frames, "first": first, "opened": opened, "last": last,
         "pendingEdits": pending_edits, "refresh": refresh, "coldStatus": cold, "warmReturn": warm, "layouts": layouts,

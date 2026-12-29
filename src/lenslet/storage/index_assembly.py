@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable
 
 
@@ -23,7 +23,6 @@ class IndexAssemblyResult:
     path_to_row: dict[str, int]
     row_to_path: dict[int, str] | list[str | None]
     dimensions: dict[str, tuple[int, int]]
-    remote_tasks: list[tuple[str, Any, str, str]] = field(default_factory=list)
     skipped_local_disabled: int = 0
     skipped_local_outside_root: int = 0
     skipped_local_resolved_outside_root: int = 0

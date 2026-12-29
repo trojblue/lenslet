@@ -82,9 +82,12 @@ def test_hidden_table_image_columns_keep_gallery_names_and_legitimate_fields(
         storage = TableStorage(rows, options=TableStorageOptions(
             root=str(tmp_path), path_column="path", source_column="source", skip_dimension_probe=True,
         ))
-        app = create_app_from_storage(storage, options=StorageAppOptions(show_source=False))
+        app = create_app_from_storage(
+            storage, options=StorageAppOptions(show_source=False, trusted_write_origins=("http://test",)),
+        )
     else:
         app = create_app_from_table(rows, options=TableAppOptions(
+            trusted_write_origins=("http://test",),
             base_dir=str(tmp_path), source_column="source", path_column="path",
             skip_dimension_probe=True, show_source=False,
         ))
@@ -92,6 +95,7 @@ def test_hidden_table_image_columns_keep_gallery_names_and_legitimate_fields(
     async def check() -> None:
         path = "/Run 2/reference.png"
         async with _client(app) as client:
+            client.headers["Origin"] = "http://test"
             for column, name in [("source", "photo.png"), ("alternate", "mask.png")]:
                 state = (await client.post("/table/source-column", json={"source_column": column})).json()
                 assert state["current"] == column
@@ -125,10 +129,11 @@ def test_hidden_table_keeps_sparse_image_fields_private_without_hiding_document_
     storage = TableStorage(rows, options=TableStorageOptions(
         source_column="source", path_column="path", show_source=False, skip_dimension_probe=True,
     ))
-    app = create_app_from_storage(storage)
+    app = create_app_from_storage(storage, options=StorageAppOptions(trusted_write_origins=("http://test",)))
 
     async def check() -> None:
         async with _client(app) as client:
+            client.headers["Origin"] = "http://test"
             for column in ("source", "image_url", "source"):
                 response = await client.post("/table/source-column", json={"source_column": column})
                 assert response.raise_for_status().json()["current"] == column

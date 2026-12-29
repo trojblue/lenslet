@@ -336,6 +336,8 @@ def _snapshot_toolbar_controls(page: Any) -> list[dict[str, Any]]:
               disabled: Boolean(el.disabled),
               visible: style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0,
               hitTargetOk: Boolean(hit && (el === hit || el.contains(hit) || hit.closest('[data-toolbar-control]') === el)),
+              inMobileDrawer: Boolean(el.closest('.mobile-drawer')),
+              hitDialog: hit?.closest('[role="dialog"]')?.getAttribute('aria-label') ?? null,
               focusDisabled: Boolean(focusTarget && focusTarget.disabled),
               keyboardFocusable: Boolean(
                 focusTarget &&
@@ -552,11 +554,17 @@ def assert_mobile_drawer_reachable(snapshot: dict[str, Any]) -> None:
         raise ResponsiveGeometryFailure(
             f"Mobile drawer controls are missing in {snapshot.get('name')}: {', '.join(missing)}."
         )
-    blocked = [
-        name for name in sorted(required_controls)
-        if not controls[name].get("hitTargetOk")
-        or (not controls[name].get("focusDisabled") and not controls[name].get("keyboardFocusable"))
-    ]
+    # On a phone Settings can cover the top toolbar. Only that dialog may
+    # intercept a hit, and the drawer itself must still be usable.
+    settings_open = snapshot.get("state", {}).get("drawerThemeMenuOpen")
+    blocked = []
+    for name in sorted(required_controls):
+        control = controls[name]
+        covered = settings_open and control.get("inMobileDrawer") is False and control.get("hitDialog") == "Settings"
+        if not (control.get("hitTargetOk") or covered) or (
+            not control.get("focusDisabled") and not control.get("keyboardFocusable")
+        ):
+            blocked.append(name)
     if blocked:
         raise ResponsiveGeometryFailure(
             f"Mobile drawer controls are not pointer/keyboard reachable in {snapshot.get('name')}: "

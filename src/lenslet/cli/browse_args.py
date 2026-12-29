@@ -6,7 +6,15 @@ import argparse
 import sys
 from dataclasses import dataclass, replace
 
-from ..storage.image_media import DEFAULT_THUMB_QUALITY, DEFAULT_THUMB_SIZE
+from ..storage.image_media import DEFAULT_THUMB_CACHE_MIB, DEFAULT_THUMB_QUALITY, DEFAULT_THUMB_SIZE
+
+
+@dataclass(frozen=True, slots=True)
+class ThumbnailPreparation:
+    limit: int
+    folder: str
+    offset: int
+    remote_limit: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,7 +30,7 @@ class BrowseCliArgs:
     dimension_cache: str
     cache_dimensions: bool
     skip_dimension_probe: bool
-    thumb_cache: bool
+    thumb_cache_mib: int
     og_preview: bool
     reload: bool
     no_write: bool
@@ -39,6 +47,7 @@ class BrowseCliArgs:
     verbose: bool
     share: bool
     allow_remote_writes: bool
+    preparation: ThumbnailPreparation | None = None
 
     @classmethod
     def from_namespace(cls, args: argparse.Namespace) -> "BrowseCliArgs":
@@ -54,7 +63,7 @@ class BrowseCliArgs:
             dimension_cache=str(args.dimension_cache),
             cache_dimensions=str(args.dimension_cache) == "source",
             skip_dimension_probe=bool(args.skip_dimension_probe),
-            thumb_cache=bool(args.thumb_cache),
+            thumb_cache_mib=args.thumb_cache_mib,
             og_preview=bool(args.og_preview),
             reload=bool(args.reload),
             no_write=bool(args.no_write),
@@ -71,6 +80,9 @@ class BrowseCliArgs:
             verbose=bool(args.verbose),
             share=bool(args.share),
             allow_remote_writes=bool(args.allow_remote_writes),
+            preparation=ThumbnailPreparation(
+                args.prepare_thumbnails, args.folder or "/", args.offset or 0, args.remote_limit or 0,
+            ) if args.prepare_thumbnails is not None else None,
         )
 
 
@@ -156,12 +168,35 @@ def _build_browse_parser() -> argparse.ArgumentParser:
         default=True,
         help="Probe missing image dimensions during table load",
     )
-    parser.add_argument(
+    cache = parser.add_mutually_exclusive_group()
+    cache.add_argument(
+        "--thumb-cache-mib",
+        type=int,
+        default=DEFAULT_THUMB_CACHE_MIB,
+        metavar="N",
+        help="Disk budget per workspace for thumbnails in MiB (default: %(default)s, 0 disables)",
+    )
+    cache.add_argument(
         "--no-thumb-cache",
-        action="store_false",
-        dest="thumb_cache",
-        default=True,
-        help="Disable thumbnail cache when a workspace is available",
+        action="store_const",
+        const=0,
+        dest="thumb_cache_mib",
+        help="Disable the thumbnail disk cache",
+    )
+    prepare = parser.add_argument_group("Offline thumbnail preparation")
+    prepare.add_argument(
+        "--prepare-thumbnails", type=int, metavar="N",
+        help="Prepare up to N rows in Date added order, newest first, then exit",
+    )
+    prepare.add_argument(
+        "--folder", metavar="PATH", help="Gallery folder and its descendants (default: /)",
+    )
+    prepare.add_argument(
+        "--offset", type=int, metavar="N", help="Rows to skip before preparing (default: 0)",
+    )
+    prepare.add_argument(
+        "--remote-limit", type=int, metavar="N",
+        help="Permit up to N HTTP or S3 rows (default: 0). Each may download an entire original.",
     )
     parser.add_argument(
         "--no-og-preview",
@@ -278,7 +313,32 @@ def _parse_browse_args_or_exit(argv: list[str] | None) -> BrowseCliArgs:
         parser.print_help()
         sys.exit(1)
 
+    if args.thumb_cache_mib < 0:
+        parser.error("--thumb-cache-mib must be zero or greater")
+    _validate_preparation(parser, args)
     return BrowseCliArgs.from_namespace(args)
+
+
+def _validate_preparation(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.prepare_thumbnails is None:
+        if any(value is not None for value in (args.folder, args.offset, args.remote_limit)):
+            parser.error("--folder, --offset and --remote-limit require --prepare-thumbnails")
+        return
+    if args.prepare_thumbnails <= 0 or (args.offset or 0) < 0:
+        parser.error("Use a positive --prepare-thumbnails count and a nonnegative --offset")
+    if not 0 <= (args.remote_limit or 0) <= args.prepare_thumbnails:
+        parser.error("--remote-limit must be between zero and the --prepare-thumbnails count")
+    if not args.thumb_cache_mib:
+        parser.error("--prepare-thumbnails requires a positive --thumb-cache-mib budget")
+    if args.thumb_size < 1 or not 1 <= args.thumb_quality <= 100:
+        parser.error("Use a positive --thumb-size and --thumb-quality between 1 and 100")
+    if (
+        args.port is not None or args.host != "127.0.0.1" or args.share or args.reload
+        or args.allow_remote_writes or args.trust_remote_paths
+    ):
+        parser.error("--prepare-thumbnails runs offline. Remove server and sharing options")
+    if args.embed or args.embedding_preload or not args.skip_dimension_probe or args.dimension_cache == "source":
+        parser.error("--prepare-thumbnails cannot run embedding, dimension probes or source writes")
 
 
 def _normalize_browse_args(args: BrowseCliArgs) -> BrowseCliArgs:

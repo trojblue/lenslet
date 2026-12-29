@@ -4,12 +4,16 @@ from collections import deque
 from collections.abc import Callable, Hashable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
+from itertools import count
 import logging
-from threading import Condition, Thread
-from typing import Any, Deque, Generic, Literal, TypeVar, cast
+from threading import BoundedSemaphore, Condition, Thread
+from typing import Any, Deque, Generic, Literal, TypeVar
+
+from ..storage.image_media import thumbnail_slot
 
 
 MAX_THUMBNAIL_WORKERS = 4
+MAX_EXTRA_JPEG_WORKERS = 2
 MAX_QUEUED_THUMBNAILS = 128
 MAX_INFLIGHT_THUMBNAILS = 256
 
@@ -23,11 +27,14 @@ class ThumbnailBusy(RuntimeError):
     """Raised when bounded thumbnail work cannot be admitted."""
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class _ThumbnailJob:
     key: Hashable
     operation: Callable[[], Any]
-    waiters: set[Future[Any]] = field(default_factory=set)
+    # Zero denotes an ordinary read. The newest live focus wins even when
+    # its caller joins a neighbor's already queued thumbnail.
+    waiters: dict[Future[Any], int] = field(default_factory=dict)
+    focus_order: int = 0
     background: bool = False
     started: bool = False
 
@@ -39,11 +46,17 @@ class ThumbnailScheduler(Generic[T]):
         self,
         max_workers: int = MAX_THUMBNAIL_WORKERS,
         *,
+        extra_jpeg_workers: int = 0,
         max_queue_size: int = MAX_QUEUED_THUMBNAILS,
         max_inflight_entries: int = MAX_INFLIGHT_THUMBNAILS,
         name: str = "lenslet-thumb",
     ) -> None:
-        self._max_workers = min(MAX_THUMBNAIL_WORKERS, max(1, int(max_workers)))
+        self._source_workers = min(MAX_THUMBNAIL_WORKERS, max(1, int(max_workers)))
+        extra = min(MAX_EXTRA_JPEG_WORKERS, max(0, int(extra_jpeg_workers)))
+        if self._source_workers < MAX_THUMBNAIL_WORKERS:
+            extra = 0
+        self._source_slots = BoundedSemaphore(self._source_workers) if extra else None
+        self._max_workers = self._source_workers + extra
         self._max_queue_size = min(MAX_QUEUED_THUMBNAILS, max(1, int(max_queue_size)))
         self._max_inflight_entries = min(
             MAX_INFLIGHT_THUMBNAILS,
@@ -52,43 +65,43 @@ class ThumbnailScheduler(Generic[T]):
         self._name = name
         self._queue: Deque[_ThumbnailJob] = deque()
         self._inflight: dict[Hashable, _ThumbnailJob] = {}
+        self._focus_order = count(1)
+        self._ordinary_turn = False
         self._cond = Condition()
         self._closed = False
-        self._started = False
         self._threads: list[Thread] = []
         self._background_dropped = 0
         self._active_background = 0
 
     def start(self) -> None:
         with self._cond:
-            if self._closed or self._started:
-                return
-            self._threads = [
-                Thread(target=self._worker, name=f"{self._name}-{idx}", daemon=True)
-                for idx in range(self._max_workers)
-            ]
-            self._started = True
-            for thread in self._threads:
+            # If a launch fails, close can join exactly the workers that
+            # started. A later start can resume at the first missing slot.
+            while not self._closed and len(self._threads) < self._max_workers:
+                name = f"{self._name}-{len(self._threads)}"
+                thread = Thread(target=self._worker, name=name, daemon=True)
                 thread.start()
+                self._threads.append(thread)
 
-    def submit(self, key: Hashable, operation: Callable[[], T]) -> Future[T]:
+    def submit(self, key: Hashable, operation: Callable[[], T], *, focused: bool = False) -> Future[T]:
         self.start()
         with self._cond:
             self._ensure_open()
             job = self._inflight.get(key)
-            waiter: Future[Any] = Future()
-            if job is not None:
-                if job.background:
-                    raise ThumbnailBusy("thumbnail key is occupied by background work")
-                job.waiters.add(waiter)
-                return cast(Future[T], waiter)
-            self._ensure_capacity(prefer_foreground=True)
-            job = _ThumbnailJob(key=key, operation=operation)
-            job.waiters.add(waiter)
-            self._inflight[key] = job
-            self._queue.append(job)
-            self._cond.notify()
-            return cast(Future[T], waiter)
+            if job is None:
+                self._ensure_capacity(prefer_foreground=True)
+                job = _ThumbnailJob(key=key, operation=operation)
+                self._inflight[key] = job
+                self._queue.append(job)
+                self._cond.notify()
+            elif job.background:
+                raise ThumbnailBusy("thumbnail key is occupied by background work")
+            waiter: Future[T] = Future()
+            order = next(self._focus_order) if focused and not job.started else 0
+            job.waiters[waiter] = order
+            if order:
+                job.focus_order = order
+            return waiter
 
     def submit_background(self, key: Hashable, operation: Callable[[], Any]) -> bool:
         """Admit best-effort work without creating an unobserved Future."""
@@ -140,7 +153,9 @@ class ThumbnailScheduler(Generic[T]):
             job = self._inflight.get(key)
             if job is None or future not in job.waiters:
                 return "none"
-            job.waiters.remove(future)
+            order = job.waiters.pop(future)
+            if order and order == job.focus_order:
+                job.focus_order = max(job.waiters.values(), default=0)
             future.cancel()
             if job.waiters:
                 return "none"
@@ -151,7 +166,9 @@ class ThumbnailScheduler(Generic[T]):
             return "inflight"
 
     def _remove_queued_job(self, job: _ThumbnailJob) -> None:
-        self._queue = deque(queued_job for queued_job in self._queue if queued_job is not job)
+        self._queue.remove(job)
+        if not self._queue or self._queue[-1].background:
+            self._ordinary_turn = False
 
     def _release_inflight(self, job: _ThumbnailJob) -> None:
         if self._inflight.get(job.key) is job:
@@ -181,32 +198,52 @@ class ThumbnailScheduler(Generic[T]):
 
     def _worker(self) -> None:
         while True:
-            with self._cond:
-                job = self._take_next_job()
-                while job is None and not self._closed:
-                    self._cond.wait()
+            # Wait before dequeue so pending requests stay cancellable and
+            # new foreground work can still outrank queued persistence.
+            with thumbnail_slot.reserve(self._source_slots):
+                with self._cond:
                     job = self._take_next_job()
-                if job is None:
-                    return
+                    while job is None and not self._closed:
+                        self._cond.wait()
+                        job = self._take_next_job()
+                    if job is None:
+                        return
 
-            if not job.background and not job.waiters:
-                self._finish_job(job)
-                continue
-            try:
-                result = job.operation()
-            except Exception as exc:
-                self._finish_job(job, error=exc)
-            else:
-                self._finish_job(job, result=result)
+                # Cancellation removes unowned work before dequeue. Once
+                # started, a new waiter can still join until we publish.
+                try:
+                    result = job.operation()
+                except Exception as exc:
+                    self._finish_job(job, error=exc)
+                else:
+                    self._finish_job(job, result=result)
+                    # Idle workers must not retain the last preview, especially for no-store sources.
+                    del result
 
     def _take_next_job(self) -> _ThumbnailJob | None:
         if not self._queue:
             return None
-        if self._queue[-1].background:
+        job = self._queue[-1]
+        if job.background:
             if self._active_background:
                 return None
             self._active_background += 1
-        job = self._queue.pop()
+        else:
+            # Choose within the bounded foreground queue. Under contention
+            # leave every other start for the newest ordinary request.
+            for candidate in reversed(self._queue):
+                if candidate.background:
+                    break
+                if self._ordinary_turn and not candidate.focus_order:
+                    job = candidate
+                    break
+                if candidate.focus_order > job.focus_order:
+                    job = candidate
+        if job is self._queue[-1]:
+            self._queue.pop()
+        else:
+            self._remove_queued_job(job)
+        self._ordinary_turn = bool(job.focus_order and self._queue and not self._queue[-1].background)
         job.started = True
         return job
 
@@ -214,6 +251,7 @@ class ThumbnailScheduler(Generic[T]):
         with self._cond:
             return {
                 "workers": self._max_workers,
+                "source_workers": self._source_workers,
                 "queued": len(self._queue),
                 "active": sum(job.started for job in self._inflight.values()),
                 "inflight": len(self._inflight),
@@ -228,6 +266,7 @@ class ThumbnailScheduler(Generic[T]):
         stats = self.stats()
         return {
             "thumbnail_workers": stats["workers"],
+            "thumbnail_source_workers": stats["source_workers"],
             "thumbnail_active_work": stats["active"],
             "thumbnail_queued_work": stats["queued"],
             "thumbnail_inflight_entries": stats["inflight"],

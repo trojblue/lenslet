@@ -1,7 +1,28 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { railWindow } from '../GalleryRail'
 import GridTopStack from '../GridTopStack'
 import type { StatusBarProps } from '../StatusBar'
+
+describe('gallery rail overflow', () => {
+  it('offers each cropped filter in turn without presenting a partial threshold', () => {
+    const view = { left: 343, right: 579 }
+    const at = (offset: number) => railWindow(view, offset, 122, 24,
+      [[343, 425], [429, 487], [491, 565], [569, 701]].map(([left, right]) => ({
+        left: left - offset, right: right - offset,
+      })))
+    expect(at(0)).toEqual({ edges: 'end', sides: [null, null, 'end', 'end'] })
+    expect(at(84)).toEqual({ edges: 'both', sides: ['start', 'start', null, 'end'] })
+    expect(at(121.75)).toEqual({ edges: 'start', sides: ['start', 'start', null, null] })
+  })
+
+  it('keeps the strip populated while swiping between wide controls', () => {
+    const view = { left: 0, right: 170 }
+    expect(railWindow(view, 40, 120, 28, [{ left: -40, right: 100 }, { left: 104, right: 250 }]))
+      .toEqual({ edges: 'both', sides: [null, null] })
+    expect(railWindow(view, 0, 0, 28, [view])).toEqual({ edges: null, sides: [null] })
+  })
+})
 
 function makeStatusBarProps(overrides: Partial<StatusBarProps> = {}): StatusBarProps {
   return {
@@ -89,6 +110,30 @@ describe('GridTopStack rail', () => {
     expect(renderGridTopStack({ filterChips })).toContain('Clear all')
     const collapsedSearch = { value: 'prediction', onClear: () => {} }
     expect(renderGridTopStack({ filterChips, collapsedSearch })).toContain('Clear filters')
+  })
+
+  it('keeps the settled result and scope available during selection without adding a row', () => {
+    const scope = { resultCount: 146333, scopeTotal: 240590, onGoToPosition: () => {} }
+    expect(renderGridTopStack(scope)).not.toContain('data-gallery-result-count')
+    const html = renderGridTopStack({
+      ...scope,
+      filterChips: [{ id: 'width', label: 'Width > 500', onRemove: () => {} }],
+    })
+    const label = `${scope.resultCount.toLocaleString()} of ${scope.scopeTotal.toLocaleString()}`
+    expect(html).toContain(`aria-label="${label}, Go to position"`)
+    expect(html.replace(/<[^>]+>/g, '')).toContain(label)
+    expect(html).toContain('aria-keyshortcuts="G"')
+  })
+
+  it('names a wrapped text filter with the entire literal criterion', () => {
+    const term = 'validation_0324'
+    const label = `Filename excludes “${term}”`
+    const html = renderGridTopStack({
+      filterChips: [{ id: 'name-not-contains', label, summary: { field: 'Filename excludes', term }, onRemove: () => {} }],
+    })
+    expect(html).toContain(`aria-label="Clear filter ${label}"`)
+    expect(html).toContain(`title="Clear filter ${label}"`)
+    expect(html.replace(/<[^>]+>/g, '')).toContain(label)
   })
 
   it('shows compact bounds and file basenames while exposing each exact clear action', () => {

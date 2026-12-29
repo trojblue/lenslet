@@ -1,9 +1,10 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronDown, CircleAlert, History, X } from 'lucide-react'
 import type { HealthResponse } from '../../lib/types'
 import { useDelayedVisibility } from '../../shared/hooks/useDelayedVisibility'
 import { usePopoverDismiss } from '../../shared/hooks/usePopoverDismiss'
+import { focusToolbarControl } from '../../shared/ui/toolbar/useToolbarFocus'
 import { GRID_PRESENTATION_GRACE_MS } from '../hooks/useGridPresentation'
 import type { ActionFeedback } from '../model/actionFeedback'
 
@@ -26,11 +27,12 @@ export type StatusBarProps = {
 
 type Notice = {
   message: string
+  shortMessage?: string
   announcedByGrid?: boolean
   error?: boolean
   onRetry?: () => void
   retrying?: boolean
-  onReview?: () => void
+  recovery?: ActionFeedback['recovery']
   dismissLabel?: string
   onDismiss?: () => void
   onReveal?: () => void
@@ -38,6 +40,18 @@ type Notice = {
 }
 
 const usePrepaint = typeof window === 'undefined' ? useEffect : useLayoutEffect
+
+// The full message lives outside the scrolling rail. Its trigger can vanish
+// on resize even while the rest of the notice stays put.
+function restoreRailFocus(element: HTMLElement) {
+  const active = document.activeElement
+  if (!active) return
+  if (element.contains(active) ||
+    (active.id && element.querySelector('[aria-expanded="true"]')?.getAttribute('aria-controls') === active.id)) {
+    const stack = element.closest('[data-grid-top-stack]')
+    stack?.querySelector<HTMLElement>('[data-grid-top-rail]')?.focus({ preventScroll: true })
+  }
+}
 
 function NoticeText({ message }: { message: string }) {
   const root = useRef<HTMLSpanElement>(null)
@@ -56,7 +70,10 @@ function NoticeText({ message }: { message: string }) {
     const measure = () => {
       const overflow = text.scrollWidth > slot.clientWidth + 1
       setClipped(overflow)
-      if (!overflow) setOpen(false)
+      if (!overflow) {
+        restoreRailFocus(slot)
+        setOpen(false)
+      }
     }
     measure()
     const observer = new ResizeObserver(measure)
@@ -86,35 +103,29 @@ function NoticeText({ message }: { message: string }) {
   )
 }
 
-export function ActionNotice({ feedback, onDismiss, onRetry, floating }: {
+export function ActionNotice({ feedback, onDismiss, floating }: {
   feedback: ActionFeedback
   onDismiss?: () => void
-  onRetry?: () => void
   floating?: boolean
 }) {
   return (
-    <StatusNotice action floating={floating} message={feedback.message}
+    <StatusNotice action floating={floating} message={feedback.message} shortMessage={feedback.shortMessage}
       error={feedback.kind === 'error'} dismissLabel="Dismiss action status" onDismiss={onDismiss}
-      onReview={feedback.onReview} onRetry={onRetry} />
+      recovery={feedback.recovery} />
   )
 }
 
-// A notice can expire with its button focused, for example on a zoom reset.
-export function useRailItemFocus() {
-  const notice = useRef<HTMLDivElement>(null)
-  usePrepaint(() => {
-    const element = notice.current
-    return () => {
-      if (element?.contains(document.activeElement)) {
-        element.closest<HTMLElement>('[data-grid-top-rail]')?.focus({ preventScroll: true })
-      }
-    }
-  }, [])
-  return notice
+// A focused item can disappear without a click, e.g. on Back or a zoom reset.
+export function useRailItemFocus<T extends HTMLElement = HTMLDivElement>(onRemove: (item: T) => void = restoreRailFocus) {
+  const item = useRef<T | null>(null)
+  return useCallback((element: T | null) => {
+    if (!element && item.current) onRemove(item.current)
+    item.current = element
+  }, [onRemove])
 }
 
 function StatusNotice({
-  message, announcedByGrid, error, dismissLabel, onDismiss, onReveal, onRetry, retrying, onReview, action, count, floating,
+  message, shortMessage, announcedByGrid, error, dismissLabel, onDismiss, onReveal, onRetry, retrying, recovery, action, count, floating,
 }: Notice & { action?: boolean; floating?: boolean }) {
   const notice = useRailItemFocus()
   const delayed = useDelayedVisibility(Boolean(retrying), GRID_PRESENTATION_GRACE_MS)
@@ -122,6 +133,23 @@ function StatusNotice({
   usePrepaint(() => {
     if (floating && document.activeElement instanceof HTMLElement) returnTo.current = document.activeElement
   }, [floating, message])
+
+  function returnFocus(button: HTMLButtonElement) {
+    if (!floating) {
+      button.closest<HTMLElement>('[data-grid-top-rail]')?.focus({ preventScroll: true })
+      return
+    }
+    // A resize can move the notice into a temporary pane while the
+    // original action is outside it, hidden, or no longer available.
+    const pane = button.closest('.sidebar-pane[role="dialog"]')
+    const target = returnTo.current
+    if (target && target !== document.body && (!pane || pane.contains(target))) {
+      target.focus({ preventScroll: true })
+      if (document.activeElement === target) return
+    }
+    if (pane) pane.querySelector<HTMLElement>('.sidebar-close')?.focus({ preventScroll: true })
+    else if (button.closest('[role="dialog"]')) focusToolbarControl('back')
+  }
 
   return (
     <div
@@ -140,9 +168,18 @@ function StatusNotice({
           <span className="update-caption"><span>View </span>{message}</span>
           <span className="update-count"><History size={16} aria-hidden />{count}</span>
         </button>
-      ) : floating ? <span className="notice-full">{message}</span> : <NoticeText message={message} />}
-      {onReview && (
-        <button type="button" className="gallery-tool notice-retry" onClick={onReview}>Review</button>
+      ) : floating ? (
+        <span className="notice-full" title={shortMessage ? message : undefined}>
+          {shortMessage
+            ? <><span aria-hidden>{shortMessage}</span><span className="sr-only">{message}</span></>
+            : message}
+        </span>
+      ) : <NoticeText message={message} />}
+      {recovery && (
+        <button type="button" className="gallery-tool notice-retry" onClick={event => {
+          if (floating && !event.detail) returnFocus(event.currentTarget)
+          recovery.run()
+        }}>{recovery.label}</button>
       )}
       {onRetry && (
         <button
@@ -151,7 +188,7 @@ function StatusNotice({
           disabled={retrying}
           aria-busy={retrying}
           onClick={(event) => {
-            event.currentTarget.closest<HTMLElement>('[data-grid-top-rail]')?.focus({ preventScroll: true })
+            returnFocus(event.currentTarget)
             onRetry()
           }}
         >{retrying && delayed ? 'Retrying…' : 'Retry'}</button>
@@ -162,8 +199,7 @@ function StatusNotice({
           className="gallery-tool notice-dismiss"
           data-dismiss-overlay
           onClick={(event) => {
-            const target = floating ? returnTo.current : event.currentTarget.closest<HTMLElement>('[data-grid-top-rail]')
-            target?.focus({ preventScroll: true })
+            returnFocus(event.currentTarget)
             onDismiss()
           }}
           aria-label={dismissLabel}

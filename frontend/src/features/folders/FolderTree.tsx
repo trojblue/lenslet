@@ -167,7 +167,7 @@ type TreeListProps = TreeActions & {
 
 function TreeList({ rows, current, active, ...actions }: TreeListProps) {
   const { focusedPath, ...keyboard } = useFolderTreeKeyboardNav(rows)
-  const { tree, entry, selected, virtualizer } = useFolderTreeWindow(rows, current, focusedPath, active)
+  const { tree, entry, selected, virtualizer } = useFolderTreeWindow(rows, current, actions.menuPath ?? focusedPath, active)
 
   function renderItem(index: number, style?: React.CSSProperties) {
     const row = rows[index]
@@ -257,8 +257,8 @@ function FolderItem({
   }
 
   const openActions = (source: HTMLElement, anchor: ContextMenuAnchor) => {
-    const prefix = source.closest('.tree-row')?.querySelector<HTMLElement>('.folder-name > span')
-    const clipped = prefix && prefix.scrollWidth > prefix.clientWidth
+    const parts = source.closest('.tree-row')?.querySelectorAll<HTMLElement>('.folder-name span:not(.sr-only)')
+    const clipped = parts && Array.from(parts).some(part => part.scrollWidth > part.clientWidth)
     onOpenActions?.(path, anchor, clipped ? label : undefined)
   }
 
@@ -267,12 +267,13 @@ function FolderItem({
       className="tree-row"
       data-path={path}
       data-index={index}
+      data-short-count={(count != null && count < 1000) || undefined}
       role="treeitem"
       aria-label={countLabel ? `${label} ${compact ?? countLabel}` : label}
       aria-description={compact ? countLabel : undefined}
       aria-level={item.depth + 1}
       aria-posinset={item.position}
-      aria-setsize={item.siblings}
+      aria-setsize={item.siblings.length}
       aria-expanded={expanded}
       aria-selected={selected}
       aria-current={selected ? 'location' : undefined}
@@ -300,7 +301,7 @@ function FolderItem({
           ? <LeafIcon size={15} strokeWidth={1.6} aria-hidden />
           : <ChevronRight className="disclosure-arrow" size={15} aria-hidden />}
       </button>
-      <FolderName name={label} />{' '}
+      <FolderName name={label} siblings={item.siblings} />{' '}
       <span
         className="tree-row-count"
         data-pending={count == null}

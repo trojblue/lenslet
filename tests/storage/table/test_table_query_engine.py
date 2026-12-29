@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timezone
 import math
 import random
+import sys
 from unittest.mock import patch
 
 import lenslet.storage.table.query_engine as query_engine_module
 import pytest
 
+from lenslet.browse.names import natural_name_key
 from lenslet.browse.query import (
+    BrowseFacetFields,
     BrowseFilterAst,
     BrowseQueryRecord,
     BrowseQuerySpec,
@@ -20,26 +24,31 @@ from lenslet.browse.query import (
     DerivedMetricNumericTerm,
     DerivedMetricSpec,
     HeightCompareFilter,
+    MetricMissingFilter,
     MetricRangeFilter,
     MetricSortSpec,
     NameContainsFilter,
     NameNotContainsFilter,
     NotesContainsFilter,
     NotesNotContainsFilter,
+    SortTerm,
     StarsInFilter,
+    StarsNotInFilter,
+    UnavailableSortMetric,
     UrlContainsFilter,
     WidthCompareFilter,
     derived_metric_key,
     evaluate_browse_records,
     evaluate_derived_metric_for_records,
 )
-from lenslet.metrics import normalize_metric_mapping
+from lenslet.metrics import histogram_summary, normalize_metric_mapping
 from lenslet.storage.search_text import build_search_haystack, sidecar_source_fields
 from lenslet.storage.source.paths import normalize_item_path
 from lenslet.storage.table import TableStorage, TableStorageOptions
 from lenslet.storage.table.query_engine import (
     TableQueryCancelled,
     TableQueryEngine,
+    TableQueryStale,
 )
 
 
@@ -139,7 +148,7 @@ def _assert_query_parity(storage: TableStorage, spec: BrowseQuerySpec) -> None:
         random_seed=spec.random_seed,
     )
 
-    assert ordered.ordered_row_ids == tuple(record.payload for record in generic.window)
+    assert tuple(ordered.ordered_row_ids) == tuple(record.payload for record in generic.window)
     assert analysis.derived_metric_status == generic.derived_metric_status
 
 
@@ -170,11 +179,12 @@ def _annotate_parity_rows(storage: TableStorage) -> None:
         storage.set_sidecar(path, sidecar)
 
 
-def test_metric_anchor_uses_logarithmic_reads_on_a_cached_order() -> None:
+@pytest.mark.parametrize("ties", [(), (SortTerm("metric", "q2", "desc"),)])
+def test_metric_anchor_uses_logarithmic_reads_on_a_cached_order(ties: tuple[SortTerm, ...]) -> None:
     rows = _parity_rows(2048)
     storage = _storage(rows)
     engine = storage.query_engine
-    base = BrowseQuerySpec("/gallery", True, 0, 3, sort=MetricSortSpec("q1", "asc"))
+    base = BrowseQuerySpec("/gallery", True, 0, 3, sort=MetricSortSpec("q1", "asc", ties))
     analysis = engine.analyze_filter(_scope_rows(storage), base)
     order = engine.order(analysis, base.sort, key=engine.order_key(analysis, base))
     seek = replace(base, anchor_value=9.5)
@@ -329,6 +339,129 @@ def test_visible_filenames_drive_filtering_numeric_order_and_page_boundaries() -
     # Free text still finds the original source, even when the displayed name differs.
     search = storage.query_browse_scope(replace(spec, filters=BrowseFilterAst(), text_query="raw-2.jpg"))
     assert [item.path for item in search.items] == ["gallery/run 2/frame12.jpg"]
+
+
+def test_rating_only_change_reuses_membership_but_invalidates_order_and_rating_counts() -> None:
+    storage = _storage(_parity_rows(20))
+    _annotate_parity_rows(storage)
+    engine = storage.query_engine
+    notes = NotesContainsFilter("blue")
+    spec = BrowseQuerySpec(
+        "/gallery", True, 0, 10, BrowseFilterAst((notes,)), BuiltinSortSpec("rating", "desc"),
+    )
+    rows = _scope_rows(storage)
+    before = engine.analyze_filter(rows, spec)
+    order = engine.order(before, spec.sort, key=engine.order_key(before, spec))
+    assert order.ordered_row_ids == (10, 0)
+    counts = replace(spec, facet_fields=BrowseFacetFields(include_ratings=True))
+    count_key = engine.filter_key(counts)
+    filters = [
+        replace(spec, filters=BrowseFilterAst((notes, stars)))
+        for stars in (StarsInFilter((0,)), StarsNotInFilter((5,)))
+    ]
+    previous = [(request, engine.analyze_filter(rows, request)) for request in filters]
+
+    path = "/gallery/batch-0/image-000.jpg"
+    storage.set_sidecar(path, {**storage.ensure_sidecar(path), "star": 5})
+    assert engine.filter_key(spec) == before.key
+    refreshed = engine.refresh_analysis(before, spec)
+    assert refreshed.row_ids is before.row_ids
+    assert engine.order_key(refreshed, spec) != order.key
+    assert engine.order(refreshed, spec.sort).ordered_row_ids == (0, 10)
+    with pytest.raises(ValueError, match="order analysis"):
+        storage.query_browse_scope_from_analysis(spec, refreshed, order)
+    assert engine.filter_key(counts) != count_key
+    for request, analysis in previous:
+        with pytest.raises(TableQueryStale):
+            engine.refresh_analysis(analysis, request)
+        assert 0 not in engine.analyze_filter(rows, request).row_ids
+
+    storage.set_sidecar(path, {**storage.ensure_sidecar(path), "notes": "done"})
+    with pytest.raises(TableQueryStale):
+        engine.refresh_analysis(refreshed, spec)
+
+
+def test_rating_edits_reuse_natural_filename_order_across_large_filtered_views() -> None:
+    rows = _parity_rows(2600)
+    rows[0]["source"] = None
+    paths = ("run 10/frame2", "run 2/frame10", "run 2/frame2", "run 2/frame02", "run 2/frame3")
+    for index, path in enumerate(paths, 1):
+        rows[index]["path"] = f"gallery/{path}.jpg"
+    storage = _storage(rows)
+    for path, star in zip(paths, (4, 4, 4, 1, 0), strict=True):
+        storage.set_sidecar(f"/gallery/{path}.jpg", {"star": star})
+
+    spec = BrowseQuerySpec("/gallery", True, 0, 10, sort=BuiltinSortSpec("rating", "desc"))
+    filtered = replace(spec, filters=BrowseFilterAst((MetricRangeFilter("q1", 1.0),)))
+    _assert_query_parity(storage, spec)
+    storage.set_sidecar("/gallery/run 2/frame3.jpg", {"star": 5})
+    engine = storage.query_engine
+    analysis = engine.analyze_filter(_scope_rows(storage), filtered)
+    with patch("lenslet.browse.names.natural_name_key", side_effect=AssertionError("parsed cached filename")):
+        ordered = engine.order(analysis, filtered.sort)
+    assert ordered.ordered_row_ids[0] == 5
+    _assert_query_parity(storage, filtered)
+    _assert_query_parity(storage, replace(filtered, sort=BuiltinSortSpec("rating", "asc")))
+
+
+def test_large_rating_filters_keep_ranges_and_normalized_scores_on_packed_slots() -> None:
+    rows = _parity_rows(3000)
+    rows[0]["source"] = None  # Source row IDs differ from packed slots.
+    storage = _storage(rows)
+    score = DerivedMetricSpec("apply", "Combined", 0.0, (DerivedMetricNumericTerm("q2", 0.5, "zero", True),))
+    key = derived_metric_key(score)
+    base = BrowseQuerySpec("/gallery", True, 0, 10, sort=MetricSortSpec("q1", "desc"), derived_metric=score)
+    include = StarsInFilter((0, 4))
+    exclude = StarsNotInFilter((4, 5))
+    metric = MetricRangeFilter("q1", 0.0)
+    cutoff = MetricRangeFilter(key, 0.0)
+    unrated = replace(base, filters=BrowseFilterAst((StarsInFilter((0,)),)))
+    engine = storage.query_engine
+    initial = engine.analyze_filter(_scope_rows(storage), unrated)
+    assert len(initial.row_ids) == len(rows) - 1
+    for index, rating in [(1, 0), (2, 4), (3, 5)]:
+        storage.set_sidecar(f"/gallery/batch-{index}/image-{index:03}.jpg", {"star": rating})
+    with pytest.raises(TableQueryStale):
+        engine.refresh_analysis(initial, unrated)
+    with patch.object(engine, "_matches_filters", side_effect=AssertionError("scalar rating scan")):
+        for clauses in (
+            (include,), (exclude, metric), (metric, include, cutoff), (include, exclude, cutoff),
+            (include, MetricMissingFilter("q1")), (exclude, MetricMissingFilter("unknown")),
+            (StarsInFilter((5,)),), (StarsInFilter((4,)), exclude),
+        ):
+            _assert_query_parity(storage, replace(base, filters=BrowseFilterAst(clauses)))
+        missing = BrowseFilterAst((include, MetricMissingFilter(key)))
+        invalid = replace(score, numeric_terms=(DerivedMetricNumericTerm("q2", 0.5, "invalid", True),))
+        for formula in (invalid, score):
+            _assert_query_parity(storage, replace(base, filters=missing, derived_metric=formula))
+
+    # A sparse selection retains the full filtered positions and actual stars.
+    selected = replace(
+        unrated, sort=BuiltinSortSpec("row", "asc"), derived_metric=None,
+        window_paths=tuple(f"/{rows[i]['path']}" for i in (2999, 2, 1)),
+    )
+    result = storage.query_browse_scope(selected)
+    assert result.window_positions == (0, 2996)
+    assert [item.row_idx for item in result.items] == [1, 2999]
+    assert [(item.sidecar_snapshot or {})["star"] for item in result.items] == [0, None]
+
+
+def test_narrowed_order_ranks_only_visible_names_until_full_ranks_are_cached() -> None:
+    storage = _storage(_parity_rows(17_000))
+    engine = storage.query_engine
+    rows = _scope_rows(storage)
+    sort = BuiltinSortSpec("rating", "desc", (SortTerm("metric", "q1", "asc"),))
+    spec = BrowseQuerySpec("/gallery", True, 0, 2, sort=sort)
+    narrow = engine.analyze_filter(rows[:2048], spec)
+    full = engine.analyze_filter(rows, spec)
+    with patch("lenslet.browse.names.natural_name_key", wraps=natural_name_key) as rank:
+        first = engine.order(narrow, sort)
+        assert 0 < rank.call_count < len(rows)
+    ordered = engine.order(full, sort)
+    with patch("lenslet.browse.names.natural_name_key", side_effect=AssertionError("parsed cached filename")):
+        assert engine.order(narrow, sort) == first
+    included = set(narrow.row_ids)
+    assert tuple(first.ordered_row_ids) == tuple(row for row in ordered.ordered_row_ids if row in included)
 
 
 def test_row_order_tracks_physical_rows_through_gaps_and_interleaved_folders() -> None:
@@ -681,9 +814,11 @@ def test_filter_cancellation_checks_row_and_time_bounds() -> None:
         calls += 1
         return calls >= 2
 
+    rows = iter(_scope_rows(storage))
     with pytest.raises(TableQueryCancelled):
-        storage.query_engine.analyze_filter(_scope_rows(storage), spec, cancel_at_row_checkpoint)
+        storage.query_engine.analyze_filter(rows, spec, cancel_at_row_checkpoint)
     assert calls == 2
+    assert next(rows, None) is not None
 
     class TickClock:
         value = 0.0
@@ -705,6 +840,7 @@ def test_filter_cancellation_checks_row_and_time_bounds() -> None:
     assert calls == 2
 
 
+@pytest.mark.parametrize("count", [40, 1_057])
 @pytest.mark.parametrize(
     "derived",
     [
@@ -717,6 +853,16 @@ def test_filter_cancellation_checks_row_and_time_bounds() -> None:
                 DerivedMetricNumericTerm("q2", 0.5, "invalid"),
             ),
             (DerivedMetricCategoricalTerm("category", "group-1", 4.0),),
+        ),
+        DerivedMetricSpec(
+            "category_only",
+            "Category only",
+            0.25,
+            categorical_terms=(
+                DerivedMetricCategoricalTerm("category", "group-1", 0.3),
+                DerivedMetricCategoricalTerm("category", "group-1", -0.2),
+                DerivedMetricCategoricalTerm("category", "absent", 0.8),
+            ),
         ),
         DerivedMetricSpec(
             "zero_variance",
@@ -733,8 +879,8 @@ def test_filter_cancellation_checks_row_and_time_bounds() -> None:
         DerivedMetricSpec("bad id", "Invalid", 0.0),
     ],
 )
-def test_derived_analysis_matches_generic_evaluator(derived: DerivedMetricSpec) -> None:
-    rows = _parity_rows(40)
+def test_derived_analysis_matches_generic_evaluator(derived: DerivedMetricSpec, count: int) -> None:
+    rows = _parity_rows(count)
     for row in rows:
         row["constant"] = 3.0
     storage = _storage(rows, categorical_keys=("category",))
@@ -761,6 +907,25 @@ def test_derived_analysis_matches_generic_evaluator(derived: DerivedMetricSpec) 
 
     assert dict(analysis.derived_scores) == expected_scores
     assert analysis.derived_metric_status == generic.status
+
+
+def test_derived_bonus_for_explicit_categories_beyond_byte_range() -> None:
+    rows = _parity_rows(1_057)
+    for index, row in enumerate(rows):
+        row["category"] = f"group-{index % 315}" if index % 17 else None
+    storage = _storage(rows, categorical_keys=("category",))
+    score = DerivedMetricSpec(
+        "rank", "Rank", 0.5,
+        (DerivedMetricNumericTerm("q1", 1.0, "zero"),),
+        (DerivedMetricCategoricalTerm("category", "group-300", 20.0),),
+    )
+    spec = BrowseQuerySpec(
+        "/gallery", True, 0, 30, sort=MetricSortSpec(derived_metric_key(score), "desc"), derived_metric=score,
+    )
+    analysis = storage.query_engine.analyze_filter(_scope_rows(storage), spec)
+    assert analysis.derived_scores[300] == 20.5
+    assert analysis.derived_scores[0] == 0.5
+    _assert_query_parity(storage, spec)
 
 
 def test_derived_analysis_checks_cancellation_around_population_passes() -> None:
@@ -862,6 +1027,95 @@ def test_ordering_matches_generic_semantics_and_random_pages_are_stable() -> Non
     assert set(first.ordered_row_ids[:10]).isdisjoint(first.ordered_row_ids[10:20])
 
 
+@pytest.mark.parametrize("count", [40, 2304])
+def test_tied_fields_match_generic_order_with_missing_values_and_stars(count: int) -> None:
+    rows = _parity_rows(count)
+    for i, row in enumerate(rows):
+        # A source column named rating is independent of Lenslet's star rating.
+        row["rating"] = None if i % 7 == 0 else float(i % 3)
+    storage = _storage(rows)
+    _annotate_parity_rows(storage)
+    score = DerivedMetricSpec("rank", "Rank", 0.0, (DerivedMetricNumericTerm("q2", -0.5, "invalid"),))
+    q1 = SortTerm("metric", "q1", "asc")
+    raw = SortTerm("metric", "rating", "desc")
+    stars = SortTerm("builtin", "rating", "asc")
+    derived = SortTerm("metric", derived_metric_key(score), "desc")
+    for sort in (
+        MetricSortSpec(q1.key, "asc", (stars, raw, derived)),
+        BuiltinSortSpec("rating", "desc", (derived, q1, raw)),
+        MetricSortSpec(derived.key, "desc", (raw, q1, stars)),
+    ):
+        _assert_query_parity(storage, BrowseQuerySpec("/gallery", True, 0, 30, sort=sort, derived_metric=score))
+
+
+def test_complete_ties_keep_the_primary_filename_rule_across_pages() -> None:
+    rows = _parity_rows(2048)
+    for i, row in enumerate(rows):
+        row["q1"] = 1.0 if i < 998 else None
+    # Adjacent scores stay distinct. Signed zeros tie across the page boundary.
+    rows[998].update(q1=math.nextafter(0.0, 1.0), q2=-1.0)
+    rows[999].update(path="gallery/frame2.jpg", name="frame2.jpg", q1=0.0, q2=2.0)
+    rows[1000].update(path="gallery/frame10.jpg", name="frame10.jpg", q1=-0.0, q2=2.0)
+    rows[1001].update(q1=0.0, q2=1.0)
+    storage = _storage(rows)
+    q1 = SortTerm("metric", "q1", "desc")
+    q2 = SortTerm("metric", "q2", "desc")
+    stars = SortTerm("builtin", "rating", "desc")
+    for sort, middle in (
+        (MetricSortSpec("q1", "desc", (q2, stars)), (1000, 999)),
+        (BuiltinSortSpec("rating", "desc", (q1, q2)), (999, 1000)),
+    ):
+        spec = BrowseQuerySpec("/gallery", True, 998, 2, sort=sort)
+        pages = [storage.query_browse_scope(replace(spec, offset=i)) for i in (998, 1000)]
+        expected = [rows[i]["path"] for i in (998, *middle, 1001)]
+        assert [item.path for page in pages for item in page.items] == expected
+        selected = storage.query_browse_scope(replace(spec, window_paths=("/gallery/frame2.jpg",)))
+        assert selected.window_positions == (999 + middle.index(999),)
+        assert selected.filtered_total == len(rows)
+
+
+def test_secondary_edits_and_direction_change_only_reuse_compatible_results() -> None:
+    rows = _parity_rows(4)
+    for row in rows:
+        row.update(q1=1.0, q2=1.0)
+    storage = _storage(rows)
+    engine = storage.query_engine
+    stars = SortTerm("builtin", "rating", "desc")
+    quality = SortTerm("metric", "q2", "asc")
+    primary = MetricSortSpec("q1", "desc", (quality, stars))
+    spec = BrowseQuerySpec("/gallery", True, 0, 2, sort=primary)
+    scope = _scope_rows(storage)
+    before = engine.analyze_filter(scope, spec)
+    order = engine.order(before, primary)
+    assert order.ordered_row_ids == (0, 1, 2, 3)
+    assert engine.order_key(before, spec) == order.key
+    reverse = replace(spec, sort=replace(primary, then_by=(replace(quality, direction="desc"), stars)))
+    assert engine.filter_key(reverse) == before.key
+    assert engine.order_key(before, reverse) != order.key
+    with pytest.raises(TableQueryStale):
+        engine.order(before, reverse.sort, key=order.key)
+    with pytest.raises(UnavailableSortMetric):
+        engine.order(before, replace(primary, then_by=(replace(quality, key="removed"),)))
+    with pytest.raises(ValueError, match="order analysis"):
+        storage.query_browse_scope_from_analysis(reverse, before, order)
+
+    path = "/gallery/batch-3/image-003.jpg"
+    storage.set_sidecar(path, {**storage.ensure_sidecar(path), "star": 5})
+    refreshed = engine.refresh_analysis(before, spec)
+    assert refreshed.row_ids is before.row_ids
+    assert engine.order_key(refreshed, spec) != order.key
+    assert engine.order(refreshed, primary).ordered_row_ids == (3, 0, 1, 2)
+    with pytest.raises(ValueError, match="order analysis"):
+        storage.query_browse_scope_from_analysis(spec, refreshed, order)
+
+    storage.set_sidecar(path, {**storage.ensure_sidecar(path), "metrics": {"q2": 2.0}})
+    with pytest.raises(TableQueryStale):
+        engine.refresh_analysis(refreshed, spec)
+    current = engine.analyze_filter(scope, spec)
+    assert engine.order(current, primary).ordered_row_ids == (0, 1, 2, 3)
+    assert engine.order(current, reverse.sort).ordered_row_ids == (3, 0, 1, 2)
+
+
 def test_ordering_checks_cancellation_before_and_after_sort() -> None:
     storage = _storage(_parity_rows(30), categorical_keys=("category",))
     spec = BrowseQuerySpec("/gallery", True, 0, 30, sort=MetricSortSpec("q1", "asc"))
@@ -880,3 +1134,166 @@ def test_ordering_checks_cancellation_before_and_after_sort() -> None:
     with pytest.raises(TableQueryCancelled):
         storage.query_engine.order(analysis, spec.sort, cancel=cancel_after_sort)
     assert calls == 2
+
+
+def test_table_metric_ranges_preserve_population_scores_bins_and_stable_order() -> None:
+    rows = _parity_rows(3200)
+    for i, row in enumerate(rows):
+        row["q3"] = float(i % 47) / 46.0
+        row["q4"] = 16.0 if i % 3 else None
+        if i % 29 == 0:
+            row["source"] = None
+    for index, leaf in enumerate(("a", "aa", "é", "éé", "𠮷"), 2):
+        rows[index].update(path=f"gallery/{leaf}", name="same.jpg", mtime=1_700_000_000.0)
+    storage = _storage(rows)
+    engine = storage.query_engine
+    score = DerivedMetricSpec("combine", "Combined", 0.125, (
+        DerivedMetricNumericTerm("q1", 0.4, "invalid", True),
+        DerivedMetricNumericTerm("q2", -0.3, "zero", True),
+        DerivedMetricNumericTerm("q3", 0.2, "invalid", True),
+        DerivedMetricNumericTerm("q4", 0.1, "zero", True),
+    ))
+    key = derived_metric_key(score)
+    spec = BrowseQuerySpec(
+        "/gallery", True, 0, 1,
+        filters=BrowseFilterAst((MetricRangeFilter("q1", 1.0), MetricRangeFilter("q3", 0.0, 0.98))),
+        sort=MetricSortSpec(key, "desc"), derived_metric=score,
+    )
+    _assert_query_parity(storage, spec)
+    population = _scope_rows(storage)
+    analysis = engine.analyze_filter(population, spec)
+    assert len(analysis.row_ids) > 2048
+    for name, domain in (
+        (key, None), ("q1", (1.0, 9.0)), ("q2", (2.0, 8.0)), ("q4", (16.0, 16.0)),
+        ("q2", (-sys.float_info.max, sys.float_info.max)), ("q2", (0.0, math.ulp(0.0))),
+    ):
+        expected = histogram_summary(list(engine.iter_metric_values(analysis, name)), 40, domain=domain)
+        assert engine.metric_histogram(analysis, name, 40, domain) == expected
+    _assert_query_parity(storage, replace(spec, sort=MetricSortSpec(key, "asc")))
+    _assert_query_parity(storage, replace(spec, sort=MetricSortSpec("q2", "desc")))
+    _assert_query_parity(storage, replace(spec, sort=BuiltinSortSpec("added", "desc")))
+    narrowed = replace(spec, filters=BrowseFilterAst((*spec.filters.and_clauses, MetricRangeFilter(key, 0.0))))
+    _assert_query_parity(storage, narrowed)
+    empty = replace(spec, filters=BrowseFilterAst((MetricRangeFilter("q1", 100.0),)))
+    _assert_query_parity(storage, empty)
+
+    source = "/gallery/batch-1/image-001.jpg"
+    previous = storage.ensure_sidecar(source)
+    previous.update(notes="Changed", star=4)
+    storage.set_sidecar(source, previous)
+    assert engine.filter_key(spec) == analysis.key
+    fresh = engine.refresh_analysis(analysis, spec)
+    assert engine.project_sidecar(fresh, 1)["star"] == 4
+    assert engine.project_sidecar(analysis, 1)["star"] is None
+
+    previous["metrics"] = {"q2": 1000.0}
+    storage.set_sidecar(source, previous)
+    assert engine.filter_key(spec) != analysis.key
+    _assert_query_parity(storage, spec)
+    updated = engine.analyze_filter(population, spec)
+    assert updated.derived_scores[1] != analysis.derived_scores[1]
+
+
+def test_reordered_folders_and_changing_categories_keep_their_own_slot_order() -> None:
+    storage = _storage(_parity_rows(3200), categorical_keys=("category",))
+    engine = storage.query_engine
+    # Identical first and last slots alone do not make a contiguous slice.
+    forward = tuple(range(100, 3100))
+    flipped = (forward[0], *forward[-2:0:-1], forward[-1])
+    engine.update_sidecar("/gallery/batch-1/image-201.jpg", {"star": 5})
+    for rows in (forward, flipped, forward[1:]):
+        for groups in ((), ("group-0", "group-1"), ("group-2",), ("unknown",)):
+            clauses = (CategoricalInFilter("category", groups),) if groups else ()
+            spec = BrowseQuerySpec("/gallery", True, 0, 10, filters=BrowseFilterAst((
+                *clauses, MetricRangeFilter("q1", 1, 7), MetricRangeFilter("q2", 2, 16),
+                StarsNotInFilter((5,)),
+            )))
+            result = engine.analyze_filter(rows, spec)
+            expected = [
+                i for i in rows
+                if i % 13 and 1 <= i % 10 <= 7 and i % 7 and (3 * i) % 17 >= 2 and i != 201
+                and (not groups or (i % 9 and f"group-{i % 3}" in groups))
+            ]
+            assert list(result.row_ids) == expected
+            assert engine.category_counts(result, "category") == Counter(
+                f"group-{i % 3}" for i in expected if i % 9
+            )
+
+
+def test_fixed_scale_and_category_counts_follow_changing_intervals_and_overrides() -> None:
+    rows = _parity_rows(6400)
+    storage = _storage(rows, categorical_keys=("category",))
+    engine = storage.query_engine
+    scope = _scope_rows(storage)
+    domain = (2.0, 12.0)
+    codes = query_engine_module.query_numeric.bucket_codes
+    with patch.object(query_engine_module.query_numeric, "bucket_codes", wraps=codes) as build:
+        for low in (0.0, 1.0, 2.0):
+            spec = BrowseQuerySpec("/gallery", True, 0, 10, filters=BrowseFilterAst((
+                CategoricalInFilter("category", ("group-1", "group-2")),
+                MetricRangeFilter("q1", low),
+            )))
+            result = engine.analyze_filter(scope, spec)
+            expected = [
+                i for i in scope if i % 3 and i % 13 and i % 10 >= low
+            ]
+            assert len(expected) > 2048
+            assert list(result.row_ids) == expected
+            assert engine.category_counts(result, "category") == Counter(f"group-{i % 3}" for i in expected)
+            values = [float(i * 3 % 17) for i in expected if i % 7]
+            original = histogram_summary(values, 10, domain=domain)
+            assert engine.metric_histogram(result, "q2", 10, domain) == original
+        assert build.call_count == 1
+
+    # The edited label is numeric. It must neither poison the immutable
+    # source scale nor reuse the old code for this particular snapshot.
+    path = "/gallery/batch-2/image-002.jpg"
+    state = storage.ensure_sidecar(path)
+    state["metrics"] = {"q2": -0.5}
+    storage.set_sidecar(path, state)
+    updated = engine.refresh_analysis(result, spec)
+    values.remove(6.0)
+    values.append(-0.5)
+    for bins, scale in ((10, domain), (255, (0.0, 16.0)), (256, None)):
+        assert engine.metric_histogram(updated, "q2", bins, scale) == histogram_summary(values, bins, domain=scale)
+    assert engine.metric_histogram(result, "q2", 10, domain) == original
+    storage.replace_sidecars({})
+    cleared = engine.refresh_analysis(result, spec)
+    assert engine.metric_histogram(cleared, "q2", 10, domain) == original
+
+
+def test_histogram_tracks_projected_edits_without_reordering_a_different_metric() -> None:
+    storage = _storage(_parity_rows(2400))
+    engine = storage.query_engine
+    spec = BrowseQuerySpec("/gallery", True, 0, 1, sort=MetricSortSpec("q1", "asc"))
+    analysis = engine.analyze_filter(_scope_rows(storage), spec)
+    original = engine.metric_histogram(analysis, "q2", 40, None)
+    assert original is not None
+    assert sum(original["bins"]) == original["count"]
+
+    reverse = replace(spec, sort=MetricSortSpec("q1", "desc"))
+    with_ties = replace(reverse, sort=MetricSortSpec("q1", "desc", (SortTerm("metric", "q2", "asc"),)))
+    with patch.object(engine, "_numeric_values", wraps=engine._numeric_values) as read:
+        for request in (reverse, with_ties):
+            same = engine.refresh_analysis(analysis, request)
+            assert engine.metric_histogram(same, "q2", 40, None) == original
+        assert read.call_count == 0
+
+    # This row originally had no q2 score. The q1 order is still valid.
+    path = "/gallery/batch-0/image-000.jpg"
+    annotation = storage.ensure_sidecar(path)
+    annotation["metrics"] = {"q2": 999.0, "manual": 0.0}
+    storage.set_sidecar(path, annotation)
+    refreshed = engine.refresh_analysis(analysis, reverse)
+    updated = engine.metric_histogram(refreshed, "q2", 40, None)
+    assert updated is not None
+    assert updated["max"] == 999.0
+    assert engine.metric_histogram(refreshed, "manual", 2, None) == {
+        "min": 0.0, "max": 0.0, "count": 1, "bins": [1, 0],
+    }
+    assert sum(updated["bins"]) == updated["count"] == original["count"] + 1
+    assert engine.metric_histogram(analysis, "q2", 40, None) == original
+    storage.replace_sidecars({})
+    cleared = engine.refresh_analysis(analysis, spec)
+    assert engine.metric_histogram(cleared, "q2", 40, None) == original
+    assert engine.metric_histogram(cleared, "manual", 2, None) is None

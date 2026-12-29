@@ -3,18 +3,20 @@ import { buildGalleryHash, buildViewerHash, resolveHashTargets } from './hash'
 import { looksPrivate } from './private'
 import { readSimilarityRoute, withSimilarityRoute } from './similarity'
 import { urlForCurrentColumn, withoutImageColumn } from './workspaceHistory'
-import { normalizeFilterAst } from '../../features/browse/model/filters'
+import { metricFilterKey, normalizeFilterAst } from '../../features/browse/model/filters'
 import {
+  derivedMetricKey,
   normalizeDerivedMetricSpec,
   normalizeViewState,
 } from '../../features/metrics/model/derivedMetric'
 import { safeJsonParse } from '../../lib/util'
-import { isBuiltinSortKey } from '../../lib/builtinSort'
+import { MAX_SORT_TERMS, metricSortKeys, normalizeSortSpec, sortFromTerms, sortTerms } from '../../lib/sort'
 import { folderContains } from '../../lib/paths'
 import type {
   DerivedMetricViewSpec,
   FilterAST,
   SortSpec,
+  SortTerm,
   ViewState,
 } from '../../lib/types'
 
@@ -27,6 +29,7 @@ const METRIC_PARAM = 'metric'
 const CATEGORY_PARAM = 'category'
 const RANDOM_SEED_PARAM = 'random_seed'
 const UNSUPPORTED_METRIC_INTENT_PARAM = 'unsupported_metric_intent'
+export const INVALID_SORT_ORDER = 'This sort order is invalid. Choose another sort.'
 
 const DEFAULT_VIEW_STATE: ViewState = {
   filters: { and: [] },
@@ -59,6 +62,10 @@ export function readSharedViewStateFromCurrentUrl(
   const local = window.history.state?.localView
   if (typeof local?.search !== 'string' || withoutImageColumn(local.search) !== withoutImageColumn(window.location.search)) {
     return shared
+  }
+  const sort = local.viewState?.sort
+  if (sort !== undefined && !normalizeSortSpec(sort)) {
+    return { ...shared, unsupportedMetricIntent: INVALID_SORT_ORDER }
   }
   return {
     ...shared,
@@ -93,10 +100,9 @@ export function readSharedViewStateFromSearch(
   if (metric) raw.selectedMetric = metric
   const category = params.get(CATEGORY_PARAM)
   if (category) raw.selectedCategorical = category
-  if (params.has(SORT_PARAM)) {
-    const sort = parseSortParam(params.get(SORT_PARAM))
-    if (sort) raw.sort = sort
-  }
+  const fields = params.getAll(SORT_PARAM)
+  const sort = fields.length <= MAX_SORT_TERMS ? sortFromTerms(fields.map(parseSortParam)) : null
+  if (sort) raw.sort = sort
   if (params.has(FILTERS_PARAM)) {
     const filters = parseFiltersParam(params.get(FILTERS_PARAM))
     if (filters) raw.filters = filters
@@ -110,7 +116,8 @@ export function readSharedViewStateFromSearch(
     viewState: normalizeViewState(raw, DEFAULT_VIEW_STATE),
     query: normalizeQueryParam(params.get(QUERY_PARAM)),
     randomSeed: parseRandomSeedParam(params.get(RANDOM_SEED_PARAM)),
-    unsupportedMetricIntent: normalizeNullableParam(params.get(UNSUPPORTED_METRIC_INTENT_PARAM)),
+    unsupportedMetricIntent: fields.length > 0 && !sort
+      ? INVALID_SORT_ORDER : normalizeNullableParam(params.get(UNSUPPORTED_METRIC_INTENT_PARAM)),
     hasSharedAnalysisState: true,
     hasSharedViewState: true,
   }
@@ -125,7 +132,8 @@ export function shareableView(view: ViewState, query: string) {
   const and = view.filters.and.filter((clause) => {
     if ('notesContains' in clause || 'notesNotContains' in clause) return false
     if ('urlContains' in clause || 'urlNotContains' in clause) return false
-    if ('metricRange' in clause) return !looksPrivate(clause.metricRange.key)
+    const key = metricFilterKey(clause)
+    if (key) return !looksPrivate(key)
     if ('categoricalIn' in clause) {
       return !looksPrivate(clause.categoricalIn.key) && !clause.categoricalIn.values.some(looksPrivate)
     }
@@ -134,7 +142,8 @@ export function shareableView(view: ViewState, query: string) {
     return true
   })
   const privateQuery = looksPrivate(query)
-  const privateSort = looksPrivate(view.sort.key)
+  const order = metricSortKeys(view.sort)
+  const privateSort = order.some(looksPrivate)
   const privateMetric = view.selectedMetric && looksPrivate(view.selectedMetric)
   const privateCategory = view.selectedCategorical && looksPrivate(view.selectedCategorical)
   const score = normalizeDerivedMetricSpec(view.derivedMetric)
@@ -150,11 +159,11 @@ export function shareableView(view: ViewState, query: string) {
   if (privateMetric) delete shared.selectedMetric
   if (privateCategory) delete shared.selectedCategorical
   if (privateScore && score) {
-    const key = `@derived/${score.id}`
+    const key = derivedMetricKey(score)
     delete shared.derivedMetric
     if (shared.selectedMetric === key) delete shared.selectedMetric
-    if (shared.sort.key === key) shared.sort = DEFAULT_VIEW_STATE.sort
-    shared.filters.and = and.filter((clause) => !('metricRange' in clause) || clause.metricRange.key !== key)
+    if (order.includes(key)) shared.sort = DEFAULT_VIEW_STATE.sort
+    shared.filters.and = and.filter(clause => metricFilterKey(clause) !== key)
   }
   return { viewState: shared, query: privateQuery ? '' : query }
 }
@@ -165,8 +174,9 @@ export function buildSharedViewStateSearch(
   options: SharedViewStateUrlOptions = {},
 ): string {
   const params = parseSearchParams(search)
-  const shared = shareableView(viewState, options.query ?? '')
-  const normalized = normalizeViewState(shared?.viewState ?? viewState)
+  const validated = normalizeViewState(viewState)
+  const shared = shareableView(validated, options.query ?? '')
+  const normalized = shared?.viewState ?? validated
   if (options.tool && options.tool !== 'folders') params.set(TOOL_PARAM, options.tool)
   else params.delete(TOOL_PARAM)
   if (normalized.selectedMetric) params.set(METRIC_PARAM, normalized.selectedMetric)
@@ -180,11 +190,7 @@ export function buildSharedViewStateSearch(
     params.delete(QUERY_PARAM)
   }
 
-  if (isDefaultSort(normalized.sort)) {
-    params.delete(SORT_PARAM)
-  } else {
-    params.set(SORT_PARAM, serializeSortParam(normalized.sort))
-  }
+  writeSortParams(params, normalized.sort)
 
   const filters = normalizeFilterAst(normalized.filters) ?? { and: [] }
   if (filters.and.length) {
@@ -207,8 +213,9 @@ export function buildSharedViewStateSearch(
     params.delete(RANDOM_SEED_PARAM)
   }
 
-  const unsupportedMetricIntent = normalizeNullableParam(options.unsupportedMetricIntent ?? null)
-  if (unsupportedMetricIntent) {
+  const unsupportedMetricIntent = viewState.sort !== undefined && !normalizeSortSpec(viewState.sort)
+    ? INVALID_SORT_ORDER : normalizeNullableParam(options.unsupportedMetricIntent ?? null)
+  if (unsupportedMetricIntent && !looksPrivate(unsupportedMetricIntent)) {
     params.set(UNSUPPORTED_METRIC_INTENT_PARAM, unsupportedMetricIntent)
   } else {
     params.delete(UNSUPPORTED_METRIC_INTENT_PARAM)
@@ -239,6 +246,7 @@ type GalleryView = {
 export function buildViewLink(address: string, path: string, view: GalleryView): string | null {
   const { viewState, query, randomSeed, similarityActive, imagePath } = view
   const { filters, sort } = viewState
+  if (!normalizeSortSpec(sort)) return null
   // A plain image link already includes the order. Offer a second link only
   // when the recipient would step through a different set of results.
   if (!similarityActive && !query.trim() && !filters.and.length && (imagePath || isDefaultSort(sort))) return null
@@ -247,11 +255,14 @@ export function buildViewLink(address: string, path: string, view: GalleryView):
   const similarity = similarityActive ? readSimilarityRoute(link.search) : null
   if (similarityActive && similarity?.folder !== path) return null
   const result: ViewState = { filters, sort }
-  const keys = [sort.key, ...filters.and.flatMap(clause => 'metricRange' in clause ? [clause.metricRange.key] : [])]
+  const keys = [
+    ...metricSortKeys(sort),
+    ...filters.and.map(metricFilterKey).filter(key => key !== undefined),
+  ]
   const scores = keys.filter(key => key.startsWith('@derived/'))
   if (scores.length) {
     const score = normalizeDerivedMetricSpec(viewState.derivedMetric)
-    if (!score || scores.some(key => key !== `@derived/${score.id}`)) return null
+    if (!score || scores.some(key => key !== derivedMetricKey(score))) return null
     result.derivedMetric = score
   }
   if (shareableView(result, query)) return null
@@ -267,14 +278,10 @@ export function buildGalleryLink(address: string, path: string, target: 'folder'
   const link = new URL(address)
   const { viewState, randomSeed } = readSharedViewStateFromSearch(link.search)
   const { sort, derivedMetric } = viewState
-  const order: ViewState = {
-    sort: looksPrivate(sort.key) ? DEFAULT_VIEW_STATE.sort : sort,
-    filters: { and: [] },
-  }
-  if (derivedMetric && order.sort.kind === 'metric' && order.sort.key === `@derived/${derivedMetric.id}`) {
-    order.derivedMetric = derivedMetric
-  }
-  const search = buildSharedViewStateSearch('', order, { randomSeed })
+  const order: ViewState = { sort, filters: { and: [] } }
+  const score = normalizeDerivedMetricSpec(derivedMetric)
+  if (score && metricSortKeys(sort).includes(derivedMetricKey(score))) order.derivedMetric = score
+  const search = shareableView(order, '') ? '' : buildSharedViewStateSearch('', order, { randomSeed })
   if (target === 'folder') return galleryLink(link, buildGalleryHash(path, target), search)
   const scope = resolveHashTargets(link.hash.slice(1)).folderTarget
   return galleryLink(link, buildViewerHash(path, link.search, scope), search)
@@ -322,22 +329,34 @@ function activeRandomSeedParam(
   return value || null
 }
 
-function serializeSortParam(sort: SortSpec): string {
+function serializeSortParam(sort: SortTerm): string {
   if (sort.kind === 'metric') {
     return `metric:${sort.dir}:${sort.key}`
   }
   return `builtin:${sort.key}:${sort.dir}`
 }
 
-function parseSortParam(raw: string | null): SortSpec | null {
-  if (!raw) return null
-  const parts = raw.split(':')
-  if (parts[0] === 'metric' && isSortDir(parts[1]) && parts.length >= 3) {
-    const key = parts.slice(2).join(':').trim()
-    if (!key) return null
-    return { kind: 'metric', dir: parts[1], key }
+function writeSortParams(params: URLSearchParams, sort: SortSpec) {
+  if (isDefaultSort(sort)) {
+    params.delete(SORT_PARAM)
+  } else if (!sort.thenBy) {
+    params.set(SORT_PARAM, serializeSortParam(sort))
+  } else {
+    // Moving an unchanged sort behind filters would create another history entry.
+    const current = params.getAll(SORT_PARAM)
+    const next = sortTerms(sort).map(serializeSortParam)
+    if (current.length === next.length && next.every((value, i) => value === current[i])) return
+    params.delete(SORT_PARAM)
+    for (const field of next) params.append(SORT_PARAM, field)
   }
-  if (parts[0] === 'builtin' && parts.length === 3 && isBuiltinSortKey(parts[1]) && isSortDir(parts[2])) {
+}
+
+function parseSortParam(raw: string) {
+  const parts = raw.split(':')
+  if (parts[0] === 'metric' && parts.length >= 3) {
+    return { kind: 'metric', dir: parts[1], key: parts.slice(2).join(':') }
+  }
+  if (parts[0] === 'builtin' && parts.length === 3) {
     return { kind: 'builtin', key: parts[1], dir: parts[2] }
   }
   return null
@@ -356,10 +375,6 @@ function parseDerivedMetricParam(raw: string | null): DerivedMetricViewSpec | un
 
 function isDefaultSort(sort: SortSpec): boolean {
   return sort.kind === 'builtin' && sort.key === 'added' && sort.dir === 'desc'
-}
-
-function isSortDir(value: string | undefined): value is SortSpec['dir'] {
-  return value === 'asc' || value === 'desc'
 }
 
 export function hasSharedViewStateSearchParams(search: string): boolean {

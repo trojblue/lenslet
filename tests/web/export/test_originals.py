@@ -223,7 +223,9 @@ def test_column_change_discards_archive_even_before_client_receives_update(
     app = create_app_from_table([
         {"path": "a.png", "source": "red.png", "alternate": "blue.png"},
         {"path": "b.png", "source": "blue.png", "alternate": "red.png"},
-    ], options=TableAppOptions(base_dir=str(tmp_path), source_column="source", path_column="path"))
+    ], options=TableAppOptions(
+        base_dir=str(tmp_path), source_column="source", path_column="path", trusted_write_origins=("http://test",),
+    ))
     started, release = Event(), Event()
     resolve = TableStorage.resolve_local_file_path
 
@@ -237,6 +239,7 @@ def test_column_change_discards_archive_even_before_client_receives_update(
 
     async def check() -> None:
         async with _client(app) as client:
+            client.headers["Origin"] = "http://test"
             payload = {"paths": ["/a.png", "/b.png"]}
             wrong = await client.post(URL, json=payload, headers={"X-Lenslet-Workspace": "other"})
             assert wrong.status_code == 409 and wrong.json()["error"] == "workspace_changed"

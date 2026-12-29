@@ -3,7 +3,7 @@ import { api } from '../../../api/client'
 import type { BrowseItemPayload } from '../../../lib/types'
 import { useBlobResource } from '../../../shared/hooks/useBlobUrl'
 import { directOriginalImageUrl, originalMediaUnsupportedReason } from '../../media/originalImageResource'
-import { useOriginalImage } from '../../media/useOriginalImage'
+import { useDisplayImage } from '../../media/useDisplayImage'
 import { compareImageSize } from '../compareAutoFit'
 import {
   compareResource, retainDecodedResources, selectDecodedCompareResource,
@@ -17,7 +17,7 @@ export function useCompareImage(item: BrowseItemPayload, proxy: boolean) {
   const current = useRef<{ full?: string; preview?: string }>({})
   const direct = directOriginalImageUrl(item, proxy)
   const unsupported = originalMediaUnsupportedReason(item)
-  const { url, error, retry, onError: failOriginal } = useOriginalImage(path, direct, unsupported)
+  const { url, error, retry, onError: failOriginal } = useDisplayImage({ path, direct, unsupported })
   const thumb = useBlobResource(signal => api.getThumb(path, signal), [], { source: 'thumbnail', identity: path })
   const previewFailed = thumb.status === 'error' || (thumb.status === 'ready' && thumb.url === failedPreviewUrl)
   const full = compareResource(path, error ? null : url, 'full')

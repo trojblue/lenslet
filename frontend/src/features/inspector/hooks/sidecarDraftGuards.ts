@@ -37,14 +37,42 @@ export function bulkDraftBaselines(
   })
 }
 
-// Review conflicts individually. Retry and discard can cover several failed
-// photos only when the preview shows every edit. A batch shares one tag change.
+type TagEdit = PendingSidecarEdit['fields']['tags']
+
+function sameTagEdit(a: TagEdit, b: TagEdit) {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (Array.isArray(a)) return Array.isArray(b) && tagsEqual(a, b)
+  return !Array.isArray(b) && tagsEqual(a.add, b.add) && tagsEqual(a.remove, b.remove)
+}
+
+// Review conflicts individually. Save and discard can cover several images
+// only when the preview shows every edit, including after a batch is restored.
 export function editsForReview(blocked: readonly [string, PendingSidecarEdit][]) {
   const first = blocked[0]?.[1]
-  if (!first || first.conflict) return blocked.slice(0, 1)
+  if (!first || first.conflict || first.approved) return blocked.slice(0, 1)
   const { notes, tags, star } = first.fields
-  return blocked.filter(([, edit]) => edit.failed
-    && edit.fields.notes === notes && edit.fields.tags === tags && edit.fields.star === star)
+  return blocked.filter(([, edit]) => edit.failed && !edit.conflict && !edit.approved && edit.recovered === first.recovered
+    && edit.fields.notes === notes && edit.fields.star === star && sameTagEdit(edit.fields.tags, tags))
+}
+
+// Show the original value only when a draft would replace something.
+// A peer may have edited it since. The server still compares each baseline.
+export function previousValues(group: readonly [string, PendingSidecarEdit][]) {
+  const first = group[0]?.[1]
+  if (!first || first.conflict) return
+  const { fields } = first
+  type Before = PendingSidecarEdit['baseline']
+  function value(read: (baseline: Before) => string) {
+    const initial = read(first.baseline)
+    if (group.some(([, edit]) => read(edit.baseline) !== initial)) return null
+    return initial || undefined
+  }
+  return {
+    notes: fields.notes === undefined ? undefined : value(old => old?.notes ?? ''),
+    tags: Array.isArray(fields.tags) ? value(old => old?.tags?.join(', ') ?? '') : undefined,
+    rating: fields.star === undefined ? undefined : value(old => old?.star ? String(old.star) : ''),
+  }
 }
 
 export function buildSidecarDraft(sidecar: Annotation | undefined): SidecarDraft {
@@ -82,8 +110,12 @@ export function parseSidecarTags(value: string): string[] {
     .filter(Boolean)
 }
 
-export function pastedTagList(text: string, value: string, start: number, end: number): string {
-  const tags = [...new Set(parseSidecarTags(text))]
+export function pastedTagList(text: string, value: string, start: number, end: number): string | null {
+  const parsed = parseSidecarTags(text)
+  // Let the browser paste a single fragment or delimiter into a tag.
+  // Lists from another Inspector need the same boundaries as spreadsheet cells.
+  if (parsed.length < 2 && !/[\t\r\n]/.test(text)) return null
+  const tags = [...new Set(parsed)]
   if (!tags.length) return ''
   const before = value.slice(0, start)
   const after = value.slice(end)

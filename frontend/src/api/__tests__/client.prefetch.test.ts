@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../client'
-import { BlobLRUCache, fileCache, thumbCache } from '../../lib/blobCache'
+import { BlobLRUCache, fileCache, previewCache, thumbCache } from '../../lib/blobCache'
 import { mediaErrorFromUnknown } from '../../lib/mediaResourceState'
 import { getBrowseRequestBudgetSnapshot, resetBrowseRequestBudgetForTests, runWithRequestBudget } from '../requestBudget'
 
 function resetPrefetchTestState(): void {
   fileCache.clear()
+  previewCache.clear()
   thumbCache.clear()
   resetBrowseRequestBudgetForTests()
   vi.restoreAllMocks()
@@ -21,6 +22,31 @@ function requireAbortSignal(signal: AbortSignal | null): AbortSignal {
 describe('file prefetch api contract', () => {
   beforeEach(resetPrefetchTestState)
   afterEach(resetPrefetchTestState)
+
+  it('upgrades a compact thumbnail only once and keeps the sharper response on shrink', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('small', { headers: { 'X-Lenslet-Thumbnail': 'compact' } }))
+      .mockResolvedValueOnce(new Response('full'))
+    const path = '/small & large.jpg'
+    await api.prefetchThumb(path, undefined, true)
+    const small = await api.getThumb(path)
+    const large = await api.getThumb(path, undefined, 'prefetch', 'standard')
+    expect(await small.text()).toBe('small')
+    expect(await large.text()).toBe('full')
+    thumbCache.discard(path, small)
+    expect(await api.getThumb(path, undefined, 'visible', 'compact')).toBe(large)
+    expect(thumbCache.getTotalBytes()).toBe(large.size)
+    expect(fetch.mock.calls.map(([url]) => new URL(String(url), 'http://localhost').search)).toEqual([
+      '?path=%2Fsmall%20%26%20large.jpg&compact=1', '?path=%2Fsmall%20%26%20large.jpg',
+    ])
+  })
+
+  it('accepts a warm standard thumbnail in response to a compact request', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('warm'))
+    const blob = await api.getThumb('/a.jpg', undefined, 'visible', 'compact')
+    expect(await api.getThumb('/a.jpg', undefined, 'visible', 'standard')).toBe(blob)
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
 
   it('skips prefetch for non-viewer/non-compare contexts', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch')
@@ -46,6 +72,23 @@ describe('file prefetch api contract', () => {
     expect(fileCache.has('/b.jpg')).toBe(true)
   })
 
+  it('prioritizes a chosen photo and promotes its queued neighbor request without a second transfer', async () => {
+    const started: string[] = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+      started.push(new URL(String(url), 'http://localhost').searchParams.get('path')!)
+      return new Response('image')
+    })
+    const occupied = Array.from({ length: getBrowseRequestBudgetSnapshot().limits.file }, (_, i) =>
+      api.getFile(`/active-${i}.jpg`),
+    )
+    const near = api.prefetchFile('/near.jpg', 'viewer')
+    const far = api.prefetchFile('/far.jpg', 'viewer')
+    const selected = api.getFile('/selected.jpg')
+    const next = api.getFile('/near.jpg')
+    await Promise.all([...occupied, near, far, selected, next])
+    expect(started.slice(occupied.length)).toEqual(['/near.jpg', '/selected.jpg', '/far.jpg'])
+  })
+
   it('shares in-flight originals across prefetch, viewer and compare', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(new Blob(['image'])))
     const first = api.prefetchFile('/next.jpg', 'viewer')
@@ -54,6 +97,71 @@ describe('file prefetch api contract', () => {
     await Promise.all([first, other])
     expect(await (await file).text()).toBe('image')
     expect(fetchSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('shares a compressed transfer across hover, neighbors and viewer while keeping Download independent', async () => {
+    const read = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('compressed'))
+      .mockResolvedValueOnce(new Response('original'))
+    const path = '/large photo.jpg'
+    const neighbor = api.prefetchPreview(path)
+    const hover = api.getHoverPreview(path, 'standard')
+    const viewer = api.getPreview(path)
+    hover.abort?.()
+    await expect(hover.promise).rejects.toMatchObject({ name: 'AbortError' })
+    await neighbor
+    expect(await (await viewer).text()).toBe('compressed')
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(read.mock.calls[0]).toMatchObject([
+      '/preview?path=%2Flarge%20photo.jpg',
+      { redirect: 'error', headers: { 'x-lenslet-prefetch': 'viewer' } },
+    ])
+    expect(fileCache.has(path)).toBe(false)
+    expect(await (await api.getFile(path)).text()).toBe('original')
+    expect(await (await api.getPreview(path)).text()).toBe('compressed')
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(read.mock.calls[1][0]).toBe('/file?path=%2Flarge%20photo.jpg')
+  })
+
+  it('shares the fitted preview across a handoff and reuses a larger copy after a resize', async () => {
+    const read = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('compact'))
+      .mockResolvedValueOnce(new Response('standard'))
+    const path = '/large.png'
+    const warm = api.prefetchPreview(path, undefined, 'compact')
+    const hover = api.getHoverPreview(path, 'compact')
+    const first = api.getPreview(path, undefined, 'compact')
+    await warm
+    expect(await first).toBe(await hover.promise)
+    expect(await (await first).text()).toBe('compact')
+    const wide = await api.getPreview(path)
+    expect(await wide.text()).toBe('standard')
+    expect(await api.getPreview(path, undefined, 'compact')).toBe(wide)
+    expect(read.mock.calls.map(([url]) => url)).toEqual([
+      '/preview?path=%2Flarge.png&edge=1280', '/preview?path=%2Flarge.png',
+    ])
+    expect(fileCache.has(path)).toBe(false)
+  })
+
+  it('shares active no-store reads without retaining previews, thumbnails or originals', async () => {
+    const read = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response('photo', { headers: { 'cache-control': 'private, No-Store' } }),
+    )
+    const path = '/restricted.jpg'
+    for (const get of [api.getPreview, api.getThumb, api.getFile]) {
+      const [a, b] = await Promise.all([get(path), get(path)])
+      expect(a).toBe(b)
+      expect(await get(path)).not.toBe(a)
+    }
+    expect(read).toHaveBeenCalledTimes(6)
+    await api.prefetchPreview(path)
+    await api.prefetchFile(path, 'viewer')
+    api.prefetchThumb(path)
+    await Promise.resolve()
+    expect(read).toHaveBeenCalledTimes(6)
+    previewCache.evictPrefix(path)
+    await api.prefetchPreview(path)
+    expect(read).toHaveBeenCalledTimes(7)
   })
 
   it('never caches a stale image column response or blocks the replacement', async () => {
@@ -65,14 +173,16 @@ describe('file prefetch api contract', () => {
     await api.prefetchFile(path, 'viewer')
     await expect(api.getHoverPreview(path).promise).rejects.toMatchObject({ status: 409 })
     await expect(api.getThumb(path)).rejects.toMatchObject({ status: 409 })
+    await expect(api.getPreview(path)).rejects.toMatchObject({ status: 409 })
     expect(fileCache.has(path)).toBe(false)
     expect(thumbCache.has(path)).toBe(false)
+    expect(previewCache.has(path)).toBe(false)
     read.mockImplementation(async () => new Response('replacement'))
     const file = await api.getFile(path)
     expect(await file.text()).toBe('replacement')
     expect(await api.getHoverPreview(path).promise).toBe(file)
     expect(await (await api.getThumb(path)).text()).toBe('replacement')
-    expect(read).toHaveBeenCalledTimes(6)
+    expect(read).toHaveBeenCalledTimes(7)
   })
 
   it.each(['compare', 'download'])('keeps a shared %s and cached hover when Viewer leaves', async (owner) => {
@@ -146,8 +256,25 @@ describe('blob cache promise contract', () => {
     const preload = cache.prefetch('a', () => Promise.reject(new Error('offline')))
     await expect(cache.getOrFetch('a', async () => new Blob())).rejects.toThrow('offline')
     await expect(preload).resolves.toBeUndefined()
+  })
+
+  it('skips repeat speculation after a size underestimate but permits a requested read', async () => {
+    const cache = new BlobLRUCache(12)
     await cache.prefetch('a', async () => new Blob(['oversize']), { cacheLimit: 3 })
     expect(cache.has('a')).toBe(false)
+    const read = vi.fn(async () => new Blob(['visible']))
+    await cache.prefetch('a', read)
+    expect(read).not.toHaveBeenCalled()
+    await cache.getOrFetch('a', read)
+    expect(read).toHaveBeenCalledOnce()
+    expect(cache.canPrefetch('a')).toBe(true)
+    expect(cache.getTotalBytes()).toBe(7)
+
+    cache.set('a', new Blob(['much too large to store']))
+    expect(cache.getTotalBytes()).toBe(0)
+    expect(cache.canPrefetch('a')).toBe(false)
+    cache.evictPrefix('/a')
+    expect(cache.canPrefetch('a')).toBe(true)
   })
 
   it('never resurrects an evicted file or untracks its replacement on late completion', async () => {
@@ -198,7 +325,41 @@ describe('thumb prefetch api contract', () => {
   beforeEach(resetPrefetchTestState)
   afterEach(resetPrefetchTestState)
 
-  it('gives the latest focused thumbnail the next slot without restarting a shared download', async () => {
+  it('marks only the current same-origin grid destination at dispatch', async () => {
+    vi.stubGlobal('window', { location: new URL('https://gallery.test') })
+    vi.stubEnv('VITE_API_BASE', '')
+    try {
+      const marked: string[] = []
+      const read = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+        if (new Headers(init?.headers).get('x-lenslet-focus') === '1') {
+          expect(init?.mode).toBe('same-origin')
+          marked.push(new URL(String(url), window.location.origin).searchParams.get('path')!)
+        } else {
+          expect(init?.mode).toBeUndefined()
+        }
+        return new Response('image')
+      })
+      const { thumb: limit } = getBrowseRequestBudgetSnapshot().limits
+      const busy = Array.from({ length: limit }, (_, i) => api.getThumb(`/active-${i}.jpg`))
+      const previous = api.getThumb('/previous.jpg', undefined, 'demand')
+      const next = api.getThumb('/next.jpg', undefined, 'visible')
+      thumbCache.setPriority('/previous.jpg', 'visible')
+      thumbCache.setPriority('/next.jpg', 'demand')
+      await Promise.all([...busy, previous, next, api.getThumb('/next.jpg', undefined, 'demand')])
+      expect(read).toHaveBeenCalledTimes(limit + 2)
+      await api.prefetchThumb('/idle.jpg')
+      await api.getThumb('/focused.jpg', undefined, 'demand')
+      vi.stubEnv('VITE_API_BASE', 'https://api.other.test')
+      await api.getThumb('/remote.jpg', undefined, 'demand')
+      expect(read).toHaveBeenLastCalledWith('https://api.other.test/thumb?path=%2Fremote.jpg', expect.anything())
+      expect(marked).toEqual(['/next.jpg', '/focused.jpg'])
+    } finally {
+      vi.unstubAllGlobals()
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('keeps focus first as visible and spare rows trade places without restarting shared downloads', async () => {
     const started: string[] = []
     vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
       started.push(new URL(String(url), 'http://localhost').searchParams.get('path')!)
@@ -206,12 +367,24 @@ describe('thumb prefetch api contract', () => {
     })
     const { thumb: limit } = getBrowseRequestBudgetSnapshot().limits
     const occupied = Array.from({ length: limit }, (_, i) => api.getThumb(`/active-${i}.jpg`))
+    const previous = api.getThumb('/previous.jpg')
+    const external = api.getThumb('/external.jpg')
     const row = ['/first.jpg', '/second.jpg', '/third.jpg'].map(path => api.getThumb(path, undefined, 'visible'))
+    const spare = ['/entering.jpg', '/ahead.jpg'].map(path => api.getThumb(path, undefined, 'prefetch'))
+    const neighbor = api.getThumb('/entering.jpg', undefined, 'prefetch')
     const inspector = api.getThumb('/second.jpg')
+    // The previous focus and Inspector photo leave the viewport together.
+    thumbCache.setPriority('/previous.jpg', 'prefetch')
+    thumbCache.setPriority('/second.jpg', 'prefetch')
+    // Scroll notifications can precede the new row subscribing.
+    thumbCache.prioritize('/external.jpg', 'visible')
+    thumbCache.prioritize('/entering.jpg', 'visible')
     thumbCache.prioritize('/third.jpg')
     expect(started).toHaveLength(limit)
-    await Promise.all([...occupied, ...row, inspector])
-    expect(started.slice(limit)).toEqual(['/third.jpg', '/second.jpg', '/first.jpg'])
+    await Promise.all([...occupied, previous, external, ...row, ...spare, neighbor, inspector])
+    expect(started.slice(limit)).toEqual([
+      '/third.jpg', '/second.jpg', '/external.jpg', '/entering.jpg', '/first.jpg', '/ahead.jpg', '/previous.jpg',
+    ])
     expect(getBrowseRequestBudgetSnapshot().peakInflight.thumb).toBe(limit)
   })
 
@@ -281,10 +454,11 @@ describe('thumb prefetch api contract', () => {
       new Response(new Blob([new Uint8Array([7, 8, 9])]), { status: 200, headers: { 'content-type': 'image/webp' } }),
     )
 
-    api.prefetchThumb('/thumb-ok.webp')
-    await Promise.resolve()
+    await api.prefetchThumb('/thumb-ok.webp')
 
     expect(fetchSpy).toHaveBeenCalledTimes(1)
+    expect(fetchSpy.mock.calls[0][1]?.priority).toBe('low')
+    expect(thumbCache.has('/thumb-ok.webp')).toBe(true)
     expect(String(fetchSpy.mock.calls[0][0])).toContain('/thumb?path=%2Fthumb-ok.webp')
   })
 
@@ -339,6 +513,61 @@ describe('thumb prefetch api contract', () => {
     expect(blob.size).toBe(4)
     expect(fetchSpy).not.toHaveBeenCalled()
     expect(request.abort).toBeUndefined()
+  })
+
+  it.each([
+    { phase: 'pending', restricted: false },
+    { phase: 'complete', restricted: false },
+    { phase: 'pending', restricted: true },
+    { phase: 'complete', restricted: true },
+  ])('hands a $phase original to the viewer on activation (no-store: $restricted)', async ({ phase, restricted }) => {
+    const read = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('photo', {
+      headers: { 'cache-control': restricted ? 'no-store' : 'private' },
+    }))
+    const path = '/active.jpg'
+    const hover = api.getHoverPreview(path)
+    if (phase === 'complete') await hover.promise
+    expect(fileCache.has(path)).toBe(false)
+    const shared = phase === 'pending' || !restricted
+    hover.claimForViewer?.()
+    hover.abort?.() // The grid can disappear before the viewer mounts in the same commit.
+    expect(fileCache.hasHandoff(path)).toBe(shared)
+    const viewer = api.getFile(path)
+    expect(fileCache.hasHandoff(path)).toBe(false)
+    const [a, b] = await Promise.all([hover.promise, viewer])
+    expect(a === b).toBe(shared)
+    expect(read).toHaveBeenCalledTimes(shared ? 1 : 2)
+    expect(fileCache.has(path)).toBe(!restricted)
+  })
+
+  it('keeps ordinary proxy reads and retired handoffs out of the next direct visit', async () => {
+    const path = '/direct.jpg'
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('photo'))
+    const hover = api.getHoverPreview(path)
+    hover.claimForViewer?.()
+    fileCache.clear()
+    expect(fileCache.hasHandoff(path)).toBe(false)
+    await expect(hover.promise).rejects.toMatchObject({ name: 'AbortError' })
+    const ordinary = api.getFile(path)
+    expect(fileCache.hasHandoff(path)).toBe(false)
+    await ordinary
+    expect(fileCache.hasHandoff(path)).toBe(false)
+  })
+
+  it('releases an activated hover if the viewer closes during the transfer', async () => {
+    const read = vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise(() => {}))
+    const path = '/abandoned.jpg'
+    const hover = api.getHoverPreview(path)
+    hover.claimForViewer?.()
+    const viewer = new AbortController()
+    const current = api.getFile(path, viewer.signal)
+    hover.abort?.()
+    viewer.abort()
+    await expect(current).rejects.toMatchObject({ name: 'AbortError' })
+    await expect(hover.promise).rejects.toMatchObject({ name: 'AbortError' })
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(read.mock.calls[0][1]?.signal?.aborted).toBe(true)
+    expect(fileCache.has(path)).toBe(false)
   })
 
   it('aborts uncached hover file requests without writing to shared caches', async () => {

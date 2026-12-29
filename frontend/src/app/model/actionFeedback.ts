@@ -1,7 +1,12 @@
 export type ActionFeedback = {
   kind: 'status' | 'error'
   message: string
-  onReview?: () => void
+  shortMessage?: string
+  recovery?: { label: string; run: () => void }
+}
+
+export function retryFeedback(message: string, run: () => void): ActionFeedback {
+  return { kind: 'error', message, recovery: { label: 'Retry', run } }
 }
 
 function errorMessage(error: unknown): string | null {
@@ -19,6 +24,5 @@ export function buildActionErrorMessage(action: string, error: unknown): string 
   if (detail === 'Failed to fetch' || detail === 'Load failed') {
     return `${action}. Check the connection and try again.`
   }
-  if (/^HTTP \d+ for /.test(detail)) return action
   return `${action}. ${detail}`
 }

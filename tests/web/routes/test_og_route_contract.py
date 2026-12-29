@@ -42,6 +42,7 @@ def test_cached_og_preview_follows_the_folder_and_active_image_column(tmp_path: 
             {"path": "Album /photo.png", "original": "blue.png", "alternate": "red.png"},
         ],
         options=TableAppOptions(
+            trusted_write_origins=("http://test",),
             base_dir=str(tmp_path),
             workspace=Workspace.for_dataset(str(tmp_path), True),
             source_column="original",
@@ -52,7 +53,7 @@ def test_cached_og_preview_follows_the_folder_and_active_image_column(tmp_path: 
 
     async def check() -> None:
         async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test",
+            transport=httpx.ASGITransport(app=app), base_url="http://test", headers={"Origin": "http://test"},
         ) as client:
             for column, channel in (("original", 0), ("alternate", 2), ("original", 0)):
                 switch = await client.post("/table/source-column", json={"source_column": column})

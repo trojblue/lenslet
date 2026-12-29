@@ -1,3 +1,4 @@
+import { gridScrollTop } from './gridScroll'
 import { flatLayout } from './layouts'
 import { computeAdaptiveRows } from './adaptive'
 import type { BrowseItemPayload, ViewMode } from '../../../lib/types'
@@ -76,5 +77,5 @@ export function getGridHeight(layout: VirtualGridLayout, metrics: ReturnType<typ
 export function getRevealViewport(grid: HTMLElement, viewportHeight = grid.clientHeight) {
   // Row offsets start below the padding and already include a trailing gap.
   const inset = Number.parseFloat(getComputedStyle(grid).paddingTop) || 0
-  return { scrollTop: grid.scrollTop, clientHeight: viewportHeight - inset }
+  return { scrollTop: gridScrollTop(grid), clientHeight: viewportHeight - inset }
 }

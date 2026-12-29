@@ -9,12 +9,12 @@ type Props = {
   label?: string
   title?: string
 } & (
-  | { percent: number | null; readout?: never; detail?: never }
-  | { readout: string | null; detail?: string; percent?: never }
+  | { percent: number | null; preview?: boolean; readout?: never; detail?: never }
+  | { readout: string | null; detail?: string; percent?: never; preview?: never }
 )
 
 export default function FitImageButton({
-  percent, readout, detail, onFit, label = 'Fit image to window', title = label,
+  percent, readout, preview, detail, onFit, label = 'Fit image to window', title = label,
 }: Props) {
   const id = useId()
   const [dismissed, setDismissed] = useState(false)
@@ -30,7 +30,8 @@ export default function FitImageButton({
   useEffect(() => () => press.destroy(), [press])
   const value = percent == null ? readout : `${Math.round(percent)}%`
   const unavailable = value == null
-  const hint = detail ? `${detail} ${shortcuts}` : shortcuts
+  const description = preview ? '1:1 shows preview pixels. Downloads use the original.' : detail
+  const hint = description ? `${description} ${shortcuts}` : shortcuts
   return (
     <>
       <button
@@ -59,11 +60,14 @@ export default function FitImageButton({
         aria-describedby={unavailable ? undefined : `${id}-shortcuts`}
       >
         <Scan size={16} aria-hidden />
-        <span id={`${id}-value`}>{value ?? '—'}</span>
+        <span id={`${id}-value`}>
+          {preview && <span className="media-preview-label">Preview </span>}
+          {value ?? '—'}
+        </span>
       </button>
       <span className="media-fit-hint" role="tooltip" id={`${id}-shortcuts`}
         data-held={held || undefined} hidden={unavailable || (dismissed && !held)}>
-        {detail && <span className="block">{detail} </span>}
+        {description && <span className="block">{description} </span>}
         {held ? `Tap to ${title.toLowerCase()}. Pinch to zoom.` : shortcuts}
       </span>
     </>

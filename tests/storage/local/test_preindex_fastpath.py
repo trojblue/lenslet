@@ -224,3 +224,97 @@ def test_preindex_skips_corrupt_images_and_reports_examples(
     cached_output = capsys.readouterr().out
     assert "[lenslet] Preindex skipped 1 unreadable/corrupt image(s)." in cached_output
     assert "bad.jpg" in cached_output
+
+
+def _open_directory(root: Path, workspace: Workspace) -> TableStorage:
+    storage, _, _ = local_app.ensure_preindex_storage(
+        str(root), workspace, thumb_size=256, thumb_quality=70, skip_dimension_probe=False,
+    )
+    assert storage is not None
+    return storage
+
+
+def test_preindex_refresh_reads_only_new_or_replaced_images(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "photos"
+    workspace = Workspace(root=tmp_path / "workspace", can_write=True)
+    _make_image(root / "keep.jpg")
+    target = root / "photo.png"
+    probed: list[str] = []
+    probe = preindex._probe_dimensions
+
+    def observe(path: Path) -> tuple[tuple[int, int] | None, str | None]:
+        probed.append(path.name)
+        return probe(path)
+
+    def replace_photo(color: str) -> None:
+        replacement = tmp_path / "next.png"
+        Image.new("RGB", (8, 8), color).save(replacement, compress_level=0)
+        stamp = 1_700_000_000_000_000_000
+        os.utime(replacement, ns=(stamp, stamp))
+        if target.exists():
+            assert target.stat().st_size == replacement.stat().st_size
+        os.replace(replacement, target)
+
+    monkeypatch.setattr(preindex, "_probe_dimensions", observe)
+    replace_photo("red")
+    before = _open_directory(root, workspace)
+    assert probed == ["keep.jpg", "photo.png"]
+    probed.clear()
+    warm = _open_directory(root, workspace)
+    assert warm.browse_cache_signature() == before.browse_cache_signature()
+    assert probed == []
+
+    replace_photo("blue")
+    changed = _open_directory(root, workspace)
+    assert changed.browse_cache_signature() != before.browse_cache_signature()
+    assert probed == ["photo.png"]
+    probed.clear()
+    target.unlink()
+    _make_image(root / "first.jpg")
+    (root / "bad.jpg").write_bytes(b"damaged")
+    moved = _open_directory(root, workspace)
+    assert probed == ["bad.jpg", "first.jpg"]
+    assert moved.row_index_map() == {0: "first.jpg", 1: "keep.jpg"}
+    assert moved.get_dimensions("/keep.jpg") == (12, 9)
+
+
+def test_preindex_rechecks_directory_replaced_by_symlink_during_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "photos"
+    workspace = Workspace(root=tmp_path / "workspace", can_write=True)
+    _make_image(root / "keep.jpg")
+    _make_image(root / "shots" / "frame.jpg")
+    _make_image(tmp_path / "outside" / "frame.jpg")
+    original = local_app.ensure_local_preindex
+
+    def swap_directory(path: Path, launch_workspace: Workspace) -> preindex.PreindexResult | None:
+        result = original(path, launch_workspace)
+        (root / "shots").rename(tmp_path / "old")
+        (root / "shots").symlink_to(tmp_path / "outside", target_is_directory=True)
+        return result
+
+    monkeypatch.setattr(local_app, "ensure_local_preindex", swap_directory)
+    storage = _open_directory(root, workspace)
+    assert storage.row_index_map() == {0: "keep.jpg"}
+
+
+@pytest.mark.parametrize("wrong_source", ["../outside.jpg", "_linked.jpg"])
+def test_preindex_fingerprint_cannot_authorize_a_different_path(tmp_path: Path, wrong_source: str) -> None:
+    root = tmp_path / "photos"
+    workspace = Workspace(root=tmp_path / "workspace", can_write=True)
+    _make_image(root / "a.jpg")
+    _make_image(root / "b.jpg")
+    _make_image(tmp_path / "outside.jpg")
+    (root / "_linked.jpg").symlink_to(tmp_path / "outside.jpg")
+    result = ensure_local_preindex(root, workspace)
+    assert result is not None
+    path = result.paths.parquet_path
+    with pq.ParquetFile(path) as source:
+        table = source.read()
+    sources = pa.array([wrong_source, "b.jpg"])
+    pq.write_table(table.set_column(table.schema.get_field_index("source"), "source", sources), path)
+    storage = _open_directory(root, workspace)
+    assert storage.row_index_map() == {1: "b.jpg"}

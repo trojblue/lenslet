@@ -1,0 +1,22 @@
+.compact-label {
+  display: inline-flex;
+  width: max-content;
+  max-width: 100%;
+  vertical-align: top;
+  white-space: pre;
+}
+.compact-label > [data-text] {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.compact-label > [data-text]::before { content: attr(data-text); }
+.compact-label-key { flex: none; max-width: calc(100% - 1em); }
+
+/* Give the shorter side its natural width. Only trim both ends when
+   neither can fit beside the distinguishing word. */
+.compact-label[data-keep="start"] > :last-child:not(.compact-label-key),
+.compact-label[data-keep="end"] > .sr-only + span {
+  flex: 1 1 0;
+  min-width: min(1em, 20%);
+}

@@ -4,11 +4,14 @@ import asyncio
 import logging
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 from PIL import Image
+from starlette.requests import ClientDisconnect
+from starlette.types import Message
 
 from lenslet.media_errors import (
     MediaDecodeError,
@@ -22,7 +25,7 @@ from lenslet.web.app.factory import create_app_from_storage
 from lenslet.web.media import file_response, thumb_response_async
 from lenslet.web.thumbs import ThumbnailScheduler
 from lenslet.storage.memory import MemoryStorage
-from lenslet.storage.source.media import MediaReadService
+from lenslet.storage.source.media import HTTP_STREAM_MAX_BYTES, MediaReadService
 from lenslet.storage.table import TableStorage, TableStorageOptions
 
 
@@ -172,20 +175,67 @@ def test_source_backed_load_dimensions_maps_decode_failure_to_decode_error(
         storage.load_dimensions("/gallery/sample.jpg")
 
 
-def test_thumb_route_maps_decode_failures_to_422(tmp_path: Path, monkeypatch) -> None:
-    _make_image(tmp_path / "gallery" / "sample.jpg")
+@pytest.mark.parametrize("oversized", [False, True])
+def test_thumb_route_maps_decode_failures_to_422(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, oversized: bool,
+) -> None:
+    photo = tmp_path / "gallery" / "sample.jpg"
+    if oversized:
+        _make_image(photo)
+        monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 16)
+    else:
+        photo.parent.mkdir()
+        photo.write_bytes(b"corrupt image")
     storage = MemoryStorage(str(tmp_path))
-
-    def _raise(_path: str) -> bytes:
-        raise MediaDecodeError("/gallery/sample.jpg", "corrupt payload")
-
-    monkeypatch.setattr(storage, "get_or_build_thumbnail", _raise)
 
     with TestClient(create_app_from_storage(storage)) as client:
         response = client.get("/thumb", params={"path": "/gallery/sample.jpg"})
 
     assert response.status_code == 422
     assert response.json()["detail"] == "failed to decode source image"
+
+
+def test_oversized_remote_image_fails_before_the_first_byte_but_honors_ranges() -> None:
+    size = HTTP_STREAM_MAX_BYTES + 1
+    responses: list[httpx.Response] = []
+
+    def fetch(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("range") == "bytes=0-7":
+            response = httpx.Response(
+                206, headers={"Content-Length": "8", "Content-Range": f"bytes 0-7/{size}"},
+                stream=httpx.ByteStream(b"12345678"),
+            )
+        else:
+            response = httpx.Response(
+                200, headers={"Content-Length": str(size)}, stream=httpx.ByteStream(b"unexpected"),
+            )
+        responses.append(response)
+        return response
+
+    storage = TableStorage(
+        [{"path": "photo.jpg", "source": "https://images.example.test/photo.jpg"}],
+        options=TableStorageOptions(source_column="source", path_column="path", skip_dimension_probe=True),
+    )
+    app = create_app_from_storage(storage)
+
+    async def check() -> None:
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            params = {"path": "/photo.jpg"}
+            for endpoint in ("/file", "/thumb", "/preview", "/metadata"):
+                result = await client.get(endpoint, params=params)
+                assert result.status_code == 413
+                assert result.json()["detail"] == "remote image exceeds the 512 MiB download limit"
+                assert responses[-1].is_closed and not responses[-1].is_stream_consumed
+            part = await client.get("/file", params=params, headers={"Range": "bytes=0-7"})
+            assert part.status_code == 206
+            assert part.headers["content-range"] == f"bytes 0-7/{size}"
+            assert part.content == b"12345678"
+
+    with httpx.Client(transport=httpx.MockTransport(fetch)) as upstream:
+        storage._media_reads._clients.http = upstream
+        asyncio.run(check())
 
 
 def test_file_response_maps_remote_permission_failure_to_403() -> None:
@@ -269,7 +319,12 @@ async def _collect_streaming_response(response: StreamingResponse) -> bytes:
 
 @pytest.mark.parametrize(
     ("upstream_cache", "expected_cache"),
-    [("public, max-age=3600", "private, no-cache"), ("no-store", "no-store")],
+    [
+        ("public, immutable", "private, no-cache"),
+        ("public, max-age=3600", "no-store"),
+        ("no-cache, max-age=0, must-revalidate", "no-store"),
+        ("no-store", "no-store"),
+    ],
 )
 def test_file_response_streams_remote_original_without_read_bytes(
     upstream_cache: str, expected_cache: str,
@@ -330,6 +385,34 @@ def test_file_response_streams_remote_original_without_read_bytes(
     assert storage.range_header == "bytes=0-10"
     assert asyncio.run(_collect_streaming_response(response)) == b"remote-bytes"
     assert storage.stream.closed is True
+
+
+@pytest.mark.parametrize("disconnect_at", ["http.response.start", "http.response.body"])
+def test_file_response_closes_upstream_on_downstream_disconnect(disconnect_at: str) -> None:
+    storage = TableStorage(
+        [{"path": "a.jpg", "source": "https://fixture.test/a.jpg"}],
+        options=TableStorageOptions(source_column="source", path_column="path", skip_dimension_probe=True),
+    )
+    upstream = httpx.Response(200, stream=httpx.ByteStream(b"x" * (256 * 1024)))
+
+    async def send(message: Message) -> None:
+        if message["type"] == disconnect_at:
+            raise OSError("client disconnected")
+
+    async def receive() -> Message:
+        return {"type": "http.disconnect"}
+
+    async def check() -> None:
+        response = file_response(storage, "/a.jpg")
+        assert not upstream.is_closed
+        with pytest.raises(ClientDisconnect):
+            await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+        # The iterator can still be reachable here. Cleanup must not wait for GC.
+        assert upstream.is_closed
+
+    with httpx.Client(transport=httpx.MockTransport(lambda request: upstream)) as client:
+        storage._media_reads._clients.http = client
+        asyncio.run(check())
 
 
 def test_metadata_response_maps_remote_permission_failure_to_403() -> None:

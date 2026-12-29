@@ -1,0 +1,12 @@
+[build-system]
+requires = ["maturin==1.17.3"]
+build-backend = "maturin"
+
+[project]
+name = "lenslet-png"
+requires-python = ">=3.10,<3.14"
+description = "Optional RGB8 PNG decoder for Lenslet"
+dynamic = ["version"]
+
+[tool.maturin]
+locked = true

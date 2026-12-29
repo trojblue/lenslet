@@ -8,6 +8,8 @@ export type LabelPersistenceSnapshot = {
   state: 'saved' | 'saving' | 'failed'
   pendingCount: number
   bootEpoch: string | null
+  durableEventId: number
+  restored: ReadonlyMap<string, number>
   error: string | null
 }
 
@@ -46,8 +48,24 @@ export class LabelPersistenceTracker {
   private readonly listeners = new Set<(snapshot: LabelPersistenceSnapshot) => void>()
   private bootEpoch: string | null = null
   private durableEventId = 0
+  private workspacePending = 0
+  private restored: ReadonlyMap<string, number> = new Map()
   private error: string | null = null
   private repairSequence = 0
+
+  // A reload can interrupt the wait between a local PATCH and its durable
+  // watermark. Restore the wait, never the write. A new epoch will request
+  // the same path repair as a restart while the tab stayed open.
+  restorePending(path: string, epoch: string, eventId: number | null): void {
+    if (this.bootEpoch === null) this.bootEpoch = epoch
+    if (this.bootEpoch !== epoch) this.addRepair(path)
+    else if (eventId === null) this.uncertain.set(path, epoch)
+    else if (eventId > this.durableEventId) {
+      const identity = { boot_epoch: epoch, event_id: eventId }
+      this.pending.set(identityKey(identity), { path, identity })
+    }
+    this.notify()
+  }
 
   observeMutation(path: string, response: SidecarMutationResponse): void {
     const accepted = response.accepted_event
@@ -126,9 +144,22 @@ export class LabelPersistenceTracker {
       this.pending.clear()
       this.uncertain.clear()
       this.durableEventId = 0
+      this.workspacePending = 0
+      this.restored = new Map()
+    }
+    // Only /sync/state attests to the records re-synced at startup.
+    // Neither a live watermark nor a photo revision spans server boots.
+    if (source === 'sync' && status.restored_watermarks) {
+      this.restored = new Map(status.restored_watermarks.map(entry => [entry.boot_epoch, entry.event_id]))
     }
     this.bootEpoch = status.boot_epoch
-    this.durableEventId = Math.max(this.durableEventId, status.durable_watermark.event_id)
+    // A new tab can read annotations whose events predate its replay cursor.
+    // Only a current writer report can describe that batch. It gives us no
+    // paths to recover if the server restarts.
+    if (status.durable_watermark.event_id >= this.durableEventId) {
+      this.durableEventId = status.durable_watermark.event_id
+      this.workspacePending = status.enabled ? status.pending_count : 0
+    }
     for (const [key, pending] of this.pending) {
       if (pending.identity.boot_epoch !== status.boot_epoch) {
         this.addRepair(pending.path)
@@ -167,14 +198,14 @@ export class LabelPersistenceTracker {
   }
 
   snapshot(): LabelPersistenceSnapshot {
+    // The writer's count and our observed events can cover the same edits.
+    const pendingCount = Math.max(this.workspacePending, this.pending.size + this.uncertain.size) + this.repairs.size
     return {
-      state: this.error
-        ? 'failed'
-        : this.pending.size > 0 || this.uncertain.size > 0 || this.repairs.size > 0
-          ? 'saving'
-          : 'saved',
-      pendingCount: this.pending.size + this.uncertain.size + this.repairs.size,
+      state: this.error ? 'failed' : pendingCount ? 'saving' : 'saved',
+      pendingCount,
       bootEpoch: this.bootEpoch,
+      durableEventId: this.durableEventId,
+      restored: this.restored,
       error: this.error,
     }
   }
@@ -191,6 +222,8 @@ export class LabelPersistenceTracker {
     this.repairs.clear()
     this.bootEpoch = null
     this.durableEventId = 0
+    this.workspacePending = 0
+    this.restored = new Map()
     this.error = null
     this.repairSequence = 0
     this.retiredEpochs.clear()

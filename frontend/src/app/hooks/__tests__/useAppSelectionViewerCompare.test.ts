@@ -8,7 +8,9 @@ import {
   resolveSelectionOrderedItems,
   resolveScopeBoundaryViewerPath,
   resolveViewerGridRestorePath,
+  resolveViewerRange,
   extendViewerOrder,
+  viewerOrderEdits,
 } from '../useAppSelectionViewerCompare'
 import type { BrowseItemPayload } from '../../../lib/types'
 import { indexBrowseItems } from '../../model/browseEntityStore'
@@ -55,6 +57,27 @@ describe('useAppSelectionViewerCompare guards', () => {
     expect(extendViewerOrder({ ...visit, paths: ['b', 'd'] }, ['f'], 1)).toBeNull()
   })
 
+  it('preserves absolute positions through real prepends and freezes when an unseen page changes', () => {
+    const paths = ['c', 'd', 'e']
+    const visit = { paths, revision: 1, range: { offset: 2, total: 8 } }
+    const grown = ['b', ...paths, 'f']
+    expect(extendViewerOrder(visit, grown, 1, { offset: 1, total: 8 })).toBe(grown)
+    const pinned = { ...visit, range: { ...visit.range, generation: 'original' } }
+    const moved = { offset: 2, total: 8, generation: 'reordered' }
+    // An edit on a previous page can preserve this entire window.
+    expect(extendViewerOrder(pinned, paths, 1, moved)).toBeNull()
+    expect(extendViewerOrder(pinned, grown, 1, { ...moved, offset: 1 })).toBeNull()
+    expect(extendViewerOrder(pinned, paths, 1, pinned.range)).toBe(paths)
+    expect(extendViewerOrder(visit, paths, 1, { offset: 2, total: 7 })).toBeNull()
+    expect(extendViewerOrder(visit, [...paths], 1, { offset: 1, total: 7 })).toBeNull()
+    expect(extendViewerOrder(visit, grown, 1, { offset: 0, total: 8 })).toBeNull()
+    const rated = { ...visit, excludedByRating: new Set(['d']) }
+    const page = ['b', 'c', 'e', 'f']
+    expect(extendViewerOrder(rated, page, 1, { offset: 1, total: 7 })).toEqual(grown)
+    expect(extendViewerOrder(rated, page, 1, { offset: 1, total: 6 })).toBeNull()
+    expect(extendViewerOrder(visit, ['d', 'e'], 1, { offset: 3, total: 8 })).toBe(paths)
+  })
+
   it('can page again after undo pushes a visited neighbor out of the loaded window', () => {
     const paths = ['a', 'b', 'c', 'd']
     const restored = { paths, revision: 1 }
@@ -63,6 +86,59 @@ describe('useAppSelectionViewerCompare guards', () => {
     expect(extendViewerOrder(restored, ['a', 'c', 'd'], 1)).toBeNull()
     expect(extendViewerOrder(restored, ['a', 'b', 'c', 'e'], 1)).toBeNull()
     expect(extendViewerOrder(restored, [...paths, 'e'], 1)).toEqual([...paths, 'e'])
+  })
+
+  it('accepts each local removal once, even if the gallery projects it before the new order arrives', () => {
+    const paths = ['a', 'b', 'c']
+    const range = { offset: 0, total: 8, generation: 'original' }
+    const visit = { paths, revision: 1, range, excludedByRating: new Set(['b']) }
+    const projection = { ...range, total: 7 }
+    const projected = extendViewerOrder(visit, ['a', 'c'], 1, projection)
+    expect(projected).toBe(paths)
+    expect(resolveViewerRange(visit, projected, projection)).toBe(range)
+
+    const refreshed = { ...projection, generation: 'rated' }
+    expect(viewerOrderEdits(visit)).toEqual([{ index: 1, path: 'b', insert: true }])
+    const next = extendViewerOrder(visit, ['a', 'c', 'd'], 1, refreshed)!
+    expect(next).toEqual([...paths, 'd'])
+    const rated = { ...visit, paths: next, range: resolveViewerRange(visit, next, refreshed) }
+    const peer = { ...refreshed, generation: 'peer' }
+    expect(extendViewerOrder(rated, ['a', 'c', 'd'], 1, peer)).toBeNull()
+    expect(extendViewerOrder(rated, ['a', 'c', 'd', 'f'], 1, peer)).toBeNull()
+    expect(extendViewerOrder(rated, ['a', 'c', 'd', 'e'], 1, refreshed)).toEqual([...next, 'e'])
+
+    const twice = { ...rated, excludedByRating: new Set(['b', 'c']) }
+    const again = { ...refreshed, total: 6, generation: 'twice' }
+    const same = extendViewerOrder(twice, ['a', 'd'], 1, again)
+    expect(same).toBe(next)
+    const confirmed = { ...twice, range: resolveViewerRange(twice, same, again) }
+    expect(extendViewerOrder(confirmed, ['a', 'd'], 1, { ...again, generation: 'peer' })).toBeNull()
+    const undo = { ...confirmed, excludedByRating: new Set<string>() }
+    expect(viewerOrderEdits(undo)).toEqual([
+      { index: 1, path: 'b', insert: false },
+      { index: 2, path: 'c', insert: false },
+    ])
+    const restored = extendViewerOrder(undo, ['a', 'b', 'c'], 1, range)
+    expect(restored).toBe(next)
+    const original = { ...undo, range: resolveViewerRange(undo, restored, range) }
+    expect(extendViewerOrder(original, [...next, 'e'], 1, range)).toEqual([...next, 'e'])
+    expect(extendViewerOrder(original, next, 1, { ...range, generation: 'peer' })).toBeNull()
+  })
+
+  it('distinguishes a simultaneous undo and removal from a peer reorder with the same total', () => {
+    const paths = ['a', 'b', 'c']
+    const range = { offset: 0, total: 9, generation: 'rated', confirmedExclusions: new Set(['b']) }
+    const visit = { paths, revision: 1, range, excludedByRating: new Set(['b']) }
+    const page = { offset: 0, total: 8, generation: 'updated' }
+    expect(extendViewerOrder(visit, ['a', 'c'], 1, page)).toBeNull()
+    const swapped = { ...visit, excludedByRating: new Set(['c']) }
+    expect(viewerOrderEdits({ ...swapped, range: { ...range, offset: 4 } })).toEqual([
+      { index: 5, path: 'b', insert: false },
+      { index: 6, path: 'c', insert: true },
+    ])
+    expect(extendViewerOrder(swapped, ['a', 'b'], 1, page)).toBe(paths)
+    expect(extendViewerOrder(swapped, ['a', 'b'], 2, page)).toBeNull()
+    expect(extendViewerOrder(swapped, ['a', 'c'], 1, page)).toBeNull()
   })
 
   it('resolves compare/selection items in selected path order', () => {
@@ -132,10 +208,10 @@ describe('useAppSelectionViewerCompare guards', () => {
   it('resolves fullscreen next and previous from the supplied sorted path order', () => {
     const metricSortedPaths = ['/images/high.png', '/images/mid.png', '/images/low.png']
 
-    expect(resolveAdjacentImagePath(metricSortedPaths, '/images/mid.png', 1)).toBe('/images/low.png')
-    expect(resolveAdjacentImagePath(metricSortedPaths, '/images/mid.png', -1)).toBe('/images/high.png')
-    expect(resolveAdjacentImagePath(metricSortedPaths, '/images/low.png', 1)).toBeNull()
-    expect(resolveAdjacentImagePath(metricSortedPaths, '/images/missing.png', 1)).toBeNull()
+    expect(resolveAdjacentImagePath(metricSortedPaths, 1, 1)).toBe('/images/low.png')
+    expect(resolveAdjacentImagePath(metricSortedPaths, 1, -1)).toBe('/images/high.png')
+    expect(resolveAdjacentImagePath(metricSortedPaths, 2, 1)).toBeNull()
+    expect(resolveAdjacentImagePath(metricSortedPaths, -1, 1)).toBeNull()
   })
 
   it('restores the grid to the navigated fullscreen image before the originally focused image', () => {
@@ -152,11 +228,11 @@ describe('useAppSelectionViewerCompare guards', () => {
   it('reconciles selection only against complete settled membership', () => {
     const selectedPaths = ['/images/a.png', '/images/b.png']
 
-    expect(reconcileSettledSelection(selectedPaths, ['/images/a.png'], false)).toBe(selectedPaths)
-    expect(reconcileSettledSelection(selectedPaths, ['/images/a.png'], true)).toEqual([
+    expect(reconcileSettledSelection(selectedPaths, path => path === '/images/a.png', false)).toBe(selectedPaths)
+    expect(reconcileSettledSelection(selectedPaths, path => path === '/images/a.png', true)).toEqual([
       '/images/a.png',
     ])
-    expect(reconcileSettledSelection(selectedPaths, [], true)).toEqual([])
+    expect(reconcileSettledSelection(selectedPaths, () => false, true)).toEqual([])
   })
 
   it('projects retained entities only for paths that remain explicitly selected', () => {

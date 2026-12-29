@@ -203,18 +203,24 @@ class EventBroker:
             }
 
 
+class IdempotencyKeyConflict(ValueError):
+    """The key already belongs to a different conditional edit."""
+
+
 class IdempotencyCache:
     def __init__(self, ttl_seconds: int = 600, max_entries: int = 10_000) -> None:
         self._ttl = ttl_seconds
         self._max_entries = max_entries
         # A durable result refreshes the original request's TTL while
         # preserving its place in the first-in eviction order.
-        self._results: OrderedDict[str, tuple[int, IdempotencyPayload]] = OrderedDict()
+        self._results: OrderedDict[str, tuple[int, IdempotencyPayload, str | None]] = OrderedDict()
         self._updated_at: OrderedDict[str, float] = OrderedDict()
         self._lock = threading.Lock()
 
-    def _record(self, key: str, status: int, payload: IdempotencyPayload, now: float) -> None:
-        self._results[key] = status, payload
+    def _record(
+        self, key: str, status: int, payload: IdempotencyPayload, fingerprint: str | None, now: float,
+    ) -> None:
+        self._results[key] = status, payload, fingerprint
         self._updated_at[key] = now
         self._updated_at.move_to_end(key)
 
@@ -229,19 +235,27 @@ class IdempotencyCache:
             key, _ = self._results.popitem(last=False)
             del self._updated_at[key]
 
-    def get(self, key: str) -> tuple[int, IdempotencyPayload] | None:
+    def get(self, key: str, *, fingerprint: str | None = None) -> tuple[int, IdempotencyPayload] | None:
         with self._lock:
             self._prune(monotonic())
-            return self._results.get(key)
+            result = self._results.get(key)
+            if result is None:
+                return None
+            status, payload, original = result
+            if original != fingerprint:
+                raise IdempotencyKeyConflict
+            return status, payload
 
-    def set(self, key: str, status: int, payload: IdempotencyPayload) -> None:
+    def set(
+        self, key: str, status: int, payload: IdempotencyPayload, *, fingerprint: str | None = None,
+    ) -> None:
         with self._lock:
             now = monotonic()
             self._prune(now)
             existing = self._results.get(key)
             if existing is not None and _would_regress_durable_result(existing[1], payload):
                 return
-            self._record(key, status, payload, now)
+            self._record(key, status, payload, fingerprint, now)
             self._prune(now)
 
     def seed(
@@ -258,9 +272,10 @@ class IdempotencyCache:
             for key, entry in entries.items():
                 status = entry.get("status")
                 payload = entry.get("payload")
+                fingerprint = entry.get("fingerprint")
                 if not isinstance(key, str) or not isinstance(status, int) or not isinstance(payload, dict):
                     continue
-                self._record(key, status, dict(payload), now)
+                self._record(key, status, dict(payload), fingerprint if isinstance(fingerprint, str) else None, now)
             self._prune(now)
 
 

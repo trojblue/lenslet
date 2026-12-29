@@ -3,7 +3,7 @@ import { bindWorkspace } from '../../../lib/workspace'
 import { writeCompareEntry } from '../compareHistory'
 import { readGalleryRoute, replaceHash, replaceImageHash, viewerMatchesPreviousGallery, writeImageHash } from '../hash'
 import { withSimilarityRoute } from '../similarity'
-import { buildGalleryLink, buildViewLink } from '../viewStateUrl'
+import { INVALID_SORT_ORDER, buildGalleryLink, buildViewLink, readSharedViewStateFromCurrentUrl } from '../viewStateUrl'
 import { bindWorkspaceHistory, hasColumnMismatch, resetHistoryForImageColumn, writeHistoryEntry } from '../workspaceHistory'
 
 const active = '336c89068390ca4c'
@@ -39,6 +39,45 @@ afterEach(() => {
 })
 
 describe('image column identity', () => {
+  it('keeps all terms in a managed viewer and detects a change confined to the last one', () => {
+    const fields = ['metric:asc:blur', 'builtin:rating:desc', 'metric:desc:quality']
+    const search = new URLSearchParams(fields.map(field => ['sort', field]))
+    const { location } = open(`/gallery?${search}#/Paris`)
+    writeImageHash('/Paris/Day/first.jpg', '/Paris')
+    replaceImageHash('/Paris/Day/next.jpg')
+    expect(viewerMatchesPreviousGallery()).toBe(true)
+    const copy = new URL(buildGalleryLink(location.href, '/Paris/Day/next.jpg', 'image'))
+    expect(copy.searchParams.getAll('sort')).toEqual(fields)
+    expect(copy.searchParams.get('column')).toBe(active)
+    expect(copy.hash).toBe('#!1/Paris/Day/next.jpg')
+    location.search = location.search.replace('desc%3Aquality', 'asc%3Aquality')
+    expect(viewerMatchesPreviousGallery()).toBe(false)
+  })
+
+  it('restores a private order only in its own entry and never copies a partial order', () => {
+    const { location } = open('/gallery#/Paris')
+    const sort = {
+      kind: 'builtin', key: 'rating', dir: 'asc',
+      thenBy: [{ kind: 'metric', key: '/private/key', dir: 'desc' }],
+    }
+    const localView = { search: '', viewState: { sort, filters: { and: [] } } }
+    writeHistoryEntry({ localView }, true)
+    expect(readSharedViewStateFromCurrentUrl().viewState.sort).toEqual(sort)
+    writeImageHash('/Paris/a.jpg', '/Paris')
+    expect(readSharedViewStateFromCurrentUrl().viewState.sort).toEqual(sort)
+    expect(new URL(buildGalleryLink(location.href, '/Paris/a.jpg', 'image')).search).toBe(`?column=${active}`)
+    location.search = '?sort=builtin:name:desc'
+    expect(readSharedViewStateFromCurrentUrl().viewState.sort).toEqual({ kind: 'builtin', key: 'name', dir: 'desc' })
+  })
+
+  it('flags a broken private order instead of quietly reverting to the default', () => {
+    const search = '?q=Paris'
+    open('/gallery' + search + '#/Paris')
+    const sort = { kind: 'metric', key: '/private/key', dir: 'asc', thenBy: [] }
+    writeHistoryEntry({ localView: { search, viewState: { sort } } }, true)
+    expect(readSharedViewStateFromCurrentUrl().unsupportedMetricIntent).toBe(INVALID_SORT_ORDER)
+  })
+
   it('advances a pasted viewer through direct children and nested folders in the same branch', () => {
     const { location } = open(`/gallery?column=${active}#!1/Run/Day/first.jpg`)
     replaceImageHash('/Run/second.jpg')

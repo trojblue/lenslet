@@ -1,14 +1,11 @@
 from __future__ import annotations
 
 import ipaddress
-import os
 import socket
 from typing import Callable, TypeAlias, Any
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
-
-from ...http_safety import http_request, open_http_url
 
 Resolver: TypeAlias = Callable[..., list[tuple[Any, Any, Any, str, tuple[Any, ...]]]]
 HEADER_FETCH_ERRORS: tuple[type[BaseException], ...] = (
@@ -16,10 +13,24 @@ HEADER_FETCH_ERRORS: tuple[type[BaseException], ...] = (
     ValueError,
     urllib.error.URLError,
 )
-IMAGE_PROBE_HEADERS = {
-    "Accept": "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.1",
-    "User-Agent": "lenslet-image-probe/1.0",
-}
+
+# VP8, VP8L and VP8X all contain the canvas size in the first 30 bytes.
+# Leave room for metadata before the first pixels in JPEG and PNG.
+INITIAL_HEADER_BYTES = {"webp": 30, "png": 8 * 1024, "jpeg": 16 * 1024}
+
+
+def image_source_headers(range_header: str | None = None) -> dict[str, str]:
+    # CDNs may transcode for explicit codec preferences or a different user
+    # agent. Probe offsets, metadata and downloads must refer to the same file.
+    headers = {
+        "Accept": "image/*,*/*;q=0.1",
+        "Accept-Encoding": "identity",
+        "Cache-Control": "no-transform",
+        "User-Agent": "lenslet-image-fetch/1.0",
+    }
+    if range_header is not None:
+        headers["Range"] = range_header
+    return headers
 
 
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -62,91 +73,43 @@ def get_safe_remote_header_bytes(
     *,
     max_bytes: int,
     timeout: float = 3.0,
-    parse_content_range_fn: Callable[[str], int | None] = parse_content_range,
 ) -> tuple[bytes | None, int | None]:
     if not remote_url_has_public_address(url):
         return None, None
 
     try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                **IMAGE_PROBE_HEADERS,
-                "Range": f"bytes=0-{max_bytes - 1}",
-            },
-        )
+        req = urllib.request.Request(url, headers=image_source_headers(f"bytes=0-{max_bytes - 1}"))
         opener = urllib.request.build_opener(NoRedirectHandler)
         with opener.open(req, timeout=timeout) as response:
             data = response.read(max_bytes)
-            total = _response_total_size(response.headers, parse_content_range_fn)
+            total = _response_total_size(response.headers)
             return data, total
     except HEADER_FETCH_ERRORS:
         return None, None
 
 
-def get_remote_header_bytes(
-    url: str,
+def read_remote_header_bytes(
+    response: Any,
     *,
     max_bytes: int,
-    parse_content_range_fn: Callable[[str], int | None] = parse_content_range,
-) -> tuple[bytes | None, int | None]:
-    try:
-        req = http_request(
-            url,
-            headers={
-                **IMAGE_PROBE_HEADERS,
-                "Range": f"bytes=0-{max_bytes - 1}",
-            },
-        )
-        with open_http_url(req) as response:
-            data = response.read(max_bytes)
-            total = _response_total_size(response.headers, parse_content_range_fn)
-            return data, total
-    except HEADER_FETCH_ERRORS:
-        return None, None
+) -> tuple[bytes, int | None]:
+    """Finish an exact range so HTTPX can reuse its connection. Never drain an ignored range."""
+    expected = parse_content_length(response.headers.get("content-length"))
+    data = bytearray()
+    for chunk in response.iter_bytes():
+        remaining = max_bytes - len(data)
+        data.extend(chunk[:remaining])
+        if len(chunk) > remaining or (len(data) == max_bytes and expected != max_bytes):
+            break
+    return bytes(data), _response_total_size(response.headers, partial=response.status_code == 206)
 
 
-def get_safe_remote_header_info(
-    url: str,
-    name: str,
-    *,
-    max_bytes: int,
-    read_dimensions_from_bytes: Callable[[bytes, str | None], tuple[int, int] | None],
-) -> tuple[tuple[int, int] | None, int | None]:
-    header, total = get_safe_remote_header_bytes(url, max_bytes=max_bytes)
-    if not header:
-        return None, total
-    ext = os.path.splitext(name)[1].lower().lstrip(".") or None
-    return read_dimensions_from_bytes(header, ext), total
-
-
-def get_remote_header_info(
-    url: str,
-    name: str,
-    *,
-    max_bytes: int,
-    read_dimensions_from_bytes: Callable[[bytes, str | None], tuple[int, int] | None],
-    get_remote_header_bytes_fn: Callable[[str, int | None], tuple[bytes | None, int | None]] | None = None,
-) -> tuple[tuple[int, int] | None, int | None]:
-    if get_remote_header_bytes_fn is None:
-        header, total = get_remote_header_bytes(url, max_bytes=max_bytes)
-    else:
-        header, total = get_remote_header_bytes_fn(url, max_bytes)
-    if not header:
-        return None, total
-    ext = os.path.splitext(name)[1].lower().lstrip(".") or None
-    return read_dimensions_from_bytes(header, ext), total
-
-
-def _response_total_size(
-    headers: Any,
-    parse_content_range_fn: Callable[[str], int | None],
-) -> int | None:
+def _response_total_size(headers: Any, *, partial: bool = False) -> int | None:
     content_range = headers.get("Content-Range")
     if content_range:
-        total = parse_content_range_fn(content_range)
-        if total is not None:
-            return total
+        return parse_content_range(content_range)
+    if partial:
+        return None
     return parse_content_length(headers.get("Content-Length"))
 
 

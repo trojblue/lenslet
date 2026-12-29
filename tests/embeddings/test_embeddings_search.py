@@ -295,6 +295,7 @@ def test_similarity_uses_current_paths_and_visible_rows_after_switch_and_restart
     workspace = Workspace.for_dataset(str(tmp_path), can_write=True)
     workspace.ensure()
     options = TableAppOptions(
+        trusted_write_origins=("http://test",),
         base_dir=str(tmp_path),
         embedding_table_path=str(source),
         embedding=EmbeddingAppOptions(preload=True),
@@ -305,7 +306,7 @@ def test_similarity_uses_current_paths_and_visible_rows_after_switch_and_restart
         app = create_app_from_table(table, options=replace(options, source_column=initial))
         transport = httpx.ASGITransport(app=app)
         async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=transport, base_url="http://test",
+            transport=transport, base_url="http://test", headers={"Origin": "http://test"},
         ) as client:
             headers = {"X-Lenslet-Image-Column": (await client.get("/table/source-columns")).json()["source_column_id"]}
 

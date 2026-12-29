@@ -4,21 +4,19 @@ import { browseEntityStore } from '../model/browseEntityStore'
 
 export function useBrowseEntityVersion(
   paths: readonly string[],
-  seed?: ReadonlyMap<string, BrowseItemPayload>,
+  seed?: readonly BrowseItemPayload[] | ReadonlyMap<string, BrowseItemPayload>,
 ): number {
   const [version, setVersion] = useState(0)
-  const pathKey = useMemo(() => paths.join('\u0000'), [paths])
+  const [view] = useState(() => browseEntityStore.observe(() => setVersion(current => current + 1)))
   const revision = browseEntityStore.revision()
+  useLayoutEffect(() => view.release, [view])
   useLayoutEffect(() => {
-    const update = () => setVersion(current => current + 1)
-    const unsubscribe = browseEntityStore.subscribe(paths, update)
+    const added = view.replace(paths)
     // Register before seeding so a large retained window stays pinned.
-    if (seed) browseEntityStore.seed(seed.values())
-    // Recheck the read only if the store changed between render and
-    // subscription. Subscribing to the same snapshot needs no extra commit.
-    if (revision !== browseEntityStore.revision()) update()
-    return unsubscribe
-  }, [pathKey]) // eslint-disable-line react-hooks/exhaustive-deps
+    if (seed && added.some(path => !browseEntityStore.get(path))) browseEntityStore.seed(seed.values())
+    // A change between render and registration must be visible before paint.
+    if (revision !== browseEntityStore.revision()) setVersion(current => current + 1)
+  }, [paths, seed, view]) // eslint-disable-line react-hooks/exhaustive-deps
   return version
 }
 

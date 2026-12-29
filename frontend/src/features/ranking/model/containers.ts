@@ -45,3 +45,29 @@ export function itemsForContainer(
   if (rankIndex == null) return []
   return board.rankColumns[rankIndex] ?? []
 }
+
+type CardBounds = Pick<DOMRect, 'left' | 'top' | 'right' | 'bottom'>
+
+// A drag within a list swaps slots. Between lists the pointer chooses the
+// nearer side of the card. The gaps are insertion points in either case.
+export function dropIndex(
+  container: RankingContainerId,
+  items: string[],
+  activeId: string,
+  point: { x: number; y: number },
+  rects: ReadonlyMap<string | number, CardBounds>,
+): number {
+  const grid = container === UNRANKED_CONTAINER_ID
+  const position = grid ? point.x : point.y
+  const source = items.indexOf(activeId)
+  const before = (index: number) => source >= 0 && source < index ? index - 1 : index
+  for (const [index, id] of items.entries()) {
+    const rect = rects.get(id)
+    if (!rect || (grid && point.y > rect.bottom)) continue
+    const start = grid ? rect.left : rect.top
+    const end = grid ? rect.right : rect.bottom
+    if ((grid && point.y < rect.top) || position < start) return before(index)
+    if (position <= end) return source < 0 && position > (start + end) / 2 ? index + 1 : index
+  }
+  return before(items.length)
+}

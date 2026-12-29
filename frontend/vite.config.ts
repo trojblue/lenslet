@@ -12,6 +12,7 @@ const API_ROUTES = [
   'metadata',
   'og-image',
   'presence',
+  'preview',
   'rank',
   'refresh',
   'search',

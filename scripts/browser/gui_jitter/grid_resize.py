@@ -358,6 +358,69 @@ def exercise_picker_resize(
         page.close()
 
 
+_WATCH_ENLARGEMENT = """() => {
+  const result = window.thumbResize = {small: 0, large: 0};
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 1;
+  const ctx = canvas.getContext('2d', {willReadFrequently: true});
+  function sample() {
+    const cell = document.querySelector('.gallery-cell');
+    const img = cell?.querySelector('img[data-thumbnail-reveal="decoded"]');
+    const edge = img && Math.min(img.naturalWidth, img.naturalHeight);
+    if (!img?.complete || !edge || img.alt !== 'sample_011.jpg' ||
+        getComputedStyle(img).opacity !== '1' || img.getBoundingClientRect().width < 1 ||
+        cell.querySelector('.thumb-filename')?.getAttribute('aria-label') !== img.alt ||
+        cell.querySelector('.thumb-dimensions')?.textContent !== '1152 × 768') {
+      result.failure = 'The first photo or its caption disappeared while resizing';
+      return;
+    }
+    ctx.drawImage(img, 0, 0, 1, 1);
+    const pixel = ctx.getImageData(0, 0, 1, 1).data;
+    if ([164, 127, 100].some((value, i) => Math.abs(value - pixel[i]) > 12)) {
+      result.failure = 'An unrelated photo replaced the first image';
+    } else if (edge === 256 && !result.large) result.small++;
+    else if (edge === 384) result.large++;
+    else result.failure = 'Unexpected size or downgrade to ' + edge;
+    if (!result.failure) requestAnimationFrame(sample);
+  }
+  sample();
+}"""
+
+
+def exercise_thumbnail_resize(browser: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
+    """Run first so the larger fixture has no warm standard rendition."""
+    with browser.new_page(viewport={"width": 1100, "height": 660}) as page:
+        page.set_default_timeout(timeout_ms)
+        page.add_init_script("""
+            Object.assign(localStorage, {leftOpen:'0',rightOpen:'0',viewMode:'grid',gridItemSize:'160'})
+        """)
+        page.goto(f"{base_url.rstrip('/')}/?q=sample_011.jpg", wait_until="domcontentloaded")
+        page.locator('.gallery-cell img[data-thumbnail-reveal="decoded"]').first.wait_for()
+        page.evaluate(_WATCH_ENLARGEMENT)
+        slider = page.get_by_role("slider", name="Thumbnail size")
+
+        def resize(value: int) -> None:
+            slider.evaluate("""(input,value) => {
+              Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,value);
+              input.dispatchEvent(new Event('input',{bubbles:true}));
+            }""", value)
+
+        held: list[Any] = []
+        path = "**/thumb?*sample_011.jpg*"
+        page.route(path, lambda route: held.append(route), times=1)
+        with page.expect_request(path):
+            resize(500)
+        page.wait_for_function("thumbResize.failure || thumbResize.small >= 4")
+        held.pop().continue_()
+        page.wait_for_function("thumbResize.failure || thumbResize.large >= 4")
+        resize(160)
+        page.wait_for_function("thumbResize.failure || thumbResize.large >= 12")
+        result = page.evaluate("thumbResize")
+        if result.get("failure") or result["small"] < 4:
+            raise SmokeFailure(f"Thumbnail sizing lost the displayed image {result!r}")
+        return result
+
+
 def exercise_grid_resize(browser: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
     # CSS viewport sizes of a 1366 × 768 window at 125% and 150% page zoom.
     # The narrower window has a wider gallery as both docked panels disappear.

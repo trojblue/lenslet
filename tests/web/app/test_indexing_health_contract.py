@@ -328,12 +328,17 @@ def test_browser_scope_rejects_stale_requests_and_survives_source_switch(tmp_pat
     _make_image(tmp_path / "b.jpg")
     app = create_app_from_table(
         [{"path": "photo.jpg", "original": "a.jpg", "alternate": "b.jpg"}],
-        options=TableAppOptions(base_dir=str(tmp_path), source_column="original", path_column="path"),
+        options=TableAppOptions(
+            base_dir=str(tmp_path), source_column="original", path_column="path",
+            trusted_write_origins=("http://test",),
+        ),
     )
 
     async def check() -> None:
         transport = httpx.ASGITransport(app=app)
-        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=transport, base_url="http://test", headers={"Origin": "http://test"},
+        ) as client:
             initial = (await client.get("/health")).json()
             client.headers["X-Lenslet-Workspace"] = "another-workspace"
             change = {"source_column": "alternate"}

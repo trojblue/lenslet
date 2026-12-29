@@ -39,7 +39,7 @@ export function clampUnrankedHeightPx(
   return Math.min(maxTop, Math.max(minTop, requested))
 }
 
-type TraySize = { width: number; height: number; fixedTray: number }
+type TraySize = { width: number; height: number; fixedTray: number; compactReview?: boolean }
 
 const GAP = 8
 const PADDING = 10
@@ -51,7 +51,7 @@ function floorThumb(value: number): number {
 }
 
 export function boardColumns(
-  { width, height }: Pick<TraySize, 'width' | 'height'>,
+  { width, height, compactReview }: Pick<TraySize, 'width' | 'height' | 'compactReview'>,
   rankCount: number,
   complete: boolean,
 ): number {
@@ -67,14 +67,18 @@ export function boardColumns(
 
   // The completed board can use the whole workspace. Compare the photo area
   // for a single image and a pair, keeping the layout stable as ties change.
-  const visibleRows = Math.floor((height + GAP - 2) / (176 + GAP))
+  const gap = compactReview ? 6 : GAP
+  const minRowHeight = compactReview ? 140 : 176
+  const visibleRows = Math.floor((height + gap - 2) / (minRowHeight + gap))
   let bestArea = 0
   for (let rows = minRows; rows <= Math.min(rankCount, visibleRows); rows++) {
     const across = Math.ceil(rankCount / rows)
-    const cellHeight = (height + GAP - 2) / rows - GAP
-    const photoWidth = width / across - GAP - 12
-    const single = Math.min(photoWidth, cellHeight - 78)
-    const pair = Math.min(photoWidth, cellHeight / 2 - 53)
+    const cellHeight = (height + gap - 2) / rows - gap
+    const cellWidth = (width + gap - 8) / across - gap
+    const photoWidth = cellWidth - (compactReview ? 10 : 12)
+    const captions = !compactReview || (cellWidth > 156 && cellHeight >= 260)
+    const single = Math.min(photoWidth, cellHeight - (captions ? 78 : 54))
+    const pair = Math.min(photoWidth, cellHeight / 2 - (captions ? 53 : 26))
     const area = single ** 2 + pair ** 2
     if (area > bestArea) {
       bestArea = area
@@ -84,22 +88,25 @@ export function boardColumns(
   return columns
 }
 
-function preferredWidth(width: number, height: number, count: number): number {
+function preferredWidth(width: number, height: number, count: number, minThumb: number, rowChrome: number): number {
   const fit = (columns: number) => width / columns - GAP
-  if (width < 576) return fit(Math.min(count, width < 480 ? 2 : 3))
 
   // Prefer the largest complete grid that doesn't add a row for just one
   // photo. If the whole set can't fit at a readable size, allow scrolling.
-  const maxRows = Math.min(count, Math.floor(height / (MIN_THUMB + ROW_CHROME)))
+  const maxRows = Math.min(count, Math.floor(height / (minThumb + rowChrome)))
   let preferred = 0
   for (let rows = 1; rows <= maxRows; rows++) {
-    const thumb = floorThumb(Math.min(fit(Math.ceil(count / rows)), height / rows - ROW_CHROME))
-    if (thumb < MIN_THUMB || thumb <= preferred) continue
+    const thumb = floorThumb(Math.min(fit(Math.ceil(count / rows)), height / rows - rowChrome))
+    if (thumb < minThumb || thumb <= preferred) continue
     const columns = Math.floor(width / (thumb + GAP))
     if (preferred && count % columns === 1) continue
     preferred = thumb
   }
-  return preferred || 176
+  if (preferred) return preferred
+
+  // When a set just outgrows the tray, keep the rows that still fit.
+  const columns = Math.max(1, Math.min(count, Math.floor(width / (minThumb + GAP))))
+  return Math.min(fit(columns), height / Math.max(1, maxRows) - rowChrome)
 }
 
 // Use the original set size so the grid and divider stay put as photos move.
@@ -115,9 +122,10 @@ export function trayLayout(
   const limit = size.fixedTray || clampUnrankedHeightPx(heightPreference ?? maxHeight, size.height)
   const rowChrome = limit <= 142 ? PADDING : ROW_CHROME
   const maxThumb = Math.max(44, floorThumb(Math.min(1560, width - GAP, limit - rowChrome)))
-  const minThumb = Math.max(44, Math.min(MIN_THUMB, maxThumb - 32))
+  const compact = limit < 2 * (MIN_THUMB + ROW_CHROME)
+  const minThumb = Math.max(44, Math.min(compact ? 72 : MIN_THUMB, maxThumb - 32))
   const available = Math.min(limit, Math.round(size.height * 0.68))
-  const requested = thumbPreference ?? preferredWidth(width, available, imageCount)
+  const requested = thumbPreference ?? preferredWidth(width, available, imageCount, minThumb, rowChrome)
   const thumb = Math.min(maxThumb, Math.max(minThumb, floorThumb(requested)))
   const columns = Math.max(1, Math.min(imageCount, Math.floor(width / (thumb + GAP))))
   const rows = Math.ceil(imageCount / columns)

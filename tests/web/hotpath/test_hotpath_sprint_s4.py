@@ -227,6 +227,9 @@ def test_dataset_file_route_falls_back_to_read_bytes_for_remote_sources(
     calls = {"read": 0}
 
     monkeypatch.setattr(DatasetStorage, "get_source_path", lambda self, _path: "s3://bucket/a.jpg")
+    monkeypatch.setattr(
+        DatasetStorage, "open_remote_media_stream", lambda self, _path, *, range_header=None: None,
+    )
 
     def _read_bytes(self, _path: str) -> bytes:
         calls["read"] += 1

@@ -1,10 +1,11 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { DndContext, DragOverlay, pointerWithin, useDroppable } from '@dnd-kit/core'
+import { DndContext, DragOverlay, useDroppable } from '@dnd-kit/core'
 import { SortableContext, rectSortingStrategy, verticalListSortingStrategy } from '@dnd-kit/sortable'
-import { ArrowUpToLine, ChevronLeft, ChevronRight, Download, Expand, Undo2 } from 'lucide-react'
+import { ArrowUpToLine, ChevronLeft, ChevronRight, Download, Expand, LocateFixed, Undo2 } from 'lucide-react'
 import { workspaceResourceUrl } from '../../api/base'
 import { cssVars } from '../../lib/cssVars'
 import Brand from '../../shared/ui/Brand'
+import { FilenameText } from '../../shared/ui/FilenameText'
 import BootShell, { BootError } from '../../shared/ui/BootShell'
 import { useDelayedVisibility } from '../../shared/hooks/useDelayedVisibility'
 import { BOOT_LOADING_COPY_DELAY_MS } from '../../shared/ui/lazySurface'
@@ -13,7 +14,7 @@ import RankingFullscreen from './RankingFullscreen'
 import { RankingConflictDialog } from './RankingConflictDialog'
 import { RankingSaveStatus } from './RankingSaveStatus'
 import { useUnrankedPanelSizing } from './hooks/useUnrankedPanelSizing'
-import { useRankingCards } from './hooks/useRankingCards'
+import { useRankingCards, useRankingViewport } from './hooks/useRankingCards'
 import { rankingDragAccessibility, useRankingDrag } from './hooks/useRankingDrag'
 import { revealRankOnFocus, useRankingKeyboard } from './hooks/useRankingKeyboard'
 import { useRankingSession } from './hooks/useRankingSession'
@@ -47,6 +48,7 @@ function RankingColumn({ rank, ids, over, selected, canWrite, canAssign, assign,
       ref={setNodeRef}
       aria-label={title}
       className={`ranking-column ranking-column-${kind}${over ? ' is-drag-over' : ''}`}
+      data-ranking-container={container}
       data-empty={!ids.length}
     >
       {rank != null && (
@@ -104,10 +106,9 @@ function RankingWorkspace({ instance: source, session, controller, canWrite, car
   const undoImage = unassigned && session.beforeAdvance?.selectedImageId
     ? images.get(session.beforeAdvance.selectedImageId)
     : undefined
-  const drag = useRankingDrag({
-    currentInstance: instance, currentSession: session, moveCurrentImageToRank, selectCurrentImage, sessionsRef,
-  })
+  const drag = useRankingDrag({ board, moveCurrentImageToRank, selectCurrentImage })
   const sizing = useUnrankedPanelSizing(workspace, instance.images.length, !drag.activeDragImageId)
+  const viewport = useRankingViewport(workspace, board.selectedImageId, sizing)
 
   function getBoard() {
     return sessionsRef.current[instance.instance_id].board
@@ -182,6 +183,7 @@ function RankingWorkspace({ instance: source, session, controller, canWrite, car
   const count = dataset?.instances.length ?? 0
   const rankCount = board.rankColumns.length
   const complete = board.unranked.length === 0
+  const completeLabel = drag.activeDragImageId ? 'Drop here to unassign' : 'All images ranked'
   const exportReady = controller.hasCompleted && !controller.unsaved
   const lastSet = currentIndex + 1 === count
   const saveNotice = session.saveStatus === 'saving' ? 'Saving ranks…'
@@ -235,7 +237,8 @@ function RankingWorkspace({ instance: source, session, controller, canWrite, car
       <DndContext
         accessibility={rankingDragAccessibility}
         sensors={drag.sensors}
-        collisionDetection={pointerWithin}
+        collisionDetection={drag.targets}
+        autoScroll={drag.autoScroll}
         onDragStart={drag.handleDragStart}
         onDragOver={drag.handleDragOver}
         onDragEnd={(event) => {
@@ -247,15 +250,28 @@ function RankingWorkspace({ instance: source, session, controller, canWrite, car
           focusSelected()
         }}
       >
-        <main className="ranking-main">
+        <main className="ranking-main" onBlur={viewport.restoreFocus}>
           <header className="ranking-tools">
-            <h2>{complete ? 'All images ranked' : <>Unassigned <span>{board.unranked.length}</span></>}</h2>
-            <div className="ranking-instructions">
-              {selectionFailed ? <span>Image unavailable</span> : canWrite && !complete && (
-                <span>Choose a rank<span className="rank-keys"> or press <kbd>{rankCount === 1 ? '1' : `1–${Math.min(9, rankCount)}`}</kbd></span></span>
-              )}
-              {!selectionFailed && <span className="rank-keys"><kbd>Enter</kbd> for fullscreen</span>}
-            </div>
+            <h2>{complete ? completeLabel : <>Unassigned <span>{board.unranked.length}</span></>}</h2>
+            {viewport.offscreen && selected ? (
+              <button
+                type="button"
+                className="btn btn-ghost ranking-locate"
+                title={`Show selected image ${selected.label}`}
+                aria-label={`Show selected image ${selected.label}`}
+                onClick={focusSelected}
+              >
+                <LocateFixed size={16} aria-hidden />
+                <span className="truncate"><FilenameText name={selected.label} /></span>
+              </button>
+            ) : (
+              <div className="ranking-instructions">
+                {selectionFailed ? <span>Image unavailable</span> : canWrite && !complete && (
+                  <span>Choose a rank<span className="rank-keys"> or press <kbd>{rankCount === 1 ? '1' : `1–${Math.min(9, rankCount)}`}</kbd></span></span>
+                )}
+                {!selectionFailed && <span className="rank-keys"><kbd>Enter</kbd> for fullscreen</span>}
+              </div>
+            )}
             <button
               type="button"
               className="btn btn-ghost ranking-open-selected"
@@ -288,7 +304,11 @@ function RankingWorkspace({ instance: source, session, controller, canWrite, car
               </label>
             )}
           </header>
-          <div className={`ranking-workspace${sizing.resizing ? ' is-resizing' : ''}`} ref={workspace}>
+          <div
+            className={`ranking-workspace${sizing.resizing ? ' is-resizing' : ''}`}
+            ref={workspace}
+            onScrollCapture={fullscreen || drag.activeDragImageId ? undefined : viewport.checkVisibility}
+          >
             <div ref={sizing.tray} className="ranking-unranked-tray" aria-hidden={complete}>
               <RankingColumn {...columns} ids={board.unranked} over={drag.dragOverContainerId === UNRANKED_CONTAINER_ID} />
             </div>
@@ -305,8 +325,8 @@ function RankingWorkspace({ instance: source, session, controller, canWrite, car
             {board.unranked.length} unassigned.
           </span>
         </main>
-        <DragOverlay dropAnimation={null}>
-          {overlayImage && <RankingDragPreview image={overlayImage} thumbnail={cards.thumbnail} />}
+        <DragOverlay {...drag.overlay}>
+          {overlayImage && <RankingDragPreview image={overlayImage} thumbnail={cards.thumbnail} over={drag.dragOverContainerId} />}
         </DragOverlay>
       </DndContext>
       {reviewing ? (

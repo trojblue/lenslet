@@ -1,17 +1,22 @@
 import { useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type InputHTMLAttributes, type KeyboardEvent } from 'react'
+import { ChevronDown, ChevronRight } from 'lucide-react'
 import { applyTagChanges, type PendingSidecarEdit } from '../../../api/items'
+import { useLatestRef } from '../../../shared/hooks/useLatestRef'
 import { FilenameText } from '../../../shared/ui/FilenameText'
-import { parseSidecarTags, pastedTagList, sharedTagChanges } from '../hooks/sidecarDraftGuards'
+import { parseSidecarTags, pastedTagList, sharedTagChanges, type previousValues } from '../hooks/sidecarDraftGuards'
+import { holdEditorKey } from '../hooks/useEditorInterruption'
 import { useInspectorMetadataDisclosure } from '../hooks/useInspectorMetadataDisclosure'
 import type { InspectorWidgetId } from '../model/inspectorWidgetOrder'
 import { CopyRow } from './CopyRow'
 import { InspectorSection } from './InspectorSection'
-import { ReviewAction } from './ReviewAction'
+import { ReviewAction, type ReadDecision } from './ReviewAction'
 
 interface NotesSectionProps {
   open: boolean
   onToggle: () => void
   editorKey: string
+  onEditorRemoved: () => void
+  editing: boolean
   multi: boolean
   mixedNotes?: boolean
   mixedTags?: boolean
@@ -20,11 +25,15 @@ interface NotesSectionProps {
   review?: {
     paths: string[]
     selection: string[]
+    remaining: number
     fields: PendingSidecarEdit['fields']
+    previous?: ReturnType<typeof previousValues>
     saved?: PendingSidecarEdit['conflict']
   }
   saveFailed?: boolean
+  recovered?: boolean
   showConflictBanner: boolean
+  readDecision: ReadDecision
   onApplyConflict: () => void
   onKeepTheirs: () => void
   notes: string
@@ -34,7 +43,7 @@ interface NotesSectionProps {
   onCommit: () => void
   readOnly?: boolean
   copiedField: string | null
-  onCopyInfo: (key: string, text: string) => void
+  onCopyInfo: (key: string, text: string, isCurrent: () => boolean) => void
   disabled?: boolean
   statusMessage?: string | null
   sortableId?: InspectorWidgetId
@@ -44,7 +53,8 @@ interface NotesSectionProps {
 function AnnotationValues({
   notes, tags, mixedNotes, mixedTags, copiedField, onCopyInfo,
 }: Pick<NotesSectionProps, 'notes' | 'tags' | 'mixedNotes' | 'mixedTags' | 'copiedField' | 'onCopyInfo'>) {
-  function value(id: string, label: string, text: string, empty: string) {
+  const latest = useLatestRef({ notes, tags })
+  function value(id: 'notes' | 'tags', label: string, text: string, empty: string) {
     if (!text) return (
       <dl className="inspector-static-value text-muted select-text">
         <dt className="ui-kv-label">{label}</dt>
@@ -52,6 +62,9 @@ function AnnotationValues({
       </dl>
     )
     const quote = !text.trim() || text === 'Mixed' || text === 'None'
+    // The same image can receive new text while a clipboard request or
+    // its confirmation is live. Only the copied value owns that feedback.
+    const feedbackKey = `${id}:${text}`
     return (
       <CopyRow
         kind="annotation"
@@ -59,8 +72,8 @@ function AnnotationValues({
         label={label}
         value={quote ? JSON.stringify(text) : text}
         copyText={text}
-        copied={copiedField === id}
-        onCopy={(raw) => onCopyInfo(id, raw)}
+        copied={copiedField === feedbackKey}
+        onCopy={(raw) => onCopyInfo(feedbackKey, raw, () => latest.current[id] === raw)}
       />
     )
   }
@@ -87,24 +100,46 @@ function previewStart(mine: string, theirs: string): number {
 
 type ReviewProps = NonNullable<NotesSectionProps['review']> & { id: string; alert: JSX.Element }
 
-function reviewRows({ fields, saved }: ReviewProps, expanded: boolean) {
-  const rows: [string, string][] = []
+const fieldList = new Intl.ListFormat('en')
+
+function reviewScope(fields: ReviewProps['fields']) {
+  const names = []
+  if (fields.notes !== undefined) names.push('notes')
+  if (fields.tags !== undefined) names.push('tags')
+  if (fields.star !== undefined) names.push('rating')
+  const label = fieldList.format(names)
+  return label.charAt(0).toUpperCase() + label.slice(1)
+}
+
+function reviewRows({ fields, saved, previous }: ReviewProps, expanded: boolean) {
+  const rows: [label: string, value: string | null, inline?: boolean][] = []
   let hasPreview = false
-  function compare(name: string, mine: string, theirs = '') {
-    const start = saved ? previewStart(mine, theirs) : 0
-    const spacing = saved && mine !== theirs && mine.replace(/\s/g, '') === theirs.replace(/\s/g, '')
+  let previousCount = 0
+  function compare(name: 'notes' | 'tags' | 'rating', mine: string, theirs = '') {
+    // A recovered replacement can differ from the original by one final
+    // word or space, just like a conflict with another reviewer.
+    const other = saved ? theirs : previous?.[name]
+    const different = typeof other === 'string' && other !== mine
+    const start = different ? previewStart(mine, other) : 0
+    const spacing = different && mine.replace(/\s/g, '') === other.replace(/\s/g, '')
     if (start || spacing) hasPreview = true
     function display(value: string) {
       if (expanded) return value
       const text = value.slice(start)
       // Only expose whitespace when the two versions would otherwise look identical.
-      const visible = spacing ? text.replace(/ /g, '␣').replace(/\t/g, '⇥').replace(/\r?\n/g, '↵') : text
+      const visible = spacing ? text.replace(/ /g, '·').replace(/\t/g, '→').replace(/\r?\n/g, '↩') : text
       return start ? `…\u00a0${visible}` : visible
     }
-    rows.push([`Your ${name}`, display(mine)])
-    if (saved) rows.push([`Their ${name}`, display(theirs)])
+    rows.push([`Your ${name}`, display(mine), name === 'rating'])
+    if (other !== undefined && (saved || other !== mine)) {
+      rows.push([`${saved ? 'Their' : 'Previous'} ${name}`, other === null ? null : display(other), name === 'rating'])
+      if (!saved) previousCount++
+    }
   }
-  if (fields.notes !== undefined) compare('notes', fields.notes, saved?.notes)
+  // A long note shouldn't push the entire rating comparison below the fold.
+  if (fields.star !== undefined) {
+    compare('rating', String(fields.star ?? 'Unrated'), String(saved?.star ?? 'Unrated'))
+  }
   if (fields.tags) {
     if (saved || Array.isArray(fields.tags)) {
       compare('tags', applyTagChanges(saved?.tags ?? [], fields.tags).join(', '), saved?.tags.join(', '))
@@ -113,56 +148,73 @@ function reviewRows({ fields, saved }: ReviewProps, expanded: boolean) {
       if (fields.tags.remove.length) rows.push(['Remove tags', fields.tags.remove.join(', ')])
     }
   }
-  if (fields.star !== undefined) {
-    compare('rating', String(fields.star ?? 'Unrated'), String(saved?.star ?? 'Unrated'))
-  }
-  return { rows, hasPreview }
+  if (fields.notes !== undefined) compare('notes', fields.notes, saved?.notes)
+  return { rows, hasPreview, paired: !!saved || (previousCount > 0 && rows.length === 2 * previousCount) }
 }
 
 function ReviewValues(props: ReviewProps) {
-  const { id, alert, paths, selection, saved } = props
+  const { id, alert, paths, selection } = props
   const single = selection.length === 1
   const owner = single ? selection[0] : paths.length === 1 ? paths[0] : undefined
   const { ref, clipped, expanded, toggle } = useInspectorMetadataDisclosure(owner ?? '')
   const region = useRef<HTMLDivElement>(null)
-  const { rows, hasPreview } = reviewRows(props, expanded)
+  const [listOpen, setListOpen] = useState(false)
+  const draftScroll = useRef(0)
+  const group = paths.length > 1
+  const listing = listOpen && group
+  useLayoutEffect(() => {
+    if (region.current) region.current.scrollTop = listing ? 0 : draftScroll.current
+  }, [listing])
+  const { rows, hasPreview, paired } = reviewRows(props, expanded)
+  const Chevron = listing ? ChevronDown : ChevronRight
+  const textAction = expanded ? 'Show changes' : 'Show full text'
   return (
     <div ref={region} id={id} role="region" aria-label="Changes to review" tabIndex={0}
-      aria-description={owner}
-      className="min-h-0 flex-1 overflow-auto scrollbar-thin text-text select-text space-y-1">
-      <div className="notes-review-heading">
+      aria-description={owner ?? `${paths.length.toLocaleString()} images`}
+      className="min-h-0 flex-1 overflow-auto scrollbar-thin text-text select-text leading-4 space-y-0.5">
+      <div className="notes-review-heading" data-group-preview={group && hasPreview || undefined}>
         {alert}
-        {(hasPreview || clipped) && (
+        {!listing && (hasPreview || clipped) && (
           <button type="button" className="notes-context btn btn-xs btn-ghost"
+            aria-label={group ? textAction : undefined}
             aria-expanded={expanded} aria-controls={`${id}-values`}
             onClick={() => {
               if (region.current) region.current.scrollTop = 0
               toggle()
             }}>
-            {hasPreview
-              ? expanded ? 'Show changes' : 'Show full text'
-              : expanded ? 'Collapse path' : 'Show full path'}
+            {group ? expanded ? 'Changes' : 'Full text'
+              : hasPreview ? textAction : expanded ? 'Collapse path' : 'Show full path'}
+          </button>
+        )}
+        {group && (
+          <button type="button" className="notes-context btn btn-xs btn-ghost"
+            aria-expanded={listing} aria-controls={`${id}-paths`}
+            onClick={() => {
+              if (!listing) draftScroll.current = region.current?.scrollTop ?? 0
+              setListOpen(!listing)
+            }}>
+            <Chevron size={14} aria-hidden />{paths.length.toLocaleString()} images
           </button>
         )}
       </div>
-      <div ref={ref} id={`${id}-values`} className="space-y-1">
+      <ul id={`${id}-paths`} aria-label="Images to review" hidden={!listing}>
+        {listing && paths.map((path) => <li key={path} dir="auto">{path}</li>)}
+      </ul>
+      <div ref={ref} id={`${id}-values`} hidden={listing} className="space-y-0.5">
         {!single && owner && (
           <div data-clamp dir="auto" title={owner} aria-hidden
             className={expanded ? undefined : 'truncate'}>
             {expanded ? owner : <FilenameText name={owner} keepQualifier />}
           </div>
         )}
-        {paths.length > 1 && (
-          <details>
-            <summary className="cursor-pointer">{paths.length} images</summary>
-            <ul>{paths.map((path) => <li key={path}>{path}</li>)}</ul>
-          </details>
-        )}
-        <dl className={saved ? 'notes-compare grid grid-cols-2 gap-x-3 gap-y-1' : 'grid grid-cols-[auto_1fr] gap-x-2'}>
-          {rows.map(([label, value]) => (
-            <div key={label} className={saved ? 'min-w-0' : 'contents'}>
+        <dl className={paired ? 'notes-compare grid grid-cols-2 gap-x-3 gap-y-0.5' : 'notes-compare grid grid-cols-[auto_minmax(0,1fr)] gap-x-2'}>
+          {rows.map(([label, value, inline]) => (
+            <div key={label} className={!paired ? 'col-span-full grid grid-cols-subgrid items-start'
+              : inline ? 'flex flex-wrap gap-x-1' : 'min-w-0'}>
               <dt className="text-muted">{label}</dt>
-              <dd dir="auto" className="whitespace-pre-wrap">{value || <i className="text-muted">Empty</i>}</dd>
+              <dd dir="auto" className="whitespace-pre-wrap">{value || (
+                <i className="text-muted">{value === null ? 'Varies by image' : 'Empty'}</i>
+              )}</dd>
             </div>
           ))}
         </dl>
@@ -171,25 +223,32 @@ function ReviewValues(props: ReviewProps) {
   )
 }
 
-function handleEditorKey(event: KeyboardEvent<HTMLTextAreaElement | HTMLInputElement>, commit: () => void) {
+function handleEditorKey(
+  event: KeyboardEvent<HTMLTextAreaElement | HTMLInputElement>, editing: boolean, commit: () => void,
+) {
   if (event.currentTarget.readOnly || event.defaultPrevented) return
+  const composing = event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229
+  const mod = event.ctrlKey || event.metaKey
   if (event.key === 'Escape') {
-    // Closing a temporary Inspector blurs and saves the draft. Leave Escape
-    // with the editor, including native IME cancellation.
+    // Escape must never blur a draft into a save. Once clean, leave the
+    // field so the next keystroke can navigate or close the viewer.
     event.stopPropagation()
+    if (!editing && !composing && !mod && !event.shiftKey && !event.altKey && !event.repeat) {
+      event.preventDefault()
+      event.currentTarget.blur()
+    }
     return
   }
-  if (event.shiftKey || event.altKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
-  const mod = event.ctrlKey || event.metaKey
+  if (event.shiftKey || event.altKey || composing) return
   const enter = event.key === 'Enter' && (mod || event.currentTarget instanceof HTMLInputElement)
   if (!enter && !(mod && event.key.toLowerCase() === 's')) return
   event.preventDefault()
   if (!event.repeat) commit()
 }
 
-type TagInputProps = Pick<NotesSectionProps, 'tags' | 'onTagsChange' | 'onCommit'> & InputHTMLAttributes<HTMLInputElement>
+type TagInputProps = Pick<NotesSectionProps, 'tags' | 'editing' | 'onTagsChange' | 'onCommit'> & InputHTMLAttributes<HTMLInputElement>
 
-function TagInput({ tags, onTagsChange, onCommit, ...props }: TagInputProps) {
+function TagInput({ tags, editing, onTagsChange, onCommit, ...props }: TagInputProps) {
   // Reformatting a focused input moves its caret and breaks native Undo.
   // Preserve the submitted spelling until blur or a real change to the tags.
   const [submitted, setSubmitted] = useState<string | null>(null)
@@ -210,16 +269,16 @@ function TagInput({ tags, onTagsChange, onCommit, ...props }: TagInputProps) {
   }
 
   function pasteTags(event: ClipboardEvent<HTMLInputElement>) {
+    if (props.readOnly) return
     const text = event.clipboardData.getData('text/plain')
-    if (props.readOnly || !/[\t\r\n]/.test(text)) return
-    event.preventDefault()
     const input = event.currentTarget
     const start = input.selectionStart ?? 0
     const end = input.selectionEnd ?? start
     const inserted = pastedTagList(text, input.value, start, end)
+    if (inserted === null) return
+    event.preventDefault()
     if (!inserted) return
-    // Native insertion keeps the browser's undo history for a spreadsheet
-    // paste. setRangeText is the fallback where insertText is unavailable.
+    // Native insertion keeps Undo available for the reformatted list.
     if (document.activeElement === input && document.execCommand?.('insertText', false, inserted)) return
     input.setRangeText(inserted, start, end, 'end')
     edit(input.value)
@@ -230,7 +289,7 @@ function TagInput({ tags, onTagsChange, onCommit, ...props }: TagInputProps) {
       {...props}
       value={value}
       onChange={(e) => edit(e.currentTarget.value)}
-      onKeyDown={(e) => handleEditorKey(e, () => save(e.currentTarget.value))}
+      onKeyDown={(e) => handleEditorKey(e, editing, () => save(e.currentTarget.value))}
       onPaste={pasteTags}
       onBlur={(e) => { if (!e.currentTarget.disabled) save(null) }}
       enterKeyHint="done"
@@ -246,6 +305,8 @@ export function NotesSection({
   open,
   onToggle,
   editorKey,
+  onEditorRemoved,
+  editing,
   multi,
   mixedNotes = false,
   mixedTags = false,
@@ -254,6 +315,8 @@ export function NotesSection({
   review,
   showConflictBanner,
   saveFailed = false,
+  recovered = false,
+  readDecision,
   onApplyConflict,
   onKeepTheirs,
   notes,
@@ -273,9 +336,16 @@ export function NotesSection({
   const notesId = useId()
   const tagsId = useId()
   const reviewId = useId()
+  const scopeId = review ? `${reviewId}-scope` : undefined
   const reviewPath = review?.paths[0] ?? editorKey
+  const group = review && review.paths.length > 1 ? `${review.paths.length.toLocaleString()} edits` : null
   const returnField = review?.fields.tags !== undefined && review.fields.notes === undefined ? tagsId : notesId
-  const editorFocus = useRef<{ owner: string; field: string; movedAway?: boolean } | null>(null)
+  const editorFocus = useRef<{ owner: string; field: string; writing?: boolean; movedAway?: boolean } | null>(null)
+  useLayoutEffect(() => () => {
+    const previous = editorFocus.current
+    if (previous?.owner === editorKey && previous.writing && !previous.movedAway) onEditorRemoved()
+  }, [editorKey, onEditorRemoved])
+
   useLayoutEffect(() => {
     const previous = editorFocus.current
     if (!previous) return
@@ -291,11 +361,7 @@ export function NotesSection({
       // Inert fields lose DOM focus to the page. A pending Backspace must
       // never navigate to the parent folder or commit the unfinished note.
       const holdEditorKeys = (event: globalThis.KeyboardEvent) => {
-        if (previous.movedAway || event.target !== document.body || event.key === 'Tab') return
-        event.stopPropagation()
-        // Native Select All and Undo can also move the disabled caret.
-        const modified = event.ctrlKey || event.metaKey
-        if (!event.altKey && (!modified || /^(a|s|y|z|Enter)$/i.test(event.key))) event.preventDefault()
+        if (!previous.movedAway && event.target === document.body) holdEditorKey(event)
       }
       const events = new AbortController()
       const options = { capture: true, signal: events.signal }
@@ -349,6 +415,9 @@ export function NotesSection({
       <InspectorSection {...section} empty={empty ? { id: notesId, text: 'No notes or tags' } : undefined}>
         <div {...slot} id={notesId} tabIndex={-1} role="group" aria-label={section.title}
           className="notes-slot inspector-rows inspector-annotations"
+          // A peer can clear the focused row. The group and its empty
+          // status share a focus target, as they do after a successful retry.
+          onFocusCapture={() => { editorFocus.current = { owner: editorKey, field: notesId } }}
           onBlurCapture={() => { editorFocus.current = null }}
         >
           {loadError || (
@@ -367,14 +436,16 @@ export function NotesSection({
   }
 
   const reviewAlert = (
-    <div role="alert" id={errorId}>{saveFailed ? 'Couldn’t save changes.' : 'Conflicting edits'}</div>
+    <div role={recovered ? 'status' : 'alert'} id={errorId}>
+      {recovered ? group ? 'Recovered' : 'Recovered edits' : saveFailed ? 'Save failed.' : 'Conflicting edits'}
+    </div>
   )
   return (
     <InspectorSection {...section}>
       <div {...slot} className="relative"
         onFocusCapture={({ target }) => {
           const field = target.id === tagsId || target.id === notesId ? target.id : returnField
-          editorFocus.current = { owner: editorKey, field }
+          editorFocus.current = { owner: editorKey, field, writing: field === target.id }
         }}
         onBlurCapture={({ target }) => {
           // Disabling a field for a review or membership check can fire
@@ -394,7 +465,7 @@ export function NotesSection({
             placeholder={statusMessage ? '' : mixedNotes ? 'Mixed notes' : readOnly ? 'No notes' : 'Add notes'}
             value={notes}
             onChange={(e) => onNotesChange(e.target.value)}
-            onKeyDown={(e) => handleEditorKey(e, onCommit)}
+            onKeyDown={(e) => handleEditorKey(e, editing, onCommit)}
             aria-keyshortcuts={readOnly ? undefined : 'Control+Enter Meta+Enter Control+S Meta+S'}
             onBlur={(e) => { if (!e.currentTarget.disabled) onCommit() }}
             disabled={disabled || showConflictBanner}
@@ -408,6 +479,7 @@ export function NotesSection({
           <span className="ui-label" id={`${tagsId}-label`}>{mixedTags ? 'Tags on all selected images' : 'Tags'}</span>
           <TagInput
             key={editorKey}
+            editing={editing}
             id={tagsId}
             className="ui-input inspector-input w-full"
             placeholder={statusMessage ? '' : mixedTags ? 'No shared tags' : readOnly ? 'No tags' : 'Separate tags with commas'}
@@ -424,12 +496,23 @@ export function NotesSection({
         {showConflictBanner && (
           <div key={reviewPath} className="notes-conflict">
             {review ? <ReviewValues id={reviewId} alert={reviewAlert} {...review} /> : reviewAlert}
+            {/* A peer can add an entirely new field below the visible comparison. */}
+            {review && (
+              <div id={scopeId} role="status" aria-atomic="true" className="notes-review-scope">
+                <span>{reviewScope(review.fields)}</span>
+                {review.remaining > 0 && (
+                  <span className="text-muted">{review.remaining.toLocaleString()} more {review.remaining === 1 ? 'edit' : 'edits'}</span>
+                )}
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-3">
-              <ReviewAction disabled={readOnly} onClick={() => resolve(onApplyConflict)}>
-                {saveFailed ? 'Retry save' : 'Keep mine'}
+              <ReviewAction data-resolve-edit readDecision={readDecision} aria-describedby={scopeId} disabled={readOnly}
+                onClick={() => resolve(onApplyConflict)}>
+                {group ? `${recovered ? 'Save' : 'Retry'} ${group}` : recovered ? 'Save changes' : saveFailed ? 'Retry save' : 'Keep mine'}
               </ReviewAction>
-              <ReviewAction quiet={saveFailed} onClick={() => resolve(onKeepTheirs)}>
-                {saveFailed ? 'Discard edits' : 'Keep theirs'}
+              <ReviewAction data-resolve-edit readDecision={readDecision} aria-describedby={scopeId} quiet={saveFailed}
+                onClick={() => resolve(onKeepTheirs)}>
+                {group ? `Discard ${group}` : saveFailed ? 'Discard edits' : 'Keep theirs'}
               </ReviewAction>
             </div>
           </div>

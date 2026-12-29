@@ -39,6 +39,18 @@ def test_cli_common_find_available_port_rejects_empty_range() -> None:
         cli_common._find_available_port("127.0.0.1", start_port=7070, max_tries=0)
 
 
+def test_thumbnail_cache_budget_is_explicit_and_bounded() -> None:
+    parse = cli_browse_args._parse_browse_args_or_exit
+    assert parse(["."]).thumb_cache_mib == 200
+    assert parse([".", "--thumb-cache-mib", "8192"]).thumb_cache_mib == 8192
+    assert parse([".", "--no-thumb-cache"]).thumb_cache_mib == 0
+    assert parse([".", "--thumb-cache-mib", "0"]).thumb_cache_mib == 0
+    with pytest.raises(SystemExit):
+        parse([".", "--thumb-cache-mib", "-1"])
+    with pytest.raises(SystemExit):
+        parse([".", "--thumb-cache-mib", "8192", "--no-thumb-cache"])
+
+
 def test_browse_cli_import_keeps_optional_runtime_dependencies_lazy() -> None:
     _run_cli_import_probe(
         """

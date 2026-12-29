@@ -39,7 +39,7 @@ function identity(id: string | undefined) {
 
 function dependsOnColumn(target: URL): boolean {
   const params = target.searchParams
-  return target.hash.startsWith('#!') || !!params.get('q') || !!params.get('filters') || !!params.get('sort')
+  return target.hash.startsWith('#!') || !!params.get('q') || !!params.get('filters') || params.getAll('sort').some(Boolean)
     || (params.has('similar') && !!readSimilarityRoute(target.search))
 }
 

@@ -18,6 +18,7 @@ import {
   itemDetailQueryKey,
   isLocalSidecarMutation,
   observeSidecarUpdate,
+  reviewInterruptedSaves,
   setSidecarQueryDataForPath,
   sidecarQueryKey,
   subscribeAnnotationSnapshots,
@@ -164,7 +165,8 @@ export function useAppSyncEvents({
       source: 'sync' | 'event',
     ) => {
       const repairs = labelPersistenceTracker.observeStatus(status, source)
-      if (!repairs.length) return
+      const current = () => active && labelPersistenceTracker.snapshot().bootEpoch === status.boot_epoch
+      if (!repairs.length || !current()) return
       const invalidations = repairs.flatMap(({ path }) => [
         queryClient.invalidateQueries({
           queryKey: sidecarQueryKey(path),
@@ -176,7 +178,8 @@ export function useAppSyncEvents({
         }, { throwOnError: true }),
       ])
       await Promise.all([...invalidations, reconciler.reconcileAll()])
-      if (active) labelPersistenceTracker.acknowledgeRepairs(repairs)
+      if (current()) await reviewInterruptedSaves(queryClient, repairs, status.boot_epoch)
+      if (current()) labelPersistenceTracker.acknowledgeRepairs(repairs)
     }
 
     const refreshPersistenceStatus = async () => {
@@ -260,7 +263,15 @@ export function useAppSyncEvents({
         updated_by: payload.updated_by ?? 'server',
       }
       setSidecarQueryDataForPath(queryClient, payload.path, sidecar)
-      observeSidecarUpdate(payload.path, sidecar)
+      // Only complete, server-issued annotation events can acknowledge a
+      // submission. Defaults for display must never retire a missing field.
+      const receipt = event && payload.mutation_id && payload.durable_watermark && payload.persistence
+        && payload.version !== undefined && payload.notes !== undefined && payload.tags && payload.star !== undefined
+        ? {
+          mutation_id: payload.mutation_id, accepted_event: event, persistence: payload.persistence,
+          durable_watermark: payload.durable_watermark,
+        } : undefined
+      observeSidecarUpdate(payload.path, sidecar, receipt)
       // A read can refresh the revision without editing the photo.
       if (eventId === null && payload.changed_fields?.length === 0) return
       if ((eventId !== null || payload.mutation_id) && !isLocalSidecarMutation(payload.mutation_id)) {

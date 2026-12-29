@@ -30,7 +30,7 @@ export function useUnrankedPanelSizing(
 ) {
   const [heightPreference, setHeightPreference] = useState(() => readPreference(HEIGHT_KEY))
   const [thumbPreference, setThumbPreference] = useState(() => readPreference(THUMB_KEY))
-  const [size, setSize] = useState({ width: 0, height: 0, fixedTray: 0 })
+  const [size, setSize] = useState({ width: 0, height: 0, fixedTray: 0, compactReview: false })
   const tray = useRef<HTMLDivElement>(null)
   const drag = useRef<{ y: number; height: number } | null>(null)
   const [resizing, setResizing] = useState(false)
@@ -39,14 +39,17 @@ export function useUnrankedPanelSizing(
     const element = workspace.current
     if (!element) return
     const measure = () => {
-      const fixed = getComputedStyle(element).getPropertyValue('--rank-fixed-split')
+      const style = getComputedStyle(element)
+      const fixed = style.getPropertyValue('--rank-fixed-split')
+      const compactReview = Boolean(style.getPropertyValue('--rank-compact-review'))
       const fixedTray = fixed ? tray.current?.clientHeight ?? 0 : 0
       const width = element.clientWidth
       const height = element.clientHeight
       setSize((previous) => (
         previous.width === width && previous.height === height && previous.fixedTray === fixedTray
+          && previous.compactReview === compactReview
           ? previous
-          : { width, height, fixedTray }
+          : { width, height, fixedTray, compactReview }
       ))
     }
     measure()
@@ -55,11 +58,6 @@ export function useUnrankedPanelSizing(
     if (tray.current) observer.observe(tray.current)
     return () => observer.disconnect()
   }, [workspace])
-
-  useLayoutEffect(() => {
-    // A focused card or rank can move several rows when the grid reflows.
-    workspace.current?.querySelector('button:focus-visible')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }, [workspace, size])
 
   const { minThumb, maxThumb, thumb, columns, height, maxHeight } =
     trayLayout(size, imageCount, heightPreference, thumbPreference)

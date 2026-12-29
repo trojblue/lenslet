@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import stat
 from collections.abc import Callable
 from io import BytesIO
 
@@ -10,17 +12,19 @@ from ..image_media import (
     ImageMime,
     guess_image_mime,
     image_display_dimensions,
+    local_image_identity,
     make_webp_thumbnail,
     read_dimensions_fast,
 )
-from ..thumbnail_cache import ThumbnailMemoryCache, local_thumbnail_cache_key
+from ..thumbnail_cache import (
+    ConfiguredThumbnails, ReadThumbnail, ReducedImage, ThumbnailMemoryCache, ThumbnailProfile, ThumbnailResult,
+)
 
 
-class MemoryMediaMixin:
+class MemoryMediaMixin(ConfiguredThumbnails):
     _abs_path: Callable[[str], str]
+    _browse_generation: int = 0
     _cache_item_key: Callable[[str], str]
-    thumb_quality: int
-    thumb_size: int
     _dimensions: dict[str, tuple[int, int]]
     _load_dimensions_fast: Callable[[str], tuple[int, int] | None]
     _read_dimensions_fast: Callable[[str], tuple[int, int] | None]
@@ -67,7 +71,7 @@ class MemoryMediaMixin:
         try:
             with Image.open(BytesIO(raw)) as im:
                 width, height = image_display_dimensions(im)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
             raise MediaDecodeError.from_exception(path, exc) from exc
         self._dimensions[key] = (width, height)
         return width, height
@@ -82,45 +86,66 @@ class MemoryMediaMixin:
     def _read_dimensions_fast(self, filepath: str) -> tuple[int, int] | None:
         return read_dimensions_fast(filepath)
 
-    def get_or_build_thumbnail(self, path: str) -> bytes:
-        """Return thumbnail bytes, reading source data and updating caches when needed."""
-        cached = self.get_cached_thumbnail(path)
-        if cached is not None:
-            return cached
+    def resolve_thumbnail(
+        self, path: str, read_disk: ReadThumbnail | None = None, *, profile: ThumbnailProfile | None = None,
+    ) -> ThumbnailResult:
+        generation = self._browse_generation
 
-        identity = self.thumbnail_cache_key(path)
+        def current() -> bool:
+            return self._browse_generation == generation
+
         try:
-            raw = self.read_bytes(path)
+            source = self._abs_path(path)
+            info = os.stat(source)
+            if not stat.S_ISREG(info.st_mode):
+                raise FileNotFoundError(path)
+        except FileNotFoundError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise MediaReadError.from_exception(path, exc) from exc
+
+        identity = local_image_identity(source, info)
+        profile = profile or self.thumbnail_profile
+        item = self._cache_item_key(path)
+        result = self._thumbnails.resolve_thumbnail(
+            identity, profile, lambda: self._render_thumbnail(path, source, info.st_size, profile),
+            read_disk, path=item, current=current,
+        )
+        if result.image.dimensions and current():
+            self._dimensions[item] = result.image.dimensions
+        return result
+
+    def _render_thumbnail(self, path: str, source: str, size: int, profile: ThumbnailProfile) -> ReducedImage:
+        try:
+            handle = open(source, "rb")
         except FileNotFoundError:
             raise
         except (OSError, ValueError) as exc:
             raise MediaReadError.from_exception(path, exc) from exc
 
         try:
-            thumb, dims = make_webp_thumbnail(
-                raw,
-                thumb_size=self.thumb_size,
-                thumb_quality=self.thumb_quality,
-            )
-        except (OSError, ValueError) as exc:
+            with handle:
+                thumb, dims = make_webp_thumbnail(
+                    handle, thumb_size=profile.size, thumb_quality=profile.quality,
+                )
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
             raise MediaDecodeError.from_exception(path, exc) from exc
 
-        key = self._cache_item_key(path)
-        self._thumbnails.put(key, identity, thumb)
-        if dims:
-            self._dimensions[key] = dims
-        return thumb
+        return ReducedImage(thumb, dims, size)
+
+    def get_or_build_thumbnail(self, path: str) -> bytes:
+        return self.resolve_thumbnail(path).image.data
 
     def get_cached_thumbnail(self, path: str) -> bytes | None:
-        key = self._cache_item_key(path)
-        return self._thumbnails.get(key, self.thumbnail_cache_key)
+        image = self._thumbnails.get(self.thumbnail_cache_key(path), path=self._cache_item_key(path))
+        return image.data if image is not None else None
 
     def thumbnail_cache_key(self, path: str) -> str | None:
         try:
             source = self._abs_path(path)
+            return self.thumbnail_profile.key(local_image_identity(source, os.stat(source)))
         except (OSError, ValueError):
             return None
-        return local_thumbnail_cache_key(source, self.thumb_size, self.thumb_quality)
 
     def resolve_local_file_path(self, path: str) -> str | None:
         try:

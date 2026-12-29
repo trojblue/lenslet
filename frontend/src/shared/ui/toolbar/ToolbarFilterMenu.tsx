@@ -1,4 +1,4 @@
-import { ChartColumn, Check, Star } from 'lucide-react'
+import { ChartColumn, Check, Funnel, Star } from 'lucide-react'
 import React, { useId } from 'react'
 import { useToolbarPanel } from './useToolbarPanel'
 
@@ -77,9 +77,7 @@ export default function ToolbarFilterMenu({
         disabled={buttonDisabled}
         tabIndex={controlsVisible ? 0 : -1}
       >
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
-        </svg>
+        <Funnel size={15} aria-hidden />
         <span className="toolbar-filters-label">Filters</span>{' '}
         <span
           className={`toolbar-filters-count ${hasActiveFilters ? '' : 'toolbar-filters-count-hidden'}`}

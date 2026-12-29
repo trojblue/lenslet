@@ -1,9 +1,10 @@
 import { FacetSummary } from './FacetSummary'
 import HistogramScale from './HistogramScale'
 import { NumberText } from '../../../shared/ui/NumberText'
-import { useId, useMemo, useRef } from 'react'
-import type { FilterAST, MetricBounds } from '../../../lib/types'
-import { getMetricRangeFilter } from '../../browse/model/filters'
+import { Check } from 'lucide-react'
+import { memo, useId, useMemo, useRef, type ReactNode } from 'react'
+import type { FilterAST, MetricBounds, MetricFilter } from '../../../lib/types'
+import { getMetricMissingFilter, getMetricRangeFilter } from '../../browse/model/filters'
 import { useMetricHistogramInteraction } from '../hooks/useMetricHistogramInteraction'
 import { useFilterDraft, type FilterDraft } from '../hooks/useFilterDraft'
 import {
@@ -21,13 +22,13 @@ import {
   type RangeDraft,
 } from '../model/histogram'
 import { usePrepaintEffect, type FacetFieldState, type FacetSelectionSize } from '../model/facetPresentation'
-import type { FilteredCountState } from '../model/metricValues'
+import type { FacetScope } from '../model/metricValues'
 
 type RangeEdit = (RangeDraft & { showError?: boolean }) | null
 type RangeEdits = Map<string, FilterDraft<RangeEdit>>
 
-function rangeIdentity(key: string, range: MetricBounds | null) {
-  return JSON.stringify([key, range?.min, range?.max])
+function rangeIdentity(key: string, filter: MetricFilter) {
+  return JSON.stringify(filter === 'missing' ? [key, filter] : [key, filter?.min, filter?.max])
 }
 
 export function useRangeEdits(filters: FilterAST, resetKey: string, revision: number) {
@@ -37,7 +38,8 @@ export function useRangeEdits(filters: FilterAST, resetKey: string, revision: nu
   usePrepaintEffect(() => {
     for (const [key, draft] of edits) {
       if (draft.filterIdentity === null) continue
-      if (draft.filterIdentity !== rangeIdentity(key, getMetricRangeFilter(filters, key))) edits.delete(key)
+      const filter = getMetricMissingFilter(filters, key) ? 'missing' : getMetricRangeFilter(filters, key)
+      if (draft.filterIdentity !== rangeIdentity(key, filter)) edits.delete(key)
     }
   }, [edits, filters])
   return edits
@@ -54,9 +56,9 @@ export interface MetricHistogramCardProps {
   selectionSize?: FacetSelectionSize
   filters: FilterAST
   edits?: RangeEdits
-  onChangeRange: (key: string, range: MetricBounds | null) => void
-  showTitle?: boolean
-  filteredState?: FilteredCountState
+  onChangeRange: (key: string, range: MetricFilter) => void
+  title?: ReactNode
+  scope?: FacetScope
   state?: FacetFieldState
   embedded?: boolean
 }
@@ -75,27 +77,32 @@ export default function MetricHistogramCard({
   filters,
   edits,
   onChangeRange,
-  showTitle = false,
-  filteredState = 'ready',
+  title,
+  scope,
   state = 'ready',
   embedded = false,
 }: MetricHistogramCardProps) {
   const population = useMemo(() => (
     populationHistogram ?? computeHistogramFromValues(populationValues, BIN_COUNT)
   ), [populationHistogram, populationValues])
+  const filteredReady = typeof scope?.filtered !== 'string'
   const filtered = useMemo(() => {
-    if (filteredState !== 'ready' || !population) return null
+    if (!filteredReady || !population) return null
     return filteredHistogram ?? computeHistogramFromValues(filteredValues, population.bins.length, population)
-  }, [filteredHistogram, filteredValues, population, filteredState])
+  }, [filteredHistogram, filteredValues, population, filteredReady])
 
   const activeRange = getMetricRangeFilter(filters, metricKey)
+  const onlyMissing = getMetricMissingFilter(filters, metricKey)
   const domain = population ? { min: population.min, max: population.max, bins: population.bins.length } : null
   const [draft, setDraft] = useFilterDraft<RangeEdit>(
-    rangeIdentity(metricKey, activeRange), null, edits, metricKey,
+    rangeIdentity(metricKey, onlyMissing ? 'missing' : activeRange), null, edits, metricKey,
   )
   const messageId = useId()
   const minimumRef = useRef<HTMLInputElement>(null)
   const maximumRef = useRef<HTMLInputElement>(null)
+  const missingRef = useRef<HTMLButtonElement>(null)
+  const statusRef = useRef<HTMLDivElement>(null)
+  const replacingDraft = useRef(false)
   const result = draft && domain ? resolveRangeDraft(draft, activeRange) : null
   const error = draft?.showError ? result?.error : undefined
   usePrepaintEffect(() => {
@@ -106,7 +113,7 @@ export default function MetricHistogramCard({
       if (input?.validity.badInput) input.value = ''
     }
   }, [draft])
-  const applyRange = (range: MetricBounds | null) => {
+  const applyRange = (range: MetricFilter) => {
     setDraft(null)
     onChangeRange(metricKey, range)
   }
@@ -118,7 +125,7 @@ export default function MetricHistogramCard({
   const {
     svgRef,
     hoverValue,
-    displayRange,
+    dragRange,
     onPointerDown,
     onPointerMove,
     onPointerUp,
@@ -130,6 +137,7 @@ export default function MetricHistogramCard({
     activeRange,
     onChangeRange: applyRange,
   })
+  const displayRange = dragRange ?? activeRange
   const selectedValue = selectionSize === 1 ? selectedValues[0] : null
   const displayLabel = metricLabel ?? metricKey
   const selectedHistogram = useMemo(() => {
@@ -140,6 +148,14 @@ export default function MetricHistogramCard({
     return computeHistogramFromValues(visible, population.bins.length, population)
   }, [selectedValues, selectionSize, population])
   const displayState = population && domain ? 'ready' : state === 'ready' ? 'empty' : state
+  // A range excludes missing values by definition. Keep the alternative
+  // available even when no current match has a gap.
+  const hasMissing = (displayState === 'ready' || displayState === 'empty')
+    && ((scope?.population ?? 0) > (population?.count ?? 0)
+      || (typeof scope?.filtered === 'number' && scope.filtered > (filtered?.count ?? 0)))
+  const showMissing = onlyMissing || hasMissing
+  const fallbackControl = domain ? minimumRef : statusRef
+  const missingLabel = `Only missing values for ${displayLabel}`
 
   const populationMaxBin = population ? Math.max(1, ...population.bins) : 1
   const cursor = domain && hoverValue != null ? formatHistogramValue(hoverValue, domain) : null
@@ -149,19 +165,18 @@ export default function MetricHistogramCard({
       data-metric-histogram-card={metricKey}
       data-facet-state={displayState}
     >
-      {showTitle && (
-        <div className="ui-section-title mb-2" title={displayLabel}>{displayLabel}</div>
-      )}
+      {title}
       <FacetSummary
         fieldName={displayLabel}
-        controlRef={minimumRef}
+        controlRef={onlyMissing && hasMissing ? missingRef : fallbackControl}
         state={displayState}
         population={population?.count ?? 0}
-        filtered={filteredState === 'ready' ? filtered?.count ?? 0 : filteredState}
+        scope={scope}
+        filtered={filtered?.count ?? 0}
         selected={selectedValues.length}
         selectionSize={selectionSize}
         selectionValue={selectedValue}
-        active={!!activeRange || !!error}
+        active={!!activeRange || onlyMissing || !!error}
         onClear={() => applyRange(null)}
       />
       {displayState === 'ready' && population && domain ? (
@@ -179,26 +194,27 @@ export default function MetricHistogramCard({
           onLostPointerCapture={onPointerCancel}
           onPointerLeave={onPointerLeave}
         >
-          {renderBars(population, 'var(--histogram-base)', { scaleMax: populationMaxBin })}
-          {filtered && renderBars(filtered, 'var(--accent-hover)', { scaleMax: populationMaxBin })}
+          <Bars histogram={population} color="var(--histogram-base)" scaleMax={populationMaxBin} />
+          {filtered && <Bars histogram={filtered} color="var(--accent-hover)" scaleMax={populationMaxBin} />}
           {selectedHistogram && (
             <g data-histogram-series="selection">
-              {renderBars(selectedHistogram, 'var(--highlight)', { opacity: 1, scaleMax: populationMaxBin })}
+              <Bars histogram={selectedHistogram} color="var(--highlight)" opacity={1} scaleMax={populationMaxBin} />
+              <SelectionTicks histogram={selectedHistogram} scaleMax={populationMaxBin} />
             </g>
           )}
-          {displayRange && renderRange(displayRange, domain)}
+          {displayRange && renderRange(displayRange, domain, !!dragRange)}
           {selectedValue != null && renderValueMarker(selectedValue, domain, {
             color: 'var(--highlight)',
             strokeWidth: 2,
           })}
-          {hoverValue != null && renderValueMarker(hoverValue, domain, {
+          {hoverValue != null && !dragRange && renderValueMarker(hoverValue, domain, {
             color: 'rgba(255,255,255,0.75)',
             strokeWidth: 1.25,
             dashed: true,
           })}
         </svg>
       ) : (
-        <div className="facet-status facet-histogram" role="status">
+        <div ref={statusRef} className="facet-status facet-histogram" tabIndex={-1} role="status">
           {displayState === 'pending'
             ? 'Loading values for this metric…'
             : displayState === 'error'
@@ -207,16 +223,21 @@ export default function MetricHistogramCard({
         </div>
       )}
       <div
-        className="flex h-4 items-center justify-center text-[11px] leading-4 text-muted tabular-nums whitespace-nowrap"
+        className="flex items-center justify-center text-[11px] leading-4 text-muted tabular-nums whitespace-nowrap"
         data-histogram-footer
       >
-        {error ? (
+        {dragRange ? (
+          <span className="text-text">
+            Release to filter
+            <span className="sr-only"> from {dragRange.min} to {dragRange.max}</span>
+          </span>
+        ) : error ? (
           <span id={messageId} className="text-danger" role="alert">
             {error === 'order' ? 'Min exceeds Max.' : error === 'min' ? 'Check Min.' : 'Check Max.'}
           </span>
         ) : cursor != null ? (
           <span className="text-text" data-histogram-cursor title={`Cursor: ${hoverValue}`}>
-            <span className={cursor.length > 19 ? 'sr-only' : undefined}>Cursor: </span>
+            <span className={showMissing || cursor.length > 19 ? 'sr-only' : undefined}>Cursor: </span>
             <span aria-hidden="true">{cursor}</span>
             <span className="sr-only">{hoverValue}</span>
           </span>
@@ -225,18 +246,49 @@ export default function MetricHistogramCard({
         ) : domain ? (
           <span>Drag to filter</span>
         ) : null}
+        {showMissing && (
+          <button
+            ref={missingRef}
+            type="button"
+            className="facet-missing"
+            data-card-action="missing"
+            aria-label={missingLabel}
+            aria-pressed={onlyMissing}
+            title={missingLabel}
+            onMouseDown={(event) => {
+              if (!draft || event.button !== 0) return
+              // Move focus off the number field without applying a bound
+              // the next click replaces. Tabbing out still commits it.
+              replacingDraft.current = true
+              event.currentTarget.focus({ preventScroll: true })
+              replacingDraft.current = false
+            }}
+            onClick={(event) => {
+              // A saved filter can outlive the last missing value. Its
+              // toggle disappears on clear, so retain the keyboard position.
+              if (!hasMissing && event.detail === 0) fallbackControl.current?.focus({ preventScroll: true })
+              applyRange(onlyMissing ? null : 'missing')
+            }}
+          >
+            <Check size={13} aria-hidden />
+            <span><span>Only </span>missing</span>
+          </button>
+        )}
       </div>
       <div className="histogram-fields grid grid-cols-2 gap-2 mt-auto items-end">
         {(['min', 'max'] as const).map((bound) => {
-          const invalid = error === bound || error === 'order'
+          const invalid = !dragRange && (error === bound || error === 'order')
           const value = activeRange?.[bound]
           const projected = value === undefined ? '' : formatInputValue(value)
           const placeholder = activeRange && value === undefined
             ? (bound === 'min' ? 'No minimum' : 'No maximum')
             : domain ? formatInputValue(domain[bound]) : ''
-          const restingLabel = projected || placeholder
+          // Preview both endpoints over the native fields. Editing and
+          // cancelling must preserve even an incomplete number such as "1e".
+          const restingLabel = dragRange ? formatInputValue(dragRange[bound]) : projected || placeholder
+          const longValue = restingLabel.length > 21 ? 'extra' : restingLabel.length >= 18 || undefined
           return (
-            <label key={bound}>
+            <label key={bound} className="relative">
               <span className="ui-label">{bound === 'min' ? 'Min' : 'Max'}</span>
               <input
                 ref={bound === 'min' ? minimumRef : maximumRef}
@@ -246,12 +298,14 @@ export default function MetricHistogramCard({
                 aria-invalid={invalid || undefined}
                 step="any"
                 className="ui-input ui-number w-full"
-                data-long-value={restingLabel.length > 19 || undefined}
+                data-long-value={longValue}
                 value={draft?.[bound]?.value ?? projected}
                 placeholder={placeholder}
                 title={draft?.[bound]?.value ?? restingLabel}
                 disabled={!domain}
-                onBlur={() => commit(bound)}
+                onBlur={() => {
+                  if (!replacingDraft.current) commit(bound)
+                }}
                 onInput={(event) => {
                   const { value, validity } = event.currentTarget
                   setDraft({ ...draft, [bound]: { value, badInput: validity.badInput } }, true)
@@ -266,13 +320,14 @@ export default function MetricHistogramCard({
                   }
                 }}
               />
-              {domain && restingLabel.length > 12 && !draft?.[bound] && !invalid && (
+              {domain && (dragRange || (restingLabel.length > 12 && !draft?.[bound] && !invalid)) && (
                 <span
                   className="ui-input histogram-field-value pointer-events-none hidden items-center"
-                  data-long-value={restingLabel.length > 19 || undefined}
+                  data-long-value={longValue}
+                  data-range-preview={dragRange ? bound : undefined}
                   aria-hidden="true"
                 >
-                  <NumberText label={restingLabel} value={activeRange?.[bound] ?? domain[bound]} />
+                  <NumberText label={restingLabel} value={dragRange?.[bound] ?? value ?? domain[bound]} />
                 </span>
               )}
             </label>
@@ -283,13 +338,14 @@ export default function MetricHistogramCard({
   )
 }
 
-function renderBars(
-  histogram: Histogram,
-  color: string,
-  options: { opacity?: number; scaleMax: number },
-) {
-  const opacity = options.opacity ?? 0.9
-  const heights = histogramBarHeights(histogram.bins, options.scaleMax)
+// Pointer movement updates only the range and cursor, never the distributions.
+const Bars = memo(function Bars({ histogram, color, opacity = 0.9, scaleMax }: {
+  histogram: Histogram
+  color: string
+  opacity?: number
+  scaleMax: number
+}) {
+  const heights = histogramBarHeights(histogram.bins, scaleMax)
   return heights.map((height, i) => {
     return (
       <rect
@@ -303,9 +359,27 @@ function renderBars(
       />
     )
   })
-}
+})
 
-function renderRange(range: MetricBounds, domain: Range & { bins: number }) {
+// A few picks among thousands can be shorter than one screen pixel. Mark
+// their bins with a narrow tick, independent of the shared bar height scale.
+const SelectionTicks = memo(function SelectionTicks({ histogram, scaleMax }: {
+  histogram: Histogram
+  scaleMax: number
+}) {
+  const ticks = histogram.bins.map((count, index) => (
+    count && count < scaleMax * 0.08 ? `M${histogramBarIndex(histogram, index) + 0.5} 100v-14` : ''
+  )).join('')
+  if (!ticks) return null
+  return (
+    <g data-selection-ticks="" aria-hidden="true">
+      <path d={ticks} vectorEffect="non-scaling-stroke" stroke="var(--surface-inset)" strokeWidth={4} strokeLinecap="square" />
+      <path d={ticks} vectorEffect="non-scaling-stroke" stroke="var(--highlight)" strokeWidth={2} />
+    </g>
+  )
+})
+
+function renderRange(range: MetricBounds, domain: Range & { bins: number }, dragging: boolean) {
   // Only the painted highlight ends at this folder's extrema.
   const min = range.min ?? domain.min
   const max = range.max ?? domain.max
@@ -314,17 +388,27 @@ function renderRange(range: MetricBounds, domain: Range & { bins: number }) {
   const end = histogramPosition(max, domain.min, domain.max)
   const x = domain.bins * Math.min(start, end)
   const w = domain.bins * Math.abs(end - start)
+  const left = clamp(w === 0 ? x - 0.25 : x, 0, domain.bins - 0.5)
+  const width = Math.max(0.5, w)
   return (
-    <rect
-      x={clamp(w === 0 ? x - 0.25 : x, 0, domain.bins - 0.5)}
-      y={0}
-      width={Math.max(0.5, w)}
-      height={100}
-      fill="rgba(255,255,255,0.08)"
-      stroke="rgba(255,255,255,0.75)"
-      strokeWidth={1.25}
-      vectorEffect="non-scaling-stroke"
-    />
+    <>
+      {dragging && (
+        <g fill="var(--surface-inset)" opacity={0.55}>
+          <rect x={0} width={left} height={100} />
+          <rect x={left + width} width={Math.max(0, domain.bins - left - width)} height={100} />
+        </g>
+      )}
+      <rect
+        x={left}
+        y={0}
+        width={width}
+        height={100}
+        fill="rgba(255,255,255,0.08)"
+        stroke="rgba(255,255,255,0.75)"
+        strokeWidth={1.25}
+        vectorEffect="non-scaling-stroke"
+      />
+    </>
   )
 }
 

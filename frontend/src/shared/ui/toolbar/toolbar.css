@@ -53,18 +53,31 @@
 .toolbar-count {
   min-width: 0;
   flex: 1;
+  text-align: start;
+  height: min(40px, var(--toolbar-h));
+}
+.toolbar-count:not([aria-disabled]):hover { color: var(--accent-hover); }
+.toolbar-count > span {
   /* Keep one line. Only show the denominator and unit when they fit in full. */
+  display: block;
   line-height: 1.3333;
   height: 1lh;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.toolbar-count span { display: inline-block; white-space: nowrap; }
+.toolbar-count span span { display: inline-block; white-space: nowrap; }
 /* Align the first digit with the text inset in Clear selection. */
 @container toolbar-scope (min-width: 110px) {
   .brand + .toolbar-count { margin-inline-start: 4px; }
 }
 .toolbar-scope[data-selection] .toolbar-count { display: none; }
+/* Keep the count available for jumps beside a single pick when the footer
+   has no filters or paging controls. Longer folder names take precedence. */
+@container toolbar-scope (width >= max(250px, 24ch + 52px)) {
+  .app-shell:has(> .browse-shell > .grid-shell > .grid-top-stack[hidden]) .toolbar-scope[data-selection="1"] .brand + .toolbar-count {
+    display: block;
+  }
+}
 .toolbar-folder, .toolbar-quick, .gallery-actions, .gallery-layout {
   display: flex;
   align-items: center;
@@ -80,19 +93,6 @@
 .toolbar-folder svg { flex: none; }
 /* Keep the button's full path and parent shortcut as the hover target. */
 .toolbar-folder .folder-name { pointer-events: none; }
-/* Let the ellipsis replace even the first letter in a tight prefix. */
-.toolbar-folder .folder-name > span:first-child:not(:only-child)::before {
-  content: '';
-  display: inline-block;
-}
-/* If the number alone exceeds the slot, keep the last digits. */
-.toolbar-folder .folder-name > span + span {
-  flex: none;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  direction: rtl;
-}
 .toolbar-folder:hover { color: var(--accent-hover); }
 /* Reserve the tabular digits of the result, then share spare room. A large
    total on the hidden second line must not squeeze the folder name. */
@@ -194,15 +194,12 @@
   .toolbar-folder { font-size: 12px; gap: 0; }
   .toolbar-folder svg { width: 14px; }
   .toolbar-folder + .toolbar-count { letter-spacing: -0.05ch; }
-  .toolbar-folder + .toolbar-count span { word-spacing: -0.2em; margin-inline-start: -0.2em; }
+  .toolbar-folder + .toolbar-count span span { word-spacing: -0.2em; margin-inline-start: -0.2em; }
 }
 @container toolbar-scope (width < 78px) {
   .toolbar-scope[data-selection] .toolbar-folder { display: none; }
   .toolbar-folder + .toolbar-count {
-    position: absolute;
-    clip-path: inset(50%);
-    width: 1px;
-    height: 1px;
+    display: none;
   }
 }
 @container toolbar-scope (width < max(96px, 8ch + 36px)) {
@@ -243,16 +240,42 @@
 /* Leave room for a distinguishing folder and basename before the slider.
    Neither the path nor Inspector visibility should shift the zoom controls. */
 .toolbar-shell-viewer {
-  grid-template-columns: minmax(390px, 1fr) auto minmax(max-content, 1fr);
+  grid-template-columns: minmax(464px, 1fr) auto minmax(max-content, 1fr);
   column-gap: 20px;
 }
-.toolbar-shell-viewer .zoom-slider { width: clamp(108px, 20vw - 80px, 140px); }
+.toolbar-shell-viewer .zoom-slider { width: clamp(108px, 20vw - 80px, 140px); min-width: 0; }
+.viewer-caption { display: contents; }
+.viewer-actions.gallery-tool { flex: none; width: 32px; padding: 0; justify-content: center; }
+.viewer-progress {
+  display: inline-grid;
+  flex: none;
+  align-items: center;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+button.viewer-progress { position: relative; pointer-events: auto; }
+button.viewer-progress:not([aria-disabled]):hover > span,
+button.viewer-progress:not([aria-disabled]):hover b { color: var(--accent-hover); }
+button.viewer-progress::after { content: ''; position: absolute; inset: -8px 0; }
+.viewer-progress b { color: var(--text); font-weight: 500; }
+.viewer-progress small { display: block; font-size: 11px; line-height: 14px; }
+button.viewer-progress:has(small)::after { inset-block: -3px; }
+/* Reserve the final ordinal so another digit never shifts the filename. */
+.viewer-progress::before, .viewer-progress > span { grid-area: 1 / 1; }
+.viewer-progress::before { content: attr(data-total) " of " attr(data-total); visibility: hidden; }
+@media (740px <= width <= 900px) {
+  .toolbar-shell-viewer .toolbar-left { min-width: 302px; }
+}
 
 .toolbar-shell button:focus-visible { outline-offset: -1px; }
+.toolbar-shell .viewer-progress:focus-visible { outline-offset: 3px; }
 .toolbar-slot-refresh, .toolbar-filter, .toolbar-sort-dir { flex: none; }
 .toolbar-sort { gap: 6px; }
 .toolbar-sort-controls {
-  --sort-width: clamp(max(110px, 10ch + 26px), 5vw + 62px, 152px);
+  --sort-width: clamp(max(110px, 10ch + 26px), 20vw - 82px, 152px);
   display: flex;
   align-items: center;
   min-width: 0;
@@ -268,6 +291,7 @@
   border-color: transparent;
   border-radius: var(--radius-sm) 0 0 var(--radius-sm);
 }
+.toolbar-sort-trigger > svg { color: var(--muted); }
 @container sort-field (width < max(126px, 10ch + 40px)) {
   /* Grow padding out of the space left by ten digits and the chevron. */
   .dropdown-trigger.toolbar-sort-trigger { padding-inline: clamp(4px, 50cqi - 5ch - 9px, 10px); gap: 3px; }
@@ -364,6 +388,8 @@
 .gallery-layout { gap: 2px; }
 .gallery-layout .btn-icon { border-radius: var(--radius-sm); }
 .gallery-layout .btn-icon[aria-pressed="true"] { background: var(--accent-muted); color: var(--accent-hover); }
+.gallery-layout .btn-icon[aria-pressed="true"]:not(:hover, :focus-visible) { background: transparent; }
+.gallery-layout [aria-pressed="true"] rect { fill: currentColor; stroke-width: 1.5; }
 
 .toolbar-panels .btn-icon[aria-expanded="true"] { background: transparent; }
 
@@ -420,6 +446,7 @@
   padding-inline: 34px;
   background: var(--surface-inset);
   border-color: var(--border-subtle);
+  border-radius: var(--radius-sm);
 }
 .toolbar-search input:not(:focus) { text-overflow: ellipsis; }
 
@@ -550,7 +577,7 @@
   .sync-indicator-button { width: 40px; }
   .toolbar-shell { column-gap: 10px; }
   .toolbar-right { gap: 6px; }
-  .toolbar-slot-search-desktop { width: clamp(172px, 20vw, 224px); }
+  .toolbar-slot-search-desktop { width: clamp(172px, 100vw - 852px, 224px); }
   .toolbar-size .zoom-slider { width: 86px; }
 }
 
@@ -563,7 +590,7 @@
   }
   .toolbar-scope { gap: 6px; }
   .toolbar-size .zoom-slider { width: 72px; }
-  .toolbar-slot-search-desktop { width: 172px; }
+  .toolbar-slot-search-desktop { width: clamp(max(116px, 6ch + 68px), 100vw - 784px, 172px); }
 }
 
 /* Adjacent compact actions share a hit boundary. Inset just their fills. */
@@ -588,7 +615,7 @@
   .toolbar-shell .toolbar-sort .toolbar-sort-dir.btn { border-radius: 0 6px 6px 0 / 0 10px 10px 0; }
   .toolbar-search {
     height: 32px;
-    border-radius: var(--radius);
+    border-radius: var(--radius-sm);
     background: var(--surface-inset);
     box-shadow: inset 0 0 0 1px var(--border);
   }
@@ -600,10 +627,10 @@
 @media (forced-colors: none) {
   .toolbar-search:has(input:focus-visible) {
     outline: 2px solid var(--accent-hover);
-    border-radius: var(--radius);
+    border-radius: var(--radius-sm);
     box-shadow: none;
   }
-  .toolbar-search:has(input:focus-visible) input {
+  .toolbar-search .input:focus-visible {
     outline: none;
     border-color: transparent;
   }
@@ -727,7 +754,7 @@
     border-color: var(--accent-hover);
   }
 
-  .mobile-pill-filter:has(.toolbar-filters-count:not(.toolbar-filters-count-hidden)) > svg { display: none; }
+  .mobile-pill-filter.is-active > svg { display: none; }
   .mobile-drawer-panel { max-height: min(55dvh, 360px); }
   .grid-shell { touch-action: pan-y; }
 }
@@ -776,7 +803,7 @@
 }
 /* Give a short query the space occupied by the magnifier in the empty field. */
 @container search-field (width < 146px) {
-  .toolbar-search:has(input:not(:placeholder-shown)) > svg { display: none; }
+  .toolbar-search > svg:has(+ input:not(:placeholder-shown)) { display: none; }
   .toolbar-search input:not(:placeholder-shown) { padding-inline: 9px 38px; }
 }
 /* Keep the folder and score legible when Compare appears in a split window. */
@@ -812,6 +839,59 @@
   .toolbar-slot-search-desktop input { font-size: 13px; }
   .toolbar-slot-search-desktop button { width: 26px; height: 26px; }
 }
+/* Below the navigation controls, share the existing filename line. Keep
+   the space between the name and the position available for image gestures. */
+@media (width < 740px) {
+  .toolbar-shell-viewer { --actions-width: 40px; }
+  .viewer-caption {
+    position: absolute;
+    top: calc(100% + 8px);
+    left: calc(var(--overlay-left) + 8px);
+    right: calc(var(--overlay-right) + var(--actions-width) + 16px);
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    pointer-events: none;
+  }
+  .viewer-caption .viewer-filename {
+    position: relative;
+    inset: auto;
+    min-width: 0;
+    max-width: 100%;
+    pointer-events: auto;
+  }
+  .viewer-progress { order: 1; margin-inline-start: auto; }
+  .viewer-caption .media-path > .filename-start { flex-basis: min(3ch, 15%); }
+  .toolbar-right .viewer-actions {
+    position: absolute;
+    right: calc(var(--overlay-right) + 8px);
+    top: calc(100% + 8px);
+    width: var(--actions-width);
+    min-width: var(--actions-width);
+    height: 26px;
+    min-height: 26px;
+    background: rgb(15 15 15 / 78%);
+    color: white;
+  }
+  .toolbar-right .viewer-actions::after { content: ''; position: absolute; inset: -7px 0; }
+  .viewer-progress::before { padding-inline: 8px; }
+  .viewer-progress > span {
+    justify-self: end;
+    padding: 4px 8px;
+    border-radius: var(--radius-sm);
+    background: rgb(15 15 15 / 78%);
+    color: white;
+  }
+  .app-shell:has(.sidebar-backdrop) :is(.viewer-caption, .viewer-actions) { visibility: hidden; }
+}
+@media (width < 385px) {
+  .toolbar-shell-viewer { --actions-width: 34px; }
+  .viewer-caption .media-path > .filename-start { flex-basis: min(2ch, 12%); }
+  .viewer-caption .viewer-filename { gap: 2px; padding-inline: 5px; }
+  .viewer-caption .viewer-progress::before,
+  .viewer-caption .viewer-progress > span { padding-inline: 5px; }
+}
+
 @media (max-width: 600px) {
   .toolbar-shell-viewer .zoom-slider { display: none; }
 }

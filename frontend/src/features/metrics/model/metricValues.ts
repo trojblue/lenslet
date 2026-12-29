@@ -5,12 +5,24 @@ import { finiteMetricValue } from '../../../lib/metrics'
 
 // A loaded page is never a source of counts for a larger result.
 export type FacetSource = BrowseItemPayload[] | BrowseFacetsPayload
-export type FilteredCountState = 'ready' | 'unknown' | 'error'
+export type FacetScope = {
+  population?: number
+  filtered: number | 'unknown' | 'error'
+}
 
-export function filteredCountState(source: FacetSource | null, state: FacetQueryState): FilteredCountState {
-  if (Array.isArray(source)) return 'ready'
-  if (state === 'error') return 'error'
-  return source ? 'ready' : 'unknown'
+// Keep both row totals with the field snapshot. A distribution counts only
+// populated rows, so neither the bins nor a partial page give its scope.
+export function facetScope(
+  population: FacetSource | null,
+  filtered: FacetSource | null,
+  state: FacetQueryState,
+): FacetScope {
+  return {
+    population: Array.isArray(population) ? population.length : population?.total_items,
+    filtered: Array.isArray(filtered) ? filtered.length
+      : state === 'error' ? 'error'
+        : state === 'pending' ? 'unknown' : filtered?.total_items ?? 'unknown',
+  }
 }
 
 export type MetricValuesByKey = Map<string, number[]>
@@ -75,7 +87,6 @@ export function getMetricValues(valuesByKey: MetricValuesByKey, key: string): nu
 export function collectMetricCategoriesByKey(
   population: FacetSource,
   filtered: FacetSource | null,
-  selectedItems: BrowseItemPayload[] | undefined,
   metricKeys: readonly string[],
 ): MetricCategoriesByKey {
   const categoriesByKey: MetricCategoriesByKey = new Map()
@@ -105,9 +116,6 @@ export function collectMetricCategoriesByKey(
         if (bucket) bucket.filteredCount = category.population_count
       }
     }
-    if (selectedItems?.length) {
-      addCategoryCounts(byCode, key, selectedItems, 'selectedCount')
-    }
     categoriesByKey.set(key, Array.from(byCode.values()).sort((a, b) => a.code - b.code))
   }
   return categoriesByKey
@@ -127,6 +135,17 @@ export function metricHistogramFromFacet(
 
 export function getMetricCategories(categoriesByKey: MetricCategoriesByKey, key: string): MetricCategoryBucket[] {
   return categoriesByKey.get(key) ?? EMPTY_CATEGORIES
+}
+
+export function withMetricSelection(
+  categories: MetricCategoryBucket[],
+  key: string,
+  selectedItems?: BrowseItemPayload[],
+): MetricCategoryBucket[] {
+  if (!selectedItems?.length || !categories.length) return categories
+  const counts = new Map(categories.map(bucket => [bucket.code, { ...bucket }]))
+  addCategoryCounts(counts, key, selectedItems, 'selectedCount')
+  return Array.from(counts.values())
 }
 
 function addCategoryCounts(

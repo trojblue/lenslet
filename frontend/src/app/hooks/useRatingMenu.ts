@@ -1,7 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useFolderFacets, type BrowseQueryOptions } from '../../api/folders'
-import { applyFilterAst, withoutRatings } from '../../features/browse/model/filters'
-import { buildStarCounts } from '../model/appShellSelectors'
+import { withoutRatings } from '../../features/browse/model/filters'
+import { buildStarCounts, evaluateSimilarityView } from '../model/appShellSelectors'
 import type { PresentedBrowseSnapshot } from './useGridPresentation'
 
 type Params = {
@@ -31,14 +31,22 @@ export function useRatingMenu({ options, presentation, similarityActive }: Param
     analysisChannel: 'rating-options',
     enabled: filtersOpen && !local && !retained && !options.unsupportedToken,
   })
-  const localCounts = useMemo(() => buildStarCounts(
-    similarityActive ? applyFilterAst(ratingItems, filters) : ratingItems,
-  ), [filters, ratingItems, similarityActive])
+  const localCounts = useMemo(() => {
+    if (!similarityActive) return buildStarCounts(ratingItems)
+    if (!metricsFilteredItemsComplete || retained) return
+    // Removing a rating changes the normalization population, so reapply
+    // the other filters and score together in the original result order.
+    const rows = hasRatingFilter
+      ? evaluateSimilarityView(ratingItems, filters, options.derivedMetric).items
+      : presentation.items
+    return buildStarCounts(rows)
+  }, [filters, hasRatingFilter, metricsFilteredItemsComplete, options.derivedMetric,
+    presentation.items, ratingItems, retained, similarityActive])
 
   const last = previous.current
   const current = local ? localCounts : summary.data?.rating_counts
   const starCounts = retained
-    ? last?.local ? localCounts : last?.counts
+    ? last?.local && !similarityActive ? localCounts : last?.counts
     : current ?? (last?.scope === scope && summary.isFetching ? last.counts : undefined)
 
   useLayoutEffect(() => {

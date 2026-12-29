@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react'
 import { useMutation, useQuery, useQueryClient, type Query, type QueryClient } from '@tanstack/react-query'
 import { api, requestHealthRefresh } from '../../api/client'
 import type { TableSourceColumnsPayload } from '../../lib/types'
-import { fileCache, thumbCache } from '../../lib/blobCache'
+import { fileCache, previewCache, thumbCache } from '../../lib/blobCache'
 import { FetchError, isImageColumnError } from '../../lib/fetcher'
-import { confirmImageColumn, rejectedImageColumn, subscribeColumnRejection } from '../../lib/workspace'
+import { confirmImageColumn, imagePublication, rejectedImageColumn, subscribeColumnRejection } from '../../lib/workspace'
 import { thumbnailObjectUrlCache } from '../../features/browse/model/thumbnailObjectUrlCache'
 
 export const tableSourceColumnsKey = ['table-source-columns'] as const
@@ -27,15 +27,25 @@ export async function refreshTableSourceColumns(client: QueryClient) {
 // request must not leave old images editable when the new column is known.
 export function reconcileTableSourceColumn(
   client: QueryClient, column: string, bootColumn: string | null, sourceColumnId?: string | null,
+  publication?: string | null,
 ) {
   const previous = client.getQueryData<TableSourceColumnsPayload>(tableSourceColumnsKey)
   // Compare each fresh report with the picker. An intervening switch may
   // already be on screen even when the last two health reports agree.
-  if (column === (previous?.current ?? bootColumn)) return
+  if (previous && column === previous.current) {
+    if (publication && previous.source_publication !== publication) {
+      client.setQueryData(tableSourceColumnsKey, { ...previous, source_publication: publication })
+    }
+    return
+  }
+  // If the picker never loaded, health can still renew the publication
+  // after a restart. The original boot report needs no second options read.
+  if (!previous && column === bootColumn && (!publication || publication === imagePublication())) return
   client.setQueryData<TableSourceColumnsPayload>(tableSourceColumnsKey, {
     enabled: true,
     current: column,
     source_column_id: sourceColumnId,
+    source_publication: publication,
     columns: previous?.columns.map((option) => ({
       ...option,
       selected: option.name === column,
@@ -49,6 +59,7 @@ export function reconcileTableSourceColumn(
 
 export function retireTableSource(client: QueryClient) {
   fileCache.clear()
+  previewCache.clear()
   thumbCache.clear()
   thumbnailObjectUrlCache.clear()
   // Window and item queries get new session keys. Retire them without
@@ -76,7 +87,11 @@ export async function switchTableSourceColumn(client: QueryClient, column: strin
     // live selection without repeating the write or showing a false failure.
     const selected = () => client.getQueryData<TableSourceColumnsPayload>(tableSourceColumnsKey)?.current
     if (selected() === column) return
-    if (error instanceof FetchError && error.status < 500) throw error
+    if (error instanceof FetchError && error.status < 500) {
+      // A denial can apply to one image source or the whole session.
+      if (error.status === 403) requestHealthRefresh()
+      throw error
+    }
     await refreshTableSourceColumns(client)
     if (selected() !== column) throw error
     requestHealthRefresh()

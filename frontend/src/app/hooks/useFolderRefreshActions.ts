@@ -1,7 +1,7 @@
 import { useCallback, useState } from 'react'
 import { isCancelledError, type QueryClient } from '@tanstack/react-query'
 import { api } from '../../api/client'
-import { fileCache, thumbCache } from '../../lib/blobCache'
+import { fileCache, previewCache, thumbCache } from '../../lib/blobCache'
 import { getParentPath, sanitizePath } from '../../lib/paths'
 import { thumbnailObjectUrlCache } from '../../features/browse/model/thumbnailObjectUrlCache'
 import { useLatestRef } from '../../shared/hooks/useLatestRef'
@@ -67,6 +67,7 @@ export function useFolderRefreshActions({
     thumbCache.evictPrefix(target)
     thumbnailObjectUrlCache.evictPrefix(target)
     fileCache.evictPrefix(target)
+    previewCache.evictPrefix(target)
 
     // The gallery includes descendants. A single new generation refreshes its
     // pages, facet queries and off-page selection together.

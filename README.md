@@ -18,7 +18,7 @@ The example uses [Unsplash photos](https://unsplash.com/license) with synthetic 
 ## Features
 
 - Review local images, S3 objects and HTTP URLs together. Group them by folder or by a display path in a table.
-- Filter by ratings, tags, categories and numeric ranges. Sort by a measurement or a score you define.
+- Filter by ratings, tags, categories and numeric ranges. Sort by up to four measurements, including a score you define.
 - Find similar images across folders using embeddings, with optional FAISS acceleration.
 - Save a shared view, annotate a selection, download originals or export the review as CSV, JSON, PNG or GIF.
 - [Rank sets of images](#ranking-mode-mvp) with ties, automatic saves and resume.
@@ -26,7 +26,7 @@ The example uses [Unsplash photos](https://unsplash.com/license) with synthetic 
 ## Review a dataset
 
 1. **Order the review.** Put each run in its own folder. The tree lists `Run 2` before `Run 10`. Choose **Filename** in ascending order to see `step_2.png` before `step_10.png`. For a curated table, choose **Table order** to follow the input rows.
-2. **Inspect a photo.** Double-click it or select it and press Enter. Use the arrow keys to move and Esc to return. On a touch screen, tap once to select and again to open.
+2. **Inspect a photo.** Double-click it or select it and press Enter. Left and Right follow the order you opened, including across pages. Press Esc to return to the grid. On a touch screen, tap once to select and again to open.
 3. **Compare images.** Ctrl-click a second photo (Cmd-click on Mac) or use **Select**, then press `C` or choose **Compare**. Drag the divider. Click the zoom readout to fit both images and center the divider.
 4. **Record decisions.** In a writable workspace, use keys `1`–`5` to rate the selection and `0` to clear ratings. Use the Inspector for notes and tags. Click a value in **Basics** to copy it.
 5. **Review the results.** Sort by **Star rating** to see five-star images first. Reverse the order to start with one star. Ties follow filename order. Unrated images stay at the end.
@@ -39,6 +39,26 @@ Filenames and dimensions are centered below each image by default. In **Settings
 
 Hover over a photo to reveal the magnifier in its lower right corner. Rest the pointer on the magnifier for a preview or click it to open the viewer. On a touchscreen, tap a photo to reveal its magnifier. To hide it, turn off **Show magnifier** in **Settings**.
 
+### Browse large images
+
+For faster review over a slow connection, turn on **Settings → Use compressed previews**. The magnifier and single-image viewer request a still image up to 2,048 pixels on its longest side. For large originals in smaller windows, Lenslet can use a 1,280-pixel copy. Zooming to **1:1** shows the pixels of that copy. Turn the setting off to check the original pixels. The preference is local to your browser and defaults to off.
+
+Lenslet reads the source on the server to prepare a preview. The first view can take longer than repeat visits. If a preview fails, the viewer lets you retry a temporary failure without silently transferring the original. Choose **Image actions → Download original** in the viewer to get the original file. Compare and ranking still use original images.
+
+Click the result count or press **G** to go to a position in the current order. Positions start at 1. For example, in a result of 50,790 images, enter `50000` to jump near the end. In **Select** mode or with several images selected, the jump keeps your picks. If selection controls hide the count, open a photo’s menu and choose **Go to position**.
+
+In the viewer, use **←** and **→** to follow the current order. Hold an arrow to move quickly. If images load more slowly than you move, release the key to load the destination. Press **G** or click the position beside the arrows to jump directly to a photo, even on another page. On narrow screens the position sits beside the filename.
+
+If you rate a photo out of your filter, you can still step back to it until you leave the viewer. **Previous order** means the grid has changed while you were reviewing. The arrows and position still follow the sequence you opened. If a jump falls outside the part Lenslet has loaded, return to the grid for the new order.
+
+**Copy image link in grid order** opens the same photo in the updated results. For a photo marked **Outside results**, use **Copy image link in full folder** to share it with its neighbors.
+
+Small tiles automatically request lighter thumbnails when the display and crop allow it. Increasing the size can sharpen them in place. The server reuses larger thumbnails it already has. The compressed preview setting controls the viewer and magnifier separately.
+
+When reviewing in sequence, try **Settings → Preload local thumbnails**. During a pause, Lenslet prepares up to 12 more thumbnails in your direction of travel, one at a time. This is off by default. Each batch can read up to 256 MiB of local files on the server, even if you later skip those images. It skips HTTP, S3 and files of unknown size.
+
+If you revisit many photos, give the server more disk space for thumbnails. For example, `lenslet review.parquet --thumb-cache-mib 8192` allows up to 8 GiB in the workspace. Use the same setting when you reopen it. To [prepare thumbnails](DEVELOPMENT.md#preparing-thumbnails) before sharing the gallery, run the same command with `--prepare-thumbnails 500` first.
+
 ### Prepare a review table
 
 Use `--source-column` for the file or URL and `--path-column` for a unique display path like `Run 2/step_10.png`. Keep those paths stable across revisions. Lenslet uses them to match annotations to images. **Table order** preserves the relative order of the rows available in the current image column.
@@ -49,15 +69,35 @@ For exact identifiers, open **Other table fields** in the Inspector. If a numeri
 
 ### Inspect scores
 
+Choose **Multiple fields…** in the sort menu when you want one measurement to break ties in another. For example, sort by star rating from high to low, then by error from low to high. Choose **Apply sort**. You can use up to four fields, including an applied score. Each field puts missing values last in either direction. The next field breaks exact ties, including two missing values.
+
+The count covers the entire filtered result. Changing the sort alone keeps the same images. Choose **Table order** to return to the original row sequence. Your ratings, notes, tags, filters and applied formula stay in place. If a shared link refers to a missing sort field, use **Reset sort** to continue.
+
 Sort by a metric to see its value beside each filename or below it, where space allows. A dash means the image has no score. The ≈ symbol marks a rounded value.
 
 Use the narrow chart on the right edge of the gallery to jump to a score anywhere in the filtered results. Drag to preview a value and release to see the nearest image. With the chart focused, use the arrow keys to preview, Enter to jump and Esc to cancel. If you have several images selected, a jump keeps your picks. Press Space to add the focused image.
 
 Open **Metrics** to choose a field. Drag across its histogram or enter a minimum, a maximum or both. Each chart counts images with a value for that field across the full result, so its count can differ from the gallery total. Select a single image to see the exact score. You can copy that number back into a filter.
 
+To find gaps in a measurement, choose **Only missing** beside its histogram. This replaces the range for that field and keeps the other filters. A measured zero counts as a value. Choose **Show all** to clear the field’s filter.
+
 Under **Attributes**, text filters apply when you pause typing, press Enter or leave the field. Press Esc while typing to cancel an edit.
 
-Use **Derived** to combine fields. Check the preview and choose **Sort by score**. If the name matches a source column, Lenslet adds “Derived” to the score label so you can tell the two apart.
+Use **Derived** to combine fields. Set a weight and a missing-value rule for each term. Check the preview and choose **Sort by score**. If the name matches a source column, Lenslet adds “Derived” to the score label so you can tell the two apart.
+
+While editing a formula, check how many loaded images the preview covers. **Apply** updates the formula and keeps the current sort. Each input chart shows the population used to normalize that term. It reflects the search and filters on source fields, before any cutoff on the calculated score. The applied score chart covers the full matching result after that cutoff, even after you switch to another sort. Missing measurements can leave some images without a score.
+
+In the viewer, **Apply** lets you check a revised score and keep stepping through the same sequence. **Sort by score** keeps the photo open and switches the arrows to its place in the new order. If the new score puts the photo outside your filter, the arrows stop. Use **Back** to see the updated grid.
+
+To stop sorting by score, choose another field or **Table order** in the sort menu. This keeps your formula, filters and annotations. On small screens, **Sort by score** closes the editor so you can start inspecting images. You can reopen **Derived** where you left it.
+
+### Save annotations together
+
+Give everyone a link to the same editable server. Lenslet allows one writer per workspace. Reviewers can work at the same time. Ratings, notes and tags stay with each image when you change the order or clear a filter.
+
+If two reviewers change the same field, check the values in the Inspector and choose **Keep mine** or **Keep theirs**. Before closing the tab or stopping the server, open **Sync status** and wait for **Saved**.
+
+If you reload with unsaved edits, the same tab can offer to recover them. Review the image and choose **Save changes** or **Save rating**. For a repeated edit, check the image count and expand the list to see which files the decision affects. Choose **Full text** to inspect a long note. Recovery depends on browser storage and a normal page exit. Closing the tab, a crash or a very large batch can lose edits that have yet to save.
 
 ### Export a review
 
@@ -65,7 +105,7 @@ Use **Derived** to combine fields. Check the preview and choose **Sort by score*
 | --- | --- |
 | All annotations in a folder | Choose **Export folder metadata** in the folder menu. The file follows the chosen order and includes subfolders and images hidden by filters. |
 | Annotations for a subset | Select the images and choose **Export selection metadata** in the image menu. Check the selected count first. |
-| Original files | Choose **Download** for one image or **Download ZIP** for multiple images. The ZIP keeps the gallery folder structure and the original file contents, including embedded metadata. |
+| Original files | Choose **Download original** for one image or **Download ZIP** for multiple images. The ZIP keeps the gallery folder structure and the original file contents, including embedded metadata. |
 | A labeled comparison | In the Inspector, enter one line per image under **Export labels**. Use **Export PNG** for up to 12 images or **Export GIF** for up to 24. |
 
 Selection exports follow the order you picked the images. Turn off **Compare in selection order** in **Settings** to use gallery order. **Metadata differences** compares the first six images. Ratings, notes and tags apply to the whole selection.
@@ -86,6 +126,7 @@ In **Select** mode, tap images in order or move with the arrow keys and press Sp
 | Move focus while keeping your picks | Ctrl with the arrow keys |
 | Move to the first or last image in the row | Home or End |
 | Jump to the start or the last loaded image | Ctrl+Home or Ctrl+End |
+| Go to a position in the full result | G |
 | Toggle an image in the selection | Space |
 | Compare two or more selected images | C |
 | Extend the selection | Shift with the arrow keys, or Shift-click |
@@ -118,7 +159,11 @@ In **Compare**, hold `1` to see image A or `2` to see image B. You can also pres
 
 Lenslet omits note filters, source URL filters and pasted vectors from links. **Copy view link** is unavailable when a link would omit part of the result. Back and Forward can reopen recent vector results in the same tab. After a reload or a change of dataset, enter the vector again.
 
-**Save shared folder** stores the search, filters and sort in the workspace. Everyone with access can read them, including any text in a note filter. In a read-only session, **Export JSON** downloads the view to your computer. Both save the rules for showing all results in gallery order. To keep just your picks in their chosen sequence, [export the selection](#export-a-review) or [start a separate review from a ZIP](QUICKSTART_API.md#review-only-your-picks).
+In **Smart folders**, choose **Save view**, name the view and select **Save shared folder**. Everyone with workspace access can read the search, filters and sort, including any text in a note filter.
+
+In a read-only session, choose **Export view** and then **Export JSON**. The download contains only the current view. Check its search and filters before sharing. To add it to a writable workspace with matching paths and fields, send the single `views[0]` object to `POST /views`. Sending the file to `PUT /views` replaces all saved views.
+
+Saved views describe all matching results in gallery order. To keep just your picks in their chosen sequence, [export the selection](#export-a-review) or [start a separate review from a ZIP](QUICKSTART_API.md#review-only-your-picks).
 
 The viewer shows the folder with the filename so you can tell identical names in different runs apart. Click a shortened label to see the full path. Open **Sync status** and click an image under **Recent edits** to copy its path in the gallery.
 
@@ -190,7 +235,12 @@ Options:
   --write-source-dimensions    Opt in to writing dimensions back into source Parquet
   --no-cache-dimensions        Disable workspace and source dimension cache writes
   --probe-dimensions           Probe missing image dimensions during table load
-  --no-thumb-cache             Disable thumbnail cache when a workspace is available
+  --thumb-cache-mib N          Disk budget for thumbnails in MiB (default: 200)
+  --no-thumb-cache             Disable the disk cache for thumbnails
+  --prepare-thumbnails N       Prepare up to N gallery rows and exit
+  --folder PATH                Start preparation in this gallery folder
+  --offset N                   Skip the first N rows when preparing
+  --remote-limit N             Allow up to N remote rows during preparation
   --no-og-preview              Disable dataset-based social preview image
   --no-write                   Use a temp workspace under /tmp/lenslet (keeps source read-only)
   --trust-remote-paths         Allow remote parquet/HF tables to read local filesystem paths
@@ -210,6 +260,10 @@ Options:
   --verbose                    Show detailed server logs
   -v, --version                Show version and exit
 ```
+
+For a large table of S3 or HTTP images, the CLI loads missing dimensions as you browse. It can sample extensionless URLs to identify the image column. The default workspace cache also measures missing local image sizes at startup.
+
+Use `--probe-dimensions` to measure missing sizes before browsing and when you switch image columns. This can take time on remote storage. Use `--write-source-dimensions` only when you want Lenslet to measure the initial image column and write those sizes into the Parquet file.
 
 **Examples:**
 
@@ -519,6 +573,7 @@ rsync -a --delete frontend/dist/ src/lenslet/frontend/
   To return to a particular image, pass its `anchor_path`. By default Lenslet centers the image in a full page. To restore a grid row, use `anchor_before` with the path to request the number of preceding images, from zero to `limit - 1`. The last page may be shorter.
 - `POST /folders/facets` provides counts and distributions for the full matching population.
 - `GET /folders?recursive=1` returns the full recursive list in one response. Use `count_only` when you only need the total.
+- `GET /thumb` serves a gallery thumbnail. `GET /preview` serves a display copy. Both take a gallery `path`.
 - `GET /file` serves one original. `POST /file/archive` takes a JSON object with a `paths` array in download order.
 - `GET /health` reports the workspace, permissions, indexing progress and the current event position. See [Development](DEVELOPMENT.md) for the gallery's live update and build contracts.
 

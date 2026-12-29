@@ -7,6 +7,7 @@ export type GalleryNavigation = {
   onClearSelection: () => void
   selectionDisabled: boolean
   onCompare?: () => void
+  onGoToPosition?: () => void
 }
 
 type GalleryScopeProps = {
@@ -41,16 +42,26 @@ export default function GalleryScope({ navigation, count, total, selectedCount }
           <FolderName name={folder.name} />
         </button>
       ) : <Brand />}
-      <span
+      <button
+        type="button"
         className="toolbar-count text-xs text-muted tabular-nums"
-        title={label}
+        title={count ? `${label}\nGo to position (G)` : label}
+        aria-label={count ? `${label}, Go to position` : label}
+        aria-haspopup="dialog"
+        aria-keyshortcuts="G"
+        disabled={!count}
+        tabIndex={navigation?.onGoToPosition ? undefined : -1}
+        aria-disabled={!navigation?.onGoToPosition || undefined}
+        onClick={navigation?.onGoToPosition}
         style={folder && amount ? { width: `${amount.length}ch` } : undefined}
         aria-hidden={amount == null}
       >
-        {amount ?? '\u00a0'}
-        {denominator && <> <span>{denominator}</span></>}
-        {amount && ` ${unit}`}
-      </span>
+        <span>
+          {amount ?? '\u00a0'}
+          {denominator && <> <span>{denominator}</span></>}
+          {amount && ` ${unit}`}
+        </span>
+      </button>
       {selected && (
         <div className="gallery-actions" data-multiple={selectedCount > 1 || undefined}>
           <button

@@ -9,7 +9,7 @@ import { mediaErrorSummary } from '../../lib/mediaResourceState'
 import type { BrowseItemPayload } from '../../lib/types'
 import { useDelayedVisibility } from '../../shared/hooks/useDelayedVisibility'
 import { LAZY_SURFACE_LOADING_COPY_DELAY_MS } from '../../shared/ui/lazySurface'
-import { decodeImage } from '../media/useOriginalImage'
+import { decodeImage } from '../media/useDisplayImage'
 import { useCloseOnDoubleClick } from '../media/useCloseOnDoubleClick'
 import MediaErrorOverlay from '../media/MediaErrorOverlay'
 import MediaFilename from '../../shared/ui/MediaFilename'
@@ -107,6 +107,8 @@ export default function CompareViewer({
   const pending = Boolean(targetKey && targetKey !== pair?.key)
   const imageA = pair?.a.resource?.size ?? null
   const imageB = pair?.b.resource?.size ?? null
+  const fullA = pair?.a.resource?.kind === 'full'
+  const fullB = pair?.b.resource?.kind === 'full'
   const hasImage = Boolean(imageA || imageB)
   const canCompare = Boolean(imageA && imageB)
   const labels = pair && compareLabels(pair.a.item.path, pair.b.item.path)
@@ -123,13 +125,15 @@ export default function CompareViewer({
     // Keep the surviving image usable and share its zoom anchor with a retry.
     imageA: imageA ?? imageB,
     imageB: imageB ?? imageA,
+    fullA,
+    fullB,
   })
   const canZoomOut = hasImage && transform.scale > MIN_IMAGE_SCALE
   const canZoomIn = hasImage && transform.scale < maxScale
-  // Sides fit independently. Use a decoded original as the reference for 1:1.
-  const fullA = pair?.a.resource?.kind === 'full'
-  const fullB = pair?.b.resource?.kind === 'full'
-  const actualSide = transform.actualSide ?? (fullA ? 'a' : fullB ? 'b' : null)
+  // Prefer the most reduced original so both sides reach at least 1:1.
+  // Keep a chosen side fixed through resizes and preview upgrades.
+  const preferB = fullB && (!fullA || transform.b.base < transform.a.base)
+  const actualSide = transform.actualSide ?? (preferB ? 'b' : fullA ? 'a' : null)
   const sameFit = fullA && fullB && transform.a.base === transform.b.base
   const toggleSize = () => { if (actualSide) toggleActualSize(actualSide) }
   const zoomDetail = pair && hasImage ? compareZoomDetail(pair.a.resource, pair.b.resource, transform) : undefined

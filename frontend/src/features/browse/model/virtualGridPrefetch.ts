@@ -1,13 +1,30 @@
-import type { RequestPriority } from '../../../api/requestBudget'
+import type { RequestPriority } from '../../../lib/browseHotpath'
 import type { BrowseItemPayload } from '../../../lib/types'
-import type { VirtualRowLike } from './virtualGridSession'
+import type { AdaptiveLayoutLike, VirtualRowLike } from './virtualGridSession'
 
 export type ThumbnailPriority = RequestPriority
-export type VisibleRowRange = { startIndex: number; endIndex: number }
+type Direction = 'forward' | 'backward'
+type Lead = { direction: Direction; priority: 'incoming' | 'prefetch' }
+export type VisibleRowRange = { startIndex: number; endIndex: number; lead?: Lead; slowDirection?: Direction }
 
-// Mounting extra rows keeps focus and scroll position stable. Only the two
-// nearest rows on each side should compete for spare thumbnail slots.
+// Keep two rows warm on each side. A fast scroll can borrow one more
+// already-mounted row in the direction of travel.
 export const PREFETCH_ROWS = 2
+const LOOKAHEAD_MS = 650
+
+// A single jump or reversal gives no evidence about the next viewport.
+// Look ahead only when the current pace would cross it before a slow reply.
+export function thumbnailLead(
+  previous: Direction | null, delta: number, elapsedMs: number, height: number, buffer?: Lead,
+): Lead | undefined {
+  const distance = Math.abs(delta)
+  const direction = delta > 0 ? 'forward' : 'backward'
+  if (distance >= height || direction !== previous) return
+  if (distance * LOOKAHEAD_MS > height * elapsedMs) return { direction, priority: 'incoming' }
+  // A swipe can slow down and speed up again. Lower the extra row's
+  // priority until the gesture ends so its downloads don't start over.
+  if (buffer?.direction === direction) return { direction, priority: 'prefetch' }
+}
 
 export function rowThumbnailPriority(
   index: number,
@@ -16,13 +33,17 @@ export function rowThumbnailPriority(
 ): ThumbnailPriority | undefined {
   if (!visible) return
   const distance = Math.max(visible.startIndex - index, index - visible.endIndex)
+  // During a fast pass over slow originals, keep the moving window
+  // subscribed but spend no bandwidth beyond it. Resume one row ahead.
+  if (allowPrefetch && visible.slowDirection && visible.lead?.priority === 'incoming') {
+    return distance <= 0 ? 'incoming' : undefined
+  }
   if (distance <= 0) return 'visible'
-  if (allowPrefetch && distance <= PREFETCH_ROWS) return 'prefetch'
-}
-
-type AdaptiveLayoutLike = {
-  mode: 'adaptive'
-  rows: Array<{ items: Array<{ item: Pick<BrowseItemPayload, 'path'> }> }>
+  if (!allowPrefetch) return
+  const side = index > visible.endIndex ? 'forward' : 'backward'
+  if (visible.slowDirection) return side === visible.slowDirection && distance === 1 ? 'prefetch' : undefined
+  if (visible.lead?.direction === side && distance <= PREFETCH_ROWS + 1) return visible.lead.priority
+  if (distance <= PREFETCH_ROWS) return 'prefetch'
 }
 
 type GridLayoutLike = {
@@ -32,6 +53,38 @@ type GridLayoutLike = {
 
 type LayoutLike = AdaptiveLayoutLike | GridLayoutLike
 
+// Keep the idle window fixed, even when some candidates are already cached.
+// Never scan a whole list looking for an eligible or uncached photo.
+const IDLE_COUNT = 12
+const IDLE_BYTES = 256 * 1024 * 1024
+
+export function nearbyThumbnailPaths(
+  layout: LayoutLike,
+  items: readonly Pick<BrowseItemPayload, 'path' | 'size' | 'original_media'>[],
+  visible: VisibleRowRange,
+  backward: boolean,
+): string[] {
+  const row = backward ? visible.startIndex - PREFETCH_ROWS - 1 : visible.endIndex + PREFETCH_ROWS + 1
+  const group = layout.mode === 'adaptive' ? layout.rows[row]?.items : undefined
+  const start = layout.mode === 'grid'
+    ? (backward ? (row + 1) * layout.columns - 1 : row * layout.columns)
+    : group?.[backward ? group.length - 1 : 0]?.originalIndex
+  if (start == null) return []
+
+  let remaining = IDLE_BYTES
+  const paths: string[] = []
+  for (let i = 0; i < IDLE_COUNT; i++) {
+    const item = items[start + (backward ? -i : i)]
+    if (!item) break
+    const policy = item.original_media
+    if (policy?.source_kind !== 'local' || policy.mode !== 'local_streaming') continue
+    if (!(item.size > 0 && item.size <= remaining)) continue
+    remaining -= item.size
+    paths.push(item.path)
+  }
+  return paths
+}
+
 function collectRowPaths(
   rowIndex: number,
   layout: LayoutLike,
@@ -39,7 +92,7 @@ function collectRowPaths(
 ): string[] {
   if (layout.mode === 'adaptive') {
     const rowData = layout.rows[rowIndex]
-    return rowData ? rowData.items.map((rowItem) => rowItem.item.path) : []
+    return rowData ? rowData.items.map(({ originalIndex }) => items[originalIndex].path) : []
   }
 
   const columns = Math.max(1, layout.columns)

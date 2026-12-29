@@ -1,17 +1,20 @@
 from __future__ import annotations
+
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 import io
 import json
-import struct
-import zlib
 from os import PathLike
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, TypeAlias
+import zlib
 
-from PIL import Image, PngImagePlugin, ExifTags
+from PIL import Image, PngImagePlugin, ExifTags, UnidentifiedImageError
+
+from ..storage.image_header import HeaderCapture, ImageHeader, PngTextChunk, png_text_chunks
 
 
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-ImageMetadataInput: TypeAlias = str | PathLike[str] | BinaryIO
+ImageMetadataInput: TypeAlias = str | PathLike[str] | BinaryIO | ImageHeader
 
 
 _EXIF_TAGS = ExifTags.TAGS
@@ -149,14 +152,39 @@ def _build_png_quick_view_defaults(
     return quick_view_defaults
 
 
-def _read_bytes(file_obj: ImageMetadataInput) -> bytes:
-    if hasattr(file_obj, "read"):
+@contextmanager
+def _metadata_stream(file_obj: ImageMetadataInput, label: str) -> Iterator[BinaryIO | ImageHeader]:
+    if isinstance(file_obj, ImageHeader):
+        yield file_obj
+    elif isinstance(file_obj, (str, PathLike)):
+        if label == "WebP":
+            # The WebP decoder consumes the entire input. Read it once so that
+            # Pillow's format probes cannot cause a second full-size allocation.
+            with io.BytesIO(Path(file_obj).read_bytes()) as source:
+                yield source
+        else:
+            # JPEG stops at the first scan. PNG visits every chunk header,
+            # so let the filesystem choose read-ahead for sequential access.
+            with open(file_obj, "rb", buffering=16 * 1024 if label == "JPEG" else -1) as source:
+                yield source
+    elif getattr(file_obj, "seekable", lambda: False)() and file_obj.tell() == 0:
+        if not isinstance(file_obj.read(0), bytes):
+            raise TypeError("metadata reader file-like input must return bytes")
+        yield file_obj
+    else:
         data = file_obj.read()
         if not isinstance(data, bytes):
             raise TypeError("metadata reader file-like input must return bytes")
-        return data
-    with open(file_obj, "rb") as f:
-        return f.read()
+        with io.BytesIO(data) as source:
+            yield source
+
+
+def _pillow_error(label: str, error: Exception) -> dict[str, str]:
+    if isinstance(error, OSError) and error.errno is not None:
+        raise error
+    # Pillow includes the local file handle (and original path) on failed identification.
+    detail = "cannot identify image file" if isinstance(error, UnidentifiedImageError) else str(error)
+    return {"_error": f"Pillow failed to open {label}: {detail}"}
 
 
 def _decode_bytes(value: bytes) -> str:
@@ -280,63 +308,50 @@ def _build_quick_fields(pil_info: Dict[str, Any], exif: Dict[str, Any]) -> Dict[
     return quick_fields
 
 
-def _read_exif_image_info(data: bytes, label: str) -> tuple[Dict[str, Any], Dict[str, Any], Any]:
-    try:
-        img = Image.open(io.BytesIO(data))
-        pil_info = _normalize_pil_info(dict(img.info))
-        exif = _exif_to_dict(img.getexif())
-        xmp_raw = img.info.get("xmp") or img.info.get("XML:com.adobe.xmp")
-        xmp = _decode_bytes(xmp_raw) if isinstance(xmp_raw, (bytes, bytearray)) else xmp_raw
-    except (OSError, TypeError, ValueError) as e:
-        pil_info = {"_error": f"Pillow failed to open {label}: {e}"}
-        exif = {}
-        xmp = None
-    return pil_info, exif, xmp
+@contextmanager
+def _exif_image(file_obj: BinaryIO | ImageHeader, capture: HeaderCapture | None) -> Iterator[Image.Image]:
+    if isinstance(file_obj, ImageHeader):
+        # Pillow resolves JPEG/WebP EXIF and XMP orientation from .info alone.
+        # Keep parsing lazy without retaining a decoder, pixels or a file handle.
+        image = Image.Image()
+        image.info = file_obj.info.copy()
+        yield image
+    else:
+        with Image.open(file_obj) as image:
+            if capture:
+                capture.remember(image, file_obj)
+            yield image
 
 
-def _parse_png_text_chunks(data: bytes) -> List[Dict[str, Any]]:
-    """
-    Parse PNG chunks and extract tEXt, zTXt, and iTXt entries.
-    """
-    if not data.startswith(PNG_SIGNATURE):
-        raise ValueError("Not a PNG file.")
+def _read_exif_image_info(
+    file_obj: ImageMetadataInput, label: str, capture: HeaderCapture | None,
+) -> dict[str, Any]:
+    with _metadata_stream(file_obj, label) as source:
+        try:
+            with _exif_image(source, capture) as img:
+                pil_info = _normalize_pil_info(img.info)
+                exif = _exif_to_dict(img.getexif())
+                xmp_raw = img.info.get("xmp") or img.info.get("XML:com.adobe.xmp")
+                xmp = _decode_bytes(xmp_raw) if isinstance(xmp_raw, (bytes, bytearray)) else xmp_raw
+        except (OSError, TypeError, ValueError) as e:
+            pil_info = _pillow_error(label, e)
+            exif = {}
+            xmp = None
+    return {
+        "exif": exif,
+        "xmp": xmp,
+        "pil_info": pil_info,
+        "quick_fields": _build_quick_fields(pil_info, exif),
+    }
 
-    pos = len(PNG_SIGNATURE)
+
+def _parse_png_text_chunks(chunks: Iterable[PngTextChunk]) -> List[Dict[str, Any]]:
+    parsers = {b"tEXt": _parse_png_text_chunk, b"zTXt": _parse_png_ztxt_chunk, b"iTXt": _parse_png_itxt_chunk}
     out: List[Dict[str, Any]] = []
-
-    while pos + 8 <= len(data):
-        # Read chunk length and type
-        length = struct.unpack(">I", data[pos:pos+4])[0]
-        ctype = data[pos+4:pos+8]
-        pos += 8
-
-        if pos + length + 4 > len(data):
-            break
-
-        cdata = data[pos:pos+length]
-        pos += length
-
-        # Skip CRC (4 bytes)
-        pos += 4
-
-        if ctype == b"tEXt":
-            chunk = _parse_png_text_chunk(cdata)
-            if chunk is not None:
-                out.append(chunk)
-
-        elif ctype == b"zTXt":
-            chunk = _parse_png_ztxt_chunk(cdata)
-            if chunk is not None:
-                out.append(chunk)
-
-        elif ctype == b"iTXt":
-            chunk = _parse_png_itxt_chunk(cdata)
-            if chunk is not None:
-                out.append(chunk)
-
-        if ctype == b"IEND":
-            break
-
+    for kind, data in chunks:
+        chunk = parsers[kind](data)
+        if chunk is not None:
+            out.append(chunk)
     return out
 
 
@@ -398,27 +413,27 @@ def _parse_png_itxt_chunk(cdata: bytes) -> dict[str, str] | None:
     }
 
 
-def read_png_info(file_obj: ImageMetadataInput) -> dict[str, Any]:
-    """
-    Given an uploaded file (path or file-like), return structured PNG text info.
-    
-    Returns a dict with:
-    - found_text_chunks: list of parsed PNG text chunks (tEXt, zTXt, iTXt)
-    - pil_info: raw PIL .info dict
-    - quick_fields: commonly-used fields extracted for convenience
-    """
-    data = _read_bytes(file_obj)
-
-    # Parse PNG text chunks manually for full extraction
-    found_text_chunks = _parse_png_text_chunks(data)
-
-    # Also get PIL's parsed info (may overlap but provides additional fields)
-    pil_info: Dict[str, Any] = {}
-    try:
-        img = Image.open(io.BytesIO(data))
-        pil_info = _normalize_pil_info(dict(img.info))
-    except (OSError, TypeError, ValueError) as e:
-        pil_info = {"_error": f"Pillow failed to open PNG: {e}"}
+def read_png_info(file_obj: ImageMetadataInput, *, capture: HeaderCapture | None = None) -> dict[str, Any]:
+    """Return the original PNG's text, Pillow fields and Quick View values."""
+    with _metadata_stream(file_obj, "PNG") as source:
+        if isinstance(source, ImageHeader):
+            found_text_chunks = _parse_png_text_chunks(source.png_text)
+            pil_info = _normalize_pil_info(source.info)
+        else:
+            # Parse Pillow's fields while the first block is still buffered.
+            # Revisiting it after the text scan can cost a multi-MiB FSx read.
+            end = source.seek(0, 2)
+            try:
+                with Image.open(source, formats=("PNG",)) as img:
+                    pil_info = _normalize_pil_info(img.info)
+                    if capture:
+                        capture.remember(img, source)
+            except (OSError, TypeError, ValueError) as e:
+                pil_info = _pillow_error("PNG", e)
+            # A successful capture already scanned the text after the last IDAT.
+            header = capture.header if capture else None
+            chunks = header.png_text if header and header.format == "png" else png_text_chunks(source, end=end)
+            found_text_chunks = _parse_png_text_chunks(chunks)
 
     # Build quick_fields from commonly-used metadata keys
     quick_fields: Dict[str, Any] = {}
@@ -440,27 +455,9 @@ def read_png_info(file_obj: ImageMetadataInput) -> dict[str, Any]:
     }
 
 
-def read_jpeg_info(file_obj: ImageMetadataInput) -> dict[str, Any]:
-    data = _read_bytes(file_obj)
-    pil_info, exif, xmp = _read_exif_image_info(data, "JPEG")
-    quick_fields = _build_quick_fields(pil_info, exif)
-
-    return {
-        "exif": exif,
-        "xmp": xmp,
-        "pil_info": pil_info,
-        "quick_fields": quick_fields,
-    }
+def read_jpeg_info(file_obj: ImageMetadataInput, *, capture: HeaderCapture | None = None) -> dict[str, Any]:
+    return _read_exif_image_info(file_obj, "JPEG", capture)
 
 
-def read_webp_info(file_obj: ImageMetadataInput) -> dict[str, Any]:
-    data = _read_bytes(file_obj)
-    pil_info, exif, xmp = _read_exif_image_info(data, "WebP")
-    quick_fields = _build_quick_fields(pil_info, exif)
-
-    return {
-        "exif": exif,
-        "xmp": xmp,
-        "pil_info": pil_info,
-        "quick_fields": quick_fields,
-    }
+def read_webp_info(file_obj: ImageMetadataInput, *, capture: HeaderCapture | None = None) -> dict[str, Any]:
+    return _read_exif_image_info(file_obj, "WebP", capture)

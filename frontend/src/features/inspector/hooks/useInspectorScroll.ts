@@ -16,8 +16,8 @@ export function useInspectorScroll(
     const node = panel.current
     if (!node || !visible) return
     const padding = parseFloat(getComputedStyle(node).scrollPaddingBottom) || 0
-    // In a drawer the title sticks independently of the preview. The first
-    // section marks the end of both layouts, even after reordering sections.
+    // The preview can sit above or beside the name. The first section
+    // marks the end of either layout, even after reordering sections.
     const detailsTop = () => node.querySelector<HTMLElement>('.inspector-section')?.offsetTop
     let width = node.clientWidth
     let height = node.clientHeight

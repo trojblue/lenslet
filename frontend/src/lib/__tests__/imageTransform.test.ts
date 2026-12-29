@@ -9,6 +9,7 @@ import {
   panImageTransform,
   restoreImageTransformForCenter,
   viewerZoom,
+  zoomedToActualSize,
   zoomImageTransformAroundPoint,
 } from '../imageTransform'
 
@@ -59,6 +60,13 @@ describe('image transform math', () => {
     })
   })
 
+  it('recognizes a return to original resolution without mistaking a rounded 100% or fit for it', () => {
+    const fit = fitImageToContainer({ width: 640, height: 372 }, { width: 6144, height: 192 })
+    expect(zoomedToActualSize({ ...fit, scale: (1 / fit.base / 1.2) * 1.2 })).toBe(true)
+    expect(zoomedToActualSize({ ...fit, scale: 0.999 / fit.base })).toBe(false)
+    expect(zoomedToActualSize({ ...fit, base: 1 })).toBe(false)
+  })
+
   it('aligns the painted origin when the image maps to CSS or device pixels', () => {
     const transform = { base: 0.5, scale: 2, tx: 10.5, ty: 12.25 }
     expect(imageTransformStyle(transform, 1)).toBe('translate(11px, 12px) scale(1)')
@@ -88,7 +96,7 @@ describe('image transform math', () => {
       { width: 500, height: 400 },
       { width: 500, height: 400 },
       { base: 1, scale: 1, tx: 120, ty: -120 },
-      { panSlack: true },
+      { panSlack: 'always' },
     )
 
     expect(computeImagePanSlack(500, 500)).toBe(50)
@@ -101,7 +109,7 @@ describe('image transform math', () => {
       { width: 500, height: 400 },
       { width: 100, height: 100 },
       { base: 1, scale: 1, tx: 260, ty: 110 },
-      { panSlack: true },
+      { panSlack: 'always' },
     )
 
     expect(computeImagePanSlack(500, 100)).toBe(25)
@@ -114,13 +122,13 @@ describe('image transform math', () => {
       { width: 500, height: 400 },
       { width: 1000, height: 800 },
       { base: 1, scale: 1, tx: 90, ty: 80 },
-      { panSlack: true },
+      { panSlack: 'always' },
     )
     const left = clampImageTransform(
       { width: 500, height: 400 },
       { width: 1000, height: 800 },
       { base: 1, scale: 1, tx: -590, ty: -480 },
-      { panSlack: true },
+      { panSlack: 'always' },
     )
 
     expect(computeImagePanSlack(500, 1000)).toBe(50)
@@ -226,21 +234,21 @@ describe('image transform math', () => {
       image: { width: 1000, height: 400 },
       center: { x: 0, y: 0.5 },
       scale: 1,
-      clampOptions: { panSlack: true },
+      clampOptions: { panSlack: 'always' },
     })
     const slackTall = restoreImageTransformForCenter({
       container: { width: 500, height: 400 },
       image: { width: 250, height: 1200 },
       center: { x: 0.5, y: 0 },
       scale: 1,
-      clampOptions: { panSlack: true },
+      clampOptions: { panSlack: 'always' },
     })
     const slackSmall = restoreImageTransformForCenter({
       container: { width: 500, height: 400 },
       image: { width: 120, height: 120 },
       center: { x: 1, y: 1 },
       scale: 1,
-      clampOptions: { panSlack: true },
+      clampOptions: { panSlack: 'always' },
     })
 
     expect(strictWide.tx).toBe(0)

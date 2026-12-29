@@ -35,22 +35,43 @@ describe('compare image geometry', () => {
     expect(compareImageSize('full', preview)).toEqual(preview)
   })
 
+  it('brings both sides to center continuously for small wheel movements near fit', () => {
+    const container = { width: 640, height: 372 }
+    const images = [{ width: 900, height: 650 }, { width: 1000, height: 820 }]
+    const [a, b] = images.map(image => fitImageToContainer(container, image))
+    const bounds = comparePanBounds({ a, b })
+    const factor = 1.2 ** (2 / 120)
+    const origin = { x: 320, y: 186 }
+    for (const [index, fit] of [a, b].entries()) {
+      const image = images[index]
+      const near = transformForGesture(fit, image, {
+        container, origin, point: { x: 238, y: 241 }, factor,
+      }, bounds)
+      expect(Math.abs(near.tx - fit.tx)).toBeLessThan(2)
+      expect(Math.abs(near.ty - fit.ty)).toBeLessThan(2)
+      const back = transformForGesture(near, image, { container, origin, point: origin, factor: 1 / factor }, bounds)
+      expect(back).toEqual(fit)
+    }
+  })
+
   it('keeps a zoomed image on the same row when panning horizontally after rotation', () => {
     const container = { width: 390, height: 797 }
     const image = { width: 900, height: 650 }
     const center = { x: 0.5, y: 0.72 }
     const scale = 2.49
+    const fit = fitImageToContainer(container, image)
+    const clampOptions = comparePanBounds({ a: fit, b: fit })
     const rotated = restoreImageTransformForCenter({
-      container, image, center, scale, clampOptions: comparePanBounds(scale),
+      container, image, center, scale, clampOptions,
     })
     const next = transformForGesture(rotated, image, {
       container, origin: { x: 0, y: 0 }, point: { x: 39, y: 0 }, factor: 1,
-    }, comparePanBounds(rotated.scale))
+    }, clampOptions)
     expect(rotated.ty).toBeLessThan(0)
     expect(next.ty).toBe(rotated.ty)
     expect(next.tx).toBeCloseTo(rotated.tx + 39)
     expect(restoreImageTransformForCenter({
-      container, image, center, scale: 1, clampOptions: comparePanBounds(1),
-    })).toEqual(fitImageToContainer(container, image))
+      container, image, center, scale: 1, clampOptions,
+    })).toEqual(fit)
   })
 })

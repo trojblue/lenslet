@@ -9,7 +9,7 @@ from lenslet.storage.memory.cache import MemoryCacheInvalidationMixin
 from lenslet.storage.memory.media import MemoryMediaMixin
 from lenslet.storage.progress_state import StorageProgressMixin
 from lenslet.storage.sidecar_state import SidecarStateMixin
-from lenslet.storage.thumbnail_cache import ThumbnailMemoryCache
+from lenslet.storage.thumbnail_cache import ReducedImage, ThumbnailMemoryCache
 
 
 class _ProgressBar:
@@ -58,9 +58,8 @@ class _CacheHost(MemoryCacheInvalidationMixin):
         self._indexes = {"": object(), "folder": object(), "folder/sub": object()}
         self._recursive_indexes = {"folder": object(), "other": object()}
         self._thumbnails = ThumbnailMemoryCache()
-        self._thumbnails.put("/folder/a.jpg", "v1", b"a")
-        self._thumbnails.put("/folder/sub/c.jpg", "v1", b"c")
-        self._thumbnails.put("/other/b.jpg", "v1", b"b")
+        for path in ("/folder/a.jpg", "/folder/sub/c.jpg", "/other/b.jpg"):
+            self._thumbnails.get_or_create(path, lambda: ReducedImage(b"thumbnail"))
         self._sidecars = {"/folder/a.jpg": {"tags": []}, "/other/b.jpg": {"tags": []}}
         self._dimensions = {"/folder/a.jpg": (1, 2), "/other/b.jpg": (3, 4)}
 
@@ -126,25 +125,24 @@ def test_sidecar_state_mixin_snapshots_and_replaces_with_backend_keys() -> None:
 
 def test_thumbnail_memory_cache_bounds_bytes_and_entries_by_recency() -> None:
     cache = ThumbnailMemoryCache(max_entries=2, max_bytes=6)
-    versions = {"a": "v1", "b": "v1", "c": "v1", "d": "v1"}
-    assert cache.get("missing", versions.__getitem__) is None
-    cache.put("a", "v1", b"aa")
-    cache.put("b", "v1", b"bb")
-    assert cache.get("a", versions.get) == b"aa"
-    cache.put("c", "v1", b"cc")
+    assert cache.get("missing") is None
+    cache.get_or_create("a1", lambda: ReducedImage(b"aa"), path="a")
+    cache.get_or_create("b1", lambda: ReducedImage(b"bb"), path="b")
+    assert cache.get("a1", path="a") == ReducedImage(b"aa")
+    cache.get_or_create("c1", lambda: ReducedImage(b"cc"), path="c")
     assert cache.paths() == ("a", "c")
 
-    cache.put("c", "v2", b"cccc")
-    assert cache.get("c", versions.get) is None
+    cache.get_or_create("c2", lambda: ReducedImage(b"cccc"), path="c")
+    assert cache.get("c1", path="c") is None
     assert cache.paths() == ("a", "c")
-    cache.put("a", "v2", b"aaa")
+    cache.get_or_create("a2", lambda: ReducedImage(b"aaa"), path="a")
     assert cache.paths() == ("a",)
 
-    cache.put("a", "v3", b"oversized")
-    assert cache.get("a", versions.get) is None
+    cache.get_or_create("a3", lambda: ReducedImage(b"oversized"), path="a")
+    assert cache.get("a3", path="a") is None
     assert cache.paths() == ()
-    cache.put("d", "v1", b"123456")
-    assert cache.get("d", versions.get) == b"123456"
+    cache.get_or_create("d", lambda: ReducedImage(b"123456"))
+    assert cache.get("d") == ReducedImage(b"123456")
 
 
 def test_memory_cache_invalidation_mixin_clears_exact_and_subtree_state() -> None:

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -15,7 +15,8 @@ from PIL import Image
 
 from lenslet.server import TableAppOptions, create_app_from_table
 from lenslet.storage.image_media import read_dimensions_fast
-from lenslet.storage.source.media import MediaReadService
+from lenslet.storage.source.media import MediaReadService, RemoteImage
+from lenslet.storage.thumbnail_cache import ReducedImage
 from lenslet.web.context import get_app_context
 from lenslet.workspace import Workspace
 
@@ -25,7 +26,7 @@ async def _client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
     async with app.router.lifespan_context(app), httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
         base_url="http://test",
-        headers={"X-Lenslet-Client-Session": "dimensions", "X-Lenslet-Query-Revision": "1"},
+        headers={"Origin": "http://test", "X-Lenslet-Client-Session": "dimensions", "X-Lenslet-Query-Revision": "1"},
     ) as client:
         yield client
 
@@ -34,6 +35,7 @@ def _table(root: Path, *rows: dict[str, Any], use_base_dir: bool = True) -> Fast
     return create_app_from_table(
         list(rows),
         options=TableAppOptions(
+            trusted_write_origins=("http://test",),
             base_dir=str(root) if use_base_dir else None,
             path_column="path", source_column="source", skip_dimension_probe=True,
             workspace=Workspace.for_dataset(str(root / "state"), can_write=True),
@@ -105,7 +107,8 @@ def test_warm_table_inspection_updates_existing_queries_and_recursive_snapshots(
     key = context.storage.thumbnail_cache_key(path)
     data = BytesIO()
     Image.new("RGB", (384, 576), "red").save(data, format="WEBP")
-    assert key and cache.set(key, data.getvalue())
+    photo = ReducedImage(data.getvalue(), (640, 960), (tmp_path / "photo.jpg").stat().st_size)
+    assert key and cache.set(key, photo)
     reads: list[str] = []
 
     def probe(source: str) -> tuple[int, int] | None:
@@ -132,8 +135,9 @@ def test_warm_table_inspection_updates_existing_queries_and_recursive_snapshots(
             thumb = await client.get("/thumb", params=params)
             assert thumb.content == data.getvalue()
             assert thumb.headers["X-Lenslet-Image-Dimensions"] == "640x960"
+            assert context.storage.get_cached_thumbnail(path) == data.getvalue()
             assert _size((await client.get("/item/detail", params=params)).json()) == (640, 960)
-            assert len(reads) == 1
+            assert len(reads) == (0 if first_request == "/thumb" else 1)
 
     asyncio.run(check())
 
@@ -177,13 +181,15 @@ def test_identical_reduced_photos_revalidate_when_native_dimensions_change(tmp_p
     asyncio.run(check())
 
 
+@pytest.mark.parametrize("compact", [False, True])
 def test_warm_remote_thumbnail_and_item_details_do_not_fetch_the_original(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compact: bool,
 ) -> None:
     def forbidden(*args: Any, **kwargs: Any) -> None:
         pytest.fail("requested image data on a warm remote hit")
 
     monkeypatch.setattr(MediaReadService, "read_bytes", forbidden)
+    monkeypatch.setattr(MediaReadService, "read_remote_image", forbidden)
     monkeypatch.setattr(MediaReadService, "remote_header_info", forbidden)
     monkeypatch.setattr("lenslet.storage.table.dimension_cache.read_dimensions_fast", forbidden)
     app = _table(tmp_path, {"path": "frame.jpg", "source": "https://example.test/remote.jpg"})
@@ -193,14 +199,142 @@ def test_warm_remote_thumbnail_and_item_details_do_not_fetch_the_original(
     key = context.storage.thumbnail_cache_key("/frame.jpg")
     data = BytesIO()
     Image.new("RGB", (64, 96), "blue").save(data, format="WEBP")
-    assert key and cache.set(key, data.getvalue())
+    assert key and cache.set(key, ReducedImage(data.getvalue()))
 
     async def check() -> None:
         async with _client(app) as client:
             params = {"path": "/frame.jpg"}
-            response = await client.get("/thumb", params=params)
+            response = await client.get("/thumb", params={**params, "compact": compact})
             assert response.content == data.getvalue()
+            assert "X-Lenslet-Thumbnail" not in response.headers
             assert "X-Lenslet-Image-Dimensions" not in response.headers
+            assert context.storage.get_cached_thumbnail("/frame.jpg") == response.content
             assert _size((await client.get("/item/detail", params=params)).json()) == (0, 0)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("cacheable", [True, False])
+def test_remote_thumbnail_aliases_share_work_and_respect_no_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cacheable: bool,
+) -> None:
+    _photo(tmp_path / "photo.jpg")
+    raw = (tmp_path / "photo.jpg").read_bytes()
+    source = "s3://photos/one.jpg" if cacheable else "https://example.test/one.jpg"
+    paths = [f"/row-{i}.jpg" for i in range(6)]
+    app = _table(tmp_path, *({"path": name, "source": source} for name in paths))
+    reads: list[str] = []
+
+    def fetch(
+        _self: MediaReadService, path: str, uri: str, *, lifetime: ExitStack | None = None,
+    ) -> RemoteImage:
+        assert uri == source
+        reads.append(path)
+        return RemoteImage(raw, cacheable)
+
+    monkeypatch.setattr(MediaReadService, "read_remote_image", fetch)
+
+    async def check() -> None:
+        async with _client(app) as client:
+            results = await asyncio.gather(*(client.get("/thumb", params={"path": path}) for path in paths))
+            for result in results:
+                assert result.status_code == 200
+                assert result.headers["X-Lenslet-Image-Dimensions"] == "640x960"
+                assert result.headers["cache-control"] == ("private, no-cache" if cacheable else "no-store")
+                assert ("etag" in result.headers) == cacheable
+            assert [_size(row) for row in await _query(client)] == [(640, 960)] * len(paths)
+            first_reads = len(reads)
+            if cacheable:
+                assert first_reads == 1
+            replay = await client.get("/thumb", params={"path": paths[0]})
+            assert replay.content == results[0].content
+            assert len(reads) == first_reads + (0 if cacheable else 1)
+            if not cacheable:
+                context = get_app_context(app)
+                assert context.storage.get_cached_thumbnail(paths[0]) is None
+                key = context.storage.thumbnail_cache_key(paths[0])
+                assert key and context.runtime.thumb_cache.get(key) is None
+
+    asyncio.run(check())
+
+
+def test_failed_thumbnail_can_recover_from_another_row_for_the_same_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = "https://example.test/one.jpg"
+    app = _table(tmp_path, *({"path": name, "source": source} for name in ("a.jpg", "b.jpg")))
+    _photo(tmp_path / "photo.jpg")
+    replies = iter((b"truncated", (tmp_path / "photo.jpg").read_bytes()))
+
+    def fetch(
+        _self: MediaReadService, _path: str, _uri: str, *, lifetime: ExitStack | None = None,
+    ) -> RemoteImage:
+        return RemoteImage(next(replies), cacheable=True)
+
+    monkeypatch.setattr(MediaReadService, "read_remote_image", fetch)
+
+    async def check() -> None:
+        async with _client(app) as client:
+            failed = await client.get("/thumb", params={"path": "/a.jpg"})
+            assert failed.status_code == 422
+            retry = await client.get("/thumb", params={"path": "/b.jpg"})
+            assert retry.status_code == 200
+            recovered = await client.get("/thumb", params={"path": "/a.jpg"})
+            assert recovered.content == retry.content
+            assert recovered.headers["X-Lenslet-Image-Dimensions"] == "640x960"
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("writable", [False, True])
+def test_oriented_thumbnail_measurements_follow_workspace_cache_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writable: bool,
+) -> None:
+    original = tmp_path / "original.jpg"
+    _photo(original)
+    workspace = Workspace.for_dataset(str(tmp_path / "state"), can_write=writable)
+
+    def gallery() -> FastAPI:
+        return create_app_from_table(
+            [{"path": "row.jpg", "source": original.name}],
+            options=TableAppOptions(
+                base_dir=str(tmp_path), source_column="source", path_column="path",
+                skip_dimension_probe=True, workspace=workspace,
+            ),
+        )
+
+    async def check() -> None:
+        app = gallery()
+        context = get_app_context(app)
+        cache = context.runtime.thumb_cache
+        params = {"path": "/row.jpg"}
+        async with _client(app) as client:
+            initial = await client.get("/thumb", params=params)
+            assert initial.headers["X-Lenslet-Image-Dimensions"] == "640x960"
+            if not writable:
+                assert cache is None
+                assert context.storage.get_cached_thumbnail("/row.jpg") == initial.content
+                assert not (tmp_path / "state").exists()
+                return
+            key = context.storage.thumbnail_cache_key("/row.jpg")
+            assert cache and key
+
+            async def wait_for_persistence() -> None:
+                while context.runtime.thumb_queue.stats()["inflight"]:
+                    await asyncio.sleep(0.005)
+
+            await asyncio.wait_for(wait_for_persistence(), timeout=2)
+            assert cache.get(key) == ReducedImage(initial.content, (640, 960), original.stat().st_size)
+
+        def forbidden(*_args: Any, **_kwargs: Any) -> None:
+            pytest.fail("warm disk hit reopened the original")
+
+        monkeypatch.setattr("lenslet.storage.table.dimension_cache.read_dimensions_fast", forbidden)
+        monkeypatch.setattr("lenslet.storage.source.backed.make_webp_thumbnail", forbidden)
+        async with _client(gallery()) as client:
+            warm = await client.get("/thumb", params=params)
+            assert warm.headers["etag"] == initial.headers["etag"]
+            assert warm.content == initial.content
+            assert _size((await client.get("/item/detail", params=params)).json()) == (640, 960)
 
     asyncio.run(check())

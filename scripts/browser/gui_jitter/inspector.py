@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 from scripts.browser.gui_jitter.fixtures import inspector_storage_payload, register_embedding_fixture
+from scripts.browser.gui_jitter.inspector_annotations import exercise_annotation_actions
 from scripts.browser.gui_jitter.painted_frames import (
     arm_painted_frame_click_action,
     mark_painted_frame_action,
@@ -18,10 +19,12 @@ from scripts.browser.gui_jitter.painted_frames import (
 from scripts.browser.gui_jitter.inspector_frames import (
     INSPECTOR_EXPECTED_CONTENT,
     exercise_inspector_hard_reset,
+    exercise_sparse_sort,
     inspector_input_values,
     inspector_status_geometry,
     quick_view_delta,
     reopen_comparison,
+    select_grid_path,
     set_dirty_inspector_drafts,
     snapshot_quick_view_section,
     summarize_empty_metadata_trace,
@@ -108,28 +111,6 @@ class InspectorSnapshots:
     plain_resolved: dict[str, Any]
 
 
-def select_grid_path(page: Any, path: str, browser_timeout_ms: float) -> None:
-    selector = f'[id="cell-{quote(path, safe="")}"]'
-    cell = page.locator(selector).first
-    if cell.count() == 0:
-        visible_ids = page.locator('[role="gridcell"][id^="cell-"]').evaluate_all(
-            "nodes => nodes.map((node) => node.id)"
-        )
-        raise SmokeFailure(f"Grid cell for {path} not found; mounted IDs={visible_ids!r}.")
-    wait_for_selectable_cell(cell)
-    cell.click()
-    page.wait_for_function(
-        """(targetPath) => {
-          const panel = document.querySelector('.app-right-panel');
-          if (!(panel instanceof HTMLElement)) return false;
-          const filename = targetPath.split('/').filter(Boolean).pop() || targetPath;
-          return (panel.textContent || '').includes(filename);
-        }""",
-        arg=path,
-        timeout=browser_timeout_ms,
-    )
-
-
 def open_inspector_gallery(page: Any, base_url: str) -> None:
     # Keep the four Quick View targets in adjacent rows even when the filesystem
     # gives batches of files the same timestamp. Sorting lives in the URL.
@@ -209,6 +190,7 @@ def summarize_metadata_loading_timing(
     started_at = float(marker.get("startedAt") or 0)
     loading_offsets: list[float] = []
     misplaced = 0
+    obscured = 0
     forbidden_frames = 0
     matching_frames = 0
     settled: bool | None = None if settled_text is None else False
@@ -237,6 +219,13 @@ def summarize_metadata_loading_timing(
                 for start, size in (("top", "height"), ("left", "width"))
             ):
                 misplaced += 1
+            preview = surfaces["preview_shell"]
+            if preview and preview["visible"] and all(
+                box[start] < preview["rect"][start] + preview["rect"][size]
+                and preview["rect"][start] < box[start] + box[size]
+                for start, size in (("top", "height"), ("left", "width"))
+            ):
+                obscured += 1
         if progress and progress["text"] or "Loading metadata" in text or "Loading…" in text:
             loading_offsets.append(offset_ms)
         if settled_text is not None and settled_text in text and "Copy all" in text:
@@ -246,6 +235,8 @@ def summarize_metadata_loading_timing(
         violations.append(f"metadata timing action {action_id!r} has no painted frames")
     if misplaced:
         violations.append(f"Inspector progress escaped its panel or lost status semantics in {misplaced} frames")
+    if obscured:
+        violations.append(f"Inspector progress covered the preview or filename in {obscured} frames")
     if forbidden_frames:
         violations.append(
             f"autoload-on metadata painted idle fallback in {forbidden_frames} frames"
@@ -655,6 +646,9 @@ def exercise_rating_continuity(
         )
         remote_summary["cache_sync"] = cache_sync
         remote_summary["violations"].extend(cache_sync["violations"])
+        remote_summary["compact_drawer_frames"] = exercise_annotation_actions(
+            browser, remote, base_url, browser_timeout_ms,
+        )
         return local_summary, remote_summary
     finally:
         owner_context.close()
@@ -1745,6 +1739,7 @@ def exercise_inspector_continuity(
         )
     except Exception as exc:
         raise SmokeFailure(f"Inspector dirty selection-routing phase failed: {exc}") from exc
+    sparse_sort = exercise_sparse_sort(browser, base_url, max_delta_px, browser_timeout_ms)
     violations = [
         f"{phase}: {violation}"
         for phase, summary in (
@@ -1757,6 +1752,7 @@ def exercise_inspector_continuity(
             ("dependency_failures", dependency_failures),
             ("hidden_compare", hidden_compare),
             ("dirty_selection_routing", dirty_selection_routing),
+            ("sparse_sort", sparse_sort),
         )
         for violation in trace_violations(summary)
     ]
@@ -1770,6 +1766,7 @@ def exercise_inspector_continuity(
         "dependency_failures": dependency_failures,
         "hidden_compare": hidden_compare,
         "dirty_selection_routing": dirty_selection_routing,
+        "sparse_sort": sparse_sort,
         "workaround_used": False,
         "violations": violations,
     }

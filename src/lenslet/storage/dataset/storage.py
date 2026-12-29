@@ -20,6 +20,7 @@ from .paths import (
 from ..index_assembly import ScannedRow, assemble_indexes
 from ..progress import ProgressBar
 from ..source.backed import SourceBackedConfig, SourceBackedServices, SourceBackedStorageBase
+from ..source.probe import RemoteDimensionTask
 from ..source.state import SourceBackedIndexState, SourceRowIndexState
 from ..image_media import (
     DEFAULT_THUMB_QUALITY,
@@ -74,7 +75,7 @@ class _LocalSourceInfo:
 @dataclass(frozen=True)
 class _DatasetSourceRow:
     row: ScannedRow
-    remote_task: tuple[str, DatasetBrowseItem, str, str] | None = None
+    remote_task: RemoteDimensionTask | None = None
 
 
 def _local_source_info(storage: "DatasetStorage", source: str) -> _LocalSourceInfo | None:
@@ -145,7 +146,9 @@ def _source_row(
         item=item,
         discovered_dims=None,
     )
-    remote_task = (logical_path, item, source, name) if is_s3 or is_http else None
+    remote_task = None
+    if storage._probe_remote_headers and (is_s3 or is_http):
+        remote_task = RemoteDimensionTask(logical_path, source, name)
     return _DatasetSourceRow(row=row, remote_task=remote_task)
 
 
@@ -154,12 +157,12 @@ def _scan_dataset_sources(
     dataset_name: str,
     raw_paths: list[str],
     row_idx: int,
-) -> tuple[list[ScannedRow], list[tuple[str, DatasetBrowseItem, str, str]], int]:
+) -> tuple[list[ScannedRow], list[RemoteDimensionTask], int]:
     sources = clean_dataset_sources(raw_paths)
     prefixes = dataset_source_prefixes(sources)
     seen_paths: set[str] = set()
     rows: list[ScannedRow] = []
-    remote_tasks: list[tuple[str, DatasetBrowseItem, str, str]] = []
+    remote_tasks: list[RemoteDimensionTask] = []
 
     for source in sources:
         scanned = _source_row(storage, dataset_name, source, prefixes, seen_paths, row_idx)
@@ -198,9 +201,11 @@ class DatasetStorage(SourceBackedStorageBase[DatasetBrowseItem]):
         include_source_in_search: bool = True,
         *,
         show_source: bool = True,
+        probe_remote_dimensions: bool = True,
     ):
         self.datasets = datasets
         self.show_source = show_source
+        self._probe_remote_headers = probe_remote_dimensions
         self._initialize_source_backed_state(
             config=SourceBackedConfig(
                 thumb_size=thumb_size,
@@ -262,7 +267,7 @@ class DatasetStorage(SourceBackedStorageBase[DatasetBrowseItem]):
         generated_at = datetime.now(timezone.utc).isoformat()
 
         rows: list[ScannedRow] = []
-        remote_tasks: list[tuple[str, DatasetBrowseItem, str, str]] = []
+        remote_tasks: list[RemoteDimensionTask] = []
         row_idx = 0
 
         for dataset_name, raw_paths in self.datasets.items():

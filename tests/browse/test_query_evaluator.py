@@ -19,18 +19,22 @@ from lenslet.browse.query import (
     DerivedMetricNumericTerm,
     DerivedMetricSpec,
     HeightCompareFilter,
+    MetricMissingFilter,
     MetricRangeFilter,
     MetricSortSpec,
     NameContainsFilter,
     NameNotContainsFilter,
     NotesContainsFilter,
     NotesNotContainsFilter,
+    SortTerm,
     StarsInFilter,
     StarsNotInFilter,
     UrlContainsFilter,
     WidthCompareFilter,
     browse_analysis_query_key,
     browse_facet_request_token,
+    browse_filter_query_key,
+    browse_order_query_key,
     browse_query_request_token,
     browse_window_request_token,
     derived_metric_key,
@@ -86,6 +90,11 @@ def _matches(clause, record: BrowseQueryRecord[str]) -> bool:
 
 def test_backend_filter_evaluator_matches_frontend_edge_cases() -> None:
     assert not _matches(CategoricalInFilter("kind", ("cat",)), _record("a.jpg"))
+    missing = MetricMissingFilter("score")
+    assert not _matches(missing, _record("a.jpg"))  # Unknown field.
+    assert not _matches(missing, _record("a.jpg", metrics={"score": 0}))
+    for absent in (None, math.inf, -math.inf, math.nan):
+        assert _matches(missing, _record("a.jpg", metrics={"score": absent}))
     assert not _matches(MetricRangeFilter("score", 0.1, 0.9), _record("a.jpg"))
     assert not _matches(
         MetricRangeFilter("score", 0.1, 0.9), _record("a.jpg", metrics={"score": math.inf})
@@ -315,6 +324,32 @@ def test_metric_sort_keeps_invalid_values_after_valid_values_in_both_directions(
     ]
 
 
+def test_multiple_sort_fields_break_exact_and_missing_ties_then_use_the_primary_tie_rule() -> None:
+    records = [
+        _record("image2", star=2, metrics={"a": 1, "b": 0}),
+        _record("image10", star=2, metrics={"a": 1, "b": 0}),
+        _record("c", star=5, metrics={"a": math.nextafter(1, 2), "b": 1}),
+        _record("d", star=0, metrics={"a": 1, "b": 2}),
+        _record("e", star=None, metrics={"a": 1, "b": 3}),
+        _record("f", star=1),
+        _record("g", star=5, metrics={"a": math.nan, "b": 2}),
+        _record("h", star=5, metrics={"a": math.inf, "b": 3}),
+    ]
+    metric_first = MetricSortSpec("a", "asc", (
+        SortTerm("builtin", "rating", "desc"), SortTerm("metric", "b", "desc"),
+    ))
+    rating_first = BuiltinSortSpec("rating", "asc", (
+        SortTerm("metric", "a", "desc"), SortTerm("metric", "b", "asc"),
+    ))
+    for sort, expected in (
+        (metric_first, ["image10", "image2", "e", "d", "c", "h", "g", "f"]),
+        (rating_first, ["f", "image2", "image10", "c", "g", "h", "d", "e"]),
+    ):
+        spec = BrowseQuerySpec(path="/gallery", recursive=True, offset=0, limit=8, sort=sort)
+        for source in (records, records[::-1]):
+            assert [row.name for row in evaluate_browse_records(source, spec).window] == expected
+
+
 def test_sort_ties_have_stable_path_tiebreakers() -> None:
     records = (
         _record("same.jpg", path="/gallery/b.jpg", metrics={"score": 1.0}),
@@ -507,6 +542,23 @@ def test_analysis_query_key_excludes_window_fields() -> None:
     ) != browse_analysis_query_key(
         replace(base, sort=BuiltinSortSpec("random", "asc"), random_seed="seed-b")
     )
+
+
+def test_all_sort_terms_affect_order_and_request_identity_but_preserve_filter_reuse() -> None:
+    stars = SortTerm("builtin", "rating", "desc")
+    score = SortTerm("metric", "score", "asc")
+    specs = [
+        BrowseQuerySpec(path="/", recursive=True, offset=0, limit=10, sort=MetricSortSpec("a", "asc", terms))
+        for terms in (
+            (), (stars,), (stars, score), (score, stars),
+            (replace(stars, kind="metric"), score), (stars, replace(score, direction="desc")),
+        )
+    ]
+    assert len({browse_filter_query_key(spec) for spec in specs}) == 1
+    for token in (
+        browse_order_query_key, browse_analysis_query_key, browse_window_request_token, browse_facet_request_token,
+    ):
+        assert len({token(spec) for spec in specs}) == len(specs)
 
 
 def test_window_request_token_includes_window_fields_and_generation() -> None:

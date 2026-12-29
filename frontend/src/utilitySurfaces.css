@@ -80,7 +80,34 @@
   flex-direction: column;
   min-height: 0;
 }
-.ui-dialog::backdrop { background: rgb(0 0 0 / 68%); }
+.ui-dialog::backdrop { background: rgb(0 0 0 / 68%); overflow: hidden; overscroll-behavior: contain; }
+.position-dialog {
+  width: min(320px, calc(100vw - 24px));
+  padding: 8px 16px 16px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.position-dialog form > :is(header, div) {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.position-dialog header { margin: 0 -8px 8px 0; }
+.position-dialog header [role="status"] { margin-inline-start: auto; }
+.position-dialog label { font-size: 14px; font-weight: 600; }
+.position-dialog input { min-width: 0; flex: 1; font-size: 16px; }
+.position-dialog input, .position-dialog span { font-variant-numeric: tabular-nums; }
+.position-dialog span { color: var(--text-secondary); }
+.position-dialog [type="submit"], .position-dialog input { min-height: 36px; }
+.position-dialog p { margin-top: 8px; color: var(--text-secondary); }
+.position-dialog [role="alert"] { color: var(--danger); }
+/* Keep the field and Go button at the same height as the error appears. */
+@media (min-height: 192px) {
+  .position-dialog:has(p) { top: calc(1lh + 8px); }
+}
+@media (any-pointer: coarse) {
+  .position-dialog .btn, .position-dialog input { min-height: 42px; min-width: 42px; }
+}
 .similarity-modal-header, .similarity-modal-footer {
   display: flex;
   align-items: center;

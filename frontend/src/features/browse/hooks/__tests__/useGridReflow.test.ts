@@ -1,21 +1,29 @@
 import { describe, expect, it } from 'vitest'
 import type { BrowseItemPayload, ViewMode } from '../../../../lib/types'
-import { buildVirtualGridLayout, getAdaptiveRowMetrics, getGridHeight } from '../../model/virtualGridLayout'
+import { createGridOrder } from '../../model/gridMediaWindow'
+import { getGridHeight } from '../../model/virtualGridLayout'
 import { getReorderedFocusTop } from '../useGridReflow'
 
 function frame(paths: string[], viewMode: ViewMode, top = 0, width = 210) {
   const options = { viewMode, gap: 10, captionH: 30, targetCell: 100, aspect: { w: 1, h: 1 } }
   const items = paths.map(path => ({ path, width: 100, height: 100 } as BrowseItemPayload))
-  const layout = buildVirtualGridLayout(width, items, options)
-  return {
-    top, height: 210, inset: 10, items, options, width, layout,
-    adaptiveRowMeta: getAdaptiveRowMetrics(layout),
-    pathToIndex: new Map(paths.map((path, index) => [path, index])),
-    virtualRows: [],
-  }
+  return { ...createGridOrder(items).measure(width, options), top, height: 210, inset: 10, virtualRows: [] }
 }
 
 describe('keyboard focus after a live gallery reorder', () => {
+  it('shares the prepared measurements until the viewport or view changes', () => {
+    const { items, options } = frame(['c', 'b', 'a'], 'adaptive')
+    const order = createGridOrder(items)
+    const prepared = order.measure(210, options)
+    expect(order.measure(210, options)).toBe(prepared)
+    const resized = order.measure(400, options)
+    expect(resized.layout).not.toBe(prepared.layout)
+    expect(resized.pathToIndex).toBe(prepared.pathToIndex)
+    expect(order.measure(400, { ...options, viewMode: 'grid' }).layout.mode).toBe('grid')
+    expect(createGridOrder([...items].reverse()).pathToIndex.get('a')).toBe(0)
+    expect(order.pathToIndex.get('a')).toBe(2)
+  })
+
   it('keeps the focused caption visible when a new page fills out the trailing row', () => {
     const before = frame(['a', 'b', 'c'], 'adaptive', 90, 230)
     const after = frame(['a', 'b', 'c', 'd', 'e'], 'adaptive', 90, 230)

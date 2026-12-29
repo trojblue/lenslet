@@ -20,20 +20,25 @@ from ...browse.query import (
     DerivedMetricNumericTerm,
     DerivedMetricSpec,
     HeightCompareFilter,
+    MetricMissingFilter,
     MetricRangeFilter,
     MetricSortSpec,
     NameContainsFilter,
     NameNotContainsFilter,
     NotesContainsFilter,
     NotesNotContainsFilter,
+    OrderEdit,
+    SortTerm,
     StarsInFilter,
     StarsNotInFilter,
+    UnavailableSortMetric,
     UrlContainsFilter,
     UrlNotContainsFilter,
     WidthCompareFilter,
     browse_analysis_query_key,
     browse_facet_request_token,
     browse_query_request_token,
+    validate_sort_metrics,
 )
 from ...diagnostics import mark_request_handler_started, request_phase
 from ...storage.base import BrowseStorage
@@ -73,6 +78,7 @@ from ..models import (
     BrowseQueryDerivedMetricPayload,
     BrowseQueryFilterClausePayload,
     BrowseQueryHeightCompareClausePayload,
+    BrowseQueryMetricMissingClausePayload,
     BrowseQueryMetricRangeClausePayload,
     BrowseQueryMetricSortPayload,
     BrowseQueryNameContainsClausePayload,
@@ -170,13 +176,17 @@ async def _acquire_table_filter(
                     query_revision=revision,
                     disconnected=request.is_disconnected,
                 )
-            return storage.refresh_table_filter(spec, lease.value)
+            analysis = storage.refresh_table_filter(spec, lease.value)
+            validate_sort_metrics(spec.sort, analysis.metric_keys)
+            return analysis
         except AnalysisBusy as exc:
             raise _analysis_busy() from exc
         except AnalysisSuperseded as exc:
             raise _analysis_superseded() from exc
         except TableQueryStale:
             continue
+        except UnavailableSortMetric as exc:
+            raise HTTPException(422, str(exc)) from exc
         except (ValueError, FileNotFoundError) as exc:
             _raise_storage_query_error(exc)
     raise _analysis_busy()
@@ -230,6 +240,8 @@ async def _coordinated_table_query(
         "window",
         ordered.key,
         browse_query_request_token(spec),
+        # Rating facets affect the dependency manifest even for identical rows.
+        spec.facet_fields,
         id(analysis),
     )
     try:
@@ -239,7 +251,9 @@ async def _coordinated_table_query(
                 projection_key,
                 lambda _cancel: build_folder_query_from_result(
                     storage,
-                    storage.query_browse_scope_from_analysis(spec, analysis, ordered),
+                    storage.query_browse_scope_from_analysis(
+                        spec, analysis, ordered, convert=lambda row: to_item(storage, row),
+                    ),
                     spec,
                     to_item,
                 ),
@@ -271,8 +285,8 @@ async def _coordinated_table_facets(
             lease = await coordinator.acquire(
                 "request",
                 facet_key,
-                lambda _cancel: build_folder_facets_from_summary(
-                    storage.facet_summary_for_query_from_analysis(spec, analysis),
+                lambda cancel: build_folder_facets_from_summary(
+                    storage.facet_summary_for_query_from_analysis(spec, analysis, cancel=cancel),
                     spec,
                 ),
                 client_session=session,
@@ -305,6 +319,8 @@ async def _coordinated_generic_request(
             query_revision=revision,
             disconnected=request.is_disconnected,
         )
+    except UnavailableSortMetric as exc:
+        raise HTTPException(422, str(exc)) from exc
     except AnalysisBusy as exc:
         raise _analysis_busy() from exc
     except AnalysisSuperseded as exc:
@@ -356,6 +372,8 @@ def _query_filter_clause(clause: BrowseQueryFilterClausePayload) -> BrowseFilter
         return WidthCompareFilter(op=clause.widthCompare.op, value=clause.widthCompare.value)
     if isinstance(clause, BrowseQueryHeightCompareClausePayload):
         return HeightCompareFilter(op=clause.heightCompare.op, value=clause.heightCompare.value)
+    if isinstance(clause, BrowseQueryMetricMissingClausePayload):
+        return MetricMissingFilter(key=clause.metricMissing.key)
     if isinstance(clause, BrowseQueryMetricRangeClausePayload):
         return MetricRangeFilter(
             key=clause.metricRange.key,
@@ -398,10 +416,11 @@ def _query_derived_metric_spec(payload: BrowseQueryDerivedMetricPayload | None) 
 
 
 def _query_spec_from_payload(body: BrowseQueryRequest) -> BrowseQuerySpec:
+    then_by = tuple(SortTerm(term.kind, term.key, term.dir) for term in body.sort.then_by)
     sort = (
-        MetricSortSpec(key=body.sort.key, direction=body.sort.dir)
+        MetricSortSpec(key=body.sort.key, direction=body.sort.dir, then_by=then_by)
         if isinstance(body.sort, BrowseQueryMetricSortPayload)
-        else BuiltinSortSpec(key=body.sort.key, direction=body.sort.dir)
+        else BuiltinSortSpec(key=body.sort.key, direction=body.sort.dir, then_by=then_by)
     )
     return BrowseQuerySpec(
         path=canonical_path(body.path),
@@ -437,6 +456,7 @@ def _query_spec_from_payload(body: BrowseQueryRequest) -> BrowseQuerySpec:
         anchor_before=body.anchor_before,
         anchor_value=body.anchor_value,
         window_paths=tuple(canonical_path(path) for path in body.window_paths or ()),
+        order_check=tuple(OrderEdit(edit.index, canonical_path(edit.path), edit.insert) for edit in body.order_check or ()),
     )
 
 

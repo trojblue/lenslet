@@ -9,19 +9,21 @@ from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from PIL import Image
 
 import lenslet.web.browse as browse
-import lenslet.web.app.storage as storage_app
 from lenslet.browse.query import BrowseQuerySpec
-from lenslet.server import TableAppOptions, create_app_from_storage, create_app_from_table
+from lenslet.server import LocalAppOptions, TableAppOptions, create_app, create_app_from_storage, create_app_from_table
 from lenslet.storage.dataset import DatasetStorage
 from lenslet.storage.memory import MemoryStorage
 from lenslet.storage.table import TableStorage, TableStorageOptions
-from lenslet.storage.table.query_engine import CancellationProbe, TableFilterAnalysis, TableFilterKey
+from lenslet.storage.table.query_engine import TableFilterAnalysis
+from lenslet.web.context import get_app_context
 from lenslet.web.models import BrowseItemPayload
 
 
@@ -190,24 +192,61 @@ def test_browse_query_contract_filters_before_windowing(tmp_path: Path) -> None:
     assert anchored["request_token"] != unanchored["request_token"]
 
 
+def test_local_parquet_query_keeps_projected_edits_and_categories(tmp_path: Path) -> None:
+    _make_image(tmp_path / "image.jpg")
+    pq.write_table(pa.table({
+        "source": ["image.jpg"] * 12,
+        "path": [f"frame-{i}.jpg" for i in range(12)],
+        "score": [i / 12 for i in range(12)],
+        "scene": ["coast", "forest"] * 6,
+        "split": ["valid", "train", "train"] * 4,
+    }), tmp_path / "items.parquet")
+    app = create_app(str(tmp_path), options=LocalAppOptions(source_column="source", path_column="path"))
+
+    async def run() -> None:
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            storage = get_app_context(app).storage
+            assert isinstance(storage, TableStorage)
+            storage.set_sidecar("/frame-0.jpg", {"metrics": {"score": 2.0}, "notes": "check this"})
+            response = await client.post("/folders/query", json={
+                "path": "/", "recursive": True, "limit": 1,
+                "sort": {"kind": "metric", "key": "score", "dir": "desc"},
+                "projection": {"metric_keys": ["score"], "categorical_keys": ["scene"]},
+            }, headers={"X-Lenslet-Client-Session": "local-table", "X-Lenslet-Query-Revision": "1"})
+            assert response.status_code == 200, response.text
+            item, = response.json()["items"]
+            assert item["path"] == "/frame-0.jpg"
+            assert item["metrics"] == {"score": 2.0}
+            assert item["notes"] == "check this"
+            assert item["mutable_metric_keys"] == ["score"]
+            assert item["categoricals"] == {"scene": "coast"}
+
+    asyncio.run(run())
+
+
 def test_table_query_builds_one_lean_payload_per_returned_row(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    conversions = 0
-    original = storage_app.build_table_query_item_payload
+    conversions: list[int] = []
+    original = browse.build_table_query_item_payload
 
     def count_conversion(*args, **kwargs):
-        nonlocal conversions
-        conversions += 1
+        conversions.append(rows.materialized_item_count)
         return original(*args, **kwargs)
 
     def reject_generic_conversion(*_args, **_kwargs):
         raise AssertionError("table query windows must bypass generic payload conversion")
 
-    monkeypatch.setattr(storage_app, "build_table_query_item_payload", count_conversion)
-    monkeypatch.setattr(storage_app, "build_item_payload", reject_generic_conversion)
+    monkeypatch.setattr(browse, "build_table_query_item_payload", count_conversion)
+    monkeypatch.setattr(browse, "build_item_payload", reject_generic_conversion)
     client = _client_for_six_row_table(tmp_path)
+    storage = get_app_context(client.app).storage
+    assert isinstance(storage, TableStorage)
+    rows = storage._require_row_store()
+    rows.materialized_item_count = 0
 
     response = client.post(
         "/folders/query",
@@ -223,8 +262,9 @@ def test_table_query_builds_one_lean_payload_per_returned_row(
     )
 
     assert response.status_code == 200
-    assert len(response.json()["items"]) == 2
-    assert conversions == 2
+    assert [item["metrics"] for item in response.json()["items"]] == [{"score": 0.0}, {"score": 1.0}]
+    # Convert each row before materializing the next one in the window.
+    assert conversions == [1, 2]
 
 
 
@@ -330,7 +370,7 @@ def test_rating_facet_counts_all_matches_independently_of_window(tmp_path: Path,
     assert not payload["metrics"] and not payload["categoricals"]
 
 
-def _rating_storage(tmp_path: Path, kind: str, paths: list[str]) -> MemoryStorage | DatasetStorage | TableStorage:
+def _browse_storage(tmp_path: Path, kind: str, paths: list[str]) -> MemoryStorage | DatasetStorage | TableStorage:
     for path in paths:
         _make_image(tmp_path / path[1:])
     if kind == "dataset":
@@ -347,10 +387,47 @@ def _rating_storage(tmp_path: Path, kind: str, paths: list[str]) -> MemoryStorag
 
 
 @pytest.mark.parametrize("kind", ["folder", "dataset", "table"])
+def test_note_filter_rechecks_off_page_picks_after_equal_size_membership_change(tmp_path: Path, kind: str) -> None:
+    paths = [f"/gallery/img{i}.jpg" for i in range(4)]
+    storage = _browse_storage(tmp_path, kind, paths)
+    for path in paths[:3]:
+        storage.set_sidecar(path, {**storage.ensure_sidecar(path), "notes": "keep"})
+    app = create_app_from_storage(storage)
+
+    async def check() -> None:
+        transport = httpx.ASGITransport(app=app)
+        headers = {"X-Lenslet-Client-Session": "note-filter", "X-Lenslet-Query-Revision": "1"}
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=transport, base_url="http://test", headers=headers,
+        ) as client:
+            async def query(**options: Any) -> dict[str, Any]:
+                response = await client.post("/folders/query", json={
+                    "path": "/gallery", "recursive": True, "limit": 1, "text_query": "keep",
+                    "sort": {"kind": "builtin", "key": "name", "dir": "asc"}, **options,
+                })
+                assert response.status_code == 200, response.text
+                return response.json()
+
+            before = await query()
+            selected = await query(window_paths=[paths[2]])
+            assert selected["window_positions"] == [2]
+            assert selected["generation_token"] == before["generation_token"]
+            for path, note in ((paths[2], "done"), (paths[3], "keep")):
+                storage.set_sidecar(path, {**storage.ensure_sidecar(path), "notes": note})
+            after = await query()
+            assert before["filtered_total"] == after["filtered_total"] == 3
+            assert before["items"] == after["items"]
+            assert (await query(window_paths=[paths[2]]))["window_positions"] == []
+            assert after["generation_token"] != before["generation_token"]
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("kind", ["folder", "dataset", "table"])
 def test_rating_order_and_sparse_selection_follow_edits_across_pages(tmp_path: Path, kind: str) -> None:
     names = ["image10.jpg", "image2.jpg", "image3.jpg", "frame2.jpg", "frame10.jpg"]
     paths = [f"/gallery/{name}" for name in names]
-    storage = _rating_storage(tmp_path, kind, paths)
+    storage = _browse_storage(tmp_path, kind, paths)
     for path, star in zip(paths, [5, 5, 1, 0, None], strict=True):
         storage.set_sidecar(path, {**storage.ensure_sidecar(path), "star": star})
     app = create_app_from_storage(storage)
@@ -375,7 +452,12 @@ def test_rating_order_and_sparse_selection_follow_edits_across_pages(tmp_path: P
             sparse = {"window_paths": [paths[4], paths[2]], "limit": 2}
             before = await query(**sparse)
             assert before["window_positions"] == [2, 4]
-            assert before["generation_token"] == (await query(offset=2, limit=2))["generation_token"]
+            other_page = await query(offset=2, limit=2)
+            assert before["generation_token"] == other_page["generation_token"]
+            assert before["order_token"] == other_page["order_token"]
+            # One star becomes two, still behind the two five-star photos.
+            storage.set_sidecar(paths[2], {**storage.ensure_sidecar(paths[2]), "star": 2})
+            assert before["order_token"] == (await query(**sparse))["order_token"]
             by_name = await query("name")
             unrated = {"filters": {"and": [{"starsIn": {"values": [0]}}]}}
             filtered = await query("name", **unrated)
@@ -384,6 +466,7 @@ def test_rating_order_and_sparse_selection_follow_edits_across_pages(tmp_path: P
             assert after["window_positions"] == [2, 3]
             assert [item["path"] for item in after["items"]] == [paths[4], paths[2]]
             assert after["generation_token"] != before["generation_token"]
+            assert after["order_token"] != before["order_token"]
             assert by_name["generation_token"] == (await query("name"))["generation_token"]
             assert filtered["generation_token"] != (await query("name", **unrated))["generation_token"]
 
@@ -395,6 +478,54 @@ def test_rating_order_and_sparse_selection_follow_edits_across_pages(tmp_path: P
                 (paths[3], None), (paths[4], None),
             ]
             assert cleared["generation_token"] != after["generation_token"]
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("kind", ["folder", "dataset", "table"])
+def test_order_check_distinguishes_own_removals_from_an_unseen_peer_swap(tmp_path: Path, kind: str) -> None:
+    paths = [f"/gallery/{n}.jpg" for n in range(6)]
+    storage = _browse_storage(tmp_path, kind, paths)
+    app = create_app_from_storage(storage)
+
+    def rate(index: int, stars: int) -> None:
+        path = paths[index]
+        storage.set_sidecar(path, {**storage.ensure_sidecar(path), "star": stars})
+
+    async def check() -> None:
+        transport = httpx.ASGITransport(app=app)
+        headers = {"X-Lenslet-Client-Session": "viewer-order", "X-Lenslet-Query-Revision": "1"}
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=transport, base_url="http://test", headers=headers,
+        ) as client:
+            async def query(**options: Any) -> dict[str, Any]:
+                reply = await client.post("/folders/query", json={
+                    "path": "/gallery", "recursive": True, "limit": 1,
+                    "sort": {"kind": "builtin", "key": "rating", "dir": "desc"},
+                    "filters": {"and": [{"starsNotIn": {"values": [1]}}]}, **options,
+                })
+                assert reply.status_code == 200, reply.text
+                return reply.json()
+
+            rate(0, 5)
+            before = await query()
+            assert "adjusted_order_token" not in before
+            rate(1, 1)
+            rate(2, 1)
+            edits = [{"path": path, "index": 1, "insert": True} for path in paths[1:3]]
+            removed = await query(order_check=edits)
+            assert removed["adjusted_order_token"] == before["order_token"]
+            assert removed["request_token"] != (await query())["request_token"]
+            rate(5, 4)
+            peer = await query(order_check=edits)
+            assert peer["items"] == removed["items"]
+            assert peer["filtered_total"] == removed["filtered_total"]
+            assert peer["adjusted_order_token"] != before["order_token"]
+            rate(5, 0)
+            rate(2, 0)
+            undo = {"path": paths[2], "index": 1, "insert": False}
+            assert (await query(order_check=[undo]))["adjusted_order_token"] == removed["order_token"]
+            assert "adjusted_order_token" not in await query(order_check=[{**undo, "index": 2}])
 
     asyncio.run(check())
 
@@ -535,7 +666,7 @@ def test_concurrent_table_facet_batches_keep_distinct_results() -> None:
     assert other_response.json()["categorical_keys"] == ["split"]
 
 
-def test_query_and_facets_share_one_table_filter_execution() -> None:
+def test_concurrent_tabs_share_one_filter_and_only_matching_projections() -> None:
     storage = TableStorage(
         [
             {
@@ -578,21 +709,27 @@ def test_query_and_facets_share_one_table_filter_execution() -> None:
         "X-Lenslet-Query-Revision": "1",
     }
 
-    async def scenario() -> tuple[httpx.Response, httpx.Response, httpx.Response]:
+    async def scenario() -> tuple[httpx.Response, ...]:
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            query, facets = await asyncio.gather(
-                client.post("/folders/query", json=body, headers=headers),
-                client.post("/folders/facets", json=body, headers=headers),
+        async with httpx.AsyncClient(transport=transport, base_url="http://test", headers=headers) as client:
+            query, peer, ratings, facets = await asyncio.gather(
+                client.post("/folders/query", json=body),
+                client.post("/folders/query", json=body, headers={"X-Lenslet-Client-Session": "peer"}),
+                client.post("/folders/query", json={**body, "facet_fields": {"include_ratings": True}}),
+                client.post("/folders/facets", json=body),
             )
             health = await client.get("/health")
         await app.state.lenslet_app_context.runtime.query_coordinator.close()
-        return query, facets, health
+        return query, peer, ratings, facets, health
 
-    query, facets, health = asyncio.run(scenario())
+    query, peer, ratings, facets, health = asyncio.run(scenario())
 
-    assert query.status_code == facets.status_code == 200
+    assert query.status_code == peer.status_code == ratings.status_code == facets.status_code == 200
     assert calls == 1
+    assert query.json() == peer.json()
+    assert "star" not in query.json()["dependency_manifest"]["fields"]
+    assert "star" in ratings.json()["dependency_manifest"]["fields"]
+    assert storage._require_row_store().materialized_item_count == 40
     assert query.json()["filtered_total"] == facets.json()["total_items"] == 141
     counters = health.json()["hotpath"]["counters"]
     assert counters["analysis_active_work"] == 0
@@ -614,7 +751,10 @@ def test_pending_analysis_cannot_project_rows_into_a_new_image_column(
             {"path": "one.jpg", "original": "first.jpg", "candidate": "last.jpg"},
             {"path": "two.jpg", "original": "last.jpg", "candidate": None},
         ],
-        options=TableAppOptions(base_dir=str(tmp_path), source_column="original", path_column="path"),
+        options=TableAppOptions(
+            base_dir=str(tmp_path), source_column="original", path_column="path",
+            trusted_write_origins=("http://test",),
+        ),
     )
     started, release = Event(), Event()
     operation = getattr(TableStorage, stage)
@@ -628,7 +768,7 @@ def test_pending_analysis_cannot_project_rows_into_a_new_image_column(
 
     async def check() -> None:
         transport = httpx.ASGITransport(app=app)
-        headers = {"X-Lenslet-Client-Session": "tab", "X-Lenslet-Query-Revision": "1"}
+        headers = {"Origin": "http://test", "X-Lenslet-Client-Session": "tab", "X-Lenslet-Query-Revision": "1"}
         async with app.router.lifespan_context(app), httpx.AsyncClient(
             transport=transport, base_url="http://test", headers=headers,
         ) as client:
@@ -655,22 +795,68 @@ def test_pending_analysis_cannot_project_rows_into_a_new_image_column(
     asyncio.run(check())
 
 
-@pytest.mark.parametrize(("route", "disconnect"), [("/folders/query", False), ("/folders/facets", True)])
+def test_new_interval_releases_worker_after_current_chart(monkeypatch: pytest.MonkeyPatch) -> None:
+    storage = TableStorage(
+        [{"source": "https://example.test/photo.jpg", "path": "photo.jpg", "a": 1.0, "b": 2.0}],
+        options=TableStorageOptions(source_column="source", path_column="path", skip_dimension_probe=True),
+    )
+    app = create_app_from_storage(storage)
+    entered, release = Event(), Event()
+    calculated: list[str] = []
+    histogram = storage.query_engine.metric_histogram
+
+    def hold_first(analysis: TableFilterAnalysis, key: str, *args: Any) -> Any:
+        calculated.append(key)
+        entered.set()
+        assert release.wait(timeout=10)
+        return histogram(analysis, key, *args)
+
+    monkeypatch.setattr(storage.query_engine, "metric_histogram", hold_first)
+
+    async def check() -> None:
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+            headers={"X-Lenslet-Client-Session": "range-test"},
+        ) as client:
+            prior = asyncio.create_task(client.post(
+                "/folders/facets", headers={"X-Lenslet-Query-Revision": "1"},
+                json={"path": "/", "recursive": True, "facet_fields": {"metric_keys": ["a", "b"]}},
+            ))
+            try:
+                assert await asyncio.to_thread(entered.wait, 3)
+                current = asyncio.create_task(client.post(
+                    "/folders/query", headers={"X-Lenslet-Query-Revision": "2"},
+                    json={"path": "/", "recursive": True, "filters": {"and": [{"metricRange": {"key": "a", "min": 1}}]}},
+                ))
+                assert (await asyncio.wait_for(prior, timeout=3)).status_code == 409
+            finally:
+                release.set()
+            response = await asyncio.wait_for(current, timeout=3)
+            assert response.status_code == 200 and response.json()["filtered_total"] == 1
+            assert calculated == ["a"]
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(("route", "stage", "disconnect"), [
+    ("/folders/query", "analyze_table_filter", False),
+    ("/folders/facets", "analyze_table_filter", True),
+    ("/folders/query", "build_table_query_item_payload", False),
+    ("/folders/query", "build_table_query_item_payload", True),
+])
 def test_new_query_can_replace_abandoned_work_with_the_same_filter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, disconnect: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, stage: str, disconnect: bool,
 ) -> None:
     app = _client_for_six_row_table(tmp_path).app
-    storage = app.state.lenslet_app_context.storage
-    analyze = storage.analyze_table_filter
+    owner = get_app_context(app).storage if stage == "analyze_table_filter" else browse
+    operation = getattr(owner, stage)
     started, release = Event(), Event()
     replacement_waiting = asyncio.Event()
 
-    def hold_first_filter(
-        spec: BrowseQuerySpec, key: TableFilterKey | None, cancel: CancellationProbe,
-    ) -> TableFilterAnalysis:
+    def hold_first(*args: Any, **kwargs: Any) -> Any:
         started.set()
         assert release.wait(timeout=10)
-        return analyze(spec, key, cancel)
+        return operation(*args, **kwargs)
 
     async def is_disconnected(request: Request) -> bool:
         if request.headers["X-Lenslet-Query-Revision"] == "2":
@@ -678,7 +864,7 @@ def test_new_query_can_replace_abandoned_work_with_the_same_filter(
             return False
         return disconnect and started.is_set()
 
-    monkeypatch.setattr(storage, "analyze_table_filter", hold_first_filter)
+    monkeypatch.setattr(owner, stage, hold_first)
     monkeypatch.setattr(Request, "is_disconnected", is_disconnected)
 
     async def check() -> None:

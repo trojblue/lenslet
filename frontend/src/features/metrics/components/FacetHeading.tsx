@@ -1,9 +1,20 @@
-import { useRef, type ReactNode, type RefObject } from 'react'
+import { useMemo, useRef, type ReactNode, type RefObject } from 'react'
 import { getImageLabel } from '../../../lib/paths'
-import type { FacetDemandKind, MetricsFacetDemandAction } from '../model/facetDemand'
+import { CompactLabel, compactLabelParts } from '../../../shared/ui/CompactLabel'
+import type { FacetDemandKind, FacetListDemand, MetricsFacetDemandAction } from '../model/facetDemand'
 import { usePrepaintEffect } from '../model/facetPresentation'
 
 export type FacetRetry = { run: () => void; retained?: boolean; retrying?: boolean }
+
+export function useFacetTitles(showAll: boolean, options: readonly { label: string }[]) {
+  const parts = useMemo(() => showAll ? compactLabelParts(options.map(option => option.label)) : null,
+    [showAll, options])
+  return (label: string) => parts && (
+    <div className="ui-section-title mb-2" title={label}>
+      <CompactLabel text={label} parts={parts.get(label)} />
+    </div>
+  )
+}
 
 export function FacetRetryButton({
   retry, target, label,
@@ -30,11 +41,12 @@ export function FacetRetryButton({
 }
 
 export function FacetViewToggle({
-  kind, count, showAll, listId, onDemandAction,
+  kind, fields, selected, demand: { showAll, schemaRevision }, listId, onDemandAction,
 }: {
   kind: FacetDemandKind
-  count: number
-  showAll: boolean
+  fields: readonly string[]
+  selected: string
+  demand: FacetListDemand
   listId: string
   onDemandAction: (action: MetricsFacetDemandAction) => void
 }) {
@@ -52,7 +64,7 @@ export function FacetViewToggle({
     const overflow = list.getBoundingClientRect().bottom - bounds.bottom + 4
     if (room > 0 && overflow > 0) panel.scrollTop += Math.min(room, overflow)
   }, [listId, showAll])
-  if (count < 2) return null
+  if (fields.length < 2) return null
   const metric = kind === 'metric'
   const label = showAll
     ? `Show one ${metric ? 'metric' : 'category'}`
@@ -63,11 +75,12 @@ export function FacetViewToggle({
       className="btn btn-sm btn-ghost text-[11px]"
       onClick={(event) => {
         if (!showAll) opening.current = event.currentTarget
-        onDemandAction({ type: 'set-show-all', kind, showAll: !showAll })
+        onDemandAction({ type: 'set-show-all', kind, showAll: !showAll, fields, selected, schemaRevision })
       }}
       aria-label={label}
       aria-expanded={showAll}
       aria-controls={listId}
+      data-scroll-toggle={listId}
       data-metric-show-all={metric || undefined}
       data-categorical-show-all={!metric || undefined}
     >

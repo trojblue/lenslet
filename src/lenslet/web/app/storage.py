@@ -2,25 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from typing import Any, Literal
+from dataclasses import dataclass
+from functools import partial
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from ...indexing_status import IndexingLifecycle
-from ...storage.base import BrowseAppStorage, SidecarStateStorage
+from ...storage.base import BrowseAppStorage
 from ...storage.dataset.storage import DatasetStorage
 from ...storage.memory.storage import MemoryStorage
 from ...storage.table.storage import TableStorage
-from ...storage.table.row_store import TableRowViewItem
 from ...workspace import Workspace
-from ..browse import (
-    build_item_payload,
-    build_table_query_item_payload,
-    categoricals_for_cached_item,
-)
-from ..cache.browse_snapshot import RecursiveCachedItemSnapshot
+from ..browse import build_browse_item
 from ..context import get_app_context, get_request_context
 from ..models import ErrorResponse, HealthResponse, LaunchSessionPayload, RefreshResponse
 from ..permissions import deny_if_mutation_forbidden
@@ -88,7 +83,7 @@ def create_storage_app(
         app,
         storage=storage,
         workspace=workspace,
-        thumb_cache=browse_options.thumb_cache,
+        thumb_cache_mib=browse_options.thumb_cache_mib,
         presence_view_ttl=browse_options.presence_view_ttl,
         presence_edit_ttl=browse_options.presence_edit_ttl,
         presence_prune_interval=browse_options.presence_prune_interval,
@@ -231,28 +226,6 @@ def build_storage_browse_adapters(
     refresh_mode: StorageRefreshMode | Literal["default"] = "default",
     static_refresh_note: str | None = None,
 ) -> BrowseAppAdapters:
-    def _to_item(storage: SidecarStateStorage, cached: Any) -> Any:
-        if (
-            isinstance(storage, TableStorage)
-            and isinstance(cached, TableRowViewItem)
-            and cached.sidecar_snapshot is not None
-        ):
-            return build_table_query_item_payload(cached, show_source=show_source)
-        if isinstance(storage, TableStorage) and isinstance(cached, RecursiveCachedItemSnapshot):
-            # A recursive listing can outlive a measurement made on inspection.
-            # Read the pinned column's live media fields without probing the file.
-            width, height = storage.get_dimensions(cached.path)
-            size = storage.size(cached.path)
-            if (width, height, size) != (cached.width, cached.height, cached.size):
-                cached = replace(cached, width=width, height=height, size=size)
-        sidecar_state = storage.get_sidecar_readonly(cached.path)
-        return build_item_payload(
-            cached,
-            sidecar_state,
-            show_source=show_source,
-            categoricals=categoricals_for_cached_item(storage, cached),
-        )
-
     def _health_payload(request: Request) -> HealthResponse:
         context = get_app_context(app)
         return _base_health_payload(
@@ -276,7 +249,7 @@ def build_storage_browse_adapters(
 
     return BrowseAppAdapters(
         include_index_routes=True,
-        to_item=_to_item,
+        to_item=partial(build_browse_item, show_source=show_source),
         record_update=record_update,
         health_payload=_health_payload,
         register_refresh_routes=register_refresh_routes,

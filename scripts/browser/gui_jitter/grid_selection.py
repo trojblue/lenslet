@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, quote, urljoin, urlsplit
 from PIL import Image
 
 from scripts.browser.gui_jitter.grid_media_window import move_peer_photo_to_front
+from scripts.browser.gui_jitter.grid_order import _SAMPLE, _WATCH, _history_frames, _wait_for_photos
 from scripts.browser.gui_jitter.shared import open_filtered_anchor, set_peer_rating
 from scripts.smoke_harness import SmokeFailure
 
@@ -55,7 +56,11 @@ def exercise_peer_reorder_draft(page: Any, base_url: str) -> dict[str, int]:
     if notes.input_value() != "Draft text":
         raise SmokeFailure("Typing did not resume at the previous selection")
     notes.fill("")
-    return {**frames, "held_before_decode": peer_frames}
+    return {
+        **frames,
+        "held_before_decode": peer_frames,
+        "interrupted": _interrupt_removed_editor(page, base_url),
+    }
 
 
 _RECORD_PEER_REORDER = """editor => {
@@ -76,6 +81,70 @@ _RECORD_PEER_REORDER = """editor => {
     if (panel.inert) check.held++;
     else if (check.held) check.ready++;
     if (check.ready < 3) requestAnimationFrame(sample);
+  };
+  requestAnimationFrame(sample);
+}"""
+
+
+def _interrupt_removed_editor(page: Any, base_url: str) -> int:
+    """Typing into a removed bulk editor must not rate the remaining photos."""
+    path = "/metrics/item_0000.jpg"
+    open_filtered_anchor(page, base_url, path)
+    for index in (1, 2):
+        page.locator(f'[role=gridcell][id$="item_{index:04}.jpg"]').click(modifiers=["ControlOrMeta"])
+    notes = page.get_by_role("textbox", name="Notes for selected items", exact=True)
+    notes.click()
+    notes.evaluate(_WATCH_EXCLUSION)
+    writes: list[str] = []
+
+    def track(request: Any) -> None:
+        if request.method == "PATCH":
+            writes.append(request.url)
+
+    page.on("request", track)
+    try:
+        set_peer_rating(page, base_url, path, 4)
+        page.wait_for_function("exclusion.ready >= 3 || exclusion.failure")
+        frames = page.evaluate("exclusion")
+        if frames.get("failure"):
+            raise SmokeFailure(f"Typing escaped a removed bulk editor: {frames}")
+        for key in ("3", "Backspace", "ControlOrMeta+a"):
+            page.keyboard.press(key)
+        if page.locator('[role=gridcell][aria-selected=true]').count() != 2:
+            raise SmokeFailure("The next keystroke changed the remaining picks")
+        page.keyboard.press("Escape")
+        page.keyboard.press("ArrowRight")
+        _wait_for_focused_selection(page, "/metrics/item_0003.jpg")
+        if writes:
+            raise SmokeFailure(f"Typing after exclusion wrote to the gallery: {writes}")
+        return frames["ready"]
+    finally:
+        page.remove_listener("request", track)
+        set_peer_rating(page, base_url, path, None)
+
+
+_WATCH_EXCLUSION = """editor => {
+  const trace = window.exclusion = {ready: 0, held: 0};
+  const sample = () => {
+    if (!document.querySelector('[id$="item_0000.jpg"][aria-selected=true]')) {
+      const target = document.activeElement;
+      if (editor.isConnected && editor.disabled && (target === document.body || target === editor)) {
+        const key = new KeyboardEvent('keydown', {key: '3', bubbles: true, cancelable: true});
+        target.dispatchEvent(key);
+        if (key.defaultPrevented) {
+          trace.held++;
+          requestAnimationFrame(sample);
+          return;
+        }
+      }
+      const ok = target.matches('[role=status]') && target.textContent.includes('Selection changed');
+      if (!ok) {
+        trace.failure = {focus: target.tagName, disabled: editor.disabled};
+        return;
+      }
+      trace.ready++;
+    }
+    if (trace.ready < 3) requestAnimationFrame(sample);
   };
   requestAnimationFrame(sample);
 }"""
@@ -419,6 +488,22 @@ _RECORD_VIEWER_EXIT = """({ path, picks }) => {
   const shell = grid.closest('[data-browse-shell]');
   const check = window.viewerExit = { frames: 0, ready: false };
   const record = () => {
+    // Escape can paint a complete preview while history.back() is pending.
+    // Check the first exposed gallery frame and every frame on either side.
+    const viewer = picks && document.elementFromPoint(innerWidth / 2, innerHeight / 2)
+      ?.closest('[data-viewer-loading-state]');
+    if (viewer) {
+      const photo = viewer.querySelector('img[data-viewer-image="full"]');
+      if (check.frames || !photo?.currentSrc || !photo.complete || !photo.naturalWidth ||
+          photo.dataset.currentPath !== viewer.dataset.presentedPath || !photo.getBoundingClientRect().width ||
+          getComputedStyle(photo).opacity !== '1' ||
+          !document.activeElement.matches('button[aria-label="Back to grid"]:enabled')) {
+        check.failure = { preview: viewer.dataset.presentedPath, focus: document.activeElement.ariaLabel };
+        return;
+      }
+      requestAnimationFrame(record);
+      return;
+    }
     const cell = document.getElementById('cell-' + encodeURIComponent(path));
     const img = cell?.querySelector('img');
     const box = img?.getBoundingClientRect();
@@ -564,8 +649,125 @@ def exercise_anchor_removal(page: Any, base_url: str) -> dict[str, Any]:
         set_peer_rating(page, base_url, path, None)
 
 
+def _step_after_rating(page: Any, base_url: str, *, peer: bool) -> None:
+    """Hold both the page ahead and the refresh that supersedes it on save."""
+    rated, distant = "/metrics/item_0999.jpg", "/metrics/item_1500.jpg"
+    open_filtered_anchor(page, base_url, "/metrics/item_0000.jpg")
+    held: list[Any] = []
+    page.route("**/folders/query", lambda route: held.append(route))
+    try:
+        page.keyboard.press("g")
+        field = page.get_by_role("textbox", name="Go to position")
+        field.fill("1000")
+        field.press("Enter")
+        page.locator('.gallery-cell:focus img[alt="item_0999.jpg"][data-thumbnail-reveal="decoded"]').wait_for()
+        page.keyboard.press("Enter")
+        page.locator(f'img[data-viewer-image="full"][data-current-path="{rated}"]').wait_for()
+        check = page.evaluate_handle("""peer => {
+          const trace = {held: 0, settled: 0};
+          const source = document.querySelector('img[data-viewer-image="full"]').currentSrc;
+          function paint() {
+            const viewer = document.querySelector('[aria-label="Image viewer"]');
+            const img = viewer?.querySelector('img[data-viewer-image="full"]');
+            const path = img?.dataset.currentPath;
+            const name = document.querySelector('.viewer-filename [title]')?.title;
+            const progress = document.querySelector('.viewer-progress')?.textContent;
+            const old = path === '/metrics/item_0999.jpg';
+            const notice = viewer?.querySelector('[role=status]');
+            const changed = notice?.offsetWidth && notice.innerText.startsWith('Results changed');
+            const settled = peer ? changed : !old;
+            const disabled = document.querySelector('[aria-label="Next image"]')?.ariaDisabled;
+            const ordinal = old ? 'Image 1,000 of 1,585' : 'Image 1,001 of 1,585';
+            if ((!old && (!trace.released || peer || path !== '/metrics/item_1000.jpg')) ||
+                (trace.settled && !settled) || name !== path ||
+                progress !== (peer && changed ? 'Previous order' : '') + ordinal ||
+                !img?.currentSrc || (source === img.currentSrc) !== old || !img.complete ||
+                !img.naturalWidth || getComputedStyle(img).opacity !== '1' ||
+                disabled !== (peer && trace.released && changed ? 'true' : 'false')) {
+              trace.failure = {path, name, progress, disabled, changed};
+              return;
+            }
+            if (!trace.released && viewer.ariaBusy === 'true') trace.held++;
+            if (trace.released && settled) trace.settled++;
+            if (trace.settled < 4) requestAnimationFrame(paint);
+          }
+          addEventListener('keydown', () => requestAnimationFrame(paint), {once: true, capture: true});
+          return trace;
+        }""", peer)
+        with (
+            page.expect_response(lambda r: r.request.method == "PATCH") as saved,
+            page.expect_request("**/folders/query"),
+        ):
+            page.keyboard.press("5")
+        page.locator(".gallery-grid[inert]").wait_for(state="attached")
+        offsets = [route.request.post_data_json["offset"] for route in held]
+        path = parse_qs(urlsplit(saved.value.url).query).get("path")
+        if offsets != [1000, 0] or path != [rated] or not saved.value.ok or saved.value.json()["sidecar"]["star"] != 5:
+            raise SmokeFailure(f"Expected a confirmed rating with the Unrated refresh held: {path=}, {offsets=}")
+        page.keyboard.press("ArrowRight")
+        page.wait_for_function("t => t.failure || t.held >= 4", arg=check)
+        if peer:
+            # A second exclusion off-page invalidates the visit's total and cancels the step.
+            set_peer_rating(page, base_url, distant, 3)
+        check.evaluate("t => t.released = true")
+        while held:
+            held.pop().continue_()
+        page.unroute("**/folders/query")
+        page.wait_for_function("t => t.failure || t.settled >= 4", arg=check)
+        if failure := check.json_value().get("failure"):
+            raise SmokeFailure(f"Viewer lost the step after rating ({peer=}): {failure}")
+    finally:
+        for route in held:
+            route.continue_()
+        page.goto("about:blank")
+        set_peer_rating(page, base_url, rated, None)
+        if peer:
+            set_peer_rating(page, base_url, distant, None)
+
+
+def _resume_missing_anchor(page: Any, base_url: str) -> None:
+    """Back keeps the saved row when a peer rates its leading Unrated image."""
+    open_filtered_anchor(page, base_url, "/metrics/item_0000.jpg")
+    page.keyboard.press("Escape")
+    grid = page.locator(".gallery-grid")
+    grid.evaluate("el => el.scrollTop = el.scrollHeight")
+    page.locator('[data-grid-loaded-count="1585"]').wait_for()
+    grid.evaluate("el => el.scrollTop = el.scrollHeight * 0.8")
+    anchor, visit = page.wait_for_function("""() => {
+      const saved = history.state?.gridPosition;
+      if (!(saved?.index > 1200 && saved.index < 1400)) return false;
+      const visit = (""" + _SAMPLE + """)();
+      return saved.path === '/metrics/' + visit.images[0]?.name &&
+        visit.images.every(img => img.src) && [saved, visit];
+    }""").json_value()
+    page.locator('[role="treeitem"][data-path="/"]').click()
+    _wait_for_photos(page, "item_0000.jpg")
+    try:
+        set_peer_rating(page, base_url, anchor["path"], 5)
+        page.locator('.toolbar-count[aria-label^="1,584 / 1,585 items"]').wait_for()
+        # Every subsequent photo moves up one place, preserving the row's offset.
+        ordinal = anchor["index"] + 1
+        for index, image in enumerate(visit["images"], ordinal):
+            image["name"] = f"item_{index:04d}.jpg"
+        grid.evaluate(_WATCH, {"visit": visit, "trigger": "popstate"})
+        page.go_back()
+        _history_frames(page)
+        page.locator(".toolbar-count").click()
+        field = page.get_by_role("textbox", name="Go to position")
+        if field.input_value() != str(ordinal) or page.locator("#position-total").text_content() != "of 1,584":
+            raise SmokeFailure(f"Back lost position {ordinal} after a peer rated {anchor['path']}")
+    finally:
+        page.goto("about:blank")
+        set_peer_rating(page, base_url, anchor["path"], None)
+
+
 def exercise_filtered_viewer_paging(page: Any, base_url: str) -> list[str]:
     """Keep a rated photo in the visit and continue into a previously unloaded page."""
+    with page.context.browser.new_page(viewport={"width": 960, "height": 580}) as review:
+        review.add_init_script("if (location.protocol !== 'about:') localStorage.setItem('rightOpen', '0')")
+        _step_after_rating(review, base_url, peer=False)
+        _step_after_rating(review, base_url, peer=True)
+        _resume_missing_anchor(review, base_url)
     page.set_viewport_size({"width": 660, "height": 520})
     open_filtered_anchor(page, base_url, "/metrics/item_0792.jpg")
     grid = page.locator(".gallery-grid")
@@ -574,27 +776,46 @@ def exercise_filtered_viewer_paging(page: Any, base_url: str) -> list[str]:
     cell = grid.locator('.gallery-cell[id$="item_0295.jpg"]')
     cell.locator('img[data-thumbnail-reveal="decoded"]').wait_for()
     cell.dblclick()
-    visited: list[str] = []
-
-    def check_image(path: str) -> None:
-        photo = page.locator(f'img[data-viewer-image="full"][data-current-path="{path}"]')
-        photo.wait_for()
-        if not photo.evaluate("""img => img.complete && img.naturalWidth && getComputedStyle(img).opacity === '1'
-            && img.alt === 'Image viewer: ' + img.dataset.currentPath.slice(1)"""):
-            raise SmokeFailure(f"Viewer lost the image or its gallery path: {path}")
-        visited.append(path)
-
+    page.locator(f'img[data-viewer-image="full"][data-current-path="{rated}"]').wait_for()
+    order = (295, 294, 295, 294, 293, 292, 291, 290)
+    visit = page.evaluate_handle("""order => {
+      const trace = {visited: [], stable: 0};
+      function paint() {
+        const img = document.querySelector('img[data-viewer-image="full"]');
+        const path = img?.dataset.currentPath;
+        if (trace.visited.at(-1) !== path) {
+          trace.visited.push(path);
+          trace.stable = 0;
+        }
+        const index = order[trace.visited.length - 1];
+        const progress = document.querySelector('.viewer-progress')?.textContent;
+        if (!img?.currentSrc || !img.complete || !img.naturalWidth || getComputedStyle(img).opacity !== '1' ||
+            path !== '/metrics/item_' + String(index).padStart(4, '0') + '.jpg' ||
+            img.alt !== 'Image viewer: ' + path.slice(1) || progress !== 'Image ' + (index + 1) + ' of 1,585') {
+          trace.failure = {path, progress, index};
+          return;
+        }
+        if (++trace.stable < 3 || trace.visited.length < order.length) requestAnimationFrame(paint);
+      }
+      addEventListener('keydown', () => requestAnimationFrame(paint), {once: true, capture: true});
+      return trace;
+    }""", order)
     try:
-        check_image(rated)
         with page.expect_response(lambda response: response.request.method == "PATCH"):
             page.keyboard.press("5")
         grid.locator('.gallery-cell[id$="item_0291.jpg"]').wait_for(state="attached")
-        for index in (294, 295, 294, 293, 292, 291, 290):
+        for count, index in enumerate(order, 1):
             if index == 290:
                 # Prepend 291 earlier matches without fetching the unused tail.
                 page.locator('[data-grid-loaded-count="1291"]').wait_for(state="attached")
-            page.keyboard.press("ArrowRight" if index == 295 else "ArrowLeft")
-            check_image(f"/metrics/item_{index:04d}.jpg")
+            if count > 1:
+                page.keyboard.press("ArrowRight" if index == 295 else "ArrowLeft")
+            result = page.wait_for_function(
+                "([t, n]) => t.failure || (t.visited.length === n && t.stable >= 3)", arg=[visit, count],
+            ).json_value()
+            if result is not True:
+                raise SmokeFailure(f"Viewer lost its position across a prepended page: {result}")
+        visited = visit.json_value()["visited"]
         page.keyboard.press("Escape")
         _wait_for_focused_selection(page, visited[-1])
         return visited
@@ -698,7 +919,7 @@ def _rate_after_scroll(page: Any, grid: Any) -> str:
     }""").json_value()
     held: list[Any] = []
 
-    def hold_detail(route: Any) -> None:
+    def hold_metadata(route: Any) -> None:
         held.append(route)
 
     def capture_rating(route: Any) -> None:
@@ -712,12 +933,16 @@ def _rate_after_scroll(page: Any, grid: Any) -> str:
             "durable_watermark": watermark,
         })
 
-    page.route("**/item/detail?*", hold_detail)
+    # Item details can still be cached. Metadata is released on deselection.
+    metadata = urljoin(page.url, f"metadata?path={quote(target, safe='')}")
+    page.route(metadata, hold_metadata)
     page.route("**/item?*", capture_rating)
     try:
-        page.keyboard.press("Space")
+        # The Inspector can enter its pending state before the read starts.
+        with page.expect_request(metadata):
+            page.keyboard.press("Space")
         _wait_for_focused_selection(page, target)
-        page.locator('[data-inspector-transitioning="true"]').wait_for()
+        page.locator(f'[data-inspector-requested-path="{target}"][data-inspector-transitioning="true"]').wait_for()
         with page.expect_response(lambda response: response.request.method == "PATCH") as sent:
             page.keyboard.press("3")
         request = sent.value.request
@@ -728,9 +953,12 @@ def _rate_after_scroll(page: Any, grid: Any) -> str:
         for route in held:
             route.continue_()
         page.unroute("**/item?*", capture_rating)
-        page.unroute("**/item/detail?*", hold_detail)
+        page.unroute(metadata, hold_metadata)
     panel = page.locator(f'[data-inspector-presented-path="{target}"]')
-    panel.locator('.rating-slot [aria-pressed="true"][aria-label="3 stars"]').wait_for()
+    rating = panel.locator('.rating-slot [aria-pressed="true"][aria-label="3 stars"]')
+    rating.wait_for()
+    rating.press("Escape")
+    _wait_for_focused_selection(page, target)
     return target
 
 

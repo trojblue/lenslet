@@ -1,8 +1,11 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { BrowseFacetFields, FilterAST, ViewState } from '../../lib/types'
+import type { BrowseFacetFields, BrowseWindowProjection, FilterAST, ViewState } from '../../lib/types'
+import { BACKEND_BROWSE_PAGE_SIZE } from '../../lib/constants'
+import { isRatingClause } from '../../features/browse/model/filters'
 import type { LeftTool } from '../layout/sidebarLayout'
 import { resolvePanelMetricKeys, resolveSelectedMetricKey } from '../model/appShellSelectors'
-import { isDerivedMetricKey, type DerivedMetricEvaluation } from '../../features/metrics/model/derivedMetric'
+import { isDerivedMetricKey } from '../../lib/metrics'
+import type { DerivedMetricEvaluation } from '../../features/metrics/model/derivedMetric'
 import {
   createDerivedMetricDraft,
   derivedFacetFieldsFromDraft,
@@ -26,6 +29,27 @@ export type PanelRequest = {
 }
 
 export const EMPTY_PANEL_FIELDS: BrowseFacetFields = { metric_keys: [], categorical_keys: [] }
+
+// A panel change must not replay a paged gallery just to draw charts.
+// Keep row values for draft calculations, group overlays and immediate
+// rating removals. A single field pair can also use a one-page result.
+export function panelRowFields(
+  tool: LeftTool,
+  fields: BrowseFacetFields,
+  filters: FilterAST,
+  selectionSize: number,
+  filteredTotal?: number,
+): BrowseFacetFields {
+  if (tool !== 'metrics' || selectionSize > 1 || filters.and.some(isRatingClause)) return fields
+  const single = fields.metric_keys.length <= 1 && fields.categorical_keys.length <= 1
+  return single && (filteredTotal == null || filteredTotal <= BACKEND_BROWSE_PAGE_SIZE)
+    ? fields : EMPTY_PANEL_FIELDS
+}
+
+export function projectedPanelFields(fields: BrowseFacetFields, projection: BrowseWindowProjection): boolean {
+  return fields.metric_keys.every(key => projection.metric_keys.includes(key))
+    && fields.categorical_keys.every(key => projection.categorical_keys.includes(key))
+}
 
 function useSchemaRevision(keys: string[]): number {
   const key = facetSchemaKey(keys)
@@ -59,8 +83,8 @@ export function derivedPanelFields(
   }
 }
 
-// Card aggregates and per-image overlays must ask for exactly the same fields,
-// including the default choice before a user has opened either selector.
+// Resolve card demand before the first request, including the default
+// choice before a user has opened either selector.
 export function usePanelFields(
   { tool, resetKey, draftKey }: PanelRequest,
   view: ViewState,
@@ -75,7 +99,7 @@ export function usePanelFields(
   const metricRevision = useSchemaRevision(metricKeys)
   const categoricalRevision = useSchemaRevision(categoricalKeys)
   const filtered = useFilterDefaults(resetKey, view.filters, metricKeys, categoricalKeys)
-  const selectedMetric = resolveSelectedMetricKey(view.selectedMetric ?? filtered.metric, metricKeys, score.key)
+  const selectedMetric = resolveSelectedMetricKey(view.selectedMetric ?? filtered.metric, metricKeys, score.key, view.sort)
   const selectedCategorical = view.selectedCategorical ?? filtered.categorical
   const metricsFacetDemand = useMemo(() => resolveMetricsFacetDemand(
     owner, resetKey, metricKeys, categoricalKeys,

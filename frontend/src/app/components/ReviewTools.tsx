@@ -86,7 +86,7 @@ function ToolStatus({ message, busy = false, onClose, onRetry, allowReload, over
           <button className="btn btn-sm" onClick={event => {
             const stable = overlay
               ? event.currentTarget.closest<HTMLElement>('[role="dialog"]')
-              : document.querySelector<HTMLElement>('#sidebar-right .sidebar-close')
+              : document.querySelector<HTMLElement>('#sidebar-right[data-temporary="true"] .sidebar-close')
                 ?? document.querySelector<HTMLElement>('[data-toolbar-control="inspector"]')
             stable?.focus({ preventScroll: true })
             onRetry()

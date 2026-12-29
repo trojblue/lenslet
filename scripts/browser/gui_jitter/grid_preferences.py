@@ -16,6 +16,7 @@ _FIRST_PAINT = """(() => {
     if (cell) {
       const image = cell.querySelector('img');
       const caption = cell.querySelector('.thumb-caption');
+      const menu = cell.querySelector('[data-grid-action] svg');
       const icon = cell.querySelector('.grid-item-preview-corner');
       const box = cell.querySelector('.gallery-media').getBoundingClientRect();
       const corner = icon?.getBoundingClientRect();
@@ -32,12 +33,16 @@ _FIRST_PAINT = """(() => {
       if (icon && getComputedStyle(icon.parentElement).opacity !== '0') watch.flash = current;
       if (!ready) {
         watch.cold++;
-        if (style.visibility === 'visible' || (icon && getComputedStyle(icon).visibility === 'visible')) {
+        if (style.visibility === 'visible' || getComputedStyle(menu).visibility === 'visible' ||
+            (icon && getComputedStyle(icon).visibility === 'visible')) {
           watch.flash = current;
         }
       } else if (image.alt === current.name && style.visibility === 'visible' &&
           (!corner || (Math.abs(box.bottom - corner.bottom) <= 1 && Math.abs(box.right - corner.right) <= 1 &&
             getComputedStyle(icon).visibility === 'visible'))) {
+        const dots = menu.getBoundingClientRect();
+        if (Math.abs(box.top - dots.top) > 1 || Math.abs(box.right - dots.right) > 1 ||
+            (corner && dots.bottom > corner.top)) watch.badCorners = { box, dots, corner };
         watch.ready = current;
         return;
       }
@@ -53,7 +58,7 @@ def _check_paint(page: Any, compact: bool, magnifier: bool) -> dict[str, Any]:
     watch = page.evaluate("tileWatch")
     state = watch["ready"]
     if (
-        watch.get("flash") or watch["first"] != state
+        watch.get("flash") or watch.get("badCorners") or watch["first"] != state
         or state["compact"] != compact or state["magnifier"] != magnifier
         or state["align"] != ("left" if compact else "center")
     ):

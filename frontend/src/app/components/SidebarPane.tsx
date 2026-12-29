@@ -81,20 +81,20 @@ export function SidebarPane({ title, side, temporary, resize, onClose, children 
       data-temporary={temporary}
     >
       {side === 'right' && separator}
-      {temporary && (
-        <div className="sidebar-heading">
-          <h2>{title}</h2>
-          <button
-            type="button"
-            className="btn btn-icon btn-ghost sidebar-close"
-            data-dismiss-overlay
-            onClick={onClose}
-            aria-label={`Close ${title.toLowerCase()}`}
-          >
-            <X size={20} aria-hidden />
-          </button>
-        </div>
-      )}
+      {/* Removing the heading first lets the browser clamp the tool's
+          scroll position before it can be saved. Hide it with the pane. */}
+      <div className="sidebar-heading">
+        <h2>{title}</h2>
+        <button
+          type="button"
+          className="btn btn-icon btn-ghost sidebar-close"
+          data-dismiss-overlay
+          onClick={onClose}
+          aria-label={`Close ${title.toLowerCase()}`}
+        >
+          <X size={20} aria-hidden />
+        </button>
+      </div>
       {children}
       {side === 'left' && separator}
     </div>

@@ -78,7 +78,11 @@ To stop sorting by score, choose another field or **Table order** in the sort me
 
 Give everyone a link to the same editable server. Lenslet allows one writer per workspace. Reviewers can work at the same time. Ratings, notes and tags stay with each image when you change the order or clear a filter.
 
-If two reviewers change the same field, check the values in the Inspector and choose **Keep mine** or **Keep theirs**. Before closing the tab or stopping the server, open **Sync status** and wait for **Saved**.
+In a folder review, annotations follow the file path. If a file disappears during a refresh, its annotations return with it. Use a new path for a replacement image that needs a separate review.
+
+If two reviewers change the same field, check the values in the Inspector and choose **Keep mine** or **Keep theirs**.
+
+Before closing the tab or stopping the server, open **Sync status** and wait for **Saved**. If it reports a storage problem, keep the tab and server open. Lenslet retries pending writes as storage recovers. If the Inspector offers **Retry save**, use it and check **Sync status** again.
 
 If you reload with unsaved edits, the same tab can offer to recover them. Review the image and choose **Save changes** or **Save rating**. For a repeated edit, check the image count and expand the list to see which files the decision affects. Choose **Full text** to inspect a long note. Recovery depends on browser storage and a normal page exit. Closing the tab, a crash or a very large batch can lose edits that have yet to save.
 
@@ -150,6 +154,6 @@ Saved views describe all matching results in gallery order. To keep just your pi
 
 The viewer shows the folder with the filename so you can tell identical names in different runs apart. Click a shortened label to see the full path. Open **Sync status** and click an image under **Recent edits** to copy its path in the gallery.
 
-Edits from other reviewers appear while you work. [Resolve conflicting edits](#save-annotations-together) in the Inspector. If a save fails, use **Retry save** before closing the tab.
+Edits from other reviewers appear while you work. [Resolve conflicts and check that your changes are saved](#save-annotations-together) before closing the tab.
 
 On tables with a choice of image columns, changing the column affects everyone. If a link refers to a different column, Lenslet warns the recipient and opens the folder without applying the old view.

@@ -16,7 +16,6 @@ from ..runtime import AppRuntime
 from ...embeddings.index import EmbeddingManager
 from ...indexing_status import IndexingLifecycle
 from .options import StorageMode
-from .shared import build_record_update
 from ..presence_runtime import install_presence_prune_loop
 from ..routes.common import register_common_api_routes
 from ..routes.embeddings import register_embedding_routes
@@ -61,10 +60,10 @@ def finalize_browse_app(
 
     @app.get("/health", response_model=HealthResponse, response_model_exclude_none=True)
     def health(request: Request) -> HealthResponse:
-        return health_payload(request, get_app_context(app))
+        return health_payload(request, get_app_context(request.app))
 
     register_refresh(app)
-    register_common_api_routes(app, to_item, record_update=build_record_update(app))
+    register_common_api_routes(app, to_item)
     register_presence_routes(app)
     register_embedding_routes(app, embedding_manager, to_item)
     if include_index_routes:

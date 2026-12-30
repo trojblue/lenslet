@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import math
 from pathlib import Path
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 import lenslet.web.app.health as factory_health
 import lenslet.web.browse as browse
@@ -49,21 +51,18 @@ def test_common_route_helpers_copy_and_update_sidecar_state() -> None:
 
 
 def test_common_route_helpers_resolve_item_version() -> None:
-    assert item_routes._resolve_item_version(SidecarPatch(base_version=2), None) == (2, None)
-    assert item_routes._resolve_item_version(SidecarPatch(), 'W/"3"') == (3, None)
-
-    assert item_routes._resolve_item_version(SidecarPatch(base_version=2), "bad") == (
-        None,
-        (400, {"error": "invalid_if_match", "message": "If-Match must be an integer version"}),
-    )
-    assert item_routes._resolve_item_version(SidecarPatch(base_version=2), "3") == (
-        None,
-        (400, {"error": "version_mismatch", "message": "If-Match and base_version disagree"}),
-    )
-    assert item_routes._resolve_item_version(SidecarPatch(), None) == (
-        None,
-        (400, {"error": "missing_base_version", "message": "base_version or If-Match is required"}),
-    )
+    resolve = item_routes._resolve_item_version
+    patch = SidecarPatch(base_version=2)
+    assert resolve(patch, None) == 2
+    assert resolve(SidecarPatch(), 'W/"3"') == 3
+    for result, code, message in (
+        (resolve(patch, "bad"), "invalid_if_match", "If-Match must be an integer version"),
+        (resolve(patch, "3"), "version_mismatch", "If-Match and base_version disagree"),
+        (resolve(SidecarPatch(), None), "missing_base_version", "base_version or If-Match is required"),
+    ):
+        assert isinstance(result, JSONResponse)
+        assert result.status_code == 400
+        assert json.loads(result.body) == {"error": code, "message": message}
 
 
 def test_common_route_helpers_apply_sidecar_patch() -> None:

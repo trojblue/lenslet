@@ -52,6 +52,8 @@ def create_storage_app(
             storage = storage.with_hidden_sources()
         show_source = storage.show_source
     workspace = options.workspace or Workspace.for_dataset(None, can_write=False)
+    # Reject incompatible refresh options before claiming the workspace writer.
+    identity = resolve_storage_app_identity(storage, options)
     app, runtime = create_browse_app(
         storage,
         workspace,
@@ -64,14 +66,14 @@ def create_storage_app(
         ),
     )
     indexing = ready_indexing(options.browse)
-    identity = resolve_storage_app_identity(storage, options)
+    launch_session = options.launch_session
 
     def health_payload(request: Request, context: AppContext) -> HealthResponse:
         return build_health_payload(
             request,
             context,
             total_images=context.storage.total_items(),
-            launch_session=options.launch_session,
+            launch_session=launch_session,
             refresh_mode=identity.refresh,
             static_refresh_note=identity.static_refresh_note,
         )

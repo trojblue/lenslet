@@ -69,9 +69,14 @@ def test_invalidate_subtree_can_preserve_sidecar_state(tmp_path: Path) -> None:
 
 
 @pytest.fixture
-async def shots_client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
+def shots_app(tmp_path: Path) -> FastAPI:
     make_photo(tmp_path / "shots/first.jpg")
-    async with local_client(_trusted_app(tmp_path), lifespan=False) as client:
+    return _trusted_app(tmp_path)
+
+
+@pytest.fixture
+async def shots_client(shots_app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    async with local_client(shots_app) as client:
         yield client
 
 
@@ -109,18 +114,31 @@ def test_health_and_refresh_publish_modeled_openapi_contracts(tmp_path: Path) ->
 
 @pytest.mark.anyio
 async def test_refresh_updates_indexing_generation_contract(
-    tmp_path: Path, shots_client: httpx.AsyncClient,
+    tmp_path: Path, shots_app: FastAPI, shots_client: httpx.AsyncClient,
 ) -> None:
     health = (await shots_client.get("/health")).json()
     assert health["refresh"]["enabled"] is True
     before = health["indexing"]["generation"]
+    publication = health["table_launch_status"]["source_publication"]
+    broker = get_app_context(shots_app).runtime.broker
 
     make_photo(tmp_path / "shots/second.jpg")
     await _refresh(shots_client)
-    after = (await shots_client.get("/health")).json()["indexing"]["generation"]
+    assert [e["data"] for e in broker.replay(0) if e["event"] == "table-source"] == [{"state": "current"}]
+    refreshed = (await shots_client.get("/health")).json()
+    after = refreshed["indexing"]["generation"]
     assert isinstance(before, str) and before
     assert isinstance(after, str) and after
     assert after != before
+    current = refreshed["table_launch_status"]["source_publication"]
+    assert current and publication and current != publication
+    for token, status in ((publication, 409), (current, 200)):
+        response = await shots_client.patch(
+            "/item?path=/shots/first.jpg",
+            headers={"X-Lenslet-Image-Publication": token, "Idempotency-Key": "rate-after-refresh"},
+            json={"base_version": 1, "set_star": 4},
+        )
+        assert response.status_code == status
 
 
 @pytest.mark.anyio
@@ -129,7 +147,7 @@ async def test_refresh_endpoint_preserves_sidecar_annotations(
 ) -> None:
     params = {"path": "/shots/first.jpg"}
     put = await shots_client.put(
-        "/item", params=params, json={"tags": ["keep"], "notes": "persist", "star": 5},
+        "/item", params=params, json={"version": 1, "tags": ["keep"], "notes": "persist", "star": 5},
     )
     assert put.status_code == 200
     assert put.json()["notes"] == "persist"
@@ -145,6 +163,24 @@ async def test_refresh_endpoint_preserves_sidecar_annotations(
     assert payload["notes"] == "persist"
     assert payload["tags"] == ["keep"]
     assert payload["star"] == 5
+
+    # A scan can miss a file while a dataset is being copied or replaced.
+    # Its path must keep the same annotations and version when it returns.
+    photo = tmp_path / "shots/first.jpg"
+    away = photo.rename(tmp_path / "first.tmp")
+    await _refresh(shots_client)
+    assert (await shots_client.get("/item", params=params)).status_code == 404
+    away.rename(photo)
+    await _refresh(shots_client)
+    restored = (await shots_client.get("/item", params=params)).json()
+    for field in ("version", "notes", "tags", "star"):
+        assert restored[field] == payload[field]
+    stale = await shots_client.patch(
+        "/item", params=params, headers={"Idempotency-Key": "before-refresh"},
+        json={"base_version": 1, "set_notes": "outdated"},
+    )
+    assert stale.status_code == 409
+    assert stale.json()["current"]["notes"] == "persist"
 
 
 def test_refresh_endpoint_dataset_mode_is_noop() -> None:
@@ -303,10 +339,13 @@ def test_refresh_swaps_health_index_og_and_views_from_current_context(
 
         thumb_after = client.get("/thumb", params={"path": "/shots/first.jpg"})
         assert thumb_after.status_code == 200
+        params = {"path": "/shots/first.jpg"}
+        current = client.get("/item", params=params).json()
+        assert current["notes"] == "transferred"
         update_after = client.put(
             "/item",
-            params={"path": "/shots/first.jpg"},
-            json={"tags": ["beta"], "notes": "workspace-b", "star": 5},
+            params=params,
+            json={"version": current["version"], "tags": ["beta"], "notes": "workspace-b", "star": 5},
         )
         assert update_after.status_code == 200
         context = get_app_context(app)

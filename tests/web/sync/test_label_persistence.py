@@ -57,6 +57,18 @@ def test_load_ratings_recovers_invalid_values_without_rewriting_labels(workspace
     assert workspace.read_labels_log() == [cleared]
 
 
+def test_replay_prefers_the_latest_journal_entry_after_a_path_is_reindexed(workspace: Workspace) -> None:
+    path = "/photo.jpg"
+    workspace.write_labels_snapshot({
+        "last_event_id": 7, "items": {path: {"version": 5, "notes": "previous photo"}},
+    })
+    workspace.append_labels_log({"id": 9, "path": path, "version": 2, "notes": "current photo"})
+    storage = _Storage()
+    loaded = load_label_state(storage, workspace)
+    assert loaded.items[path]["notes"] == storage.sidecars[path]["notes"] == "current photo"
+    assert loaded.last_event_id == 9
+
+
 def _writer(
     workspace: Workspace, *,
     clock: Callable[[], float] = lambda: 0.0,
@@ -114,20 +126,102 @@ def test_idle_and_continuous_flush_use_monotonic_deadlines(workspace: Workspace)
     writer = _writer(workspace, clock=lambda: now)
     _accept_ready(writer, 1)
 
-    now = 0.999
+    now = 0.124
     assert writer.flush_due() is False
-    now = 1.0
+    now = 0.125
     assert writer.flush_due() is True
     assert writer.status()["durable_watermark"]["event_id"] == 1
 
-    for event_id in range(2, 17):
-        now = 1.0 + (event_id - 2) * 0.9
+    for event_id, now in enumerate((1.0, 1.1, 1.2), start=2):
         _accept_ready(writer, event_id, note=f"continuous-{event_id}")
-    now = 13.999
+        assert writer.flush_due() is False
+    now = 1.249
     assert writer.flush_due() is False
-    now = 14.0
+    now = 1.250
     assert writer.flush_due() is True
-    assert writer.status()["durable_watermark"]["event_id"] == 16
+    assert writer.status()["durable_watermark"]["event_id"] == 4
+    writer.close()
+
+
+def test_edit_during_sync_keeps_its_own_deadline_and_receipt(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    writer = _writer(workspace, clock=lambda: now)
+    _accept_ready(writer, 1)
+    sync = writer._log.sync
+
+    def sync_while_editing() -> None:
+        nonlocal now
+        sync()
+        now = 0.150
+        _accept_ready(writer, 2)
+        writer.append_pending()
+        now = 0.250
+
+    with closing(writer), monkeypatch.context() as patch:
+        patch.setattr(writer._log, "sync", sync_while_editing)
+        now = 0.125
+        assert writer.flush_due()
+        status = writer.status()
+        assert status["durable_watermark"] == writer.accepted_identity(1)
+        assert status["state"] == "pending" and status["pending_count"] == 1
+        assert not writer.flush_due()
+        patch.setattr(writer._log, "sync", sync)
+        now = 0.275
+        assert writer.flush_due()
+        assert writer.status()["durable_watermark"] == writer.accepted_identity(2)
+        assert [entry["id"] for entry in workspace.read_labels_log()] == [1, 2]
+
+
+def test_journal_name_must_be_synced_once_before_reporting_saved(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sync = workspace_module.fsync_directory
+    calls: list[Path] = []
+
+    def fail_first(directory: Path) -> None:
+        calls.append(directory)
+        if len(calls) == 1:
+            raise OSError("directory sync failed")
+        sync(directory)
+
+    monkeypatch.setattr(workspace_module, "fsync_directory", fail_first)
+    with closing(_writer(workspace)) as writer:
+        _accept_ready(writer, 1)
+        assert not writer.flush_due(force=True)
+        assert writer.status()["state"] == "failed"
+        assert writer.status()["durable_watermark"]["event_id"] == 0
+        assert writer.flush_due(force=True)
+        _accept_ready(writer, 2)
+        assert writer.flush_due(force=True)
+        assert calls == [workspace.root, workspace.root]
+        assert workspace.read_labels_snapshot() is None
+        recovered = load_label_state(_Storage(), workspace)
+        assert recovered.last_event_id == 2
+        assert list(recovered.mutations) == ["idem-1", "idem-2"]
+    assert workspace.read_labels_snapshot()["last_event_id"] == 2
+
+
+def test_snapshot_directory_failure_preserves_the_replay_log(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(_directory: Path) -> None:
+        raise OSError("snapshot rename not synced")
+
+    with closing(_writer(workspace)) as writer:
+        writer._snapshotter._compact_threshold = 1
+        _accept_ready(writer, 1)
+        with monkeypatch.context() as patch:
+            patch.setattr("lenslet.atomic_write.fsync_directory", fail)
+            assert writer.flush_due(force=True)
+        assert writer.status()["state"] == "saved"
+        assert [entry["id"] for entry in workspace.read_labels_log()] == [1]
+        # Simulate losing that rename. The synced journal still stands alone.
+        workspace.labels_snapshot_path().unlink()
+        assert load_label_state(_Storage(), workspace).last_event_id == 1
+    assert workspace.read_labels_snapshot()["last_event_id"] == 1
+    assert workspace.read_labels_log() == []
 
 
 def test_admission_enforces_exact_count_and_byte_caps(workspace: Workspace) -> None:
@@ -240,7 +334,7 @@ def test_slow_success_latches_deadline_breach_until_distinct_retry(
         now += 2.1
 
     monkeypatch.setattr(writer._log, "sync", slow_sync)
-    now = 13.0
+    now = 0.250
     assert writer.flush_due() is False
     status = writer.status()
     assert status["state"] == "failed"
@@ -269,6 +363,7 @@ def test_deadline_flush_completes_within_reserved_io_margin(
         now += 1.9
 
     monkeypatch.setattr(writer._log, "sync", bounded_sync)
+    # Model a delayed worker with just the reserved I/O time left before 15 s.
     now = 13.0
 
     assert writer.flush_due() is True
@@ -563,17 +658,18 @@ def test_large_snapshot_keeps_order_and_escaped_fields_across_batches(tmp_path: 
 def test_failed_replay_releases_writer_lock_and_shutdown_retires_writer(
     workspace: Workspace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    storage = _Storage()
 
     def open_writer() -> LabelWriteBuffer:
         return LabelWriteBuffer.open(
-            workspace, _Storage(), broker=EventBroker(), idempotency_cache=IdempotencyCache(),
+            workspace, storage, broker=EventBroker(), idempotency_cache=IdempotencyCache(),
         )
 
     workspace.write_labels_snapshot({"items": "invalid"})
     with pytest.raises(RuntimeError, match="snapshot is unreadable"):
         open_writer()
     workspace.write_labels_snapshot({"items": {}})
-    workspace.append_labels_log({"id": 1, "path": "/sample.jpg", "version": 2})
+    workspace.append_labels_log({"id": 1, "path": "/first.jpg", "version": 2, "notes": "keep"})
     handles = []
 
     def fail_sync(log: workspace_module.LabelLog) -> None:
@@ -585,10 +681,16 @@ def test_failed_replay_releases_writer_lock_and_shutdown_retires_writer(
         with pytest.raises(OSError, match="cannot sync recovered edits"):
             open_writer()
     assert handles[0].closed
+    # Retry with the same caller-owned storage, already hydrated by replay.
+    # The next checkpoint must still include the earlier log-only edit.
     writer = open_writer()
     handle = writer._log._handle
+    _accept_ready(writer, 2)
     writer.close()
     assert handle is not None and handle.closed
+    recovered = load_label_state(_Storage(), workspace)
+    assert recovered.items["/first.jpg"]["notes"] == "keep"
+    assert recovered.items["/sample.jpg"]["version"] == 3
     reopened = open_writer()
     try:
         with pytest.raises(LabelPersistenceError, match="closed"):

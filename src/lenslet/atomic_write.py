@@ -17,6 +17,7 @@ def atomic_write_path(
     writer: Callable[[Path], None],
     *,
     suffix: str = ".tmp",
+    require_directory_sync: bool = False,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
@@ -30,7 +31,12 @@ def atomic_write_path(
         writer(tmp_path)
         _fsync_file(tmp_path)
         tmp_path.replace(path)
-        _fsync_dir(path.parent)
+        try:
+            fsync_directory(path.parent)
+        except OSError as exc:
+            if require_directory_sync:
+                raise
+            _LOGGER.warning("Could not fsync atomic write directory %s: %s", path.parent, exc)
     except BaseException:
         try:
             tmp_path.unlink()
@@ -95,17 +101,12 @@ def _fsync_file(path: Path) -> None:
         os.close(fd)
 
 
-def _fsync_dir(path: Path) -> None:
+def fsync_directory(path: Path) -> None:
+    """Persist directory entries on platforms that support opening directories."""
     if not hasattr(os, "O_DIRECTORY"):
         return
-    try:
-        fd = os.open(os.fspath(path), os.O_RDONLY | os.O_DIRECTORY)
-    except OSError as exc:
-        _LOGGER.warning("Could not open atomic write directory %s for fsync: %s", path, exc)
-        return
+    fd = os.open(os.fspath(path), os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
-    except OSError as exc:
-        _LOGGER.warning("Could not fsync atomic write directory %s: %s", path, exc)
     finally:
         os.close(fd)

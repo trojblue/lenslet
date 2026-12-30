@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -10,13 +9,12 @@ from fastapi import FastAPI, HTTPException
 from pyarrow.lib import ArrowException
 
 from ...degraded import report_degraded_feature
-from ...diagnostics import request_phase
 from ...embeddings.cache import EmbeddingCache
 from ...embeddings.config import EmbeddingConfig
 from ...embeddings.detect import EmbeddingDetection, detect_embeddings
 from ...embeddings.index import EmbeddingManager
 from ...indexing_status import IndexingLifecycle
-from ...storage.base import BrowseAppStorage, SidecarState
+from ...storage.base import BrowseAppStorage
 from ...storage.table import TableStorage, load_parquet_schema
 from ...workspace import Workspace
 from ..auth import (
@@ -27,15 +25,12 @@ from ..auth import (
     trusted_local_mutation_policy,
 )
 from ..cache.thumbs import ThumbCache
-from ..context import AppContext, get_app_context
+from ..context import AppContext
 from ..lifecycle import register_lifecycle_handlers
 from ..media import thumb_worker_count
 from ..models import RefreshResponse
-from ..record_update import RecordUpdateFn, RecordUpdateResult
 from ..runtime import AppRuntime, build_app_runtime
-from ..sidecars import sidecar_payload
-from ..sync.events import IdempotencyCache, SyncEventName
-from ..sync.labels import LabelPersistenceError
+from ..sync.events import IdempotencyCache
 from ..sync.persistence import LabelWriteBuffer
 from .base import browse_workspace_id, create_api_app
 from .options import BrowseAppOptions, EmbeddingAppOptions
@@ -110,77 +105,6 @@ def build_embedding_manager(
     except _EMBEDDING_MANAGER_ERRORS as exc:
         report_degraded_feature("embedding search", exc, detail=f"failed to initialize: {exc}")
         return None
-
-
-def build_record_update(
-    app: FastAPI,
-) -> RecordUpdateFn:
-    def _record_update(
-        path: str,
-        sidecar_state: SidecarState,
-        event_type: SyncEventName,
-        commit: Callable[[], None],
-        *,
-        mutation_id: str | None = None,
-        mutation_fingerprint: str | None = None,
-        changed_fields: tuple[str, ...] = (),
-        mutation_sidecar_payload: dict | None = None,
-    ) -> RecordUpdateResult:
-        runtime = get_app_context(app).runtime
-        payload = sidecar_payload(path, sidecar_state)
-        if mutation_id is not None:
-            payload["mutation_id"] = mutation_id
-        payload["changed_fields"] = list(changed_fields)
-        event_id = runtime.broker.reserve()
-        accepted_event = runtime.label_writer.accepted_identity(event_id)
-        watermark = runtime.label_writer.status()["durable_watermark"]
-
-        def receipt() -> dict[str, object]:
-            # The replay buffer and the mutation result have independent lifetimes.
-            return {
-                "accepted_event": dict(accepted_event),
-                "persistence": "pending",
-                "durable_watermark": dict(watermark),
-            }
-
-        mutation_payload = {
-            "sidecar": dict(mutation_sidecar_payload or {}),
-            "mutation_id": mutation_id or f"event:{event_id}",
-            **receipt(),
-        }
-        payload.update(receipt())
-        entry = {
-            "id": event_id,
-            "type": event_type,
-            **payload,
-            "mutation_result": {
-                "status": 200,
-                "payload": mutation_payload,
-                "fingerprint": mutation_fingerprint,
-            },
-        }
-        try:
-            with request_phase("writer"):
-                runtime.label_writer.accept(entry)
-        except LabelPersistenceError:
-            runtime.broker.cancel_reserved(event_id)
-            raise
-        try:
-            commit()
-            runtime.label_writer.mark_ready(event_id)
-        except BaseException:
-            runtime.label_writer.cancel(event_id)
-            runtime.broker.cancel_reserved(event_id)
-            raise
-        runtime.broker.publish_reserved(event_id, event_type, payload)
-        return RecordUpdateResult(
-            event_id=event_id,
-            accepted_event=accepted_event,
-            persistence=runtime.label_writer.status(),
-            mutation_payload=mutation_payload,
-        )
-
-    return _record_update
 
 
 def runtime_for_workspace(

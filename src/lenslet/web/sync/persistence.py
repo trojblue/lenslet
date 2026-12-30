@@ -148,8 +148,8 @@ class LabelWriteBuffer:
         broker: EventBroker,
         idempotency_cache: IdempotencyCache,
         clock: Callable[[], float] = time.monotonic,
-        idle_flush_seconds: float = 1.0,
-        deadline_start_seconds: float = 13.0,
+        idle_flush_seconds: float = 0.125,
+        deadline_start_seconds: float = 0.250,
         hard_deadline_seconds: float = 15.0,
         io_margin_seconds: float = 2.0,
         retry_seconds: float = 1.0,
@@ -459,21 +459,15 @@ class LabelWriteBuffer:
 
     def _ready_batch(self, now: float, *, force: bool) -> tuple[_PendingLabelEvent, ...]:
         with self._condition:
-            if not self._pending or not self._pending[0].ready:
-                return ()
-            if self._failure is not None and not force and now < self._next_retry_at:
+            # Recheck the same schedule after waking. Another edit can reset
+            # the idle timer while we wait for a previous flush to finish.
+            if not force and self._wait_seconds_locked(now) != 0:
                 return ()
             ready: list[_PendingLabelEvent] = []
             for item in self._pending:
                 if not item.ready:
                     break
                 ready.append(item)
-            due_at = min(
-                ready[-1].accepted_at + self._idle_flush_seconds,
-                ready[0].accepted_at + self._deadline_start_seconds,
-            )
-            if not force and now < due_at:
-                return ()
             return tuple(ready)
 
     def _flush_batch(self, batch: tuple[_PendingLabelEvent, ...]) -> bool:

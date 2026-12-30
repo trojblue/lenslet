@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from httpx import AsyncClient, Response
 from pytest import MonkeyPatch
@@ -61,8 +62,9 @@ def sample_app(tmp_path: Path) -> FastAPI:
 
 @pytest.fixture
 async def edit_client(sample_app: FastAPI) -> AsyncIterator[AsyncClient]:
-    # Leave the background label writer stopped so tests control when edits become durable.
-    async with app_client(sample_app, base_url=LOCAL_ORIGIN, lifespan=False) as client:
+    # accept() can start the sync worker even before lifespan startup.
+    get_app_runtime(sample_app).label_writer._background = False
+    async with local_client(sample_app) as client:
         yield client
 
 
@@ -99,6 +101,8 @@ def test_item_mutations_publish_modeled_openapi_contracts(sample_app: FastAPI) -
         content = item[method]["responses"][status]["content"]
         assert content["application/json"]["schema"]["$ref"].endswith(f"/{model}")
     assert item["put"]["responses"]["409"] == item["patch"]["responses"]["409"]
+    schema = item["put"]["requestBody"]["content"]["application/json"]["schema"]
+    assert set(schema["required"]) == {"star", "notes", "tags"}
 
 
 @pytest.fixture(params=["dataset", "table"])
@@ -188,32 +192,56 @@ async def test_patch_idempotency_and_conflict(edit_client: AsyncClient) -> None:
 
 
 @pytest.mark.anyio
-async def test_conditional_replacement_preserves_a_peers_newer_annotations(sample_app: FastAPI) -> None:
-    async with local_client(sample_app, lifespan=False) as client:
-        original = (await client.get(ITEM_URL)).json()
-        stale = original["version"]
-        saved = await client.patch(
-            ITEM_URL,
-            headers={"Idempotency-Key": "peer"},
-            json={"base_version": stale, "set_notes": "peer", "add_tags": ["reviewed"]},
+async def test_conditional_replacement_preserves_a_peers_newer_annotations(
+    sample_app: FastAPI, edit_client: AsyncClient,
+) -> None:
+    original = (await edit_client.get(ITEM_URL)).json()
+    stale = original["version"]
+    saved = await edit_client.patch(
+        ITEM_URL,
+        headers={"Idempotency-Key": "peer"},
+        json={"base_version": stale, "set_notes": "peer", "add_tags": ["reviewed"]},
+    )
+    current = saved.json()["sidecar"]
+    for headers, body in [
+        ({"If-Match": str(stale)}, {"star": 4}),
+        ({}, {**original, "star": 4}),
+    ]:
+        conflict = await edit_client.put(ITEM_URL, headers=headers, json=body)
+        assert conflict.status_code == 409
+        assert conflict.json() == {"error": "version_conflict", "current": current}
+    assert (await edit_client.get(ITEM_URL)).json() == current
+    assert get_app_runtime(sample_app).label_writer.status()["pending_count"] == 1
+    mismatch = await edit_client.put(ITEM_URL, headers={"If-Match": str(stale)}, json=current)
+    assert mismatch.status_code == 400
+    # Sending just a rating, even with the latest version, must never
+    # silently reset the peer's fields to the request model's defaults.
+    complete = {"star": 4, "notes": "", "tags": []}
+    for body in ({"star": 4}, complete):
+        invalid = await edit_client.put(ITEM_URL, json=body)
+        assert invalid.status_code == 400
+        assert invalid.json()["error"] == "missing_version"
+    for field in complete:
+        partial = {k: v for k, v in complete.items() if k != field}
+        invalid = await edit_client.put(
+            ITEM_URL, headers={"If-Match": str(current["version"])}, json=partial,
         )
-        current = saved.json()["sidecar"]
-        for headers, body in [
-            ({"If-Match": str(stale)}, {"star": 4}),
-            ({}, {**original, "star": 4}),
-        ]:
-            conflict = await client.put(ITEM_URL, headers=headers, json=body)
-            assert conflict.status_code == 409
-            assert conflict.json() == {"error": "version_conflict", "current": current}
-        assert (await client.get(ITEM_URL)).json() == current
-        assert get_app_runtime(sample_app).label_writer.status()["pending_count"] == 1
-        mismatch = await client.put(ITEM_URL, headers={"If-Match": str(stale)}, json=current)
-        assert mismatch.status_code == 400
-        updated = await client.put(ITEM_URL, json={**current, "star": 4})
-        assert updated.status_code == 200
-        assert updated.json()["star"] == 4
-        assert updated.json()["tags"] == ["reviewed"]
-        assert updated.json()["notes"] == "peer"
+        assert invalid.status_code == 400
+        assert invalid.json()["error"] == "incomplete_replacement"
+    assert (await edit_client.get(ITEM_URL)).json() == current
+    assert get_app_runtime(sample_app).label_writer.status()["pending_count"] == 1
+    updated = await edit_client.put(ITEM_URL, json={**current, "star": 4})
+    assert updated.status_code == 200
+    assert updated.json()["star"] == 4
+    assert updated.json()["tags"] == ["reviewed"]
+    assert updated.json()["notes"] == "peer"
+    # An explicit, versioned reset is a valid full replacement.
+    reset = await edit_client.put(
+        ITEM_URL, headers={"If-Match": str(updated.json()["version"])},
+        json={"star": None, "notes": "", "tags": []},
+    )
+    assert reset.status_code == 200
+    assert reset.json()["notes"] == "" and reset.json()["tags"] == [] and reset.json()["star"] is None
 
 
 @pytest.mark.anyio
@@ -245,36 +273,69 @@ async def test_noop_patch_never_claims_pending_sidecar_is_saved(
 
 
 @pytest.mark.anyio
+async def test_two_reviewers_can_retry_disjoint_edits_and_reopen_the_result(tmp_path: Path) -> None:
+    make_image(tmp_path / "sample.jpg")
+    app = _trusted_app(tmp_path)
+    edits = (
+        {"before": {"notes": ""}, "set_notes": "Check the crop"},
+        {"before": {"star": None}, "set_star": 4},
+    )
+    async with local_client(app) as first, local_client(app, lifespan=False) as second:
+        clients = (first, second)
+        replies = await asyncio.gather(*(
+            client.patch(
+                ITEM_URL, headers=_mutation_headers(f"edit-{i}", 1), json=edits[i],
+            )
+            for i, client in enumerate(clients)
+        ))
+        assert sorted(r.status_code for r in replies) == [200, 409]
+        stale = next(i for i, reply in enumerate(replies) if reply.status_code == 409)
+        current = replies[stale].json()["current"]
+        assert current == replies[1 - stale].json()["sidecar"]
+        result = await _patch(clients[stale], "retry", current["version"], **edits[stale])
+        final = result["sidecar"]
+        assert (final["version"], final["notes"], final["star"]) == (3, "Check the crop", 4)
+        # Fetching a fresh revision alone cannot authorize overwriting a changed field.
+        conflict = await _patch(first, "other-note", 3, status=409, before={"notes": ""}, set_notes="Replace")
+        assert conflict["current"] == final
+
+    async with local_client(_trusted_app(tmp_path)) as reopened:
+        assert (await reopened.get(ITEM_URL)).json() == final
+        replay = await _patch(reopened, "retry", current["version"], **edits[stale])
+        assert replay["accepted_event"] == result["accepted_event"]
+        assert replay["persistence"] == "saved"
+
+
+@pytest.mark.anyio
 async def test_overlapping_retries_share_one_patch_result(
-    sample_app: FastAPI, monkeypatch: MonkeyPatch,
+    sample_app: FastAPI, edit_client: AsyncClient, monkeypatch: MonkeyPatch,
 ) -> None:
     ready = threading.Barrier(2)
     resolve = item_routes._resolve_item_version
 
-    def overlap(body: SidecarPatch, header: str | None) -> tuple[int | None, item_routes.VersionError | None]:
+    def overlap(body: SidecarPatch, header: str | None) -> int | JSONResponse:
         result = resolve(body, header)
         ready.wait(timeout=5)
         return result
 
-    async with app_client(sample_app, base_url=LOCAL_ORIGIN, lifespan=False) as client:
-        headers = _mutation_headers("overlap")
-        version = (await client.get(ITEM_URL)).json()["version"]
-        body = {"base_version": version, "set_notes": "one edit", "set_star": 4}
-        with monkeypatch.context() as patch:
-            patch.setattr(item_routes, "_resolve_item_version", overlap)
-            first, retry = await asyncio.gather(
-                client.patch(ITEM_URL, headers=headers, json=body),
-                client.patch(
-                    ITEM_URL,
-                    headers={**headers, "If-Match": str(version)},
-                    json={"set_star": 4, "set_notes": "one edit"},
-                ),
-            )
-        assert first.status_code == retry.status_code == 200
-        assert first.json() == retry.json()
-        assert (await client.patch(ITEM_URL, headers=headers, json=body)).json() == first.json()
-        assert (await client.get(ITEM_URL)).json()["version"] == version + 1
-        assert get_app_runtime(sample_app).label_writer.status()["pending_count"] == 1
+    headers = _mutation_headers("overlap")
+    version = (await edit_client.get(ITEM_URL)).json()["version"]
+    body = {"base_version": version, "set_notes": "one edit", "set_star": 4}
+    with monkeypatch.context() as patch:
+        patch.setattr(item_routes, "_resolve_item_version", overlap)
+        first, retry = await asyncio.gather(
+            edit_client.patch(ITEM_URL, headers=headers, json=body),
+            edit_client.patch(
+                ITEM_URL,
+                headers={**headers, "If-Match": str(version)},
+                json={"set_star": 4, "set_notes": "one edit"},
+            ),
+        )
+    assert first.status_code == retry.status_code == 200
+    assert first.json() == retry.json()
+    assert (await edit_client.patch(ITEM_URL, headers=headers, json=body)).json() == first.json()
+    assert (await edit_client.get(ITEM_URL)).json()["version"] == version + 1
+    assert get_app_runtime(sample_app).label_writer.status()["pending_count"] == 1
 
 
 def test_delayed_response_cannot_overwrite_durable_idempotency_result(
@@ -392,7 +453,10 @@ async def test_pending_put_and_patch_recover_with_and_without_shutdown_snapshot(
     headers = {"Idempotency-Key": "idem-persist"}
     body = {"base_version": 2, "add_tags": ["keep"], "set_star": 4}
     async with local_client(app) as client:
-        assert (await client.put(ITEM_URL, json={"notes": "persisted"})).status_code == 200
+        replacement = await client.put(
+            ITEM_URL, json={"version": 1, "star": None, "tags": [], "notes": "persisted"},
+        )
+        assert replacement.status_code == 200
         log = normal / ".lenslet" / "labels.log.jsonl"
         assert log.is_file()
         result = (await client.patch(ITEM_URL, headers=headers, json=body)).json()
@@ -482,7 +546,10 @@ async def test_only_one_server_writes_annotations_and_readers_cannot_revert_them
 
     app = launch(editable=True)
     async with local_client(app) as client:
-        assert (await client.put(ITEM_URL, json={"notes": "first"})).is_success
+        replacement = await client.put(
+            ITEM_URL, json={"version": 1, "star": None, "tags": [], "notes": "first"},
+        )
+        assert replacement.status_code == 200
         get_app_runtime(app).label_writer.flush_all()
         with pytest.raises(RuntimeError, match="Another Lenslet server"):
             launch(editable=True)
@@ -490,7 +557,10 @@ async def test_only_one_server_writes_annotations_and_readers_cannot_revert_them
         reader = launch(editable=False)
         async with reader.router.lifespan_context(reader):
             assert get_app_runtime(reader).label_writer.status()["state"] == "disabled"
-            assert (await client.put(ITEM_URL, json={"notes": "second"})).is_success
+            replacement = await client.put(
+                ITEM_URL, json={"version": 2, "star": None, "tags": [], "notes": "second"},
+            )
+            assert replacement.status_code == 200
             get_app_runtime(app).label_writer.flush_all()
         snapshot = get_app_context(app).workspace.read_labels_snapshot()
         assert snapshot["items"]["/sample.jpg"]["notes"] == "second"
@@ -588,6 +658,7 @@ def test_blocked_writer_does_not_hold_mutation_or_broker_paths(
     monkeypatch,
 ) -> None:
     context = get_app_context(sample_app)
+    context.runtime.label_writer._background = False
     client = TestClient(sample_app, base_url=LOCAL_ORIGIN)
     base_version = client.get(ITEM_URL).json()["version"]
     first = client.patch(

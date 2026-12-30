@@ -29,11 +29,12 @@ def create_dataset_app(
 ) -> FastAPI:
     """Create a browse app from named in-memory dataset path lists."""
     options = options or DatasetAppOptions()
+    show_source = options.show_source
     storage = DatasetStorage(
         datasets=datasets,
         thumb_size=options.browse.thumb_size,
         thumb_quality=options.browse.thumb_quality,
-        show_source=options.show_source,
+        show_source=show_source,
         probe_remote_dimensions=options.probe_remote_dimensions,
     )
     workspace = Workspace.for_dataset(None, can_write=False)
@@ -48,7 +49,7 @@ def create_dataset_app(
     def to_item(storage: SourceSidecarStorage, cached: BrowseItemRecord) -> BrowseItemPayload:
         sidecar_state = storage.get_sidecar_readonly(cached.path)
         source = None
-        if options.show_source:
+        if show_source:
             try:
                 source = storage.get_source_path(cached.path)
             except (FileNotFoundError, LookupError, ValueError):
@@ -57,7 +58,7 @@ def create_dataset_app(
             cached,
             sidecar_state,
             source=source,
-            show_source=options.show_source,
+            show_source=show_source,
             categoricals=categoricals_for_cached_item(storage, cached),
         )
 

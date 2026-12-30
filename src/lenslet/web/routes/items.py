@@ -3,10 +3,11 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Callable
+from functools import partial
+from typing import Annotated, Callable
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 from ..auth import request_actor_id
@@ -29,7 +30,7 @@ from ..models import (
     BrowseItemPayload,
 )
 from ..permissions import deny_if_mutation_forbidden
-from ..record_update import RecordUpdateFn, RecordUpdateResult
+from ..record_update import RecordUpdateFn, RecordUpdateResult, commit_update
 from ..request_headers import parse_if_match
 from ..responses import error_response, error_response_models
 from ..sidecars import apply_patch_to_sidecar
@@ -41,7 +42,7 @@ from ...storage.base import ItemRouteStorage, SidecarState
 from ...storage.sidecar_state import copy_sidecar_state, ensure_sidecar_fields
 from ...diagnostics import mark_request_handler_started, request_phase
 
-VersionError = tuple[int, IdempotencyPayload]
+_ANNOTATION_FIELDS = ("star", "notes", "tags")
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +59,7 @@ class PatchApplicationResult:
 def _changed_sidecar_fields(before: SidecarState, after: SidecarState) -> tuple[str, ...]:
     return tuple(
         field
-        for field in ("star", "notes", "tags")
+        for field in _ANNOTATION_FIELDS
         if before.get(field) != after.get(field)
     )
 
@@ -100,10 +101,10 @@ def _put_item_sidecar_state(
 def _resolve_item_version(
     body: SidecarPatch | Sidecar,
     if_match_header: str | None,
-) -> tuple[int | None, VersionError | None]:
+) -> int | JSONResponse:
     if_match = parse_if_match(if_match_header)
     if if_match_header is not None and if_match is None:
-        return None, (400, {"error": "invalid_if_match", "message": "If-Match must be an integer version"})
+        return error_response(400, "invalid_if_match", "If-Match must be an integer version")
 
     if isinstance(body, SidecarPatch):
         field, expected = "base_version", body.base_version
@@ -113,12 +114,12 @@ def _resolve_item_version(
         expected = body.version if field in body.model_fields_set else None
     if if_match is not None:
         if expected is not None and expected != if_match:
-            return None, (400, {"error": "version_mismatch", "message": f"If-Match and {field} disagree"})
-        expected = if_match
+            return error_response(400, "version_mismatch", f"If-Match and {field} disagree")
+        return if_match
 
-    if expected is None and isinstance(body, SidecarPatch):
-        return None, (400, {"error": "missing_base_version", "message": "base_version or If-Match is required"})
-    return expected, None
+    if expected is None:
+        return error_response(400, f"missing_{field}", f"{field} or If-Match is required")
+    return expected
 
 
 def _baseline_changed(state: SidecarState, patch: SidecarPatch) -> bool:
@@ -143,10 +144,10 @@ def _baseline_changed(state: SidecarState, patch: SidecarPatch) -> bool:
 
 
 def _version_conflict(
-    storage: ItemRouteStorage, path: str, state: SidecarState, expected: int | None,
+    storage: ItemRouteStorage, path: str, state: SidecarState, expected: int,
     patch: SidecarPatch | None = None,
 ) -> IdempotencyPayload | None:
-    same_revision = expected is None or expected == state.get("version", 1)
+    same_revision = expected == state.get("version", 1)
     if same_revision and (patch is None or not _baseline_changed(state, patch)):
         return None
     current = build_sidecar_from_state(storage, path, copy_sidecar_state(state)).model_dump()
@@ -227,7 +228,6 @@ def _resolve_noop_persistence(payload: IdempotencyPayload, writer: LabelWriteBuf
 def register_item_routes(
     app: FastAPI,
     *,
-    record_update: RecordUpdateFn,
     to_item: ToItemFn,
 ) -> None:
     mutation_error_responses = {
@@ -257,16 +257,20 @@ def register_item_routes(
         return build_image_metadata(storage, path)
 
     @app.put("/item", response_model=Sidecar, responses=mutation_error_responses)
-    def put_item(path: str, body: Sidecar, request: Request) -> Sidecar | JSONResponse:
+    def put_item(
+        path: str,
+        body: Annotated[Sidecar, Body(json_schema_extra={"required": list(_ANNOTATION_FIELDS)})],
+        request: Request,
+    ) -> Sidecar | JSONResponse:
+        """Replace star, notes and tags together using the original version or If-Match."""
         mark_request_handler_started()
         context = get_request_context(request)
         if denied := deny_if_mutation_forbidden(request, writes_enabled=context.workspace.can_write):
             return denied
         runtime = context.runtime
-        expected, error = _resolve_item_version(body, request.headers.get("If-Match"))
-        if error is not None:
-            status, payload = error
-            return JSONResponse(status_code=status, content=payload)
+        expected = _resolve_item_version(body, request.headers.get("If-Match"))
+        if isinstance(expected, JSONResponse):
+            return expected
         updated_by = request_actor_id(request)
         with request_phase("mutation"):
             try:
@@ -277,6 +281,11 @@ def register_item_routes(
                     previous_sidecar = storage.get_sidecar_readonly(path)
                     if conflict := _version_conflict(storage, path, previous_sidecar, expected):
                         return JSONResponse(status_code=409, content=conflict)
+                    if not body.model_fields_set.issuperset(_ANNOTATION_FIELDS):
+                        return error_response(
+                            400, "incomplete_replacement",
+                            "Include star, notes and tags or use PATCH to edit individual fields",
+                        )
                     sidecar_snapshot = _put_item_sidecar_state(
                         previous_sidecar,
                         body,
@@ -285,7 +294,8 @@ def register_item_routes(
                         now_iso=now_iso,
                     )
                     sidecar = build_sidecar_from_state(storage, path, sidecar_snapshot)
-                    record_update(
+                    commit_update(
+                        runtime,
                         path,
                         sidecar_snapshot,
                         "item-updated",
@@ -314,12 +324,9 @@ def register_item_routes(
         idem_key = request.headers.get("Idempotency-Key")
         if not idem_key:
             return error_response(400, "missing_idempotency_key", "Idempotency-Key header required")
-        expected, error = _resolve_item_version(body, request.headers.get("If-Match"))
-        if error is not None:
-            status, payload = error
-            return JSONResponse(status_code=status, content=payload)
-        if expected is None:
-            return error_response(400, "missing_base_version", "base_version or If-Match is required")
+        expected = _resolve_item_version(body, request.headers.get("If-Match"))
+        if isinstance(expected, JSONResponse):
+            return expected
 
         with request_phase("mutation"):
             try:
@@ -342,7 +349,7 @@ def register_item_routes(
                             body,
                             expected,
                             request_actor_id(request),
-                            record_update,
+                            partial(commit_update, runtime),
                             mutation_id=idem_key,
                             mutation_fingerprint=fingerprint,
                         )

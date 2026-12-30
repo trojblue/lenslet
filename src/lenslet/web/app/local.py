@@ -338,9 +338,14 @@ def refresh_preindex_storage(
 
     def _transfer_sidecars() -> None:
         if isinstance(current_storage, TableStorage) and isinstance(preindex_storage, TableStorage):
-            preindex_storage.replace_sidecars(
-                current_storage.sidecar_snapshot_for_paths(preindex_storage.row_index_map().values())
-            )
+            if workspace_rebound:
+                paths = preindex_storage.row_index_map().values()
+                annotations = current_storage.sidecar_snapshot_for_paths(paths)
+            else:
+                # As on restart, a missing path stays annotated in this
+                # workspace. Only current rows participate in gallery queries.
+                annotations = dict(current_storage.sidecar_items())
+            preindex_storage.replace_sidecars(annotations)
 
     if not workspace_rebound:
         updated_context = _stage_context(context.runtime)
@@ -389,6 +394,9 @@ def refresh_preindex_storage(
         context.recursive_browse_cache.invalidate_path(path)
     if updated_context.recursive_browse_cache is not None:
         updated_context.recursive_browse_cache.invalidate_path(path)
+    # A rebuilt index has a new image publication even when the paths and
+    # column name are unchanged. All editors need the new one for their next edit.
+    updated_context.runtime.broker.publish("table-source", {"state": "current"})
     return {"ok": True}
 
 
@@ -488,6 +496,10 @@ def _start_index_warmup(
 
 
 def register_local_refresh_route(app: FastAPI, *, root_path: str, options: LocalAppOptions) -> None:
+    # Launch options may own notebook callbacks. Keep them on the app,
+    # out of FastAPI's process-wide cache of route callables.
+    app.state.local_options = options
+
     @app.post(
         "/refresh",
         response_model=RefreshResponse,
@@ -503,5 +515,6 @@ def register_local_refresh_route(app: FastAPI, *, root_path: str, options: Local
         if context.storage_origin != "preindex":
             return RefreshResponse(ok=True, note=REFRESH_NOTE_TABLE_STATIC)
         return refresh_preindex_storage(
-            app, context, path=canonical_path(path), root_path=root_path, options=options,
+            request.app, context, path=canonical_path(path), root_path=root_path,
+            options=request.app.state.local_options,
         )

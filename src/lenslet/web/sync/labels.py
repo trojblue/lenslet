@@ -51,31 +51,20 @@ class LoadedLabelState:
     mutations: dict[str, PersistedMutationResult]
 
 
-@dataclass(frozen=True, slots=True)
-class SnapshotWriterOptions:
-    min_interval: float = 5.0
-    min_updates: int = 20
-    compact_threshold_bytes: int = 5_000_000
-
-
 class SnapshotWriter:
-    """Persist durable state under the label writer's flush lock."""
+    """Checkpoint for log rotation or an explicit flush, independently of sync frequency."""
 
     def __init__(
         self,
         workspace: Workspace,
         log: LabelLog,
         *,
-        options: SnapshotWriterOptions | None = None,
+        compact_threshold_bytes: int = 5_000_000,
     ) -> None:
-        config = options or SnapshotWriterOptions()
         self._workspace = workspace
         self._log = log
-        self._min_interval = config.min_interval
-        self._min_updates = config.min_updates
-        self._compact_threshold = config.compact_threshold_bytes
-        self._last_write = 0.0
-        self._since = 0
+        self._compact_threshold = compact_threshold_bytes
+        self._retry_at = 0.0
 
     def maybe_write(
         self,
@@ -86,25 +75,25 @@ class SnapshotWriter:
         pending_lines: Callable[[], list[bytes] | None],
         force: bool = False,
     ) -> bool:
-        if not self._workspace.can_write:
+        if not self._workspace.can_write or (not force and time.monotonic() < self._retry_at):
             return False
-        now = time.monotonic()
-        self._since += 1
-        if not force and self._since < self._min_updates and now - self._last_write < self._min_interval:
-            return False
-        self._since = 0
-        self._last_write = now
-        payload: LabelsSnapshotPayload = {
-            "version": 2,
-            "last_event_id": last_event_id,
-            "items": items,
-            "mutations": mutations,
-        }
         try:
+            # The synced log already covers these edits. Re-encoding a large
+            # gallery on a timer can stall the next batch of requests.
+            compact = self._log.needs_compaction(self._compact_threshold)
+            if not force and not compact:
+                return False
+            payload: LabelsSnapshotPayload = {
+                "version": 2,
+                "last_event_id": last_event_id,
+                "items": items,
+                "mutations": mutations,
+            }
             self._workspace.write_labels_snapshot(payload)
-            if self._compact_threshold > 0:
-                self._log.compact(self._compact_threshold, pending_lines)
-        except (OSError, PermissionError, RuntimeError, TypeError, ValueError) as exc:
+            if compact:
+                self._log.compact(pending_lines)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            self._retry_at = time.monotonic() + 5.0
             print(f"[lenslet] Warning: failed to write labels snapshot: {exc}")
             return False
         return True
@@ -247,7 +236,6 @@ def load_label_state(storage: SidecarInventoryStorage, workspace: Workspace) -> 
             for raw_path, record in items.items():
                 path = canonical_path(raw_path if isinstance(raw_path, str) else None)
                 if isinstance(record, Mapping):
-                    _apply_persisted_record(storage, path, record)
                     durable_items[path] = _coerce_persisted_record(record)
         mutations = snapshot.get("mutations", {})
         if isinstance(mutations, dict):
@@ -265,12 +253,19 @@ def load_label_state(storage: SidecarInventoryStorage, workspace: Workspace) -> 
             continue
         raw_path = entry.get("path")
         path = canonical_path(raw_path if isinstance(raw_path, str) else None)
-        if path and _apply_persisted_record(storage, path, entry):
+        # Each journal entry contains the complete annotation at that point
+        # in the stream. A path's revision can restart after a source refresh.
+        version = entry.get("version")
+        if path and isinstance(version, int) and version > 1:
             durable_items[path] = _coerce_persisted_record(entry)
         mutation_id = entry.get("mutation_id")
         mutation_result = coerce_durable_mutation_result(entry.get("mutation_result"))
         if isinstance(mutation_id, str) and mutation_result is not None:
             durable_mutations[mutation_id] = mutation_result
+    # A caller retrying startup may already have these revisions in memory.
+    # Skipping a redundant update must never drop it from the next snapshot.
+    for path, record in durable_items.items():
+        _apply_persisted_record(storage, path, record)
     return LoadedLabelState(max_event_id, durable_items, durable_mutations)
 
 

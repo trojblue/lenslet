@@ -11,7 +11,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, BinaryIO, Generic, TypeVar
 
-from .atomic_write import atomic_write_json, atomic_write_path
+from .atomic_write import atomic_write_json, atomic_write_path, fsync_directory
 
 
 T = TypeVar("T")
@@ -273,7 +273,8 @@ class Workspace:
             with tmp.open("w", encoding="utf-8") as stream:
                 stream.writelines(_labels_snapshot_chunks(payload))
 
-        atomic_write_path(path, write)
+        # Never trim the journal until the replacement snapshot's name is durable.
+        atomic_write_path(path, write, require_directory_sync=True)
 
     def append_labels_log(self, payload: dict[str, Any]) -> None:
         self.append_labels_log_batch([payload])
@@ -418,7 +419,7 @@ def _replace_label_log(path: Path, lines: list[bytes]) -> None:
         with tmp.open("wb") as stream:
             stream.writelines(lines)
 
-    atomic_write_path(path, write)
+    atomic_write_path(path, write, require_directory_sync=True)
 
 
 class LabelLog:
@@ -433,6 +434,7 @@ class LabelLog:
         self.append_lock = Lock()
         self._workspace = workspace
         self._handle: BinaryIO | None = None
+        self._directory_to_sync: Path | None = None
         self._check_tail = True
 
     def _open(self) -> BinaryIO:
@@ -444,6 +446,7 @@ class LabelLog:
             self._workspace.ensure()
             # Return from write only after the OS has received the bytes.
             self._handle = path.open("a+b", buffering=0)
+            self._directory_to_sync = path.parent
             self._check_tail = True
         return self._handle
 
@@ -466,6 +469,11 @@ class LabelLog:
         with self.append_lock:
             handle = self._open()
         os.fsync(handle.fileno())
+        # File sync alone need not persist a new name. Pay this once per
+        # opened log, including when adopting one after a process restart.
+        if self._directory_to_sync is not None:
+            fsync_directory(self._directory_to_sync)
+            self._directory_to_sync = None
 
     def sync_recovered(self) -> None:
         # A previous server may have stopped after append but before fsync.
@@ -473,9 +481,15 @@ class LabelLog:
         if path is not None and path.exists():
             self.sync()
 
-    def compact(self, max_bytes: int, pending_lines: Callable[[], list[bytes] | None]) -> None:
+    def needs_compaction(self, max_bytes: int) -> bool:
+        # Only the flush worker closes or rotates the handle. A concurrent
+        # append can grow the log past the threshold for the next sync.
+        handle = self._handle
+        return max_bytes > 0 and handle is not None and os.fstat(handle.fileno()).st_size >= max_bytes
+
+    def compact(self, pending_lines: Callable[[], list[bytes] | None]) -> None:
         with self.append_lock:
-            if self._handle is None or os.fstat(self._handle.fileno()).st_size < max_bytes:
+            if self._handle is None:
                 return
             # The exclusive writer already holds the exact bytes after the
             # snapshot. Keep the old file if an append is in doubt.

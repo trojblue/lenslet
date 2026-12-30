@@ -36,10 +36,14 @@ def register_embedding_routes(
     manager: EmbeddingManager | None,
     to_item: ToItemFn,
 ) -> None:
+    # FastAPI caches route callables. The manager owns the row map and a
+    # bound storage method, so its lifetime must follow the gallery.
+    app.state.embedding_manager = manager
     source_lock = Lock()
 
     @app.get("/embeddings", response_model=EmbeddingsResponse)
-    def get_embeddings() -> EmbeddingsResponse:
+    def get_embeddings(request: Request) -> EmbeddingsResponse:
+        manager = request.app.state.embedding_manager
         if manager is None:
             return EmbeddingsResponse()
         return _build_embeddings_payload(manager)
@@ -50,7 +54,7 @@ def register_embedding_routes(
         responses=error_response_models(400, 404, 409),
     )
     def search_embeddings(body: EmbeddingSearchRequest, request: Request) -> EmbeddingSearchResponse | JSONResponse:
-        nonlocal manager
+        manager = request.app.state.embedding_manager
         if manager is None:
             return error_response(404, "embedding_search_unavailable", "embedding search unavailable")
         if not body.embedding:
@@ -68,8 +72,8 @@ def register_embedding_routes(
             return error_response(404, "embedding_search_unavailable", "embedding search unavailable")
         with source_lock:
             storage = table_snapshot_for_read(active, request)
-            manager = manager.for_source(storage.source_generation, storage.row_index_map)
-            search = manager
+            search = request.app.state.embedding_manager.for_source(storage.source_generation, storage.row_index_map)
+            request.app.state.embedding_manager = search
 
         try:
             if body.query.kind == "path":

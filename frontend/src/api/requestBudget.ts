@@ -1,6 +1,6 @@
 import type { BrowseEndpoint, BrowseRequestBudgetSnapshot, RequestPriority } from '../lib/browseHotpath'
 import { reportBrowseRequestBudget } from '../lib/browseHotpath'
-import { watchThumbnailTransfers } from './thumbnailTiming'
+import { permitsExtraTransfers, watchThumbnailTransfers } from './thumbnailTiming'
 
 type BudgetTask<T> = {
   promise: Promise<T>
@@ -28,11 +28,13 @@ type EndpointState = {
   inflight: Map<number, ActiveEntry>
   queued: QueueEntry[]
   peakInflight: number
+  drainScheduled?: boolean
 }
 
 const ENDPOINTS: BrowseEndpoint[] = ['folders', 'thumb', 'file']
 const PRIORITY_ORDER = { demand: 0, visible: 1, incoming: 2, prefetch: 3 }
 
+const THUMBNAIL_WORKERS = 4
 const DEFAULT_LIMITS: Record<BrowseEndpoint, number> = {
   folders: 2,
   thumb: 6,
@@ -54,6 +56,12 @@ let sawDelay = false
 
 export function hasSlowThumbnails() {
   return sawDelay && costlyReads >= 4
+}
+
+// A cache hit can end a slow batch halfway through a gesture. Keep its
+// lead while the connection permits, but always honor a new data limit.
+export function shouldExtendThumbnailLead(extended = false) {
+  return !liveRemote && (extended || thumbnailTiming?.serverBound() === true) && permitsExtraTransfers()
 }
 
 function resetRemoteReads() {
@@ -86,7 +94,7 @@ export function setLiveRemoteThumbnails(connected: boolean) {
 function baseLimit(endpoint: BrowseEndpoint) {
   // Of six usual HTTP/1.1 connections, leave one for live events and
   // one to open a photo, read metadata or save an edit.
-  if (endpoint === 'thumb' && thumbnailTiming?.reserveConnection()) return 4
+  if (endpoint === 'thumb' && liveRemote && thumbnailTiming?.serverBound()) return THUMBNAIL_WORKERS
   return DEFAULT_LIMITS[endpoint]
 }
 
@@ -103,6 +111,12 @@ function limitFor(endpoint: BrowseEndpoint) {
   // At speed, keep one incoming transfer to discover cached photos ahead.
   // Explicit destinations and settled photos always get the normal budget.
   if (hasSlowThumbnails() && queued[0]?.priority === 'incoming') return Math.max(1, inflight.size)
+  // Don't let speculation overtake the last visible row on a busy
+  // server. Focused destinations still have the full request budget.
+  if (queued[0]?.priority !== 'demand' && shouldExtendThumbnailLead()
+    && (queued[0]?.priority === 'prefetch' || queued.some(task => task.priority === 'incoming'))) {
+    return Math.max(THUMBNAIL_WORKERS, inflight.size)
+  }
   if (thumbnailTiming?.mayExpand() && queued.some(task => task.priority === 'incoming')) return 10
   return Math.max(baseLimit(endpoint), inflight.size)
 }
@@ -171,6 +185,18 @@ function drainQueue(endpoint: BrowseEndpoint): void {
     next.start(next.priority)
   }
   if (endpoint === 'thumb' && !state.inflight.size && !state.queued.length) releaseThumbnailTiming()
+}
+
+// A render can cancel, demote and focus several photos. Recheck capacity
+// once against the final queue, even when its first item hasn't changed.
+function deferDrain(endpoint: BrowseEndpoint) {
+  const state = endpointState[endpoint]
+  if (state.drainScheduled) return
+  state.drainScheduled = true
+  queueMicrotask(() => {
+    state.drainScheduled = false
+    drainQueue(endpoint)
+  })
 }
 
 function enqueue(queue: QueueEntry[], entry: QueueEntry, position: 'first' | 'last'): void {
@@ -253,10 +279,7 @@ export function runWithRequestBudget<T>(
     // requested nearest first, so preserve that order within the priority.
     const spare = endpoint === 'thumb' && (priority === 'prefetch' || priority === 'incoming')
     enqueue(state.queued, { id: taskId, facet: kind === 'facets', priority, start, reject }, spare ? 'first' : 'last')
-    // Give every visible cell in the same render a chance to register first.
-    if (state.queued.length === 1 && state.inflight.size < limitFor(endpoint)) {
-      queueMicrotask(() => drainQueue(endpoint))
-    }
+    if (endpoint === 'thumb' || state.queued.length === 1) deferDrain(endpoint)
     publishSnapshot()
   })
 
@@ -275,8 +298,8 @@ export function runWithRequestBudget<T>(
       activeEntry?.reject(makeAbortError())
       // A grid or viewer can release active and queued images together.
       // Let queued cancellations finish before starting another transport.
-      if (endpoint === 'thumb' || endpoint === 'file') queueMicrotask(() => drainQueue(endpoint))
-      else drainQueue(endpoint)
+      if (endpoint === 'folders') drainQueue(endpoint)
+      else deferDrain(endpoint)
       publishSnapshot()
       return
     }
@@ -285,6 +308,7 @@ export function runWithRequestBudget<T>(
     if (queueIndex >= 0) {
       const [queued] = state.queued.splice(queueIndex, 1)
       queued.reject(makeAbortError())
+      if (endpoint === 'thumb') deferDrain(endpoint)
       publishSnapshot()
     }
   }
@@ -298,17 +322,12 @@ export function runWithRequestBudget<T>(
     if (!entry) return
     if (next !== 'demand' && entry.priority === next) return
     if (!allowDemotion && PRIORITY_ORDER[next] > PRIORITY_ORDER[entry.priority]) return
-    // A gesture can end with the entire viewport already queued. Refill
-    // immediately when its first cell becomes visible or receives focus.
-    if (!started && state.queued[0]?.priority === 'incoming' && hasSlowThumbnails()
-      && (next === 'visible' || next === 'demand')) {
-      queueMicrotask(() => drainQueue(endpoint))
-    }
     entry.priority = next
     if (started) return
     // During a held arrow, the newest visible row will stay in view longest.
     const [waiting] = state.queued.splice(index, 1)
     enqueue(state.queued, waiting, next === 'prefetch' ? 'last' : 'first')
+    if (endpoint === 'thumb') deferDrain(endpoint)
   }
   return { promise, abort, prioritize }
 }

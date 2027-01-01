@@ -19,6 +19,12 @@ describe('keyboard focus after a live gallery reorder', () => {
     expect(order.matches([edited, items[0]])).toBe(false)
     expect(order.matches([items[0]])).toBe(false)
     const local = { source_kind: 'local', mode: 'local_streaming', proxy_available: true } as const
+    const remote = { ...local, source_kind: 'http', mode: 'backend_proxy_required' } as const
+    const first = { ...items[0], original_media: local }
+    expect(createGridOrder([first, { ...edited, original_media: local }]).localOnly).toBe(true)
+    for (const original_media of [undefined, remote]) {
+      expect(createGridOrder([first, { ...edited, original_media }]).localOnly).toBe(false)
+    }
     for (const change of [{ width: 80 }, { height: 80 }, { size: 0 }, { original_media: local }]) {
       expect(order.matches([items[0], { ...edited, ...change }])).toBe(false)
     }

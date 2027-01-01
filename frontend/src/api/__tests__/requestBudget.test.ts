@@ -5,6 +5,7 @@ import {
   cancelBrowseRequests,
   getBrowseRequestBudgetSnapshot,
   hasSlowThumbnails,
+  shouldExtendThumbnailLead,
   resetBrowseRequestBudgetForTests,
   runWithRequestBudget,
   setLiveRemoteThumbnails,
@@ -118,6 +119,81 @@ describe('browse request budget', () => {
     setLiveRemoteThumbnails(true)
     expect(limit()).toBe(6)
     await complete([task])
+  })
+
+  it('matches moving requests to busy workers and admits a promoted destination without waiting', async () => {
+    const { report } = observeTransfers()
+    vi.stubGlobal('navigator', { connection: { effectiveType: '4g', saveData: false } })
+    const starts: number[] = []
+    const photos = Array.from({ length: 12 }, (_, i) => queueRequest('thumb', 'incoming', () => starts.push(i)))
+    report([cold])
+    await Promise.resolve()
+    expect(starts).toEqual([11, 10, 9, 8])
+    photos[0].prioritize?.('demand')
+    await Promise.resolve()
+    expect(starts).toEqual([11, 10, 9, 8, 0])
+    const next = queueRequest('thumb', 'demand', () => starts.push(12))
+    await Promise.resolve()
+    expect(starts).toEqual([11, 10, 9, 8, 0, 12])
+    await complete([next])
+    expect(starts).toHaveLength(6)
+    for (const photo of photos.slice(1)) photo.prioritize?.('visible')
+    await Promise.resolve()
+    expect(starts).toHaveLength(7)
+    expect(shouldExtendThumbnailLead()).toBe(true)
+    report([{ ...cold, transferSize: 0 }])
+    expect(shouldExtendThumbnailLead()).toBe(false)
+    expect(shouldExtendThumbnailLead(true)).toBe(true)
+    vi.stubGlobal('navigator', { connection: { effectiveType: '4g', saveData: true } })
+    expect(shouldExtendThumbnailLead(true)).toBe(false)
+    vi.stubGlobal('navigator', { connection: { effectiveType: '4g', saveData: false } })
+    setLiveRemoteThumbnails(true)
+    expect(shouldExtendThumbnailLead(true)).toBe(false)
+    report([cold])
+    expect(shouldExtendThumbnailLead()).toBe(false)
+    await complete(photos)
+    expect(new Set(starts).size).toBe(photos.length + 1)
+  })
+
+  it('gives busy workers the visible photos before starting an offscreen row', async () => {
+    const { report } = observeTransfers()
+    vi.stubGlobal('navigator', { connection: { effectiveType: '4g', saveData: false } })
+    const starts: number[] = []
+    const photos = Array.from({ length: 6 }, (_, i) =>
+      queueRequest('thumb', i < 5 ? 'visible' : 'prefetch', () => starts.push(i)))
+    report([cold])
+    await Promise.resolve()
+    expect(starts).toEqual([0, 1, 2, 3, 4])
+    await complete([photos[0]])
+    expect(starts).toHaveLength(5)
+    await complete([photos[1]])
+    expect(starts[5]).toBe(5)
+    await complete(photos)
+  })
+
+  it.each(['remove', 'demote', 'focus'])('refills the viewport after a queued photo changes (%s)', async action => {
+    const { report } = observeTransfers()
+    vi.stubGlobal('navigator', { connection: { effectiveType: '4g', saveData: false } })
+    const starts: number[] = []
+    const photos = Array.from({ length: 10 }, (_, i) =>
+      queueRequest('thumb', i < 6 ? 'visible' : 'incoming', () => starts.push(i)))
+    const done = Promise.allSettled(photos.map(task => task.promise))
+    report([cold])
+    await Promise.resolve()
+    expect(starts).toEqual([0, 9, 8, 7])
+
+    const lastIncoming = photos[6]
+    if (action === 'remove') lastIncoming.abort?.()
+    if (action === 'demote') lastIncoming.prioritize?.('prefetch', true)
+    if (action === 'focus') {
+      report([{ ...cold, transferSize: 0 }])
+      photos[5].prioritize?.('demand')
+    }
+    await Promise.resolve()
+    expect(starts.slice(4)).toEqual(action === 'focus' ? [5, 6] : [1, 2])
+    for (const photo of photos) photo.resolve(0)
+    const failed = (await done).filter(result => result.status === 'rejected')
+    expect(failed).toHaveLength(action === 'remove' ? 1 : 0)
   })
 
   it('keeps one moving read on a slow origin, then immediately admits focus and the settled viewport', async () => {

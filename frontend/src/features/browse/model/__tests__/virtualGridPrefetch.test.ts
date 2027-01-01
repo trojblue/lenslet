@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { thumbnailSize } from '../thumbnailSize'
-import { getDemandThumbPaths, nearbyThumbnailPaths, rowThumbnailPriority, thumbnailLead } from '../virtualGridPrefetch'
+import { getDemandThumbPaths, nearbyThumbnailPaths, rowThumbnailPriority, settledLead, thumbnailLead } from '../virtualGridPrefetch'
 
 describe('thumbnail sizing', () => {
   const portrait = { width: 600, height: 900 }
@@ -91,6 +91,35 @@ describe('virtual grid thumb prefetch paths', () => {
     expect(thumbnailLead('forward', 10, 25, 640)).toBeUndefined()
     expect(thumbnailLead('forward', 900, 25, 640)).toBeUndefined()
     expect(thumbnailLead(null, 160, 25, 640)).toBeUndefined()
+  })
+
+  it('extends only the leading side of a fast pass over expensive thumbnails', () => {
+    const range = { startIndex: 10, endIndex: 13 }
+    const down = thumbnailLead('forward', 160, 25, 640, undefined, true)
+    const up = thumbnailLead('backward', -160, 25, 640, undefined, true)
+    const priorities = (lead: typeof down) =>
+      [3, 4, 8, 10, 13, 15, 19, 20].map(index => rowThumbnailPriority(index, { ...range, lead }, true))
+    expect(priorities(down)).toEqual([
+      undefined, undefined, 'prefetch', 'visible', 'visible', 'incoming', 'incoming', undefined,
+    ])
+    expect(priorities(up)).toEqual([
+      undefined, 'incoming', 'incoming', 'visible', 'visible', 'prefetch', undefined, undefined,
+    ])
+    expect(thumbnailLead('forward', -160, 25, 640, down, true)).toBeUndefined()
+    expect(thumbnailLead('forward', 800, 25, 640, down, true)).toBeUndefined()
+    expect(priorities(thumbnailLead('forward', 80, 25, 640, down, true))).toEqual(priorities(down))
+    expect(thumbnailLead('forward', 160, 25, 640, down, false)?.window).toBeUndefined()
+    expect(rowThumbnailPriority(19, { ...range, lead: down }, false)).toBeUndefined()
+  })
+
+  it('stays near the leading edge after a cold pass unless the gallery ends there', () => {
+    const range = { startIndex: 5, endIndex: 7, lead: settledLead('backward', 5, 7, 10) }
+    expect([2, 3, 4, 5, 7, 8].map(i => rowThumbnailPriority(i, range, true))).toEqual([
+      undefined, 'prefetch', 'prefetch', 'visible', 'visible', undefined,
+    ])
+    expect(settledLead('backward', 0, 2, 10)).toBeUndefined()
+    expect(settledLead('forward', 7, 9, 10)).toBeUndefined()
+    expect(settledLead(undefined, 5, 7, 10)).toBeUndefined()
   })
 
   it('limits slow remote reads to the moving viewport and resumes one row in the last direction', () => {

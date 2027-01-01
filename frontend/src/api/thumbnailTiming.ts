@@ -2,7 +2,7 @@ import { networkHints } from '../lib/networkHints'
 
 const LONG_WAIT_MS = 90
 
-function permitsExtraTransfers() {
+export function permitsExtraTransfers() {
   const hints = networkHints()
   return hints?.saveData === false && hints.effectiveType === '4g'
 }
@@ -15,7 +15,7 @@ export function watchThumbnailTransfers(liveRemote: boolean, reportWork: (ms: nu
     || typeof PerformanceObserver === 'undefined') return
   const prefix = window.location.origin + '/thumb?'
   let eligible = false
-  let reserve = false
+  let busy = false
   let count = 0
   let latency = 0
   let transfer = 0
@@ -32,6 +32,7 @@ export function watchThumbnailTransfers(liveRemote: boolean, reportWork: (ms: nu
   function sample(entry: PerformanceResourceTiming, canExpand: boolean) {
     if (!entry.name.startsWith(prefix) || !entry.encodedBodySize) return
     if (!entry.transferSize || entry.transferSize < entry.encodedBodySize) {
+      busy = false
       if (liveRemote) reportWork(0)
       return
     }
@@ -44,7 +45,7 @@ export function watchThumbnailTransfers(liveRemote: boolean, reportWork: (ms: nu
     // Four source workers can occupy four of the five available HTTP/1.1
     // connections. Hold the fifth only when server work dominates the
     // transfer. Warm replies and network-bound reads restore throughput.
-    reserve = liveRemote && entry.nextHopProtocol === 'http/1.1' && thumbnail >= LONG_WAIT_MS
+    busy = entry.nextHopProtocol === 'http/1.1' && thumbnail >= LONG_WAIT_MS
       && thumbnail >= 0.8 * elapsed
     if (!canExpand || (entry.nextHopProtocol !== 'h2' && entry.nextHopProtocol !== 'h3')) return reset(false)
 
@@ -72,16 +73,19 @@ export function watchThumbnailTransfers(liveRemote: boolean, reportWork: (ms: nu
   try {
     const observer = new PerformanceObserver(list => {
       const canExpand = permitsExtraTransfers()
-      if (!liveRemote && !canExpand) return reset(false)
+      if (!liveRemote && !canExpand) {
+        busy = false
+        return reset(false)
+      }
       for (const entry of list.getEntriesByType('resource')) sample(entry as PerformanceResourceTiming, canExpand)
     })
     observer.observe({ type: 'resource' })
     return {
       setLiveRemote(connected: boolean) {
         liveRemote = connected
-        reserve = false
+        busy = false
       },
-      reserveConnection: () => reserve,
+      serverBound: () => busy,
       mayExpand() {
         if (eligible && !permitsExtraTransfers()) reset(false)
         return eligible

@@ -1,22 +1,27 @@
 import { useCallback, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { defaultRangeExtractor, observeElementOffset, useVirtualizer, type Range } from '@tanstack/react-virtual'
-import { hasSlowThumbnails } from '../../../api/requestBudget'
+import { hasSlowThumbnails, shouldExtendThumbnailLead } from '../../../api/requestBudget'
 import {
   getGridHeight, type GridOptions, type VirtualGridLayout,
 } from '../model/virtualGridLayout'
 import { gridOrigin, gridScrollTop, observeGridScroll, setGridExtent, setGridScrollTop } from '../model/gridScroll'
 import { getGridWindow, type GridOrder, type GridGeometry, type GridMediaRange } from '../model/gridMediaWindow'
-import { PREFETCH_ROWS, thumbnailLead, type VisibleRowRange } from '../model/virtualGridPrefetch'
+import { FAST_ROWS, PREFETCH_ROWS, settledLead, thumbnailLead, type Direction, type VisibleRowRange } from '../model/virtualGridPrefetch'
 import { visiblePhotoBounds } from '../model/virtualGridSession'
 
 // Page Up/Down leaves one row in view. Keep its destination mounted for
 // the short scroll animation, without rebuilding eight extra rows on
 // either side of a gallery showing just two or three large photos.
-function galleryRange(range: Range) {
+function galleryRange(range: Range, fast?: Direction) {
   const page = range.endIndex - range.startIndex
   const overscan = Math.max(PREFETCH_ROWS, Math.min(page, range.overscan))
-  return defaultRangeExtractor({ ...range, overscan })
+  const extra = Math.max(0, FAST_ROWS - overscan)
+  return defaultRangeExtractor({
+    ...range, overscan,
+    startIndex: range.startIndex - (fast === 'backward' ? extra : 0),
+    endIndex: range.endIndex + (fast === 'forward' ? extra : 0),
+  })
 }
 
 function rowCount(layout: VirtualGridLayout) {
@@ -73,17 +78,21 @@ export function useVirtualGrid(
     setGridScrollTop(el, top)
     notifyOffset.current?.(gridScrollTop(el), false)
   }, [])
-  // The virtualizer keys its rows by the extractor. Keep it stable across
-  // layout updates while a prepared window is taking over, or reporting
-  // the leading photo can cause the very same rows to be reported again.
-  const rangeExtractor = useMemo<typeof defaultRangeExtractor>(() => targetRange
-    ? range => galleryRange({ ...range, ...targetRange })
-    : galleryRange, [targetRange])
   const movement = useRef<{
     time: number
     lead?: VisibleRowRange['lead']
     direction?: VisibleRowRange['slowDirection']
   }>({ time: 0 })
+  // The virtualizer keys its rows by the extractor. Change it only when
+  // the extra rows switch sides or a prepared window takes over.
+  const { lead, direction } = movement.current
+  // The scroll observer can outlive its first (often empty) gallery.
+  // Apply source policy here, against the order that will use the lead.
+  const travel = lead?.window === 'extended' && !order.localOnly ? { ...lead, window: undefined } : lead
+  const fast = !targetRange && travel?.window === 'extended' ? travel.direction : undefined
+  const rangeExtractor = useMemo<typeof defaultRangeExtractor>(() =>
+    range => galleryRange(targetRange ? { ...range, ...targetRange } : range, fast),
+  [targetRange, fast])
   const rowVirtualizer = useVirtualizer({
     count: rowCount(layout),
     getScrollElement: () => containerRef.current,
@@ -100,6 +109,7 @@ export function useVirtualGrid(
         const lead = scrolling ? thumbnailLead(
           instance.scrollDirection, delta,
           time - movement.current.time, instance.scrollRect?.height ?? 0, movement.current.lead,
+          shouldExtendThumbnailLead(movement.current.lead?.window === 'extended'),
         ) : undefined
         movement.current = { time, lead, direction }
         callback(top, scrolling)
@@ -119,14 +129,17 @@ export function useVirtualGrid(
     virtualRows, (rowVirtualizer.scrollOffset ?? 0) - inset,
     rowVirtualizer.scrollRect?.height ?? 0, options.captionH + options.gap,
   )
-  const lead = rowVirtualizer.isScrolling ? movement.current.lead : undefined
-  const visibleRange = targetRange ?? (from < to
-    ? {
-        startIndex: virtualRows[from].index, endIndex: virtualRows[to - 1].index,
-        lead, slowDirection: hasSlowThumbnails() ? movement.current.direction : undefined,
-      }
-    : null)
-  
+  let visibleRange: VisibleRowRange | null = targetRange ?? null
+  if (!visibleRange && from < to) {
+    const startIndex = virtualRows[from].index
+    const endIndex = virtualRows[to - 1].index
+    let next = rowVirtualizer.isScrolling ? travel : undefined
+    if (!rowVirtualizer.isScrolling && order.localOnly && shouldExtendThumbnailLead()) {
+      next = settledLead(direction, startIndex, endIndex, rowCount(layout))
+    }
+    visibleRange = { startIndex, endIndex, lead: next, slowDirection: hasSlowThumbnails() ? direction : undefined }
+  }
+
   // A new count already invalidated the virtualizer's measurements. Only
   // remeasure if the same number of rows acquired different heights.
   const measured = useRef(layout)

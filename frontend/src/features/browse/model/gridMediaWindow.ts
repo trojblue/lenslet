@@ -47,9 +47,11 @@ export function createGridOrder(source: GridImage[]) {
   const items = new Array<GridImage>(source.length)
   const paths = new Array<string>(source.length)
   const pathToIndex = new Map<string, number>()
+  let localOnly = source.length > 0
   for (let i = 0; i < source.length; i++) {
     const { path, width, height, size, original_media } = source[i]
     items[i] = { path, width, height, size, original_media }
+    localOnly &&= original_media?.source_kind === 'local'
     paths[i] = path
     pathToIndex.set(path, i)
   }
@@ -69,7 +71,7 @@ export function createGridOrder(source: GridImage[]) {
         && item.size === row.size && item.original_media === row.original_media
     })
   }
-  return { paths, pathToIndex, matches, measure }
+  return { paths, pathToIndex, matches, measure, localOnly }
 }
 
 export type GridOrder = ReturnType<typeof createGridOrder>

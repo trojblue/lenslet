@@ -65,72 +65,6 @@ def test_common_route_helpers_resolve_item_version() -> None:
         assert json.loads(result.body) == {"error": code, "message": message}
 
 
-def test_common_route_helpers_apply_sidecar_patch() -> None:
-    class _Storage:
-        def __init__(self) -> None:
-            self.sidecar = {"tags": [], "notes": "", "star": None, "version": 1}
-
-        def get_sidecar_readonly(self, _path: str):
-            return dict(self.sidecar)
-
-        def set_sidecar(self, _path: str, sidecar_state: dict) -> None:
-            self.sidecar = dict(sidecar_state)
-
-        def sidecar_enrichment_for_path(self, _path: str) -> dict:
-            return {}
-
-    storage = _Storage()
-    commits: list[tuple[str, int, str | None, tuple[str, ...]]] = []
-
-    def record_update(
-        path: str,
-        sidecar_state: dict,
-        event: str,
-        commit,
-        *,
-        mutation_id: str | None = None,
-        mutation_fingerprint: str | None = None,
-        changed_fields: tuple[str, ...] = (),
-        mutation_sidecar_payload: dict | None = None,
-    ):
-        _ = mutation_sidecar_payload, mutation_fingerprint
-        commit()
-        commits.append((event, sidecar_state["version"], mutation_id, changed_fields))
-        return SimpleNamespace(event_id=7)
-
-    result = item_routes._apply_sidecar_patch(
-        storage,
-        "/cat.jpg",
-        SidecarPatch(base_version=1, set_notes="new"),
-        1,
-        "tester",
-        record_update,
-        mutation_id="patch-test",
-    )
-
-    assert result.status == 200
-    assert result.event_id == 7
-    assert result.payload["notes"] == "new"
-    assert result.payload["version"] == 2
-    assert result.payload["updated_by"] == "tester"
-    assert storage.sidecar["notes"] == "new"
-    assert commits == [("item-updated", 2, "patch-test", ("notes",))]
-
-    conflict = item_routes._apply_sidecar_patch(
-        storage,
-        "/cat.jpg",
-        SidecarPatch(base_version=1, set_star=3),
-        1,
-        "tester",
-        record_update,
-    )
-
-    assert conflict.status == 409
-    assert conflict.event_id is None
-    assert conflict.payload["error"] == "version_conflict"
-    assert conflict.payload["current"]["version"] == 2
-
-
 def test_web_sidecar_helpers_normalize_state_and_patch_payloads() -> None:
     assert web_paths.canonical_path(" animals//cats/ ") == "/animals/cats"
     assert request_headers.parse_if_match('W/"7"') == 7
@@ -427,7 +361,6 @@ def test_factory_health_helpers_report_static_and_mutable_refresh_states() -> No
         "persisted": False,
         "path": None,
         "max_bytes": 0,
-        "pending_warms": 0,
     }
 
 

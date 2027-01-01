@@ -537,14 +537,36 @@ def test_restored_watermarks_exclude_unknown_or_failed_acceptances(tmp_path: Pat
         assert list(reopened.restored_watermarks) == list(reversed(accepted[-MAX_RESTORED_EPOCHS:]))
 
 
-def test_close_forces_a_final_flush(workspace: Workspace) -> None:
-    writer = _writer(workspace)
-    _accept_ready(writer, 1)
+def test_close_releases_append_waiters_and_flushes_both_batches(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writer = _writer(workspace, io_margin_seconds=10)
+    started, release = threading.Event(), threading.Event()
+    append = writer._log.append
 
-    writer.close()
+    def paused_append(entries: list[bytes]) -> None:
+        started.set()
+        assert release.wait(5)
+        append(entries)
 
-    assert workspace.read_labels_log()[0]["id"] == 1
-    assert workspace.read_labels_snapshot()["last_event_id"] == 1
+    monkeypatch.setattr(writer._log, "append", paused_append)
+    with closing(writer), ThreadPoolExecutor(max_workers=4) as pool:
+        _accept_ready(writer, 1)
+        first = pool.submit(writer.append_pending)
+        try:
+            assert started.wait(2)
+            _accept_ready(writer, 2)
+            others = [pool.submit(writer.append_pending) for _ in range(2)]
+            closing_writer = pool.submit(writer.close)
+            for request in (first, *others):
+                with pytest.raises(LabelPersistenceError, match="closed|unavailable"):
+                    request.result(timeout=2)
+        finally:
+            release.set()
+        closing_writer.result(timeout=3)
+
+    assert [row["id"] for row in workspace.read_labels_log()] == [1, 2]
+    assert workspace.read_labels_snapshot()["last_event_id"] == 2
 
 
 def test_save_is_announced_before_snapshot_and_restart_preserves_retry_order(

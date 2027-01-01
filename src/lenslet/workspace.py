@@ -105,6 +105,14 @@ class Workspace:
     views_override: Path | None = None
     is_temp: bool = False
 
+    def __post_init__(self) -> None:
+        # A notebook can change its working directory while a gallery is
+        # open. Labels, views, locks and caches must stay together.
+        if self.root is not None:
+            self.root = self.root.absolute()
+        if self.views_override is not None:
+            self.views_override = self.views_override.absolute()
+
     @staticmethod
     def temp_root() -> Path:
         return Path(tempfile.gettempdir()) / "lenslet"
@@ -124,7 +132,7 @@ class Workspace:
         return self.is_temp
 
     @classmethod
-    def for_dataset(cls, dataset_root: str | None, can_write: bool) -> "Workspace":
+    def for_dataset(cls, dataset_root: str | Path | None, can_write: bool) -> "Workspace":
         if not dataset_root:
             return cls(root=None, can_write=False)
         return cls(root=Path(dataset_root) / ".lenslet", can_write=can_write)
@@ -285,7 +293,7 @@ class Workspace:
             return
         log = LabelLog(self)
         try:
-            log.append([(event, encode_label_event(event)) for event in payloads])
+            log.append([encode_label_event(event) for event in payloads])
             log.sync()
         finally:
             log.close()
@@ -450,15 +458,11 @@ class LabelLog:
             self._check_tail = True
         return self._handle
 
-    def append(self, entries: list[tuple[dict[str, Any], bytes]]) -> None:
+    def append(self, lines: list[bytes]) -> None:
         handle = self._open()
-        lines = [line for _, line in entries]
         start = 0
         if self._check_tail:
-            boundary = _truncate_partial_labels_log_tail(handle)
-            start = _matching_labels_log_batch_prefix(
-                handle, boundary, [event for event, _ in entries], lines,
-            )
+            start = _matching_labels_log_batch_prefix(handle, lines)
         # A failed write can leave some complete lines and a partial last
         # one. Only recheck the tail on open and after such a failure.
         self._check_tail = True
@@ -515,97 +519,54 @@ def _append_label_bytes(handle: BinaryIO, payload: bytes) -> None:
         raise OSError("incomplete annotation log write")
 
 
-def _truncate_partial_labels_log_tail(handle: BinaryIO) -> int:
-    handle.seek(0, os.SEEK_END)
-    end = handle.tell()
-    if end == 0:
-        return 0
-    handle.seek(end - 1)
-    if handle.read(1) == b"\n":
-        return end
-
-    cursor = end
-    while cursor > 0:
-        chunk_start = max(0, cursor - 64 * 1024)
-        handle.seek(chunk_start)
-        chunk = handle.read(cursor - chunk_start)
-        newline = chunk.rfind(b"\n")
+def _line_boundary(handle: BinaryIO, end: int) -> int:
+    """Find the last complete record ending at or before a byte offset."""
+    while end > 0:
+        start = max(0, end - 64 * 1024)
+        handle.seek(start)
+        newline = handle.read(end - start).rfind(b"\n")
         if newline >= 0:
-            boundary = chunk_start + newline + 1
-            handle.truncate(boundary)
-            return boundary
-        cursor = chunk_start
-    handle.truncate(0)
+            return start + newline + 1
+        end = start
     return 0
 
 
-def _matching_labels_log_batch_prefix(
-    handle: BinaryIO,
-    boundary: int,
-    payloads: list[dict[str, Any]],
-    encoded_lines: list[bytes],
-) -> int:
-    if boundary == 0:
+def _matching_labels_log_batch_prefix(handle: BinaryIO, lines: list[bytes]) -> int:
+    end = handle.seek(0, os.SEEK_END)
+    boundary = _line_boundary(handle, end)
+    if boundary < end:
+        handle.truncate(boundary)
+    if not boundary or not lines:
         return 0
-    tail_size = min(boundary, sum(len(line) for line in encoded_lines))
-    tail_start = boundary - tail_size
-    handle.seek(tail_start)
-    tail = handle.read(tail_size)
-    if tail_start > 0:
-        handle.seek(tail_start - 1)
-        if handle.read(1) != b"\n":
-            newline = tail.find(b"\n")
-            tail = tail[newline + 1 :] if newline >= 0 else b""
-    tail_lines = [line for line in tail.splitlines() if line]
-    expected_lines = [line.removesuffix(b"\n") for line in encoded_lines]
-    max_prefix = min(len(payloads), len(tail_lines))
-    for prefix_length in range(max_prefix, 0, -1):
-        # Each event has a unique ID. Skip non-matches before copying
-        # thousands of lines for every possible overlap on a fresh batch.
-        if tail_lines[-prefix_length] != expected_lines[0]:
-            continue
-        if tail_lines[-prefix_length:] == expected_lines[:prefix_length]:
-            _validate_labels_log_retry_identities(
-                tail_lines,
-                payloads,
-                prefix_length,
-            )
-            return prefix_length
-    _validate_labels_log_retry_identities(tail_lines, payloads, 0)
-    return 0
+
+    # A retry can overlap at most one batch. Include the complete record
+    # straddling the start, even if its old note was longer than the new one.
+    start = _line_boundary(handle, boundary - sum(map(len, lines)))
+    handle.seek(start)
+    tail = handle.read(boundary - start).splitlines(keepends=True)
+    for count in range(min(len(lines), len(tail)), 0, -1):
+        if tail[-count] == lines[0] and tail[-count:] == lines[:count]:
+            break
+    else:
+        count = 0
+
+    # The matching suffix is byte-for-byte identical. Any other occurrence
+    # of an incoming identity is a conflict. Decode one record at a time.
+    if len(tail) > count:
+        expected = set(map(_label_event_identity, lines))
+        expected.discard(None)
+        for line in tail[:len(tail) - count]:
+            if _label_event_identity(line) in expected:
+                raise RuntimeError("labels log retry identity conflicts with the durable tail")
+    return count
 
 
-def _validate_labels_log_retry_identities(
-    tail_lines: list[bytes],
-    payloads: list[dict[str, Any]],
-    matching_prefix: int,
-) -> None:
-    expected = {
-        identity: payload
-        for payload in payloads
-        if (identity := _label_event_identity(payload)) is not None
-    }
-    matched = {
-        identity
-        for payload in payloads[:matching_prefix]
-        if (identity := _label_event_identity(payload)) is not None
-    }
-    for raw in tail_lines:
-        try:
-            existing = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            continue
-        if not isinstance(existing, dict):
-            continue
-        identity = _label_event_identity(existing)
-        if identity not in expected:
-            continue
-        if identity not in matched or existing != expected[identity]:
-            raise RuntimeError("labels log retry identity conflicts with the durable tail")
-
-
-def _label_event_identity(payload: dict[str, Any]) -> tuple[str, int] | None:
-    accepted = payload.get("accepted_event")
+def _label_event_identity(line: bytes) -> tuple[str, int] | None:
+    try:
+        payload = json.loads(line)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    accepted = payload.get("accepted_event") if isinstance(payload, dict) else None
     if not isinstance(accepted, dict):
         return None
     boot_epoch = accepted.get("boot_epoch")

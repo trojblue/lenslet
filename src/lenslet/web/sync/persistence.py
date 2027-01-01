@@ -12,10 +12,11 @@ from uuid import uuid4
 
 from ...storage.base import SidecarInventoryStorage
 from ...workspace import LabelLog, Workspace, encode_label_event
-from .events import EventBroker, IdempotencyCache
+from .events import EventBroker, IdempotencyCache, MutationResult
 from .labels import (
     LabelPersistenceError,
     LoadedLabelState,
+    PersistedSidecarRecord,
     SnapshotWriter,
     coerce_durable_mutation_result,
     load_label_state,
@@ -75,7 +76,11 @@ class LabelPersistenceStatus(TypedDict):
 
 @dataclass(slots=True)
 class _PendingLabelEvent:
-    event: dict[str, object]
+    event_id: int
+    path: str
+    sidecar: PersistedSidecarRecord
+    mutation_id: str
+    result: MutationResult
     accepted_at: float
     line: bytes
     ready: bool = False
@@ -172,7 +177,12 @@ class LabelWriteBuffer:
         self._max_pending_bytes = max_pending_bytes
         self._boot_epoch = uuid4().hex
         self.restored_watermarks: tuple[AcceptedEventIdentity, ...] = ()
-        self._condition = threading.Condition()
+        # The queue has three independent waiters. A request only needs to
+        # wake the appender. Completing an append only wakes HTTP requests.
+        self._queue_lock = threading.RLock()
+        self._progress = threading.Condition(self._queue_lock)
+        self._append_work = threading.Condition(self._queue_lock)
+        self._sync_schedule = threading.Condition(self._queue_lock)
         self._flush_lock = threading.Lock()
         self._pending: deque[_PendingLabelEvent] = deque()
         self._pending_bytes = 0
@@ -204,7 +214,7 @@ class LabelWriteBuffer:
     def start(self) -> None:
         if not self._background or not self._workspace.can_write:
             return
-        with self._condition:
+        with self._queue_lock:
             if self._stopping:
                 raise LabelPersistenceError("label writer is closed")
             if self._thread is not None and self._thread.is_alive():
@@ -220,7 +230,7 @@ class LabelWriteBuffer:
             raise LabelPersistenceError(f"failed to start {name}") from exc
         return thread
 
-    def accept(self, event: dict[str, object]) -> AcceptedEventIdentity:
+    def accept(self, event: dict[str, object]) -> None:
         self.start()
         line = encode_label_event(event)
         event_id = event.get("id")
@@ -229,7 +239,17 @@ class LabelWriteBuffer:
             raise TypeError("label event requires an integer id and accepted_event")
         if accepted.get("boot_epoch") != self._boot_epoch or accepted.get("event_id") != event_id:
             raise ValueError("label event identity does not match the active writer epoch")
-        with self._condition:
+        # Prepare each checkpoint entry alongside its journal line, avoiding
+        # a burst of conversion work when a large batch finishes syncing.
+        path = event.get("path")
+        mutation_id = event.get("mutation_id")
+        sidecar = persistable_sidecar(event)
+        result = coerce_durable_mutation_result(event.get("mutation_result"))
+        if not isinstance(path, str) or sidecar["version"] <= 1:
+            raise ValueError("a label edit requires a path and an updated revision")
+        if not isinstance(mutation_id, str) or result is None:
+            raise ValueError("a label edit requires a retry result")
+        with self._queue_lock:
             if self._stopping:
                 raise LabelPersistenceError("label writer is closed")
             if not self._workspace.can_write:
@@ -244,38 +264,43 @@ class LabelWriteBuffer:
                 raise LabelPersistenceError("label persistence byte capacity is full")
             self._pending.append(
                 _PendingLabelEvent(
-                    event=dict(event),
+                    event_id=event_id,
+                    path=path,
+                    sidecar=sidecar,
+                    mutation_id=mutation_id,
+                    result=result,
                     accepted_at=self._clock(),
                     line=line,
                 )
             )
             self._pending_bytes += len(line)
-            self._condition.notify_all()
-        return {"boot_epoch": self._boot_epoch, "event_id": event_id}
 
     def mark_ready(self, event_id: int) -> None:
-        with self._condition:
+        with self._queue_lock:
             pending = self._pending_event(event_id)
             if pending is None:
                 raise RuntimeError(f"label event {event_id} is not pending")
             pending.ready = True
-            self._condition.notify_all()
+            # Only a new head can bring the next sync forward. Later edits
+            # can extend idle time, which the worker rechecks on waking.
+            if pending is self._pending[0]:
+                self._sync_schedule.notify()
 
     def cancel(self, event_id: int) -> None:
-        with self._condition:
+        with self._queue_lock:
             for pending in self._pending:
-                if pending.event.get("id") != event_id:
+                if pending.event_id != event_id:
                     continue
                 if pending.ready:
                     raise RuntimeError("cannot cancel a committed label event")
                 self._pending.remove(pending)
                 self._pending_bytes -= len(pending.line)
-                self._condition.notify_all()
+                self._sync_schedule.notify()
                 return
 
     def append_pending(self) -> None:
         """Make committed edits survive process exit before a pending reply."""
-        with self._condition:
+        with self._queue_lock:
             if self._failure is not None or self._stopping:
                 raise LabelPersistenceError("label persistence unavailable")
             target = next((item for item in reversed(self._pending) if item.ready), None)
@@ -284,10 +309,10 @@ class LabelWriteBuffer:
             if self._append_thread is None:
                 self._append_thread = self._start_worker(self._run_appender, "lenslet-label-append")
             self._append_requested = True
-            self._condition.notify_all()
+            self._append_work.notify()
             # Opening or writing a file can stall on a remote mount. Keep
             # the record for recovery but bound the HTTP worker's wait.
-            if self._condition.wait_for(
+            if self._progress.wait_for(
                 lambda: target.appended or self._failure is not None or self._stopping,
                 timeout=self._io_margin_seconds,
             ):
@@ -304,20 +329,20 @@ class LabelWriteBuffer:
         # One writer for all waiters. Use the existing bounded queue so a
         # stalled append cannot spawn more threads or accumulate jobs.
         while True:
-            with self._condition:
-                self._condition.wait_for(lambda: self._append_requested or self._stopping)
+            with self._queue_lock:
+                self._append_work.wait_for(lambda: self._append_requested or self._stopping)
                 if self._stopping:
                     return
                 self._append_requested = False
             with self._log.append_lock:
-                with self._condition:
+                with self._queue_lock:
                     if self._failure is not None or self._stopping:
                         continue
                 try:
                     self._append_ready_locked()
                     continue
                 except _STORAGE_ERRORS as exc:
-                    with self._condition:
+                    with self._queue_lock:
                         self._record_failure_locked(exc)
                         status = self._status_locked(self._clock())
             self._emit_status(status)
@@ -327,7 +352,7 @@ class LabelWriteBuffer:
         # Work backwards to the first appended line, keeping only the ready
         # prefix. A concurrent request can still be preparing its commit.
         pending: list[_PendingLabelEvent] = []
-        with self._condition:
+        with self._queue_lock:
             for item in reversed(self._pending):
                 if item.appended and not recovering:
                     break
@@ -336,26 +361,25 @@ class LabelWriteBuffer:
                 else:
                     pending.clear()
         if pending:
-            self._log.append([(item.event, item.line) for item in reversed(pending)])
-            with self._condition:
+            self._log.append([item.line for item in reversed(pending)])
+            with self._queue_lock:
                 for item in pending:
                     item.appended = True
-                self._condition.notify_all()
+                self._progress.notify_all()
 
     def status(self) -> LabelPersistenceStatus:
-        with self._condition:
+        with self._queue_lock:
             return self._status_locked(self._clock())
 
     def pause_admission(self, reason: str) -> None:
-        with self._condition:
+        with self._queue_lock:
             if self._admission_pause is not None:
                 raise LabelPersistenceError(self._admission_pause)
             self._admission_pause = reason
 
     def resume_admission(self) -> None:
-        with self._condition:
+        with self._queue_lock:
             self._admission_pause = None
-            self._condition.notify_all()
 
     def publish_status(self) -> None:
         self._emit_status(self.status())
@@ -386,7 +410,7 @@ class LabelWriteBuffer:
             attempts += 1
             if attempts > retries:
                 raise LabelPersistenceError(self.status()["error"] or "failed to flush label updates")
-        with self._condition:
+        with self._queue_lock:
             if self._pending:
                 raise LabelPersistenceError("cannot flush an uncommitted label reservation")
         if self._snapshot_pending:
@@ -403,17 +427,19 @@ class LabelWriteBuffer:
     def _pending_lines(self) -> list[bytes] | None:
         # Called with the flush and append locks held. Only complete appends
         # can be present after the snapshot's durable watermark.
-        with self._condition:
+        with self._queue_lock:
             if self._failure is not None:
                 return None
             return [item.line for item in self._pending if item.appended]
 
     def close(self) -> None:
-        with self._condition:
+        with self._queue_lock:
             if self._stopping:
                 return
             self._stopping = True
-            self._condition.notify_all()
+            self._append_work.notify()
+            self._sync_schedule.notify()
+            self._progress.notify_all()
             threads = self._thread, self._append_thread
         try:
             with self._flush_lock:
@@ -433,15 +459,12 @@ class LabelWriteBuffer:
 
     def _run(self) -> None:
         while True:
-            with self._condition:
+            with self._queue_lock:
                 if self._stopping:
                     return
                 wait_seconds = self._wait_seconds_locked(self._clock())
-                if wait_seconds is None:
-                    self._condition.wait()
-                    continue
-                if wait_seconds > 0:
-                    self._condition.wait(timeout=wait_seconds)
+                if wait_seconds != 0:
+                    self._sync_schedule.wait(timeout=wait_seconds)
                     continue
             self.flush_due()
 
@@ -458,7 +481,7 @@ class LabelWriteBuffer:
         return max(0.0, due_at - now)
 
     def _ready_batch(self, now: float, *, force: bool) -> tuple[_PendingLabelEvent, ...]:
-        with self._condition:
+        with self._queue_lock:
             # Recheck the same schedule after waking. Another edit can reset
             # the idle timer while we wait for a previous flush to finish.
             if not force and self._wait_seconds_locked(now) != 0:
@@ -483,13 +506,12 @@ class LabelWriteBuffer:
             self._log.sync()
         except _STORAGE_ERRORS as exc:
             watchdog.cancel()
-            with self._condition:
+            with self._queue_lock:
                 if self._active_flush_attempt is attempt:
                     self._active_flush_attempt = None
                 if not attempt.deadline_breached:
                     self._record_failure_locked(exc)
                 status = self._status_locked(self._clock())
-                self._condition.notify_all()
             self._emit_status(status)
             return False
 
@@ -506,30 +528,29 @@ class LabelWriteBuffer:
             )
         ):
             self._mark_deadline_breach(attempt)
-        with self._condition:
+        with self._queue_lock:
             self._active_flush_attempt = None
             if attempt.deadline_breached:
                 self._next_retry_at = completed_at + self._retry_seconds
-                self._condition.notify_all()
+                self._sync_schedule.notify()
                 return False
 
         # Only the flush lock owns the durable dictionaries. Requests can
         # keep admitting edits while a large batch updates the retry cache.
-        for item in batch:
-            self._apply_durable_event(item.event)
-        with self._condition:
+        self._apply_durable_batch(batch)
+        with self._queue_lock:
             for expected in batch:
                 current = self._pending.popleft()
                 if current is not expected:
                     raise RuntimeError("label persistence queue order changed during flush")
                 self._pending_bytes -= len(current.line)
-            self._durable_event_id = int(batch[-1].event["id"])
+            self._durable_event_id = batch[-1].event_id
             # A later append can fail while this earlier fsync is in flight.
             if not self._pending or self._failure_total == attempt.failure_total:
                 self._failure = None
                 self._next_retry_at = 0.0
             status = self._status_locked(completed_at)
-            self._condition.notify_all()
+            self._sync_schedule.notify()
         self._emit_status(status)
         self._write_snapshot()
         return True
@@ -538,14 +559,15 @@ class LabelWriteBuffer:
         self._failure = str(exc) or type(exc).__name__
         self._failure_total += 1
         self._next_retry_at = self._clock() + self._retry_seconds
-        self._condition.notify_all()
+        self._sync_schedule.notify()
+        self._progress.notify_all()
 
     def _begin_flush_attempt(
         self,
         batch: tuple[_PendingLabelEvent, ...],
         started_at: float,
     ) -> tuple[_FlushAttempt, threading.Timer]:
-        with self._condition:
+        with self._queue_lock:
             recovering = self._failure is not None
             self._flush_attempt_sequence += 1
             attempt = _FlushAttempt(self._flush_attempt_sequence, recovering, self._failure_total)
@@ -567,7 +589,7 @@ class LabelWriteBuffer:
         return attempt, watchdog
 
     def _mark_deadline_breach(self, attempt: _FlushAttempt) -> None:
-        with self._condition:
+        with self._queue_lock:
             if self._active_flush_attempt is not attempt or attempt.deadline_breached:
                 return
             attempt.deadline_breached = True
@@ -576,33 +598,22 @@ class LabelWriteBuffer:
             self._failure = "label persistence deadline exceeded"
             self._next_retry_at = self._clock() + self._retry_seconds
             status = self._status_locked(self._clock())
-            self._condition.notify_all()
+            self._progress.notify_all()
         self._emit_status(status)
 
-    def _apply_durable_event(self, event: Mapping[str, object]) -> None:
-        path = event.get("path")
-        if isinstance(path, str):
-            sidecar = dict(event)
-            if should_persist_sidecar(sidecar):
-                self._durable_items[path] = persistable_sidecar(sidecar)
-            else:
-                self._durable_items.pop(path, None)
-        mutation_id = event.get("mutation_id")
-        mutation_result = coerce_durable_mutation_result(event.get("mutation_result"))
-        if isinstance(mutation_id, str) and mutation_result is not None:
-            self._durable_mutations[mutation_id] = mutation_result
-            self._idempotency_cache.set(
-                mutation_id,
-                mutation_result["status"],
-                mutation_result["payload"],
-                fingerprint=mutation_result["fingerprint"],
-            )
-            while len(self._durable_mutations) > MAX_PENDING_EVENTS:
-                self._durable_mutations.popitem(last=False)
+    def _apply_durable_batch(self, batch: tuple[_PendingLabelEvent, ...]) -> None:
+        mutations: dict[str, MutationResult] = {}
+        for item in batch:
+            self._durable_items[item.path] = item.sidecar
+            mutations[item.mutation_id] = item.result
+        self._durable_mutations.update(mutations)
+        while len(self._durable_mutations) > MAX_PENDING_EVENTS:
+            self._durable_mutations.popitem(last=False)
+        self._idempotency_cache.seed(mutations)
 
     def _pending_event(self, event_id: int) -> _PendingLabelEvent | None:
         for pending in reversed(self._pending):
-            if pending.event.get("id") == event_id:
+            if pending.event_id == event_id:
                 return pending
         return None
 

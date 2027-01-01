@@ -1,3 +1,4 @@
+from contextlib import chdir
 from pathlib import Path
 
 from lenslet.workspace import Workspace
@@ -34,7 +35,8 @@ def test_parquet_workspace_uses_sidecar_persistence_contract(tmp_path: Path) -> 
     parquet_path = tmp_path / "outputs" / "items.parquet"
     parquet_path.parent.mkdir(parents=True, exist_ok=True)
     parquet_path.write_text("placeholder", encoding="utf-8")
-    workspace = Workspace.for_parquet(parquet_path, can_write=True)
+    with chdir(parquet_path.parent):
+        workspace = Workspace.for_parquet(parquet_path.name, can_write=True)
     payload = _views_payload("table-view")
 
     workspace.write_views(payload)

@@ -74,6 +74,25 @@ def test_workspace_labels_snapshot_round_trip(workspace: Workspace) -> None:
     assert workspace.read_labels_snapshot() == payload
 
 
+def test_log_retry_checks_the_whole_record_across_a_partial_write(workspace: Workspace) -> None:
+    def event(index: int, note: str) -> dict:
+        return {"id": index, "notes": note, "accepted_event": {"boot_epoch": "a", "event_id": index}}
+
+    first = event(1, "first")
+    long_note = event(2, "long" * 20_000)
+    last = event(3, "last")
+    workspace.append_labels_log_batch([first, long_note])
+    with workspace.labels_log_path().open("ab") as stream:
+        stream.write(b'{"id":3,"notes":')
+
+    with pytest.raises(RuntimeError, match="retry identity"):
+        workspace.append_labels_log_batch([event(2, "short"), last])
+    workspace.append_labels_log_batch([long_note, last])
+    with pytest.raises(RuntimeError, match="retry identity"):
+        workspace.append_labels_log(event(3, "different and longer"))
+    assert workspace.read_labels_log() == [first, long_note, last]
+
+
 def test_workspace_labels_log_compaction_keeps_newer_entries(workspace: Workspace) -> None:
     workspace.append_labels_log({"id": 1, "path": "/shots/first.jpg", "version": 2})
     workspace.append_labels_log({"id": 2, "path": "/shots/second.jpg", "version": 4})

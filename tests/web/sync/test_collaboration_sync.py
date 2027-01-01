@@ -25,6 +25,7 @@ from lenslet.server import (
 from lenslet.web.app.shared import runtime_for_workspace
 from lenslet.web.auth import (
     READ_ONLY_MUTATION_POLICY,
+    SESSION_COOKIE_NAME,
     MutationPolicy,
     mutation_denial_payload,
     trusted_local_mutation_policy,
@@ -154,6 +155,37 @@ async def test_read_only_workspace_rejects_view_mutations(
         response = await client.put("/views", json=payload)
         assert response.status_code == 403
         assert response.json() == mutation_denial_payload(READ_ONLY_MUTATION_POLICY)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["encode", "store"])
+async def test_rejected_write_does_not_block_the_next_review_event(
+    sample_app: FastAPI, edit_client: AsyncClient, monkeypatch: MonkeyPatch, failure: str,
+) -> None:
+    context = get_app_context(sample_app)
+    before = (await edit_client.get(ITEM_URL)).json()
+
+    def fail(*args: object) -> None:
+        raise ValueError("cannot prepare the annotation")
+
+    with monkeypatch.context() as patch:
+        if failure == "encode":
+            patch.setattr("lenslet.web.sync.persistence.encode_label_event", fail)
+        else:
+            patch.setattr(type(context.storage), "set_sidecar", fail)
+        with pytest.raises(ValueError, match="cannot prepare"):
+            await _patch(edit_client, "recover", before["version"], set_notes="one note")
+
+    assert context.runtime.label_writer.status()["pending_count"] == 0
+    assert (await edit_client.get(ITEM_URL)).json() == before
+    result = await _patch(edit_client, "recover", before["version"], set_notes="one note")
+    updates = [e for e in context.runtime.broker.replay(0) if e["event"] == "item-updated"]
+    assert len(updates) == 1
+    assert updates[0]["id"] == result["accepted_event"]["event_id"]
+    event = updates[0]["data"]
+    assert event["mutation_id"] == "recover" and event["changed_fields"] == ["notes"]
+    assert event["updated_by"] == result["sidecar"]["updated_by"]
+    assert event["version"] == before["version"] + 1 and event["notes"] == "one note"
 
 
 @pytest.mark.anyio
@@ -292,9 +324,13 @@ async def test_two_reviewers_can_retry_disjoint_edits_and_reopen_the_result(tmp_
         stale = next(i for i, reply in enumerate(replies) if reply.status_code == 409)
         current = replies[stale].json()["current"]
         assert current == replies[1 - stale].json()["sidecar"]
+        actors = [f"session:{client.cookies[SESSION_COOKIE_NAME][:8]}" for client in clients]
+        assert actors[0] != actors[1]
+        assert current["updated_by"] == actors[1 - stale]
         result = await _patch(clients[stale], "retry", current["version"], **edits[stale])
         final = result["sidecar"]
         assert (final["version"], final["notes"], final["star"]) == (3, "Check the crop", 4)
+        assert final["updated_by"] == actors[stale]
         # Fetching a fresh revision alone cannot authorize overwriting a changed field.
         conflict = await _patch(first, "other-note", 3, status=409, before={"notes": ""}, set_notes="Replace")
         assert conflict["current"] == final
@@ -302,6 +338,7 @@ async def test_two_reviewers_can_retry_disjoint_edits_and_reopen_the_result(tmp_
     async with local_client(_trusted_app(tmp_path)) as reopened:
         assert (await reopened.get(ITEM_URL)).json() == final
         replay = await _patch(reopened, "retry", current["version"], **edits[stale])
+        assert replay["sidecar"] == final
         assert replay["accepted_event"] == result["accepted_event"]
         assert replay["persistence"] == "saved"
 
@@ -509,7 +546,7 @@ def test_failed_setup_or_workspace_switch_does_not_keep_the_writer_lock(
     with TestClient(app, base_url=LOCAL_ORIGIN):
         with pytest.raises(ValueError, match="Thumbnail disk budget"):
             runtime_for_workspace(
-                app, context.runtime, replacement, context.storage, thumb_cache_mib=-1,
+                context.runtime, replacement, context.storage, thumb_cache_mib=-1,
             )
 
         def fail_start(_writer: object) -> None:
@@ -518,7 +555,7 @@ def test_failed_setup_or_workspace_switch_does_not_keep_the_writer_lock(
         monkeypatch.setattr(type(context.runtime.label_writer), "start", fail_start)
         with pytest.raises(RuntimeError, match="worker unavailable"):
             runtime_for_workspace(
-                app, context.runtime, replacement, context.storage, thumb_cache_mib=0,
+                context.runtime, replacement, context.storage, thumb_cache_mib=0,
             )
         with replacement.acquire_labels_lock() as handle:
             assert not handle.closed
@@ -718,7 +755,7 @@ async def test_stalled_append_bounds_the_reply_and_retains_the_edit(
     entered, release = threading.Event(), threading.Event()
     append = writer._log.append
 
-    def stall(entries: list[tuple[dict, bytes]]) -> None:
+    def stall(entries: list[bytes]) -> None:
         entered.set()
         assert release.wait(timeout=2.0)
         append(entries)
@@ -756,7 +793,7 @@ async def test_label_log_append_failure_surfaces_failure_and_rejects_followup(
     writer = context.runtime.label_writer
     append = writer._log.append
 
-    def fail_append(_entries: list[tuple[dict, bytes]]) -> None:
+    def fail_append(_entries: list[bytes]) -> None:
         raise OSError("disk full")
 
     monkeypatch.setattr(writer._log, "append", fail_append)

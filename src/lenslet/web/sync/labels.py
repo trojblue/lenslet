@@ -11,7 +11,7 @@ from ...storage.base import SidecarInventoryStorage, SidecarState
 from ...storage.sidecar_state import ensure_sidecar_fields
 from ...workspace import LabelLog, Workspace, WorkspaceReadResult
 from ..paths import canonical_path
-from .events import IdempotencyPayload
+from .events import MutationResult
 
 
 class LabelPersistenceError(RuntimeError):
@@ -31,24 +31,18 @@ class PersistedSidecarRecord(_PersistedSidecarRecordRequired, total=False):
     metrics: dict[str, float]
 
 
-class PersistedMutationResult(TypedDict):
-    status: int
-    payload: IdempotencyPayload
-    fingerprint: str | None
-
-
 class LabelsSnapshotPayload(TypedDict):
     version: int
     last_event_id: int
     items: dict[str, PersistedSidecarRecord]
-    mutations: dict[str, PersistedMutationResult]
+    mutations: dict[str, MutationResult]
 
 
 @dataclass(frozen=True, slots=True)
 class LoadedLabelState:
     last_event_id: int
     items: dict[str, PersistedSidecarRecord]
-    mutations: dict[str, PersistedMutationResult]
+    mutations: dict[str, MutationResult]
 
 
 class SnapshotWriter:
@@ -69,7 +63,7 @@ class SnapshotWriter:
     def maybe_write(
         self,
         items: dict[str, PersistedSidecarRecord],
-        mutations: dict[str, PersistedMutationResult],
+        mutations: dict[str, MutationResult],
         last_event_id: int,
         *,
         pending_lines: Callable[[], list[bytes] | None],
@@ -97,22 +91,6 @@ class SnapshotWriter:
             print(f"[lenslet] Warning: failed to write labels snapshot: {exc}")
             return False
         return True
-
-
-def persistable_sidecar(sidecar: SidecarState) -> PersistedSidecarRecord:
-    sidecar = ensure_sidecar_fields(sidecar)
-    payload: PersistedSidecarRecord = {
-        "tags": _coerce_tags(sidecar.get("tags")),
-        "notes": sidecar.get("notes", ""),
-        "star": sidecar.get("star"),
-        "version": sidecar.get("version", 1),
-        "updated_at": sidecar.get("updated_at", ""),
-        "updated_by": sidecar.get("updated_by", "server"),
-    }
-    metrics = _coerce_metrics(sidecar.get("metrics")) if "metrics" in sidecar else None
-    if metrics is not None:
-        payload["metrics"] = metrics
-    return payload
 
 
 def should_persist_sidecar(sidecar: SidecarState) -> bool:
@@ -176,7 +154,7 @@ def _coerce_metrics(value: object) -> dict[str, float] | None:
     return metrics
 
 
-def _coerce_persisted_record(record: Mapping[str, object]) -> PersistedSidecarRecord:
+def persistable_sidecar(record: Mapping[str, object]) -> PersistedSidecarRecord:
     payload: PersistedSidecarRecord = {
         "tags": _coerce_tags(record.get("tags")),
         "notes": record.get("notes") if isinstance(record.get("notes"), str) else "",
@@ -193,7 +171,7 @@ def _coerce_persisted_record(record: Mapping[str, object]) -> PersistedSidecarRe
     return payload
 
 
-def coerce_durable_mutation_result(value: object) -> PersistedMutationResult | None:
+def coerce_durable_mutation_result(value: object) -> MutationResult | None:
     if not isinstance(value, Mapping):
         return None
     status = value.get("status")
@@ -205,7 +183,7 @@ def coerce_durable_mutation_result(value: object) -> PersistedMutationResult | N
     accepted_event = durable_payload.get("accepted_event")
     if isinstance(accepted_event, dict):
         durable_payload["persistence"] = "saved"
-        durable_payload["durable_watermark"] = dict(accepted_event)
+        durable_payload["durable_watermark"] = accepted_event
     return {
         "status": status,
         "payload": durable_payload,
@@ -217,7 +195,7 @@ def load_label_state(storage: SidecarInventoryStorage, workspace: Workspace) -> 
     max_event_id = 0
     last_snapshot_id = 0
     durable_items: dict[str, PersistedSidecarRecord] = {}
-    durable_mutations: dict[str, PersistedMutationResult] = {}
+    durable_mutations: dict[str, MutationResult] = {}
     # A read-only app may open while the writer compacts. The writer
     # installs the snapshot before trimming the log, so read in reverse
     # order to avoid pairing an old snapshot with a newly trimmed log.
@@ -236,7 +214,7 @@ def load_label_state(storage: SidecarInventoryStorage, workspace: Workspace) -> 
             for raw_path, record in items.items():
                 path = canonical_path(raw_path if isinstance(raw_path, str) else None)
                 if isinstance(record, Mapping):
-                    durable_items[path] = _coerce_persisted_record(record)
+                    durable_items[path] = persistable_sidecar(record)
         mutations = snapshot.get("mutations", {})
         if isinstance(mutations, dict):
             for key, value in mutations.items():
@@ -257,7 +235,7 @@ def load_label_state(storage: SidecarInventoryStorage, workspace: Workspace) -> 
         # in the stream. A path's revision can restart after a source refresh.
         version = entry.get("version")
         if path and isinstance(version, int) and version > 1:
-            durable_items[path] = _coerce_persisted_record(entry)
+            durable_items[path] = persistable_sidecar(entry)
         mutation_id = entry.get("mutation_id")
         mutation_result = coerce_durable_mutation_result(entry.get("mutation_result"))
         if isinstance(mutation_id, str) and mutation_result is not None:

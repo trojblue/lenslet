@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
-from functools import partial
 from typing import Annotated, Callable
 from uuid import uuid4
 
@@ -30,7 +28,8 @@ from ..models import (
     BrowseItemPayload,
 )
 from ..permissions import deny_if_mutation_forbidden
-from ..record_update import RecordUpdateFn, RecordUpdateResult, commit_update
+from ..record_update import ANNOTATION_FIELDS, commit_update
+from ..runtime import AppRuntime
 from ..request_headers import parse_if_match
 from ..responses import error_response, error_response_models
 from ..sidecars import apply_patch_to_sidecar
@@ -41,27 +40,6 @@ from ..sync.labels import LabelPersistenceError
 from ...storage.base import ItemRouteStorage, SidecarState
 from ...storage.sidecar_state import copy_sidecar_state, ensure_sidecar_fields
 from ...diagnostics import mark_request_handler_started, request_phase
-
-_ANNOTATION_FIELDS = ("star", "notes", "tags")
-
-
-@dataclass(frozen=True, slots=True)
-class PatchApplicationResult:
-    status: int
-    payload: IdempotencyPayload
-    update: RecordUpdateResult | None = None
-
-    @property
-    def event_id(self) -> int | None:
-        return self.update.event_id if self.update is not None else None
-
-
-def _changed_sidecar_fields(before: SidecarState, after: SidecarState) -> tuple[str, ...]:
-    return tuple(
-        field
-        for field in _ANNOTATION_FIELDS
-        if before.get(field) != after.get(field)
-    )
 
 
 def _label_persistence_error_response() -> JSONResponse:
@@ -163,50 +141,36 @@ def _patch_fingerprint(path: str, column: str | None, version: int, body: Sideca
 
 
 def _apply_sidecar_patch(
+    runtime: AppRuntime,
     storage: ItemRouteStorage,
     path: str,
     body: SidecarPatch,
     expected_version: int,
     updated_by: str,
-    record_update: RecordUpdateFn,
     *,
-    mutation_id: str | None = None,
-    mutation_fingerprint: str | None = None,
-) -> PatchApplicationResult:
-    current_sidecar_state = ensure_sidecar_fields(copy_sidecar_state(storage.get_sidecar_readonly(path)))
-    if conflict := _version_conflict(storage, path, current_sidecar_state, expected_version, body):
-        return PatchApplicationResult(409, conflict)
+    mutation_id: str,
+    fingerprint: str,
+) -> tuple[int, IdempotencyPayload]:
+    previous = ensure_sidecar_fields(copy_sidecar_state(storage.get_sidecar_readonly(path)))
+    if conflict := _version_conflict(storage, path, previous, expected_version, body):
+        return 409, conflict
 
-    next_sidecar_state = copy_sidecar_state(current_sidecar_state)
-    updated = apply_patch_to_sidecar(next_sidecar_state, body)
-    if not updated:
-        payload = build_sidecar_from_state(storage, path, current_sidecar_state).model_dump()
-        return PatchApplicationResult(200, payload)
+    updated = copy_sidecar_state(previous)
+    if not apply_patch_to_sidecar(updated, body):
+        return 200, {
+            "sidecar": build_sidecar_from_state(storage, path, previous).model_dump(),
+            "mutation_id": mutation_id,
+            "persistence": "pending",
+        }
 
-    next_sidecar_state["version"] = next_sidecar_state.get("version", 1) + 1
-    next_sidecar_state["updated_at"] = now_iso()
-    next_sidecar_state["updated_by"] = updated_by
-    sidecar_snapshot = copy_sidecar_state(next_sidecar_state)
-    sidecar_payload = build_sidecar_from_state(storage, path, sidecar_snapshot).model_dump()
-    update = record_update(
-        path,
-        sidecar_snapshot,
-        "item-updated",
-        lambda: storage.set_sidecar(path, copy_sidecar_state(sidecar_snapshot)),
-        mutation_id=mutation_id,
-        mutation_fingerprint=mutation_fingerprint,
-        changed_fields=_changed_sidecar_fields(current_sidecar_state, sidecar_snapshot),
-        mutation_sidecar_payload=sidecar_payload,
+    updated["version"] = previous["version"] + 1
+    updated["updated_at"] = now_iso()
+    updated["updated_by"] = updated_by
+    return 200, commit_update(
+        runtime, storage, path, previous, updated,
+        build_sidecar_from_state(storage, path, updated).model_dump(),
+        mutation_id=mutation_id, fingerprint=fingerprint,
     )
-    return PatchApplicationResult(200, sidecar_payload, update)
-
-
-def _patch_response(result: PatchApplicationResult, key: str) -> IdempotencyPayload:
-    if result.status != 200:
-        return result.payload
-    if result.update is not None:
-        return result.update.mutation_payload
-    return {"sidecar": result.payload, "mutation_id": key, "persistence": "pending"}
 
 
 def _resolve_noop_persistence(payload: IdempotencyPayload, writer: LabelWriteBuffer) -> IdempotencyPayload:
@@ -259,7 +223,7 @@ def register_item_routes(
     @app.put("/item", response_model=Sidecar, responses=mutation_error_responses)
     def put_item(
         path: str,
-        body: Annotated[Sidecar, Body(json_schema_extra={"required": list(_ANNOTATION_FIELDS)})],
+        body: Annotated[Sidecar, Body(json_schema_extra={"required": list(ANNOTATION_FIELDS)})],
         request: Request,
     ) -> Sidecar | JSONResponse:
         """Replace star, notes and tags together using the original version or If-Match."""
@@ -281,7 +245,7 @@ def register_item_routes(
                     previous_sidecar = storage.get_sidecar_readonly(path)
                     if conflict := _version_conflict(storage, path, previous_sidecar, expected):
                         return JSONResponse(status_code=409, content=conflict)
-                    if not body.model_fields_set.issuperset(_ANNOTATION_FIELDS):
+                    if not body.model_fields_set.issuperset(ANNOTATION_FIELDS):
                         return error_response(
                             400, "incomplete_replacement",
                             "Include star, notes and tags or use PATCH to edit individual fields",
@@ -295,14 +259,8 @@ def register_item_routes(
                     )
                     sidecar = build_sidecar_from_state(storage, path, sidecar_snapshot)
                     commit_update(
-                        runtime,
-                        path,
-                        sidecar_snapshot,
-                        "item-updated",
-                        lambda: storage.set_sidecar(path, copy_sidecar_state(sidecar_snapshot)),
-                        mutation_id=f"put:{uuid4()}",
-                        changed_fields=_changed_sidecar_fields(previous_sidecar, sidecar_snapshot),
-                        mutation_sidecar_payload=sidecar.model_dump(),
+                        runtime, storage, path, previous_sidecar, sidecar_snapshot,
+                        sidecar.model_dump(), mutation_id=f"put:{uuid4()}",
                     )
                 runtime.label_writer.append_pending()
             except LabelPersistenceError:
@@ -343,18 +301,10 @@ def register_item_routes(
                         # A recorded success remains a valid acknowledgement.
                         # Only a fresh write needs the original publication.
                         check_image_publication(storage, request)
-                        result = _apply_sidecar_patch(
-                            storage,
-                            path,
-                            body,
-                            expected,
-                            request_actor_id(request),
-                            partial(commit_update, runtime),
-                            mutation_id=idem_key,
-                            mutation_fingerprint=fingerprint,
+                        status, payload = _apply_sidecar_patch(
+                            runtime, storage, path, body, expected, request_actor_id(request),
+                            mutation_id=idem_key, fingerprint=fingerprint,
                         )
-                        status = result.status
-                        payload = _patch_response(result, idem_key)
                     payload = _resolve_noop_persistence(payload, runtime.label_writer)
                     if cached is None or payload is not cached[1]:
                         idempotency_cache.set(idem_key, status, payload, fingerprint=fingerprint)

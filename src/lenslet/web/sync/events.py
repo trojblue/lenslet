@@ -26,6 +26,12 @@ JsonValue: TypeAlias = JsonPrimitive | list["JsonValue"] | dict[str, "JsonValue"
 IdempotencyPayload: TypeAlias = dict[str, JsonValue]
 
 
+class MutationResult(TypedDict):
+    status: int
+    payload: IdempotencyPayload
+    fingerprint: str | None
+
+
 class PresenceEventData(TypedDict):
     gallery_id: str
     viewing: int
@@ -213,14 +219,12 @@ class IdempotencyCache:
         self._max_entries = max_entries
         # A durable result refreshes the original request's TTL while
         # preserving its place in the first-in eviction order.
-        self._results: OrderedDict[str, tuple[int, IdempotencyPayload, str | None]] = OrderedDict()
+        self._results: OrderedDict[str, MutationResult] = OrderedDict()
         self._updated_at: OrderedDict[str, float] = OrderedDict()
         self._lock = threading.Lock()
 
-    def _record(
-        self, key: str, status: int, payload: IdempotencyPayload, fingerprint: str | None, now: float,
-    ) -> None:
-        self._results[key] = status, payload, fingerprint
+    def _record(self, key: str, result: MutationResult, now: float) -> None:
+        self._results[key] = result
         self._updated_at[key] = now
         self._updated_at.move_to_end(key)
 
@@ -241,10 +245,9 @@ class IdempotencyCache:
             result = self._results.get(key)
             if result is None:
                 return None
-            status, payload, original = result
-            if original != fingerprint:
+            if result.get("fingerprint") != fingerprint:
                 raise IdempotencyKeyConflict
-            return status, payload
+            return result["status"], result["payload"]
 
     def set(
         self, key: str, status: int, payload: IdempotencyPayload, *, fingerprint: str | None = None,
@@ -253,14 +256,14 @@ class IdempotencyCache:
             now = monotonic()
             self._prune(now)
             existing = self._results.get(key)
-            if existing is not None and _would_regress_durable_result(existing[1], payload):
+            if existing is not None and _would_regress_durable_result(existing["payload"], payload):
                 return
-            self._record(key, status, payload, fingerprint, now)
+            self._record(key, {"status": status, "payload": payload, "fingerprint": fingerprint}, now)
             self._prune(now)
 
     def seed(
         self,
-        entries: Mapping[str, Mapping[str, object]],
+        entries: Mapping[str, MutationResult],
         *,
         replace: bool = False,
     ) -> None:
@@ -269,13 +272,12 @@ class IdempotencyCache:
             if replace:
                 self._results.clear()
                 self._updated_at.clear()
+            else:
+                self._prune(now)
+            # Both replay and the next snapshot refer to the same immutable
+            # result. Updating a request always replaces the whole record.
             for key, entry in entries.items():
-                status = entry.get("status")
-                payload = entry.get("payload")
-                fingerprint = entry.get("fingerprint")
-                if not isinstance(key, str) or not isinstance(status, int) or not isinstance(payload, dict):
-                    continue
-                self._record(key, status, dict(payload), fingerprint if isinstance(fingerprint, str) else None, now)
+                self._record(key, entry, now)
             self._prune(now)
 
 

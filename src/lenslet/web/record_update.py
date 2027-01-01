@@ -1,102 +1,62 @@
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Protocol
-
 from ..diagnostics import request_phase
-from ..storage.base import SidecarState
+from ..storage.base import ItemRouteStorage, SidecarState
 from .runtime import AppRuntime
 from .sidecars import sidecar_payload
-from .sync.labels import LabelPersistenceError
-from .sync.events import IdempotencyPayload, SyncEventName
-from .sync.persistence import AcceptedEventIdentity, LabelPersistenceStatus
+from .sync.events import IdempotencyPayload
 
-
-@dataclass(frozen=True, slots=True)
-class RecordUpdateResult:
-    event_id: int
-    accepted_event: AcceptedEventIdentity
-    persistence: LabelPersistenceStatus
-    mutation_payload: IdempotencyPayload
-
-
-class RecordUpdateFn(Protocol):
-    def __call__(
-        self,
-        path: str,
-        sidecar_state: SidecarState,
-        event_type: SyncEventName,
-        commit: Callable[[], None],
-        *,
-        mutation_id: str | None = None,
-        mutation_fingerprint: str | None = None,
-        changed_fields: tuple[str, ...] = (),
-        mutation_sidecar_payload: IdempotencyPayload | None = None,
-    ) -> RecordUpdateResult: ...
+ANNOTATION_FIELDS = ("star", "notes", "tags")
 
 
 def commit_update(
     runtime: AppRuntime,
+    storage: ItemRouteStorage,
     path: str,
-    sidecar_state: SidecarState,
-    event_type: SyncEventName,
-    commit: Callable[[], None],
+    previous: SidecarState,
+    updated: SidecarState,
+    sidecar: IdempotencyPayload,
     *,
-    mutation_id: str | None = None,
-    mutation_fingerprint: str | None = None,
-    changed_fields: tuple[str, ...] = (),
-    mutation_sidecar_payload: IdempotencyPayload | None = None,
-) -> RecordUpdateResult:
-    payload = sidecar_payload(path, sidecar_state)
-    if mutation_id is not None:
-        payload["mutation_id"] = mutation_id
-    payload["changed_fields"] = list(changed_fields)
+    mutation_id: str,
+    fingerprint: str | None = None,
+) -> IdempotencyPayload:
+    """Reserve, store and publish one edit under the caller's sidecar lock."""
+    payload = sidecar_payload(path, updated)
+    payload["mutation_id"] = mutation_id
+    payload["changed_fields"] = [
+        field for field in ANNOTATION_FIELDS if previous.get(field) != updated.get(field)
+    ]
+    writer = runtime.label_writer
+    watermark = writer.status()["durable_watermark"]
     event_id = runtime.broker.reserve()
-    accepted_event = runtime.label_writer.accepted_identity(event_id)
-    watermark = runtime.label_writer.status()["durable_watermark"]
-
-    def receipt() -> dict[str, object]:
+    try:
+        identity = writer.accepted_identity(event_id)
         # The replay buffer and the mutation result have independent lifetimes.
-        return {
-            "accepted_event": dict(accepted_event),
+        payload.update(accepted_event=identity, persistence="pending", durable_watermark=watermark)
+        result: IdempotencyPayload = {
+            "sidecar": sidecar,
+            "mutation_id": mutation_id,
+            "accepted_event": dict(identity),
             "persistence": "pending",
             "durable_watermark": dict(watermark),
         }
-
-    mutation_payload = {
-        "sidecar": dict(mutation_sidecar_payload or {}),
-        "mutation_id": mutation_id or f"event:{event_id}",
-        **receipt(),
-    }
-    payload.update(receipt())
-    entry = {
-        "id": event_id,
-        "type": event_type,
-        **payload,
-        "mutation_result": {
-            "status": 200,
-            "payload": mutation_payload,
-            "fingerprint": mutation_fingerprint,
-        },
-    }
-    try:
+        entry = {
+            "id": event_id,
+            "type": "item-updated",
+            **payload,
+            "mutation_result": {"status": 200, "payload": result, "fingerprint": fingerprint},
+        }
         with request_phase("writer"):
-            runtime.label_writer.accept(entry)
-    except LabelPersistenceError:
-        runtime.broker.cancel_reserved(event_id)
-        raise
-    try:
-        commit()
-        runtime.label_writer.mark_ready(event_id)
+            writer.accept(entry)
+        try:
+            storage.set_sidecar(path, updated)
+            writer.mark_ready(event_id)
+        except BaseException:
+            writer.cancel(event_id)
+            raise
     except BaseException:
-        runtime.label_writer.cancel(event_id)
+        # Even a serialization error must release the next event in the stream.
         runtime.broker.cancel_reserved(event_id)
         raise
-    runtime.broker.publish_reserved(event_id, event_type, payload)
-    return RecordUpdateResult(
-        event_id=event_id,
-        accepted_event=accepted_event,
-        persistence=runtime.label_writer.status(),
-        mutation_payload=mutation_payload,
-    )
+    runtime.broker.publish_reserved(event_id, "item-updated", payload)
+    return result

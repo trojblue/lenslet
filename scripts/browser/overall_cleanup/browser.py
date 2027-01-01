@@ -63,7 +63,6 @@ from scripts.browser.overall_cleanup.mobile import (
     verify_mobile_viewer_navigation,
     verify_reduced_motion,
 )
-from scripts.browser.overall_cleanup.panels import set_right_panel_open
 from scripts.browser.overall_cleanup.screenshots import capture_context_screenshots, screenshot_suffix
 from scripts.browser.overall_cleanup.transforms import (
     assert_center_preserved,
@@ -192,7 +191,6 @@ def verify_compare_late_load_freeze(page: Any, timeout_ms: float) -> dict[str, A
     delayed_path = path_from_grid_cell_id(visible[1])
     original = HeldOriginal(page, delayed_path)
     selected_cell_ids = select_two_visible_images(page, timeout_ms)
-    set_right_panel_open(page, open_state=True, timeout_ms=10_000)
     page.get_by_role("button", name="Compare selection", exact=True).click()
     dialog = page.locator(COMPARE_DIALOG).first
     dialog.wait_for(state="visible", timeout=timeout_ms)
@@ -695,12 +693,9 @@ def verify_compare_divider_lifecycle(page: Any, timeout_ms: float) -> dict[str, 
 
 
 def trigger_comparison_export(page: Any) -> dict[str, Any]:
-    export_entries = page.get_by_role("button", name="Export PNG", exact=True, disabled=False)
-    if not export_entries.count():
-        raise OverallCleanupBrowserFailure("No enabled Export PNG button found.")
-
-    button = export_entries.first
-    button.scroll_into_view_if_needed()
+    # A short viewport hides the mounted Inspector. Let the click wait for
+    # the action to become visible and enabled when desktop space returns.
+    button = page.get_by_role("button", name="Export PNG", exact=True)
     with page.expect_response(
         lambda response: response.request.method == "POST" and response.url.endswith("/export-comparison")
     ) as export_response_info, page.expect_download() as export_download_info:
@@ -768,7 +763,6 @@ def _desktop_checks(page: Any, base_url: str, timeout_ms: float) -> dict[str, An
     page.get_by_role("grid", name="Gallery").wait_for(state="visible", timeout=timeout_ms)
     before_selection = collect_layout_evidence(page, "browse-ready")
     selected_cell_ids = select_two_visible_images(page, timeout_ms)
-    set_right_panel_open(page, open_state=True, timeout_ms=10_000)
     after_selection = collect_layout_evidence(page, "two-selected")
     compare_resize_focus = verify_compare_resize_focus(page, timeout_ms, selected_cell_ids)
     page.set_viewport_size(DESKTOP_VIEWPORT)
@@ -779,7 +773,6 @@ def _desktop_checks(page: Any, base_url: str, timeout_ms: float) -> dict[str, An
         raise OverallCleanupBrowserFailure(
             f"Compare changed the selected photos: {selected_cell_ids!r} → {restored!r}."
         )
-    set_right_panel_open(page, open_state=True, timeout_ms=10_000)
     export_result = trigger_comparison_export(page)
     after_export = collect_layout_evidence(page, "export-complete")
     return {

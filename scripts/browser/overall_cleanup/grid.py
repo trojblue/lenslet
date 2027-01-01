@@ -23,8 +23,10 @@ def select_two_visible_images(page: Any, timeout_ms: float) -> list[str]:
 
     page.locator(f"[id='{first_cell_id}']").first.click()
     page.locator(f"[id='{second_cell_id}']").first.click(modifiers=["Control"])
-    page.get_by_text("2 files").first.wait_for(state="visible")
+    inspector = page.locator(".app-right-panel")
+    inspector.get_by_text("2 files", exact=True).wait_for(state="visible", timeout=timeout_ms)
     return [first_cell_id, second_cell_id]
+
 
 def collect_layout_evidence(page: Any, name: str) -> dict[str, Any]:
     return page.evaluate(

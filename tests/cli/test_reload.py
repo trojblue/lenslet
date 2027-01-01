@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import socket
+import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,7 +10,16 @@ from typing import Any
 import pytest
 
 import lenslet.cli.browse as browse
+from lenslet.cli.common import _listen
 from lenslet.cli.main import main
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="TCP socket inheritance varies by platform")
+def test_reload_and_share_pass_nodelay_to_accepted_connections() -> None:
+    with _listen("127.0.0.1", 0) as listener, socket.create_connection(listener.getsockname(), timeout=3):
+        connection, _ = listener.accept()
+        with connection:
+            assert connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 1
 
 
 @pytest.mark.parametrize("share", [False, True])

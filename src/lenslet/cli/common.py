@@ -5,6 +5,7 @@ import signal
 import socket
 import sys
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -46,9 +47,15 @@ def _listen(host: str, port: int) -> socket.socket:
     """Own the port for the whole lifetime of a reloader or share tunnel."""
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     try:
-        return socket.create_server((host, port), family=family)
+        listener = socket.create_server((host, port), family=family)
     except OSError as exc:
         raise CliError(f"cannot listen on {host}:{port}: {exc}") from exc
+    # create_server leaves proto at zero, so asyncio skips TCP_NODELAY.
+    # Set it where accepted sockets inherit it, or a small thumbnail can
+    # wait for the browser to acknowledge the response headers.
+    with suppress(OSError):
+        listener.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return listener
 
 
 def _reload_worker(failed: Event, target: Callable[..., None], *args: object) -> None:

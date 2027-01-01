@@ -425,6 +425,28 @@ def test_narrowed_order_ranks_only_visible_names_until_full_ranks_are_cached() -
     assert tuple(first.ordered_row_ids) == tuple(row for row in ordered.ordered_row_ids if row in included)
 
 
+def test_partial_table_keeps_source_rows_for_text_categories_and_derived_scores() -> None:
+    rows = _parity_rows(1803)
+    rows[0]["source"] = rows[713]["source"] = None
+    storage = gallery_storage(rows, categorical_keys=("category",))
+    score = DerivedMetricSpec("rank", "Rank", 0, (DerivedMetricNumericTerm("q2", 1, "zero"),))
+    spec = replace(
+        GALLERY, text_query="bucket-2", derived_metric=score,
+        filters=all_of(CategoricalInFilter("category", ("group-1", "group-2"))),
+        sort=MetricSortSpec(derived_metric_key(score), "desc"),
+    )
+    _assert_query_parity(storage, spec)
+    analysis = storage.analyze_table_filter(spec)
+    assert len(analysis.row_ids) == 600
+    assert analysis.derived_scores[1802] == rows[1802]["q2"]
+    # A skipped ID or a negative index must never read the final image.
+    columns = storage.query_engine.columns
+    for missing in (-1, 0, 713, len(rows)):
+        assert missing not in analysis.derived_scores
+        with pytest.raises(KeyError):
+            columns.slots_for_rows((*analysis.row_ids, missing))
+
+
 def test_row_order_tracks_physical_rows_through_gaps_and_interleaved_folders() -> None:
     paths = ["b/frame5", "a/missing", "a/frame3", "a/out", "b/frame2", "a/frame8"]
     storage = gallery_storage([

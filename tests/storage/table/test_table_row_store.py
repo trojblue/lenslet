@@ -156,7 +156,8 @@ def test_row_store_allocates_slot_map_only_when_rows_are_skipped() -> None:
     result = build_table_row_store(context, build_index_columns(context))
     store = result.store
 
-    assert store.row_to_slot == [-1, 0]
+    assert store.row_to_slot is not None and store.row_to_slot.readonly
+    assert tuple(store.row_to_slot) == (-1, 0)
     assert store.path_for_row_index(0) is None
     assert store.path_for_row_index(1) == "animals/cat.jpg"
     assert store.row_index_for_path("animals/cat.jpg") == 1

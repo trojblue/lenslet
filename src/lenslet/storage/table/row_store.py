@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from array import array
 from bisect import bisect_left
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -23,6 +24,15 @@ from .row_scan import (
 )
 from .index_types import TableIndexInput
 from .row_paths import RowPaths
+
+
+def row_slot(row: int, slots: memoryview | None, count: int) -> int | None:
+    """Translate a physical source ID without treating a gap as the last image."""
+    if slots is not None:
+        if not 0 <= row < len(slots):
+            return None
+        row = slots[row]
+    return row if 0 <= row < count else None
 
 
 def _search_key(text: str) -> str:
@@ -111,8 +121,7 @@ class TableRowStore:
     sorted_rows: tuple[int, ...] = field(init=False)
     source_digest: bytes = field(init=False)
     path_to_row: dict[str, int]
-    row_to_path: list[str | None]
-    row_to_slot: list[int] | None
+    row_to_slot: memoryview | None
     folder_rows: dict[str, tuple[int, ...]]
     folder_children: dict[str, tuple[BrowseQueryFolderEntry, ...]]
     row_dimensions: list[tuple[int, int] | None]
@@ -143,15 +152,10 @@ class TableRowStore:
         return len(self.paths)
 
     def _slot_for_row(self, row_idx: int) -> int:
-        if self.row_to_slot is None:
-            if 0 <= row_idx < len(self.paths):
-                return row_idx
+        slot = row_slot(row_idx, self.row_to_slot, len(self.paths))
+        if slot is None:
             raise FileNotFoundError(row_idx)
-        if 0 <= row_idx < len(self.row_to_slot):
-            slot = self.row_to_slot[row_idx]
-            if slot >= 0:
-                return slot
-        raise FileNotFoundError(row_idx)
+        return slot
 
     def row_index_for_path(self, path: str) -> int | None:
         normalized = normalize_item_path(path)
@@ -161,9 +165,8 @@ class TableRowStore:
         return row
 
     def path_for_row_index(self, row_idx: int) -> str | None:
-        if 0 <= row_idx < len(self.row_to_path):
-            return self.row_to_path[row_idx]
-        return None
+        slot = row_slot(row_idx, self.row_to_slot, len(self.paths))
+        return None if slot is None else self.paths[slot]
 
     def source_for_path(self, path: str) -> str:
         row_idx = self.row_index_for_path(path)
@@ -402,8 +405,7 @@ def build_table_row_store(
     sizes: list[int] = []
     mtimes: list[float] = []
     urls: list[str | None] = []
-    row_to_path: list[str | None] = [None] * row_count
-    row_to_slot: list[int] | None = None
+    row_to_slot: array[int] | None = None
     row_dimensions: list[tuple[int, int] | None] = [None] * row_count
     local_dimension_keys: list[str | None] | None = None
     shapes: dict[tuple[int, int], tuple[int, int]] = {}
@@ -439,7 +441,7 @@ def build_table_row_store(
         if row_idx != slot:
             if row_to_slot is None:
                 # Until the first skipped row every row occupied its own slot.
-                row_to_slot = [-1] * row_count
+                row_to_slot = array("q", [-1]) * row_count
                 for previous in range(slot):
                     row_to_slot[previous] = previous
             row_to_slot[row_idx] = slot
@@ -451,7 +453,6 @@ def build_table_row_store(
         sizes.append(row.size)
         mtimes.append(row.mtime or 0.0)
         urls.append(row.source if row.kind == "http" else None)
-        row_to_path[row_idx] = path
         row_dimensions[row_idx] = dims
         if policy.probe_remote_dimensions and row.kind != "local" and (width == 0 or height == 0):
             remote_tasks.append(RemoteDimensionTask(path, row.source, row.name))
@@ -461,7 +462,7 @@ def build_table_row_store(
     # scan. Skipped rows and earlier sources reserve additional names.
     path_to_row = row_paths.owners
     if len(paths) != row_count or table.preceding_source_columns:
-        path_to_row = {path: row for row, path in enumerate(row_to_path) if path is not None}
+        path_to_row = {path: row_paths.owners[path] for path in paths}
     folder_rows, folder_children = _folder_index(path_to_row)
     store = TableRowStore(
         columns=columns,
@@ -474,8 +475,7 @@ def build_table_row_store(
         mtimes=tuple(mtimes),
         urls=tuple(urls),
         path_to_row=path_to_row,
-        row_to_path=row_to_path,
-        row_to_slot=row_to_slot,
+        row_to_slot=memoryview(row_to_slot).toreadonly() if row_to_slot is not None else None,
         folder_rows=folder_rows,
         folder_children=folder_children,
         row_dimensions=row_dimensions,

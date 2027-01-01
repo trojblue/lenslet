@@ -6,16 +6,14 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from functools import lru_cache
 import math
-from typing import TYPE_CHECKING, NamedTuple
+from typing import NamedTuple
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from ...metrics import HistogramDomain, MetricHistogram, histogram_summary
 from . import query_numeric
-
-if TYPE_CHECKING:
-    from .query_engine import TableColumnStore
+from .query_columns import TableColumnStore
 
 
 _ChartKey = tuple[str, int, HistogramDomain]

@@ -18,9 +18,9 @@ from ...browse.windows import resolve_browse_window_offset
 from ...diagnostics import request_phase
 from ..source.paths import normalize_item_path
 from .facets import build_table_query_facet_summary, metric_keys_for_query_spec
+from .query_columns import TableDependencyStamp
 from .query_engine import (
     CancellationProbe,
-    TableDependencyStamp,
     TableFilterAnalysis,
     TableOrderAnalysis,
     table_order_token,

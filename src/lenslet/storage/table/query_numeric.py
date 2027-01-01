@@ -19,6 +19,7 @@ from ...browse.query import (
 )
 from ...metrics import DerivedMetricZStat, HistogramDomain, z_score_stats
 from .pyarrow_runtime import numeric_buffer
+from .row_store import row_slot
 
 
 def use_dense_column(count: int, population: int) -> bool:
@@ -26,14 +27,17 @@ def use_dense_column(count: int, population: int) -> bool:
     return count * 8 >= population
 
 
+def int64_values(values: memoryview | array[int]) -> pa.Array:
+    return pa.Array.from_buffers(pa.int64(), len(values), [None, pa.py_buffer(values)])
+
+
 def slots_for(indices: Iterable[int]) -> pa.Array:
-    raw = array("q", indices)
-    return pa.Array.from_buffers(pa.int64(), len(raw), [None, pa.py_buffer(raw)])
+    return int64_values(array("q", indices))
 
 
 def row_positions(rows: memoryview, wanted: set[int], limit: int) -> tuple[int, ...]:
     """Find off-page picks without a Python loop over the entire order."""
-    values = pa.Array.from_buffers(pa.int64(), len(rows), [None, pa.py_buffer(rows)])
+    values = int64_values(rows)
     needles = slots_for(wanted)
     if len(wanted) <= 8:
         # A few direct searches are cheaper than building a membership mask.
@@ -229,7 +233,7 @@ class ScoreColumn(Mapping[int, float]):
     """Sparse source row IDs address compact gallery slots, even after skips."""
 
     rows: Sequence[int]
-    _row_to_slot: Mapping[int, int] | None
+    _row_to_slot: memoryview | None
     _values: memoryview
     _count: int
 
@@ -240,8 +244,8 @@ class ScoreColumn(Mapping[int, float]):
         return (row for row in self.rows if row in self)
 
     def __getitem__(self, row: int) -> float:
-        slot = self._row_to_slot[row] if self._row_to_slot is not None else row
-        if not 0 <= slot < len(self._values):
+        slot = row_slot(row, self._row_to_slot, len(self._values))
+        if slot is None:
             raise KeyError(row)
         score = self._values[slot]
         if math.isnan(score):
@@ -254,7 +258,7 @@ class ScoreColumn(Mapping[int, float]):
 
 def index_scores(
     rows: Sequence[int], slots: pa.Array, scores: pa.Array,
-    row_count: int, row_to_slot: Mapping[int, int] | None,
+    row_count: int, row_to_slot: memoryview | None,
 ) -> Mapping[int, float]:
     # A small filtered subset should not allocate a full gallery-sized column.
     if not use_dense_column(len(rows), row_count):

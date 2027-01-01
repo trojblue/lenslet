@@ -1433,11 +1433,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         return {"table_fields": table_fields}
 
     def row_index_map(self) -> dict[int, str]:
-        return {
-            row_idx: path
-            for row_idx, path in enumerate(self._require_row_store().row_to_path)
-            if path is not None
-        }
+        return {row: path for path, row in self._require_row_store().path_to_row.items()}
 
     def s3_client_creations(self) -> int:
         return self._media_reads.s3_client_creations

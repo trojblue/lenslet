@@ -63,7 +63,8 @@ def _encode_scalar(value: Any) -> bytes:
 def _storage_signature(store: TableRowStore) -> str:
     # Include skipped positions and all metrics, even outside the browse signature sample.
     digest = hashlib.sha256()
-    for row, path in enumerate(store.row_to_path):
+    for row in range(store.row_count):
+        path = store.path_for_row_index(row)
         digest.update(_encode_scalar((row, path, store.row_dimensions[row])))
         if path is not None:
             digest.update(_encode_scalar(store.item_fields_for_row(row)))

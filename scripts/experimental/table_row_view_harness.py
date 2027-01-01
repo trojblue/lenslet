@@ -97,7 +97,7 @@ def _normalize_fixture_payload(value: Any, root: Path) -> Any:
 def _storage_counts(storage: TableStorage) -> dict[str, int]:
     store = storage._require_row_store()
     return {
-        "row_to_path_entries": store.total_rows(),
+        "indexed_rows": store.total_rows(),
         "folder_row_refs": sum(map(len, store.folder_rows.values())),
         "row_store_materialized_items": store.materialized_item_count,
     }
@@ -111,14 +111,14 @@ def _profile(values: Any) -> dict[str, Any]:
     }
     nbytes = getattr(values, "nbytes", None)
     if isinstance(nbytes, int):
-        profile["arrow_or_numpy_nbytes"] = nbytes
+        profile["buffer_bytes"] = nbytes
     return profile
 
 
 def _sampled_sequence_profile(values: Any) -> dict[str, Any]:
     profile = _profile(values)
     length = profile["length"]
-    if length:
+    if length and "buffer_bytes" not in profile:
         step = max(1, length // 1024)
         sample = range(0, length, step)[:1024]
         average = sum(sys.getsizeof(values[i]) for i in sample) / len(sample)
@@ -127,7 +127,7 @@ def _sampled_sequence_profile(values: Any) -> dict[str, Any]:
 
 
 def _row_store_profile(store: TableRowStore) -> dict[str, Any]:
-    sequences = ("paths", "sources", "names", "sorted_paths", "sorted_rows", "row_to_path", "row_to_slot", "row_dimensions")
+    sequences = ("paths", "sources", "names", "sorted_paths", "sorted_rows", "row_to_slot", "row_dimensions")
     return {
         "row_count": store.row_count,
         **{name: _sampled_sequence_profile(getattr(store, name)) for name in sequences},

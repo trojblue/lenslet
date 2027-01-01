@@ -26,6 +26,7 @@ from ...browse.query import (
     MetricFilter,
     MetricSortSpec,
     OrderEdit,
+    ScalarFilter,
     SortTerm,
     StarsFilter,
     applied_derived_metric,
@@ -370,13 +371,7 @@ class TableQueryEngine:
         analysis: TableFilterAnalysis,
         row_id: int,
     ) -> SidecarState:
-        slot = self.columns.slot_for_row(row_id)
-        return {
-            "version": analysis._mutable.versions[slot],
-            "star": analysis._mutable.star(slot),
-            "notes": analysis._mutable.notes[slot],
-            "tags": list(analysis._mutable.tags[slot]),
-        }
+        return analysis._mutable.sidecar(self.columns.slot_for_row(row_id))
 
     def project_categoricals(
         self,
@@ -631,17 +626,24 @@ class TableQueryEngine:
         mutable: MutableSnapshot, checkpoint: _CancellationCheckpoint, *, text_query: str | None = None,
         scores: Mapping[int, float] | None = None, score_key: str | None = None,
     ) -> tuple[Sequence[int], pa.Array | None]:
-        matches = self._matches_filters(filters, mutable, scores, score_key) if filters.and_clauses else None
+        matches = (
+            self._matches_filters(filters, mutable, scores, score_key, len(rows)) if filters.and_clauses else None
+        )
         needle = text_query.lower() if text_query else None
-        static, overrides = self.columns.static_search_text, mutable.search_overrides
+        static = self.columns.static_search_text
+        overrides = mutable.search_reader(len(rows) if needle else 0)
         # The scope already mapped source rows to gallery slots. Keep that
         # representation through the scan, including categories and scores.
-        candidates = map(self.columns.slot_for_row, rows) if slots is None else query_numeric.unpack(slots)
+        candidates = self.columns.scan_slots(rows, slots)
+        step = checkpoint.scan_step
         kept = array("q")
         for slot in candidates:
-            if (needle is None or needle in (overrides[slot] or static[slot])) and (matches is None or matches(slot)):
+            if step is not None:
+                step()
+            if needle and needle not in (overrides(slot) or static[slot]):
+                continue
+            if matches is None or matches(slot):
                 kept.append(slot)
-            checkpoint.step()
         if len(kept) == len(rows):
             return rows, slots
         if len(kept) < PACKED_MIN_ROWS:
@@ -844,7 +846,7 @@ class TableQueryEngine:
 
     def _matches_filters(
         self, filters: BrowseFilterAst, mutable: MutableSnapshot,
-        scores: Mapping[int, float] | None, score_key: str | None,
+        scores: Mapping[int, float] | None, score_key: str | None, count: int,
     ) -> Callable[[int], bool]:
         columns = self.columns
 
@@ -858,11 +860,12 @@ class TableQueryEngine:
             value = columns.added_ms.value(slot)
             return value if value is not None and value > 0 else None
 
+        reads_notes = any(isinstance(c, ScalarFilter) and "notes" in c.dependencies for c in filters.and_clauses)
         return compile_filters(
             filters,
             star=lambda slot: mutable.star(slot) or 0,
             path=columns.paths.__getitem__,
-            notes=mutable.notes.__getitem__,
+            notes=mutable.note_reader(count if reads_notes else 0),
             url=lambda slot: columns.sources[slot] or columns.urls[slot],
             added_ms=added_ms,
             width=lambda slot: self._dimension_value(slot, "width", mutable),
@@ -1005,6 +1008,10 @@ class _CancellationCheckpoint:
         self._clock = clock
         self._rows = 0
         self._deadline = clock() + CHECKPOINT_SECONDS if probe is not None else 0.0
+
+    @property
+    def scan_step(self) -> Callable[[], None] | None:
+        return self.step if self._probe is not None else None
 
     def force(self) -> None:
         if self._probe is not None and self._probe():

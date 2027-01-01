@@ -200,6 +200,14 @@ class TableColumnStore:
             raise KeyError(f"unknown table row ID: {row_id}")
         return slot
 
+    def scan_slots(self, rows: Sequence[int], slots: pa.Array | None) -> Iterable[int]:
+        if slots is not None:
+            return query_numeric.unpack(slots)
+        # In a dense table each source row is already its own slot.
+        if self.row_to_slot is None and rows and min(rows) >= 0 and max(rows) < len(self.row_ids):
+            return rows
+        return map(self.slot_for_row, rows)
+
     def slots_for_rows(self, rows: Sequence[int]) -> pa.Array | None:
         if len(rows) < PACKED_MIN_ROWS:
             return None
@@ -245,13 +253,57 @@ class TableDependencyStamp:
     unknown_generation: int = 0
 
 
+# A filter cache holds multiple revisions. Copy only the edited page
+# so older queries can retain a consistent view without pinning every row.
+_PAGE_ROWS = 1024
+_Value = TypeVar("_Value")
+_Pages = tuple[tuple[_Value, ...], ...]
+
+
+class _PagedColumn(Generic[_Value]):
+    def __init__(self, count: int, default: _Value) -> None:
+        full, tail = divmod(count, _PAGE_ROWS)
+        self.pages: _Pages[_Value] = ((default,) * _PAGE_ROWS,) * full
+        if tail:
+            self.pages += ((default,) * tail,)
+
+    def update(self, slot: int, value: _Value) -> bool:
+        page, index = divmod(slot, _PAGE_ROWS)
+        old = self.pages[page]
+        if old[index] == value:
+            return False
+        changed = old[:index] + (value,) + old[index + 1:]
+        self.pages = self.pages[:page] + (changed,) + self.pages[page + 1:]
+        return True
+
+    def replace(self, values: list[_Value]) -> bool:
+        pages = tuple(tuple(values[i:i + _PAGE_ROWS]) for i in range(0, len(values), _PAGE_ROWS))
+        if self.pages == pages:
+            return False
+        self.pages = pages
+        return True
+
+
+def _for_scan(values: _Pages[_Value], count: int) -> Callable[[int], _Value]:
+    # Flatten one referenced column only for a broad scan. A small folder
+    # should never need to copy a whole gallery's worth of annotations.
+    if len(values) == 1:
+        return values[0].__getitem__
+    if count * 8 < _PAGE_ROWS * len(values):
+        return lambda i: values[i // _PAGE_ROWS][i % _PAGE_ROWS]
+    flat: list[_Value] = []
+    for page in values:
+        flat.extend(page)
+    return flat.__getitem__
+
+
 @dataclass(frozen=True, slots=True)
 class MutableSnapshot:
-    versions: tuple[int, ...]
+    versions: _Pages[int]
     stars: bytes
-    notes: tuple[str, ...]
-    tags: tuple[tuple[str, ...], ...]
-    search_overrides: tuple[str | None, ...]
+    notes: _Pages[str]
+    tags: _Pages[tuple[str, ...]]
+    search_overrides: _Pages[str | None]
     dimension_overrides: tuple[tuple[float | None, float | None] | None, ...]
     dynamic_metrics: tuple[tuple[tuple[str, float], ...], ...]
     available_metric_keys: frozenset[str]
@@ -259,6 +311,21 @@ class MutableSnapshot:
     sparse_metric_slots: tuple[int, ...]
     generation: int
     dependency_stamp: TableDependencyStamp
+
+    def sidecar(self, slot: int) -> SidecarState:
+        page, index = divmod(slot, _PAGE_ROWS)
+        return {
+            "version": self.versions[page][index],
+            "star": self.star(slot),
+            "notes": self.notes[page][index],
+            "tags": list(self.tags[page][index]),
+        }
+
+    def note_reader(self, count: int) -> Callable[[int], str]:
+        return _for_scan(self.notes, count)
+
+    def search_reader(self, count: int) -> Callable[[int], str | None]:
+        return _for_scan(self.search_overrides, count)
 
     def star(self, slot: int) -> int | None:
         value = self.stars[slot]
@@ -275,9 +342,6 @@ class MutableSnapshot:
         return None
 
 
-_Value = TypeVar("_Value")
-
-
 @dataclass(slots=True)
 class _EditableColumn(Generic[_Value]):
     """Share a read-only column across queries until a value changes."""
@@ -292,13 +356,6 @@ class _EditableColumn(Generic[_Value]):
         self._snapshot = None
         return True
 
-    def replace(self, values: list[_Value]) -> bool:
-        if self.values == values:
-            return False
-        self.values = values
-        self._snapshot = None
-        return True
-
     def snapshot(self) -> tuple[_Value, ...]:
         if self._snapshot is None:
             self._snapshot = tuple(self.values)
@@ -310,12 +367,12 @@ class MutableColumns:
         self._store = store
         self._lock = RLock()
         count = len(store.row_ids)
-        self._versions = _EditableColumn([1] * count)
+        self._versions = _PagedColumn(count, 1)
         self._stars = bytearray([_MISSING_STAR]) * count
-        self._notes = _EditableColumn([""] * count)
-        self._tags = _EditableColumn[tuple[str, ...]]([()] * count)
+        self._notes = _PagedColumn(count, "")
+        self._tags = _PagedColumn[tuple[str, ...]](count, ())
         # Avoid retaining every long source string again on each note edit.
-        self._search_overrides = _EditableColumn[str | None]([None] * count)
+        self._search_overrides = _PagedColumn[str | None](count, None)
         self._dimension_overrides = _EditableColumn[tuple[float | None, float | None] | None](
             [None] * count
         )
@@ -425,11 +482,11 @@ class MutableColumns:
                     return self._snapshot
                 return replace(self._snapshot, dependency_stamp=stamp)
             self._snapshot = MutableSnapshot(
-                versions=self._versions.snapshot(),
+                versions=self._versions.pages,
                 stars=bytes(self._stars),
-                notes=self._notes.snapshot(),
-                tags=self._tags.snapshot(),
-                search_overrides=self._search_overrides.snapshot(),
+                notes=self._notes.pages,
+                tags=self._tags.pages,
+                search_overrides=self._search_overrides.pages,
                 dimension_overrides=self._dimension_overrides.snapshot(),
                 dynamic_metrics=self._dynamic_metrics.snapshot(),
                 dynamic_keys=frozenset(self._dynamic_metric_counts),

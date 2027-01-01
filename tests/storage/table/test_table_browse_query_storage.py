@@ -306,6 +306,29 @@ def test_table_query_and_facets_use_columns_and_bound_window_materialization(
     assert row_store.materialized_item_count == 0
 
 
+def test_review_pages_share_untouched_rows_and_isolate_live_readers() -> None:
+    storage = gallery_storage([_image_row(f"{i}.jpg") for i in range(2051)])
+    engine = storage.query_engine
+    query = replace(GALLERY, filters=all_of(NotesContainsFilter("keep")))
+    initial = storage.analyze_table_filter(GALLERY)
+    storage.set_sidecar("/gallery/1023.jpg", {"version": 2, "notes": "keep", "star": 2})
+    first = storage.refresh_table_filter(GALLERY, initial)
+    storage.set_sidecar("/gallery/1024.jpg", {"version": 3, "notes": "keep", "tags": ["blue"]})
+    second = storage.refresh_table_filter(GALLERY, first)
+    assert second._mutable.notes[0] is first._mutable.notes[0]
+    assert second._mutable.notes[-1] is initial._mutable.notes[-1]
+    assert engine.project_sidecar(first, 1024)["version"] == 1
+    assert engine.project_sidecar(second, 1024)["tags"] == ["blue"]
+    assert storage.analyze_table_filter(query).row_ids == (1023, 1024)
+    assert engine.analyze_filter((1024, 2050), query).row_ids == (1024,)
+
+    storage.replace_sidecars({"/gallery/2050.jpg": {"version": 2, "notes": "keep"}})
+    assert storage.analyze_table_filter(query).row_ids == (2050,)
+    assert engine.project_sidecar(initial, 1023)["notes"] == ""
+    assert engine.project_sidecar(first, 1023)["star"] == 2
+    assert engine.project_sidecar(second, 1024)["notes"] == "keep"
+
+
 def test_rating_reuses_unchanged_columns_without_mutating_inflight_queries() -> None:
     storage = gallery_storage([_image_row(f"{i}.jpg") for i in range(600)])
     engine = storage.query_engine

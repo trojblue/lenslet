@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from array import array
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import chain
 import math
 import struct
 from threading import RLock
@@ -28,13 +29,14 @@ from ..search_text import build_search_haystack, sidecar_source_fields
 from ..source.paths import normalize_item_path
 from . import query_numeric
 from .categoricals import build_categorical_columns
+from .pyarrow_runtime import numeric_buffer
 from .row_store import TableRowStore, row_slot
 from .schema import query_column_names
 
 
 # Below a few hundred matches, building Arrow columns can cost more than a
 # scalar scan. Keep ordinary narrow intervals on the columnar path.
-PACKED_MIN_ROWS = 512
+PACKED_MIN_ROWS = 256
 _POINTER_BYTES = struct.calcsize("P")
 # Keep missing ratings distinct from explicit zero for annotation reads.
 _MISSING_STAR = 6
@@ -57,13 +59,14 @@ class _NumericColumn:
         values = query_numeric.float_values(self._values)
         return values if slots is None else pc.take(values, slots)
 
-    def copy_values(self) -> array[float]:
+    def copy_values(self, slots: pa.Array | None = None) -> array[float]:
+        source = self._values if slots is None else numeric_buffer(self.take(slots), "d")
         values = array("d")
-        values.frombytes(self._values.cast("B"))
+        values.frombytes(source.cast("B"))
         return values
 
     def value(self, slot: int) -> float | None:
-        value = float(self._values[slot])
+        value = self._values[slot]
         return None if math.isnan(value) else value
 
 
@@ -257,75 +260,118 @@ class TableDependencyStamp:
 # so older queries can retain a consistent view without pinning every row.
 _PAGE_ROWS = 1024
 _Value = TypeVar("_Value")
-_Pages = tuple[tuple[_Value, ...], ...]
+_MetricValues = tuple[tuple[str, float], ...]
+_Dimensions = tuple[float | None, float | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _ColumnView(Generic[_Value]):
+    pages: tuple[MappingProxyType[int, _Value], ...]
+    default: _Value
+    size: int = 0
+    identity: object = field(default_factory=object, compare=False, repr=False)
+
+    def entries(self) -> Iterator[tuple[int, _Value]]:
+        return chain.from_iterable(page.items() for page in self.pages)
+
+    def use_source_order(self, count: int, population: int) -> bool:
+        # A sequential walk through the edits costs about half as much per
+        # row as finding each selected slot. Avoid copying a large source
+        # for a small folder, even if it only has a handful of overrides.
+        return query_numeric.use_dense_column(count, population) and self.size <= 2 * count
+
+    def selected(self, slots: pa.Array | None) -> Iterator[tuple[int, _Value]]:
+        if slots is None:
+            return self.entries()
+        pages, default = self.pages, self.default
+        return enumerate(pages[i // _PAGE_ROWS].get(i, default) for i in query_numeric.unpack(slots))
+
+    def at(self, slot: int) -> _Value:
+        if not self.size:
+            return self.default
+        return self.pages[slot // _PAGE_ROWS].get(slot, self.default)
+
+    def reader(self, count: int) -> Callable[[int], _Value]:
+        # Only flatten a column for a broad scan. A small folder can read
+        # a few positions directly without touching the rest of the gallery.
+        if not query_numeric.use_dense_column(count, _PAGE_ROWS * len(self.pages)):
+            return self.at
+        flat = [self.default] * (_PAGE_ROWS * len(self.pages))
+        for slot, value in self.entries():
+            flat[slot] = value
+        return flat.__getitem__
+
+
+class _ColumnBatch(Generic[_Value]):
+    """Build replacement pages privately before publishing any of them."""
+
+    def __init__(self, view: _ColumnView[_Value]) -> None:
+        self.default = view.default
+        self._pages: list[dict[int, _Value]] = [{} for _ in view.pages]
+
+    def __setitem__(self, slot: int, value: _Value) -> None:
+        page = self._pages[slot // _PAGE_ROWS]
+        if value == self.default:
+            page.pop(slot, None)
+        else:
+            page[slot] = value
+
+    def finish(self) -> _ColumnView[_Value]:
+        pages, self._pages = self._pages, []
+        return _ColumnView(tuple(map(MappingProxyType, pages)), self.default, sum(map(len, pages)))
 
 
 class _PagedColumn(Generic[_Value]):
+    """Publish new immutable pages under the owning table's write lock."""
+
     def __init__(self, count: int, default: _Value) -> None:
-        full, tail = divmod(count, _PAGE_ROWS)
-        self.pages: _Pages[_Value] = ((default,) * _PAGE_ROWS,) * full
-        if tail:
-            self.pages += ((default,) * tail,)
+        pages = (MappingProxyType({}),) * ((count + _PAGE_ROWS - 1) // _PAGE_ROWS)
+        self.view = _ColumnView(pages, default)
 
     def update(self, slot: int, value: _Value) -> bool:
-        page, index = divmod(slot, _PAGE_ROWS)
-        old = self.pages[page]
-        if old[index] == value:
+        if self.view.at(slot) == value:
             return False
-        changed = old[:index] + (value,) + old[index + 1:]
-        self.pages = self.pages[:page] + (changed,) + self.pages[page + 1:]
+        page = slot // _PAGE_ROWS
+        pages = self.view.pages
+        changed = pages[page].copy()
+        if value == self.view.default:
+            del changed[slot]
+        else:
+            changed[slot] = value
+        current = pages[:page] + (MappingProxyType(changed),) + pages[page + 1:]
+        size = self.view.size + len(changed) - len(pages[page])
+        self.view = _ColumnView(current, self.view.default, size)
         return True
 
-    def replace(self, values: list[_Value]) -> bool:
-        pages = tuple(tuple(values[i:i + _PAGE_ROWS]) for i in range(0, len(values), _PAGE_ROWS))
-        if self.pages == pages:
+    def replace(self, batch: _ColumnBatch[_Value]) -> bool:
+        view = batch.finish()
+        if self.view == view:
             return False
-        self.pages = pages
+        self.view = view
         return True
-
-
-def _for_scan(values: _Pages[_Value], count: int) -> Callable[[int], _Value]:
-    # Flatten one referenced column only for a broad scan. A small folder
-    # should never need to copy a whole gallery's worth of annotations.
-    if len(values) == 1:
-        return values[0].__getitem__
-    if count * 8 < _PAGE_ROWS * len(values):
-        return lambda i: values[i // _PAGE_ROWS][i % _PAGE_ROWS]
-    flat: list[_Value] = []
-    for page in values:
-        flat.extend(page)
-    return flat.__getitem__
 
 
 @dataclass(frozen=True, slots=True)
 class MutableSnapshot:
-    versions: _Pages[int]
+    versions: _ColumnView[int]
     stars: bytes
-    notes: _Pages[str]
-    tags: _Pages[tuple[str, ...]]
-    search_overrides: _Pages[str | None]
-    dimension_overrides: tuple[tuple[float | None, float | None] | None, ...]
-    dynamic_metrics: tuple[tuple[tuple[str, float], ...], ...]
+    notes: _ColumnView[str]
+    tags: _ColumnView[tuple[str, ...]]
+    search_overrides: _ColumnView[str | None]
+    dimension_overrides: _ColumnView[_Dimensions | None]
+    dynamic_metrics: _ColumnView[_MetricValues]
     available_metric_keys: frozenset[str]
     dynamic_keys: frozenset[str]
-    sparse_metric_slots: tuple[int, ...]
     generation: int
     dependency_stamp: TableDependencyStamp
 
     def sidecar(self, slot: int) -> SidecarState:
-        page, index = divmod(slot, _PAGE_ROWS)
         return {
-            "version": self.versions[page][index],
+            "version": self.versions.at(slot),
             "star": self.star(slot),
-            "notes": self.notes[page][index],
-            "tags": list(self.tags[page][index]),
+            "notes": self.notes.at(slot),
+            "tags": list(self.tags.at(slot)),
         }
-
-    def note_reader(self, count: int) -> Callable[[int], str]:
-        return _for_scan(self.notes, count)
-
-    def search_reader(self, count: int) -> Callable[[int], str | None]:
-        return _for_scan(self.search_overrides, count)
 
     def star(self, slot: int) -> int | None:
         value = self.stars[slot]
@@ -335,31 +381,29 @@ class MutableSnapshot:
         selected = pc.take(query_numeric.byte_values(self.stars), slots)
         return pc.take(query_numeric.byte_values(_RATING_BUCKETS), selected)
 
+    def dimension_values(
+        self, columns: TableColumnStore, axis: int, slots: pa.Array, step: Callable[[], None] | None,
+    ) -> pa.Array:
+        source = columns.widths if axis == 0 else columns.heights
+        if not self.dimension_overrides.size:
+            return source.take(slots)
+        # A thumbnail may have corrected a missing or inaccurate source size.
+        edits = self.dimension_overrides
+        selection = None if edits.use_source_order(len(slots), len(columns.row_ids)) else slots
+        values = source.copy_values(selection)
+        for i, dims in edits.selected(selection):
+            if step is not None:
+                step()
+            if dims is not None:
+                values[i] = dims[axis] or math.nan
+        result = query_numeric.float_values(values)
+        return result if selection is not None else pc.take(result, slots)
+
     def dynamic_metric_value(self, slot: int, key: str) -> float | None:
-        for candidate, value in self.dynamic_metrics[slot]:
+        for candidate, value in self.dynamic_metrics.at(slot):
             if candidate == key:
                 return value
         return None
-
-
-@dataclass(slots=True)
-class _EditableColumn(Generic[_Value]):
-    """Share a read-only column across queries until a value changes."""
-
-    values: list[_Value]
-    _snapshot: tuple[_Value, ...] | None = None
-
-    def update(self, slot: int, value: _Value) -> bool:
-        if self.values[slot] == value:
-            return False
-        self.values[slot] = value
-        self._snapshot = None
-        return True
-
-    def snapshot(self) -> tuple[_Value, ...]:
-        if self._snapshot is None:
-            self._snapshot = tuple(self.values)
-        return self._snapshot
 
 
 class MutableColumns:
@@ -373,12 +417,8 @@ class MutableColumns:
         self._tags = _PagedColumn[tuple[str, ...]](count, ())
         # Avoid retaining every long source string again on each note edit.
         self._search_overrides = _PagedColumn[str | None](count, None)
-        self._dimension_overrides = _EditableColumn[tuple[float | None, float | None] | None](
-            [None] * count
-        )
-        self._dynamic_metrics = _EditableColumn[tuple[tuple[str, float], ...]]([()] * count)
-        self._metric_slots: set[int] | None = set()
-        self._sparse_slots: tuple[int, ...] | None = None
+        self._dimension_overrides = _PagedColumn[_Dimensions | None](count, None)
+        self._dynamic_metrics = _PagedColumn[_MetricValues](count, ())
         self._dynamic_metric_counts: dict[str, int] = {}
         self._star_generation = 0
         self._text_generation = 0
@@ -429,12 +469,12 @@ class MutableColumns:
 
     def replace(self, sidecars: Mapping[str, SidecarState]) -> None:
         count = len(self._store.row_ids)
-        versions = [1] * count
+        versions = _ColumnBatch(self._versions.view)
         stars = bytearray([_MISSING_STAR]) * count
-        notes = [""] * count
-        tags: list[tuple[str, ...]] = [()] * count
-        search_text: list[str | None] = [None] * count
-        metrics: list[tuple[tuple[str, float], ...]] = [()] * count
+        notes = _ColumnBatch(self._notes.view)
+        tags = _ColumnBatch(self._tags.view)
+        search_text = _ColumnBatch(self._search_overrides.view)
+        metrics = _ColumnBatch(self._dynamic_metrics.view)
         for path, sidecar in sidecars.items():
             slot = self._store.slot_for_path(path)
             if slot is None:
@@ -459,15 +499,14 @@ class MutableColumns:
             ))
             if text_changed:
                 self._text_generation += 1
-            changed_metric_keys = _changed_metric_keys(self._dynamic_metrics.values, metrics)
-            if changed_metric_keys:
-                self._dynamic_metrics = _EditableColumn(metrics)
-                self._metric_slots = None
-                self._sparse_slots = None
-                self._dynamic_metric_counts = _metric_counts(metrics)
-                for key in changed_metric_keys:
+            previous = self._dynamic_metrics.view
+            metrics_changed = self._dynamic_metrics.replace(metrics)
+            if metrics_changed:
+                current = self._dynamic_metrics.view
+                self._dynamic_metric_counts = _metric_counts(value for _, value in current.entries())
+                for key in _changed_metric_keys(previous, current):
                     self._metric_generations[key] = self._metric_generations.get(key, 0) + 1
-            if star_changed or text_changed or changed_metric_keys or versions_changed:
+            if star_changed or text_changed or metrics_changed or versions_changed:
                 self._mutation_generation += 1
                 self._snapshot = None
 
@@ -475,22 +514,21 @@ class MutableColumns:
         manifest = query_dependency_manifest(spec)
         with self._lock:
             stamp = self._dependency_stamp_locked(manifest)
-            # Freeze only changed columns, under one lock. A rating must not
+            # Read all columns under one lock. A rating must not
             # copy every note or rescan sparse metrics in the gallery.
             if self._snapshot is not None:
                 if self._snapshot.dependency_stamp == stamp:
                     return self._snapshot
                 return replace(self._snapshot, dependency_stamp=stamp)
             self._snapshot = MutableSnapshot(
-                versions=self._versions.pages,
+                versions=self._versions.view,
                 stars=bytes(self._stars),
-                notes=self._notes.pages,
-                tags=self._tags.pages,
-                search_overrides=self._search_overrides.pages,
-                dimension_overrides=self._dimension_overrides.snapshot(),
-                dynamic_metrics=self._dynamic_metrics.snapshot(),
+                notes=self._notes.view,
+                tags=self._tags.view,
+                search_overrides=self._search_overrides.view,
+                dimension_overrides=self._dimension_overrides.view,
+                dynamic_metrics=self._dynamic_metrics.view,
                 dynamic_keys=frozenset(self._dynamic_metric_counts),
-                sparse_metric_slots=self._sparse_metric_slots(),
                 generation=self._mutation_generation,
                 available_metric_keys=frozenset(
                     (*self._store.metrics.keys(), *self._dynamic_metric_counts.keys())
@@ -498,20 +536,6 @@ class MutableColumns:
                 dependency_stamp=stamp,
             )
             return self._snapshot
-
-    def _sparse_metric_slots(self) -> tuple[int, ...]:
-        # A small set of edits can be applied directly to a copied column.
-        # Dense edits already have a compact lookup indexed by source slot.
-        count = len(self._dynamic_metrics.values)
-        if count < PACKED_MIN_ROWS or not self._dynamic_metric_counts:
-            return ()
-        if query_numeric.use_dense_column(sum(self._dynamic_metric_counts.values()), count):
-            return ()
-        if self._metric_slots is None:
-            self._metric_slots = {slot for slot, metrics in enumerate(self._dynamic_metrics.values) if metrics}
-        if self._sparse_slots is None:
-            self._sparse_slots = tuple(self._metric_slots)
-        return self._sparse_slots
 
     def available_metric_keys(self) -> tuple[str, ...]:
         with self._lock:
@@ -544,21 +568,11 @@ class MutableColumns:
     def _replace_row_metrics(
         self,
         slot: int,
-        metrics: tuple[tuple[str, float], ...],
+        metrics: _MetricValues,
     ) -> bool:
-        previous = self._dynamic_metrics.values[slot]
+        previous = self._dynamic_metrics.view.at(slot)
         if not self._dynamic_metrics.update(slot, metrics):
             return False
-        # Track sparse membership incrementally. Drop the secondary index
-        # for dense edits and rebuild only if they become sparse again.
-        if self._metric_slots is not None and bool(previous) != bool(metrics):
-            self._sparse_slots = None
-            if metrics:
-                self._metric_slots.add(slot)
-                if query_numeric.use_dense_column(len(self._metric_slots), len(self._dynamic_metrics.values)):
-                    self._metric_slots = None
-            else:
-                self._metric_slots.remove(slot)
         previous_map = dict(previous)
         next_map = dict(metrics)
         for key in previous_map.keys() | next_map.keys():
@@ -624,22 +638,19 @@ def _sidecar_columns(
 
 
 def _changed_metric_keys(
-    previous: list[tuple[tuple[str, float], ...]],
-    current: list[tuple[tuple[str, float], ...]],
+    previous: _ColumnView[_MetricValues], current: _ColumnView[_MetricValues],
 ) -> set[str]:
     changed: set[str] = set()
-    for before, after in zip(previous, current):
+    for before, after in zip(previous.pages, current.pages, strict=True):
         if before == after:
             continue
-        before_map = dict(before)
-        after_map = dict(after)
-        for key in before_map.keys() | after_map.keys():
-            if before_map.get(key) != after_map.get(key):
-                changed.add(key)
+        for slot in before.keys() | after.keys():
+            old, new = dict(before.get(slot, ())), dict(after.get(slot, ()))
+            changed.update(key for key in old.keys() | new.keys() if old.get(key) != new.get(key))
     return changed
 
 
-def _metric_counts(rows: Iterable[tuple[tuple[str, float], ...]]) -> dict[str, int]:
+def _metric_counts(rows: Iterable[_MetricValues]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for metrics in rows:
         for key, _value in metrics:

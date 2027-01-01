@@ -222,6 +222,33 @@ def test_filter_order_and_window_keys_invalidate_only_their_semantic_layer() -> 
     assert engine.filter_key(star_spec) != star_key
 
 
+def test_size_and_date_filters_match_scalar_rows_after_inspection() -> None:
+    rows = _parity_rows(2051)
+    rows[0]["source"] = None  # Shift every packed position.
+    rows[3]["mtime"] = 0
+    storage = gallery_storage(rows)
+    engine = storage.query_engine
+    large = replace(GALLERY, filters=all_of(WidthCompareFilter(">=", 3000)))
+    initial = engine.analyze_filter(_scope_rows(storage), large)
+    assert not initial.row_ids
+
+    for row in (1024, 1025, 2050):
+        storage._update_dimensions(str(rows[row]["path"]), (3000, 2000))
+    with patch.object(engine, "_matches_filters", side_effect=AssertionError("scalar table scan")):
+        assert tuple(engine.analyze_filter(_scope_rows(storage), large).row_ids) == (1024, 1025, 2050)
+        for clauses in (
+            (WidthCompareFilter("<", 1550), HeightCompareFilter("<=", 110)),
+            (HeightCompareFilter(">", 400), WidthCompareFilter(">=", 900)),
+            (DateRangeFilter(None, "2023-11-30"),),
+            (DateRangeFilter("2024-01-01T02:00:00+02:00", "2026-12-31"), HeightCompareFilter("<=", 2000)),
+            (DateRangeFilter("bad date", None),),
+        ):
+            _assert_query_parity(storage, replace(GALLERY, filters=all_of(*clauses)))
+    assert engine.analyze_filter((1, 1025, 2050), large).row_ids == (1025, 2050)
+    with pytest.raises(TableQueryStale):
+        engine.refresh_analysis(initial, large)
+
+
 def test_date_filter_parses_bounds_once_per_analysis() -> None:
     storage = gallery_storage(_parity_rows(80))
     bounds = DateRangeFilter("2023-11-20", "2023-12-15")
@@ -1059,6 +1086,24 @@ def test_reordered_folders_and_changing_categories_keep_their_own_slot_order() -
             assert engine.category_counts(result, "category") == Counter(
                 f"group-{i % 3}" for i in expected if i % 9
             )
+
+    for i in (205, 211):
+        assert engine.update_sidecar(
+            f"/gallery/batch-{i % 4}/image-{i}.jpg", {"metrics": {"manual": 0.5, "q2": 70.0}},
+        )
+    manual = MetricRangeFilter("manual", 0.5, 0.5)
+    override = MetricRangeFilter("q2", 70)
+    narrow = forward[:300]
+    for rows, expected in (
+        (narrow, (205, 211)), (narrow[::-1], (211, 205)), (forward, (205, 211)), (flipped, (211, 205)),
+    ):
+        for terms, wanted in (
+            ((manual,), expected), ((manual, override), expected), ((override, manual), expected),
+            ((override, MetricMissingFilter("manual")), ()),
+        ):
+            spec = replace(GALLERY, filters=all_of(*terms))
+            result = engine.analyze_filter(rows, spec)
+            assert tuple(result.row_ids) == wanted
 
 
 def test_fixed_scale_and_category_counts_follow_changing_intervals_and_overrides() -> None:

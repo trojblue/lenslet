@@ -315,8 +315,8 @@ def test_review_pages_share_untouched_rows_and_isolate_live_readers() -> None:
     first = storage.refresh_table_filter(GALLERY, initial)
     storage.set_sidecar("/gallery/1024.jpg", {"version": 3, "notes": "keep", "tags": ["blue"]})
     second = storage.refresh_table_filter(GALLERY, first)
-    assert second._mutable.notes[0] is first._mutable.notes[0]
-    assert second._mutable.notes[-1] is initial._mutable.notes[-1]
+    assert second._mutable.notes.pages[0] is first._mutable.notes.pages[0]
+    assert second._mutable.notes.pages[-1] is initial._mutable.notes.pages[-1]
     assert engine.project_sidecar(first, 1024)["version"] == 1
     assert engine.project_sidecar(second, 1024)["tags"] == ["blue"]
     assert storage.analyze_table_filter(query).row_ids == (1023, 1024)
@@ -334,13 +334,11 @@ def test_rating_reuses_unchanged_columns_without_mutating_inflight_queries() -> 
     engine = storage.query_engine
     storage.set_sidecar("/gallery/1.jpg", {"metrics": {"manual": 3.0}})
     before = storage.analyze_table_filter(GALLERY)
-    assert before._mutable.sparse_metric_slots == (1,)
+    assert engine.metric_histogram(before, "manual", 4, None)["max"] == 3.0
 
     storage.set_sidecar("/gallery/0.jpg", {"version": 2, "star": 5})
     after = storage.refresh_table_filter(GALLERY, before)
-    for field in (
-        "notes", "tags", "search_overrides", "dimension_overrides", "dynamic_metrics", "sparse_metric_slots",
-    ):
+    for field in ("notes", "tags", "search_overrides", "dimension_overrides", "dynamic_metrics"):
         assert getattr(after._mutable, field) is getattr(before._mutable, field)
     assert engine.project_sidecar(before, 0)["star"] is None
     assert engine.project_sidecar(before, 0)["version"] == 1
@@ -349,20 +347,19 @@ def test_rating_reuses_unchanged_columns_without_mutating_inflight_queries() -> 
 
     storage.replace_sidecars({"/gallery/2.jpg": {"metrics": {"manual": 5.0}}})
     replaced = storage.refresh_table_filter(GALLERY, after)
-    assert replaced._mutable.sparse_metric_slots == (2,)
-    assert list(engine.iter_metric_values(replaced, "manual")) == [5.0]
-    assert list(engine.iter_metric_values(after, "manual")) == [3.0]
+    # Change the bin count to force a fresh chart from each snapshot.
+    assert engine.metric_histogram(replaced, "manual", 5, None)["max"] == 5.0
+    assert engine.metric_histogram(after, "manual", 6, None)["max"] == 3.0
     assert engine.project_sidecar(after, 0)["star"] == 5
 
-    # Cross the dense threshold in both directions while an old query is live.
+    # A set of new edits can shrink back to one while the old view stays open.
     for i in range(80):
         storage.set_sidecar(f"/gallery/{i}.jpg", {"metrics": {"manual": float(i)}})
     dense = storage.refresh_table_filter(GALLERY, replaced)
-    assert dense._mutable.sparse_metric_slots == ()
     for i in range(79):
         storage.set_sidecar(f"/gallery/{i}.jpg", {})
     sparse = storage.refresh_table_filter(GALLERY, dense)
-    assert sparse._mutable.sparse_metric_slots == (79,)
+    assert list(engine.iter_metric_values(sparse, "manual")) == [79.0]
     assert engine.metric_histogram(sparse, "manual", 5, None)["count"] == 1
     assert engine.metric_histogram(dense, "manual", 5, None)["count"] == 80
 

@@ -15,7 +15,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from ...browse.query import (
-    DerivedMetricSpec, MetricFilter, MetricMissingFilter, SortDirection, StarsFilter, StarsNotInFilter,
+    DerivedMetricSpec, DimensionFilter, MetricFilter, MetricMissingFilter, SortDirection, StarsFilter, StarsNotInFilter,
 )
 from ...metrics import DerivedMetricZStat, HistogramDomain, z_score_stats
 from .pyarrow_runtime import numeric_buffer
@@ -105,13 +105,19 @@ def code_mask(codes: pa.Array, allowed: Iterable[int]) -> pa.Array:
     return pc.cast(pc.take(byte_values(bytes(table)), codes), pa.bool_())
 
 
+def filter_slots(slots: pa.Array, mask: pa.Array) -> pa.Array:
+    # Keep short-lived row lists separate from Arrow's bulk column pool.
+    # Otherwise a small filter can pay for releasing a previous large scan.
+    return pc.filter(slots, mask, memory_pool=pa.system_memory_pool())
+
+
 def filter_ratings(
     slots: pa.Array,
     buckets: pa.Array,
     clause: StarsFilter,
 ) -> pa.Array:
     mask = code_mask(buckets, clause.values)
-    return pc.filter(slots, pc.invert(mask) if isinstance(clause, StarsNotInFilter) else mask)
+    return filter_slots(slots, pc.invert(mask) if isinstance(clause, StarsNotInFilter) else mask)
 
 
 def contiguous_start(slots: pa.Array | None) -> int | None:
@@ -123,6 +129,26 @@ def contiguous_start(slots: pa.Array | None) -> int | None:
         return None
     delta = pc.min_max(pc.pairwise_diff(slots))
     return start if delta["min"].as_py() == delta["max"].as_py() == 1 else None
+
+
+_COMPARE = {"<": pc.less, "<=": pc.less_equal, ">": pc.greater, ">=": pc.greater_equal}
+
+
+def dimension_mask(values: pa.Array, clause: DimensionFilter) -> pa.Array:
+    # Missing and non-positive dimensions never match, even for "<".
+    known = pc.greater(values, _scalar(0.0))
+    compare = _COMPARE.get(clause.op)
+    return pc.and_(known, compare(values, _scalar(clause.value))) if compare else known
+
+
+def date_mask(values: pa.Array, lower: float | None, upper: float | None) -> pa.Array:
+    # A zero timestamp marks a row with no recorded date.
+    mask = pc.greater(values, _scalar(0.0))
+    if lower is not None:
+        mask = pc.and_(mask, pc.greater_equal(values, _scalar(lower)))
+    if upper is not None:
+        mask = pc.and_(mask, pc.less_equal(values, _scalar(upper)))
+    return mask
 
 
 def metric_mask(values: pa.Array, clause: MetricFilter) -> pa.Array:
@@ -178,7 +204,7 @@ class RowSelection:
     def restrict_order(self, order: pa.Array) -> pa.Array:
         if len(self.slots) == self.population:
             return order
-        return pc.filter(order, pc.take(self.membership, order))
+        return filter_slots(order, pc.take(self.membership, order))
 
 
 def bucket_codes(values: pa.Array, bins: int, domain: HistogramDomain) -> pa.Array:

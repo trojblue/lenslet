@@ -20,15 +20,18 @@ from ...browse.query import (
     BrowseSortSpec,
     BrowseWindowProjection,
     CategoricalInFilter,
+    DateRangeFilter,
     DescendingTextSortKey,
     DerivedMetricSpec,
     DerivedMetricStatus,
+    DimensionFilter,
     MetricFilter,
     MetricSortSpec,
     OrderEdit,
     ScalarFilter,
     SortTerm,
     StarsFilter,
+    WidthCompareFilter,
     applied_derived_metric,
     browse_filter_query_key,
     browse_order_key,
@@ -196,6 +199,13 @@ class _ScoredPopulation:
     status: DerivedMetricStatus
 
 
+class _EditedMetric(NamedTuple):
+    revision: object
+    key: str
+    slots: pa.Array | None
+    values: pa.Array
+
+
 class TableQueryEngine:
     """Columnar filtering, derived analysis, and ordering for table rows."""
 
@@ -213,6 +223,7 @@ class TableQueryEngine:
         self._last_scope: _ScopeRows | None = None
         self._source_order: tuple[BrowseSortSpec, pa.Array] | None = None
         self._last_scores: _ScoredPopulation | None = None
+        self._edited_metric: _EditedMetric | None = None
         self._distributions = DistributionIndex(columns)
         self._histograms: dict[tuple[object, int, str, int, HistogramDomain | None], MetricHistogram] = {}
         if sidecars:
@@ -340,16 +351,16 @@ class TableQueryEngine:
         columns = self.columns
         slot = columns.slot_for_row(row_id)
         mutable = analysis._mutable
-        width, height = mutable.dimension_overrides[slot] or (
+        width, height = mutable.dimension_overrides.at(slot) or (
             columns.widths.value(slot), columns.heights.value(slot),
         )
         item = store.materialize_item(
             row_id,
             dimensions=(int(width or 0), int(height or 0)),
-            sidecar_snapshot=self.project_sidecar(analysis, row_id),
+            sidecar_snapshot=mutable.sidecar(slot),
         )
         keys = projection.metric_keys
-        overrides = mutable.dynamic_metrics[slot]
+        overrides = mutable.dynamic_metrics.at(slot)
         if overrides or analysis.derived_metric_status.key is not None:
             item.metrics = {
                 key: value for key in keys
@@ -449,31 +460,44 @@ class TableQueryEngine:
         return ranks if slots is None else pc.take(ranks, slots)
 
     def _metric_column(
-        self, slots: pa.Array, key: str, mutable: MutableSnapshot, check: Callable[[], None] | None = None,
+        self, slots: pa.Array | None, key: str, mutable: MutableSnapshot, check: Callable[[], None] | None = None,
     ) -> pa.Array:
+        """Read in the requested order. None means the entire source column."""
         column = self.columns.metrics.get(key)
+        population = len(self.columns.row_ids)
+        count = population if slots is None else len(slots)
         if key not in mutable.dynamic_keys:
-            if column is None:
-                return query_numeric.float_values(array("d", [math.nan]) * len(slots))
-            return column.take(slots)
-        # Patch a temporary copy for a large selection. One edited photo
-        # should not force Python to look up every other source value again.
-        population = len(mutable.dynamic_metrics)
-        if mutable.sparse_metric_slots and query_numeric.use_dense_column(len(slots), population):
-            patched = column.copy_values() if column else array("d", [math.nan]) * population
-            for i, slot in enumerate(mutable.sparse_metric_slots):
-                if check is not None and i % CHECKPOINT_ROWS == 0:
+            return column.take(slots) if column else query_numeric.float_values(array("d", [math.nan]) * count)
+
+        # Retain one edited column across interval changes. A new edit
+        # changes the token. A reordered folder needs its own gather.
+        edits = mutable.dynamic_metrics
+        prior = self._edited_metric
+        if prior and prior.revision is edits.identity and prior.key == key:
+            if prior.slots is slots:
+                return prior.values
+            if prior.slots is None and slots is not None:
+                return pc.take(prior.values, slots)
+
+        # Patch in source order for a broad query with sparse changes.
+        # For a narrow folder, visit only the slots in the selection.
+        selected = None if slots is None or edits.use_source_order(count, population) else slots
+        size = population if selected is None else count
+        values = column.copy_values(selected) if column else array("d", [math.nan]) * size
+        remaining = 0
+        for index, entries in edits.selected(selected):
+            if check is not None:
+                if not remaining:
                     check()
-                if (value := mutable.dynamic_metric_value(slot, key)) is not None:
-                    patched[slot] = value
-            return pc.take(query_numeric.float_values(patched), slots)
-        values = array("d")
-        for i, slot in enumerate(query_numeric.unpack(slots)):
-            if check is not None and i % CHECKPOINT_ROWS == 0:
-                check()
-            value = self._metric_value(slot, key, mutable)
-            values.append(value if value is not None else math.nan)
-        return query_numeric.float_values(values)
+                    remaining = CHECKPOINT_ROWS
+                remaining -= 1
+            for candidate, value in entries:
+                if candidate == key:
+                    values[index] = value
+                    break
+        result = query_numeric.float_values(values)
+        self._edited_metric = _EditedMetric(edits.identity, key, selected, result)
+        return pc.take(result, slots) if selected is None and slots is not None else result
 
     def _numeric_values(
         self, analysis: TableFilterAnalysis, key: str, check: Callable[[], None] | None = None,
@@ -510,6 +534,28 @@ class TableQueryEngine:
             self._histograms[cache_key] = summary
         return {**summary, "bins": summary["bins"].copy()}
 
+    def _scope_mask(
+        self, slots: pa.Array, clause: BrowseFilterClause, mutable: MutableSnapshot,
+        checkpoint: _CancellationCheckpoint,
+    ) -> pa.Array | None:
+        if isinstance(clause, CategoricalInFilter):
+            checkpoint.force()
+            return self._distributions.category_mask(slots, clause.key, clause.values)
+        if isinstance(clause, DimensionFilter):
+            checkpoint.force()
+            axis = 0 if isinstance(clause, WidthCompareFilter) else 1
+            values = mutable.dimension_values(self.columns, axis, slots, checkpoint.scan_step)
+            return query_numeric.dimension_mask(values, clause)
+        if isinstance(clause, DateRangeFilter):
+            checkpoint.force()
+            try:
+                lower = parse_query_date_bound(clause.from_value, as_end=False)
+                upper = parse_query_date_bound(clause.to_value, as_end=True)
+            except (TypeError, ValueError):
+                return pa.nulls(len(slots), type=pa.bool_())
+            return query_numeric.date_mask(self.columns.added_ms.take(slots), lower, upper)
+        return None
+
     def _scope_rows(
         self, rows: tuple[int, ...], filters: BrowseFilterAst, text_query: str | None,
         mutable: MutableSnapshot, checkpoint: _CancellationCheckpoint,
@@ -531,13 +577,11 @@ class TableQueryEngine:
         if slots is not None and filters.and_clauses:
             remaining = []
             for clause in filters.and_clauses:
-                if isinstance(clause, CategoricalInFilter):
-                    checkpoint.force()
-                    mask = self._distributions.category_mask(slots, clause.key, clause.values)
-                    if mask is not None:
-                        slots = pc.filter(slots, mask)
-                        continue
-                remaining.append(clause)
+                mask = self._scope_mask(slots, clause, mutable, checkpoint)
+                if mask is None:
+                    remaining.append(clause)
+                else:
+                    slots = query_numeric.filter_slots(slots, mask)
             if len(remaining) != len(filters.and_clauses):
                 selected = self.columns.source_rows(slots)
                 if len(slots) < PACKED_MIN_ROWS:
@@ -559,13 +603,14 @@ class TableQueryEngine:
         combined = None
         used = 0
         for clause in clauses:
-            if not isinstance(clause, MetricFilter) or clause.key in mutable.dynamic_keys:
+            if not isinstance(clause, MetricFilter) or clause.key not in mutable.available_metric_keys:
                 break
-            column = self.columns.metrics.get(clause.key)
-            if column is None:
+            if clause.key in mutable.dynamic_keys and (
+                start is None or not mutable.dynamic_metrics.use_source_order(len(slots), len(self.columns.row_ids))
+            ):
                 break
             checkpoint.force()
-            values = column.take(None)
+            values = self._metric_column(None, clause.key, mutable, checkpoint.force)
             if start is not None:
                 values = values.slice(start, len(slots))
             mask = query_numeric.metric_mask(values, clause)
@@ -578,7 +623,7 @@ class TableQueryEngine:
             return slots, clauses
         if start is None:
             combined = pc.take(combined, slots)
-        return pc.filter(slots, combined), clauses[used:]
+        return query_numeric.filter_slots(slots, combined), clauses[used:]
 
     def _select_rows(
         self,
@@ -616,7 +661,7 @@ class TableQueryEngine:
                 values = scores.take(slots)
             else:
                 return (), None
-            slots = pc.filter(slots, query_numeric.metric_mask(values, clause))
+            slots = query_numeric.filter_slots(slots, query_numeric.metric_mask(values, clause))
         if len(slots) < PACKED_MIN_ROWS:
             return tuple(self.columns.source_rows(slots)), None
         return self.columns.source_rows(slots), slots
@@ -631,7 +676,7 @@ class TableQueryEngine:
         )
         needle = text_query.lower() if text_query else None
         static = self.columns.static_search_text
-        overrides = mutable.search_reader(len(rows) if needle else 0)
+        overrides = mutable.search_overrides.reader(len(rows) if needle else 0)
         # The scope already mapped source rows to gallery slots. Keep that
         # representation through the scan, including categories and scores.
         candidates = self.columns.scan_slots(rows, slots)
@@ -865,7 +910,7 @@ class TableQueryEngine:
             filters,
             star=lambda slot: mutable.star(slot) or 0,
             path=columns.paths.__getitem__,
-            notes=mutable.note_reader(count if reads_notes else 0),
+            notes=mutable.notes.reader(count if reads_notes else 0),
             url=lambda slot: columns.sources[slot] or columns.urls[slot],
             added_ms=added_ms,
             width=lambda slot: self._dimension_value(slot, "width", mutable),
@@ -958,8 +1003,11 @@ class TableQueryEngine:
         return {key: stats for key in keys if (stats := z_score_stats(values(key))) is not None}
 
     def _metric_value(self, slot: int, key: str, mutable: MutableSnapshot) -> float | None:
-        dynamic = mutable.dynamic_metric_value(slot, key)
-        return dynamic if dynamic is not None else self.columns.metric_value(slot, key)
+        if key in mutable.dynamic_keys:
+            value = mutable.dynamic_metric_value(slot, key)
+            if value is not None:
+                return value
+        return self.columns.metric_value(slot, key)
 
     def _analysis_metric_value(
         self,
@@ -978,7 +1026,7 @@ class TableQueryEngine:
         axis: str,
         mutable: MutableSnapshot,
     ) -> float | None:
-        override = mutable.dimension_overrides[slot]
+        override = mutable.dimension_overrides.at(slot)
         if override is not None:
             return override[0] if axis == "width" else override[1]
         column = self.columns.widths if axis == "width" else self.columns.heights

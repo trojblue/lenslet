@@ -60,13 +60,13 @@ def test_browser_script_family_layout_contract() -> None:
             assert not (scripts / f"{family}_{module}.py").exists()
 
     for path in (
-        "waits.py", "viewer_probe/flicker_back.py", "viewer_probe/inspector.py",
+        "harness.py", "waits.py", "viewer_probe/flicker_back.py", "viewer_probe/inspector.py",
         "large_tree/smoke.py", "large_tree/baselines.json",
     ):
         assert (browser / path).is_file()
     for module in (
         "focus", "grid", "hover", "media_requests", "menus", "mobile",
-        "panels", "screenshots", "surfaces", "transforms",
+        "screenshots", "surfaces", "transforms",
     ):
         assert (browser / "overall_cleanup" / f"{module}.py").is_file()
     for retired in (

@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from dataclasses import dataclass, field
+from functools import cached_property
 import hashlib
-from typing import Callable
 
 from ...browse.names import natural_name_key
 from ...browse.query import BrowseQueryFolderEntry
@@ -14,9 +14,9 @@ from ..search_text import normalize_search_path
 from ..source.backed import SourceBackedConfig, SourceBackedServices
 from ..source.media import MediaReadService
 from ..source.probe import RemoteDimensionTask
-from ..source.paths import normalize_item_path
+from ..source.paths import derive_http_logical_path, normalize_item_path
+from .index import IndexColumns, metric_map_values
 from .row_scan import (
-    IndexColumns,
     LocalSkipCounts,
     ScannedRow,
     scan_rows,
@@ -25,7 +25,10 @@ from .index_types import TableIndexInput
 from .row_paths import RowPaths
 
 
-MetricProvider = Callable[[int], dict[str, float]]
+def _search_key(text: str) -> str:
+    # Reuse lowercase text instead of keeping a second copy of every path.
+    lowered = text.lower()
+    return text if text == lowered else lowered
 
 
 @dataclass(kw_only=True, slots=True)
@@ -45,8 +48,7 @@ class TableRowViewItem:
     metric_labels: dict[str, str] = field(default_factory=dict)
     categoricals: dict[str, str] = field(default_factory=dict)
     _metrics: dict[str, float] | None = None
-    _metrics_provider: MetricProvider | None = None
-    _media_update: Callable[[TableRowViewItem], None] = field(repr=False)
+    _store: TableRowStore = field(repr=False, compare=False)
     sidecar_snapshot: SidecarState | None = None
     mutable_metric_keys: tuple[str, ...] = ()
 
@@ -57,7 +59,8 @@ class TableRowViewItem:
     @width.setter
     def width(self, value: int) -> None:
         self._width = value
-        self._media_update(self)
+        _, height = self._store.dimensions_for_row(self.row_idx)
+        self._store.row_dimensions[self.row_idx] = (value, height)
 
     @property
     def height(self) -> int:
@@ -66,7 +69,8 @@ class TableRowViewItem:
     @height.setter
     def height(self, value: int) -> None:
         self._height = value
-        self._media_update(self)
+        width, _ = self._store.dimensions_for_row(self.row_idx)
+        self._store.row_dimensions[self.row_idx] = (width, value)
 
     @property
     def size(self) -> int:
@@ -75,13 +79,13 @@ class TableRowViewItem:
     @size.setter
     def size(self, value: int) -> None:
         self._size = value
-        self._media_update(self)
+        self._store.size_overrides[self.row_idx] = value
 
     @property
     def metrics(self) -> dict[str, float]:
         metrics = self._metrics
         if metrics is None:
-            metrics = {} if self._metrics_provider is None else self._metrics_provider(self.row_idx)
+            metrics = self._store.columns.metrics_for_row(self.row_idx)
             self._metrics = metrics
         return metrics
 
@@ -90,10 +94,11 @@ class TableRowViewItem:
         self._metrics = value
 
 
-@dataclass(slots=True)
+@dataclass
 class TableRowStore:
     """Compact row-owned table state for the row-view backend."""
 
+    columns: IndexColumns = field(repr=False)
     row_count: int
     paths: tuple[str, ...]
     sources: tuple[str, ...]
@@ -112,6 +117,7 @@ class TableRowStore:
     folder_children: dict[str, tuple[BrowseQueryFolderEntry, ...]]
     row_dimensions: list[tuple[int, int] | None]
     paths_disambiguated: bool
+    source_in_path: bool
     size_overrides: dict[int, int] = field(default_factory=dict)
     materialized_item_count: int = 0
 
@@ -192,9 +198,6 @@ class TableRowStore:
     def name_for_row(self, row_idx: int) -> str:
         return self.names[self._slot_for_row(row_idx)]
 
-    def url_for_row(self, row_idx: int) -> str | None:
-        return self.urls[self._slot_for_row(row_idx)]
-
     def item_fields_for_row(
         self,
         row_idx: int,
@@ -248,15 +251,39 @@ class TableRowStore:
             raise FileNotFoundError(path)
         self.size_overrides[row_idx] = size
 
-    def _update_materialized_media(self, item: TableRowViewItem) -> None:
-        self.row_dimensions[item.row_idx] = (item.width, item.height)
-        self.size_overrides[item.row_idx] = item.size
-
     def folder_entries(self, path: str) -> tuple[BrowseQueryFolderEntry, ...]:
         return self.folder_children.get(normalize_search_path(path), ())
 
     def direct_rows(self, path: str) -> tuple[int, ...]:
         return self.folder_rows.get(normalize_search_path(path), ())
+
+    # A search can outlive a source switch. Keep its lazy indexes with the
+    # sorted rows they describe, including when a new column skips rows.
+    @cached_property
+    def search_paths(self) -> list[str]:
+        paths = list(map(_search_key, self.sorted_paths))
+        if self.paths_disambiguated and self.source_in_path:
+            # Preserve the unsuffixed name without indexing signed URL parameters.
+            for i, row in enumerate(self.sorted_rows):
+                original = derive_http_logical_path(self.source_for_row(row)).lower()
+                if original != paths[i]:
+                    paths[i] += "\n" + original
+        return paths
+
+    @cached_property
+    def search_names(self) -> list[str]:
+        return [_search_key(self.name_for_row(row)) for row in self.sorted_rows]
+
+    @cached_property
+    def search_sources(self) -> list[str]:
+        values: list[str] = []
+        for row in self.sorted_rows:
+            slot = self._slot_for_row(row)
+            source, url = self.sources[slot], self.urls[slot]
+            if url and url != source:
+                source = f"{source} {url}" if source else url
+            values.append(_search_key(source))
+        return values
 
     def scope_bounds(self, path: str) -> tuple[int, int]:
         scope_norm = normalize_search_path(path)
@@ -282,14 +309,23 @@ class TableRowStore:
         start, end = self.scope_bounds(path)
         return max(0, end - start)
 
+    def metric_keys(self) -> tuple[str, ...]:
+        keys = {key for key, _ in self.columns.metric_columns}
+        nested = self.columns.nested_metric_keys
+        if nested:
+            for row in self.path_to_row.values():
+                keys.update(metric_map_values(self.columns.metrics_values[row], nested))
+        return tuple(sorted(keys))
+
+    def materialize_rows(self, rows: tuple[int, ...]) -> list[TableRowViewItem]:
+        return [self.materialize_item(row) for row in rows]
+
     def materialize_item(
         self,
         row_idx: int,
         *,
-        metrics_provider: MetricProvider | None = None,
         dimensions: tuple[int, int] | None = None,
         sidecar_snapshot: SidecarState | None = None,
-        mutable_metric_keys: tuple[str, ...] = (),
     ) -> TableRowViewItem:
         path, name, mime, width, height, size, mtime, url, source = self.item_fields_for_row(
             row_idx, dimensions=dimensions,
@@ -306,10 +342,8 @@ class TableRowStore:
             url=url,
             source=source,
             row_idx=row_idx,
-            _metrics_provider=metrics_provider,
+            _store=self,
             sidecar_snapshot=sidecar_snapshot,
-            mutable_metric_keys=mutable_metric_keys,
-            _media_update=self._update_materialized_media,
         )
 
 
@@ -324,17 +358,22 @@ class TableRowStoreBuildResult:
     local_dimension_keys: list[str | None] | None = None
 
 
-def _record_folder_children(folder_norm: str, dir_children: dict[str, set[str]]) -> None:
-    parts = folder_norm.split("/") if folder_norm else []
-    for depth in range(len(parts)):
-        parent = "/".join(parts[:depth])
-        child = parts[depth]
-        dir_children.setdefault(parent, set()).add(child)
+def _folder_index(path_to_row: dict[str, int]) -> tuple[
+    dict[str, tuple[int, ...]], dict[str, tuple[BrowseQueryFolderEntry, ...]]
+]:
+    # Reuse the row numbers in the final path index, including its gaps.
+    rows: dict[str, list[int]] = {"": []}
+    children: dict[str, set[str]] = {}
+    for path, row in path_to_row.items():
+        folder = path.rpartition("/")[0]
+        if folder not in rows:
+            rows[folder] = []
+            parts = folder.split("/")
+            for depth, child in enumerate(parts):
+                parent = "/".join(parts[:depth])
+                children.setdefault(parent, set()).add(child)
+        rows[folder].append(row)
 
-
-def _folder_entries(children: dict[str, set[str]]) -> dict[str, tuple[BrowseQueryFolderEntry, ...]]:
-    # Every terminal directory was introduced by an indexed image. Once all
-    # rows are known, order and leaf status belong to this row store.
     entries: dict[str, tuple[BrowseQueryFolderEntry, ...]] = {}
     for parent, names in children.items():
         prefix = f"{parent}/" if parent else ""
@@ -342,7 +381,7 @@ def _folder_entries(children: dict[str, set[str]]) -> dict[str, tuple[BrowseQuer
             BrowseQueryFolderEntry(name=name, kind="branch" if prefix + name in children else "leaf")
             for name in sorted(names, key=natural_name_key)
         )
-    return entries
+    return {key: tuple(value) for key, value in rows.items()}, entries
 
 
 def build_table_row_store(
@@ -367,8 +406,7 @@ def build_table_row_store(
     row_to_slot: list[int] | None = None
     row_dimensions: list[tuple[int, int] | None] = [None] * row_count
     local_dimension_keys: list[str | None] | None = None
-    folder_rows: dict[str, list[int]] = {}
-    dir_children: dict[str, set[str]] = {}
+    shapes: dict[tuple[int, int], tuple[int, int]] = {}
 
     progress = ProgressTicker(
         total=table.row_count,
@@ -385,7 +423,14 @@ def build_table_row_store(
             continue
 
         path = row.logical_path
-        width, height = row.dimensions
+        # Fixed-size and bucketed datasets can share immutable pairs. Bound
+        # the index for collections where every image has a different size.
+        dims = row.dimensions
+        if len(shapes) < 1024:
+            dims = shapes.setdefault(dims, dims)
+        else:
+            dims = shapes.get(dims, dims)
+        width, height = dims
         if row.local_key is not None:
             if local_dimension_keys is None:
                 local_dimension_keys = [None] * row_count
@@ -407,23 +452,19 @@ def build_table_row_store(
         mtimes.append(row.mtime or 0.0)
         urls.append(row.source if row.kind == "http" else None)
         row_to_path[row_idx] = path
-        row_dimensions[row_idx] = row.dimensions
-        folder = path.rpartition("/")[0]
-        if folder not in folder_rows:
-            folder_rows[folder] = []
-            _record_folder_children(folder, dir_children)
-        folder_rows[folder].append(row_idx)
+        row_dimensions[row_idx] = dims
         if policy.probe_remote_dimensions and row.kind != "local" and (width == 0 or height == 0):
             remote_tasks.append(RemoteDimensionTask(path, row.source, row.name))
 
     progress.finish()
-    folder_rows.setdefault("", [])
     # The path allocator already collected the exact index on a complete
     # scan. Skipped rows and earlier sources reserve additional names.
     path_to_row = row_paths.owners
     if len(paths) != row_count or table.preceding_source_columns:
         path_to_row = {path: row for row, path in enumerate(row_to_path) if path is not None}
+    folder_rows, folder_children = _folder_index(path_to_row)
     store = TableRowStore(
+        columns=columns,
         row_count=row_count,
         paths=tuple(paths),
         sources=tuple(sources),
@@ -435,10 +476,11 @@ def build_table_row_store(
         path_to_row=path_to_row,
         row_to_path=row_to_path,
         row_to_slot=row_to_slot,
-        folder_rows={key: tuple(value) for key, value in folder_rows.items()},
-        folder_children=_folder_entries(dir_children),
+        folder_rows=folder_rows,
+        folder_children=folder_children,
         row_dimensions=row_dimensions,
         paths_disambiguated=bool(row_paths.next_suffix),
+        source_in_path=table.source_kind == "http" and table.path_column in (None, table.source_column),
     )
     return TableRowStoreBuildResult(
         store=store,

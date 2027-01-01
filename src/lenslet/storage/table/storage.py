@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import copy
@@ -29,7 +28,6 @@ from ...browse.query import (
 from ...diagnostics import request_phase
 from ...media_errors import MediaDecodeError, MediaReadError
 from ...media_policy import OriginalMediaPolicy, build_original_media_policy
-from ...metrics import coerce_finite_metric_value, histogram_summary
 from ..base import SidecarState, join_storage_path
 from ..progress import ProgressBar
 from ..sidecar_state import default_sidecar_state
@@ -37,12 +35,8 @@ from ..source.backed import SourceBackedConfig, SourceBackedServices, SourceBack
 from ..source.probe import RemoteDimensionTask, probe_remote_sources
 from .categoricals import infer_categorical_columns, normalize_categorical_value
 from .dimension_cache import InspectedDimensions, local_dimension_key
-from .facets import facet_summary
-from .index import (
-    build_index_columns,
-    extract_row_display_fields,
-    metric_map_values,
-)
+from .facets import build_table_query_facet_summary
+from .index import build_index_columns, extract_row_display_fields
 from .index_types import (
     TableCachedRowDimensions,
     TableIndexData,
@@ -78,7 +72,6 @@ from ..source.paths import (
     resolve_local_source_lexical,
 )
 from .row_paths import has_image_references, http_path_alias, path_prefixes, source_kind, source_path_order
-from .row_scan import IndexColumns
 from .schema import (
     coerce_dimension,
     iter_sample,
@@ -148,14 +141,9 @@ class TableBrowseIndex:
 
     @property
     def items(self) -> list[TableRowViewItem]:
-        items = self._items
-        if items is None:
-            if self._item_loader is None:
-                items = []
-            else:
-                items = self._item_loader(self._item_rows)
-            self._items = items
-        return items
+        if self._items is None:
+            self._items = self._item_loader(self._item_rows) if self._item_loader is not None else []
+        return self._items
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,9 +371,8 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             result = build_table_row_store(replace(context, scanned_paths=scanned_paths), columns=columns)
         if result.remote_tasks:
             self._probe_row_remote_dimensions(result.store, result.remote_tasks)
-        metric_keys = self._compute_metric_keys(columns, result.store)
         with _bulk_table_gc_pause(self._row_count):
-            engine = self._build_query_engine(context.table, columns, result.store, metric_keys)
+            engine = self._build_query_engine(context.table, result.store)
         status = self._source_column_status(source_column, selected=True, context=context)
         warning = status.warning if result.store.total_rows() else (
             "The selected source column produced no loadable gallery entries."
@@ -397,15 +384,11 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             self._source_column = source_column
             if not self.show_source:
                 self._hidden_source_columns |= {source_column}
-            self._path_column_aliases_source = self._path_column is not None and context.table.path_column is None
             self._categorical_columns = tuple(engine.columns.categoricals)
             self._index_context = context
-            self._index_columns = columns
-            self._metric_keys = metric_keys
             self._source_column_warning = warning
             self._browse_signature = engine.columns.source_generation
             self._generated_at = datetime.now(timezone.utc).isoformat()
-            self._build_path_index()
             if self._row_store is not None:
                 self._media_reads = self._media_reads.for_new_generation()
             self._indexes: dict[str, TableBrowseIndex] = {}
@@ -416,15 +399,14 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         self._report_row_store_skips(result)
         return result
 
-    def _build_query_engine(
-        self, table: TableIndexData, columns: IndexColumns, store: TableRowStore, metric_keys: tuple[str, ...],
-    ) -> TableQueryEngine:
+    def _build_query_engine(self, table: TableIndexData, store: TableRowStore) -> TableQueryEngine:
+        columns = store.columns
         return TableQueryEngine.from_row_store(
             store,
-            source_generation=self._compute_browse_signature(table, columns, store),
-            metric_keys=metric_keys,
+            source_generation=self._compute_browse_signature(table, store),
+            metric_keys=store.metric_keys(),
             categorical_keys=table.categorical_columns,
-            metrics_for_row=lambda row: self._metrics_for_row(row, columns),
+            metrics_for_row=columns.metrics_for_row,
             metric_columns=dict(columns.metric_columns) if table.metrics_column is None else None,
             categoricals_for_row=(
                 self._options.categorical_row_provider
@@ -446,7 +428,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         view._hidden_source_columns = view._image_columns() | {view._source_column}
         table = replace(view._index_context.table, categorical_columns=view._source_categories(view._source_column))
         view._index_context = replace(view._index_context, table=table)
-        engine = view._build_query_engine(table, view._index_columns, view._media.row_store, view._metric_keys)
+        engine = view._build_query_engine(table, view._media.row_store)
         if view._sidecars:
             engine.replace_sidecars(view._sidecars)
         view._categorical_columns = tuple(engine.columns.categoricals)
@@ -770,30 +752,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             elif result.total_size:
                 row_store.update_size(result.path, result.total_size)
 
-    def _metrics_for_row(self, row_idx: int, columns: IndexColumns | None = None) -> dict[str, float]:
-        columns = columns or self._index_columns
-        metrics: dict[str, float] = {}
-        for column, values in columns.metric_columns:
-            num = coerce_finite_metric_value(values[row_idx])
-            if num is not None:
-                metrics[column] = num
-        if self._metrics_column is not None:
-            metrics.update(metric_map_values(columns.metrics_values[row_idx], columns.nested_metric_keys))
-        return metrics
-
-    def _compute_metric_keys(self, columns: IndexColumns, row_store: TableRowStore) -> tuple[str, ...]:
-        keys = {column for column, _ in columns.metric_columns}
-        if self._metrics_column is None:
-            return tuple(sorted(keys))
-        for row_idx, path in enumerate(row_store.row_to_path):
-            if path is None:
-                continue
-            keys.update(metric_map_values(columns.metrics_values[row_idx], columns.nested_metric_keys))
-        return tuple(sorted(keys))
-
-    def _compute_browse_signature(
-        self, table: TableIndexData, columns: IndexColumns, row_store: TableRowStore,
-    ) -> str:
+    def _compute_browse_signature(self, table: TableIndexData, row_store: TableRowStore) -> str:
         digest = hashlib.sha256()
         digest.update(b"table-browse-v5")
         if not self.show_source:
@@ -823,7 +782,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
                 continue
             for value in row_store.item_fields_for_row(row_idx):
                 digest.update(repr(value).encode("utf-8"))
-            metrics = self._metrics_for_row(row_idx, columns).items()
+            metrics = row_store.columns.metrics_for_row(row_idx).items()
             for key, value in sorted(metrics) if self._metrics_column else metrics:
                 digest.update(repr((key, value)).encode("utf-8"))
             if self._options.categorical_row_provider is None:
@@ -908,62 +867,16 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             return False
         return read_dimensions_from_bytes(header, None) is not None
 
-    def _build_path_index(self) -> None:
-        self._search_paths_lower: list[str] | None = None
-        self._search_names_lower: list[str] | None = None
-        self._search_sources_lower: list[str] | None = None
-
-    def _ensure_search_paths_lower(self) -> list[str]:
-        search_paths = self._search_paths_lower
-        if search_paths is None:
-            store = self._require_row_store()
-            search_paths = [path.lower() for path in store.sorted_paths]
-            if store.paths_disambiguated and self._source_search_covered_by_path():
-                # Preserve the unsuffixed filename without indexing signed URL parameters.
-                for i, row in enumerate(store.sorted_rows):
-                    original = derive_http_logical_path(store.source_for_row(row)).lower()
-                    if original != search_paths[i]:
-                        search_paths[i] += "\n" + original
-            self._search_paths_lower = search_paths
-        return search_paths
-
-    def _ensure_search_names_lower(self) -> list[str]:
-        search_names = self._search_names_lower
-        if search_names is None:
-            row_store = self._require_row_store()
-            search_names = [
-                row_store.name_for_row(row_idx).lower() for row_idx in row_store.sorted_rows
-            ]
-            self._search_names_lower = search_names
-        return search_names
-
-    def _ensure_search_sources_lower(self) -> list[str]:
-        search_sources = self._search_sources_lower
-        if search_sources is None:
-            values: list[str] = []
-            row_store = self._require_row_store()
-            for row_idx in row_store.sorted_rows:
-                source = row_store.source_for_row(row_idx)
-                url = row_store.url_for_row(row_idx) or ""
-                if url and url != source:
-                    source = f"{source} {url}" if source else url
-                values.append(source.lower())
-            search_sources = values
-            self._search_sources_lower = search_sources
-        return search_sources
-
-    def _sidecar_search_text(self, path: str) -> str:
-        sidecar = self._sidecars.get(self._canonical_source_sidecar_key(path))
-        if not sidecar:
-            return ""
-        tags = sidecar.get("tags", [])
+    @staticmethod
+    def _sidecar_search_text(sidecar: SidecarState) -> str:
+        tags = sidecar.get("tags")
         notes = sidecar.get("notes", "")
-        parts: list[str] = []
-        if isinstance(tags, list):
-            parts.append(" ".join(str(tag) for tag in tags if tag is not None))
-        if isinstance(notes, str):
-            parts.append(notes)
-        return " ".join(part for part in parts if part).lower()
+        if not isinstance(notes, str):
+            notes = ""
+        if not tags or not isinstance(tags, list):
+            return notes.lower()
+        tag_text = " ".join(str(tag) for tag in tags if tag is not None)
+        return " ".join(filter(None, (tag_text, notes))).lower()
 
     def _query_categoricals_for_row(
         self, row_idx: int, keys: tuple[str, ...] | None = None,
@@ -1002,11 +915,12 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         return self.query_engine.order(analysis, spec.sort, random_seed=spec.random_seed, cancel=cancel, key=key)
 
     def query_browse_scope(self, spec: BrowseQuerySpec) -> BrowseQueryResult[TableRowViewItem]:
+        view = self.query_snapshot()
         with request_phase("analysis"):
-            analysis = self.analyze_table_filter(spec)
+            analysis = view.analyze_table_filter(spec)
         with request_phase("ordering"):
-            ordered = self.query_engine.order(analysis, spec.sort, random_seed=spec.random_seed)
-        return query_execution.query_scope_from_analysis(self, spec, analysis, ordered)
+            ordered = view.query_engine.order(analysis, spec.sort, random_seed=spec.random_seed)
+        return query_execution.query_scope_from_analysis(view, spec, analysis, ordered)
 
     def query_browse_scope_from_analysis(
         self,
@@ -1020,38 +934,15 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             self, spec, analysis, ordered, convert=convert,
         )
 
-    def _source_search_covered_by_path(self) -> bool:
-        return self._media.source_kind == "http" and (
-            self._path_column is None
-            or self._path_column == self._source_column
-            or self._path_column_aliases_source
-        )
-
-    @staticmethod
-    def _path_search_needle(needle: str, *, source_search_covered_by_path: bool) -> str:
-        if not source_search_covered_by_path or "://" not in needle:
-            return needle
-        return normalize_item_path(derive_http_logical_path(needle))
-
-    def _materialize_row_item(self, row_idx: int) -> TableRowViewItem:
-        return self._require_row_store().materialize_item(
-            row_idx,
-            metrics_provider=self._metrics_for_row,
-        )
-
     def _lookup_item(self, norm: str) -> TableRowViewItem | None:
-        row_idx = self._require_row_store().row_index_for_path(norm)
-        if row_idx is None:
-            return None
-        return self._materialize_row_item(row_idx)
+        store = self._require_row_store()
+        row = store.row_index_for_path(norm)
+        return None if row is None else store.materialize_item(row)
 
     def get_browse_item(self, path: str) -> TableRowViewItem:
         # The Inspector can arrive before either media request.
         self.inspect_local_dimensions(path)
         return super().get_browse_item(path)
-
-    def _materialize_rows(self, rows: tuple[int, ...]) -> list[TableRowViewItem]:
-        return [self._materialize_row_item(row_idx) for row_idx in rows]
 
     def project_ranked_rows(self, rows: tuple[int, ...]) -> list[TableRowViewItem]:
         """Keep search order and project the matched rows from one browse snapshot."""
@@ -1067,33 +958,41 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
     def search(self, query: str = "", path: str = "/", limit: int = 100) -> list[TableRowViewItem]:
         if limit <= 0:
             return []
-        row_store = self._require_row_store()
+        media = self._media
+        row_store = media.row_store
         start, end = row_store.scope_bounds(path)
         if start >= end:
             return []
 
         needle = (query or "").lower()
-        covered = self._source_search_covered_by_path()
-        path_needle = self._path_search_needle(needle, source_search_covered_by_path=covered)
+        covered = row_store.source_in_path
+        path_needle = normalize_item_path(derive_http_logical_path(needle)) if covered and "://" in needle else needle
         if not path_needle:
-            return self._materialize_rows(row_store.sorted_rows[start:min(end, start + limit)])
+            return row_store.materialize_rows(row_store.sorted_rows[start:min(end, start + limit)])
 
         results: list[TableRowViewItem] = []
-        paths = self._ensure_search_paths_lower()
-        names = None if covered and self._display.name is None else self._ensure_search_names_lower()
+        paths = row_store.search_paths
+        names = None if covered and self._display.name is None else row_store.search_names
         sources = None
         search_source = self._include_source_in_search and not covered
-        has_sidecars = bool(self._sidecars)
+        # Resolve annotations through the same source as the sorted paths.
+        # Canonical keys already exist in the query engine, in slot order.
+        keys = media.query_engine.columns.stable_identities
+        slots = row_store.row_to_slot
+        sidecars = self._sidecars
         for idx in range(start, end):
             matched = path_needle in paths[idx] or (names is not None and path_needle in names[idx])
             if not matched and search_source:
                 if sources is None:
-                    sources = self._ensure_search_sources_lower()
+                    sources = row_store.search_sources
                 matched = needle in sources[idx]
-            if not matched and has_sidecars:
-                matched = needle in self._sidecar_search_text(row_store.sorted_paths[idx])
+            if not matched and sidecars:
+                row = row_store.sorted_rows[idx]
+                sidecar = sidecars.get(keys[row if slots is None else slots[row]])
+                if sidecar:
+                    matched = needle in self._sidecar_search_text(sidecar)
             if matched:
-                results.append(self._materialize_row_item(row_store.sorted_rows[idx]))
+                results.append(row_store.materialize_item(row_store.sorted_rows[idx]))
                 if len(results) >= limit:
                     break
         return results
@@ -1265,7 +1164,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             folder_entries=folders,
             total_items=len(rows),
             _item_rows=rows,
-            _item_loader=self._materialize_rows,
+            _item_loader=row_store.materialize_rows,
         )
 
     def load_recursive_index(self, path: str) -> TableBrowseIndex | None:
@@ -1284,10 +1183,12 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         return self.RECURSIVE_ITEMS_HARD_LIMIT
 
     def items_in_scope(self, path: str) -> list[TableRowViewItem]:
-        return self._materialize_rows(self._require_row_store().rows_in_scope(path))
+        store = self._require_row_store()
+        return store.materialize_rows(store.rows_in_scope(path))
 
     def items_in_scope_window(self, path: str, offset: int, limit: int) -> list[TableRowViewItem]:
-        return self._materialize_rows(self._require_row_store().rows_in_scope_window(path, offset, limit))
+        store = self._require_row_store()
+        return store.materialize_rows(store.rows_in_scope_window(path, offset, limit))
 
     def count_in_scope(self, path: str) -> int:
         return self._require_row_store().count_in_scope(path)
@@ -1299,23 +1200,21 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         recursive: bool = True,
         bins: int = 40,
     ) -> dict[str, Any]:
-        row_store = self._require_row_store()
+        view = self.query_snapshot()
+        row_store = view._require_row_store()
         rows = row_store.rows_in_scope(path) if recursive else row_store.direct_rows(path)
-
-        metric_values: dict[str, list[float]] = {key: [] for key in self._metric_keys}
-        categorical_counts: dict[str, Counter[str]] = {key: Counter() for key in self._categorical_columns}
-        for row_idx in rows:
-            for key, value in self._metrics_for_row(row_idx).items():
-                metric_values.setdefault(key, []).append(value)
-            for key, value in self._query_categoricals_for_row(row_idx).items():
-                categorical_counts[key][value] += 1
-
-        return facet_summary(
-            path="/" + normalize_path(path),
-            generated_at=self._generated_at,
-            total=len(rows),
-            histograms={key: histogram_summary(values, bins) for key, values in metric_values.items()},
-            categorical_counts=categorical_counts,
+        spec = BrowseQuerySpec(path=path, recursive=recursive, offset=0, limit=0)
+        analysis = view.query_engine.analyze_filter(rows, spec)
+        return build_table_query_facet_summary(
+            spec=None,
+            engine=view.query_engine,
+            analysis=analysis,
+            scope_total=len(rows),
+            generated_at=view._generated_at,
+            canonical_path="/" + normalize_path(path),
+            metric_keys=analysis.metric_keys,
+            categorical_keys=view.categorical_keys(),
+            bins=bins,
         )
 
     def facet_summary_for_query(
@@ -1324,9 +1223,10 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         *,
         bins: int = 40,
     ) -> dict[str, Any]:
+        view = self.query_snapshot()
         with request_phase("analysis"):
-            analysis = self.analyze_table_filter(spec)
-        return query_execution.facets_from_analysis(self, spec, analysis, bins=bins)
+            analysis = view.analyze_table_filter(spec)
+        return query_execution.facets_from_analysis(view, spec, analysis, bins=bins)
 
     def facet_summary_for_query_from_analysis(
         self,
@@ -1371,7 +1271,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         row_store = self._require_row_store()
         local_keys, self._launch_dimension_keys = self._launch_dimension_keys, None
         rows: list[tuple[int, TableCachedRowDimensions]] = []
-        columns = self._index_columns
+        columns = row_store.columns
         for row_idx, dims in enumerate(row_store.row_dimensions):
             if dims is None or dims[0] <= 0 or dims[1] <= 0:
                 continue
@@ -1524,7 +1424,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
                 row_values = {}
             projected = {key: row_values[key] for key in self._options.table_field_columns if key in row_values}
         table_fields = extract_row_display_fields(
-            self._index_context, row_idx, columns=self._index_columns, projected=projected
+            self._index_context, row_idx, columns=self._require_row_store().columns, projected=projected
         )
         for name in self._hidden_source_columns:
             table_fields.pop(name, None)

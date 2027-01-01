@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import weakref
 from collections.abc import AsyncIterator, Callable
 from typing import TypeVar
 
@@ -118,6 +119,47 @@ async def test_queue_cache_and_session_state_are_exactly_bounded() -> None:
     await join_cached("after-ttl")
     assert coordinator.diagnostics()["analysis_session_entries"] == 1
     await coordinator.close()
+    assert not any(coordinator.diagnostics().values())
+
+
+async def test_idle_worker_releases_the_last_window(coordinator: TableQueryCoordinator) -> None:
+    class Window:
+        pass
+
+    lease = await coordinator.acquire(
+        "request", "window", lambda _cancel: Window(), client_session="gallery", query_revision=1,
+    )
+    released = threading.Event()
+    weakref.finalize(lease.value, released.set)
+    del lease
+    # The executor thread can still be returning from its completion callback.
+    assert await asyncio.to_thread(released.wait, 2)
+
+
+async def test_close_resolves_active_joined_and_queued_subscribers(coordinator: TableQueryCoordinator) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking(cancel: Callable[[], bool]) -> None:
+        started.set()
+        while not release.wait(0.001):
+            if cancel():
+                release.set()
+
+    active = _submit(coordinator, "filter", "inflight", blocking, "a")
+    assert await asyncio.to_thread(started.wait, 2)
+    joined = _submit(coordinator, "filter", "inflight", blocking, "b")
+    queued = _submit(coordinator, "order", "next", lambda _cancel: None, "c")
+    await asyncio.sleep(0)
+    try:
+        await asyncio.wait_for(coordinator.close(), 2)
+        assert release.is_set()
+        for task in (active, joined, queued):
+            with pytest.raises(AnalysisSuperseded):
+                await task
+        assert not any(coordinator.diagnostics().values())
+    finally:
+        release.set()
 
 
 async def test_ten_rapid_revisions_execute_only_active_and_latest_work(

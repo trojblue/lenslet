@@ -23,16 +23,11 @@ SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+from lenslet.atomic_write import atomic_write_text
 from lenslet.server import create_app_from_storage
 from lenslet.storage.table import TableStorage, TableStorageOptions
 from lenslet.storage.table.launch import TableLaunchRequest, prepare_table_launch
-
-
-DEFAULT_TARGET = Path(
-    "/data/yada/dev_new/pclb2/outputs/"
-    "dit03_pretrain_pool_sample_500k_l0l1_multihead_http/"
-    "dit03_pretrain_pool_sample_500k_l0l1_multihead_http.parquet"
-)
+from lenslet.storage.table.row_store import TableRowStore
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,7 +38,7 @@ class TimedValue:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--parquet", type=Path, default=DEFAULT_TARGET)
+    parser.add_argument("--parquet", type=Path, help="Also benchmark this Parquet file.")
     parser.add_argument("--source-column", default="s3key")
     parser.add_argument("--path-column", default=None)
     parser.add_argument("--search-query", default="__lenslet_row_view_no_match__")
@@ -57,7 +52,10 @@ def _parse_args() -> argparse.Namespace:
         help="Compare small-fixture payload hashes against a prior harness JSON and fail on drift.",
     )
     parser.add_argument("--skip-target", action="store_true", help="Only run the small fixture harness.")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.parquet is not None and not args.skip_target and not args.parquet.is_file():
+        parser.error(f"Parquet file not found: {args.parquet}")
+    return args
 
 
 def _rss_mib() -> float:
@@ -96,132 +94,69 @@ def _normalize_fixture_payload(value: Any, root: Path) -> Any:
     return value
 
 
-def _storage_counts(storage: Any) -> dict[str, Any]:
-    indexes = getattr(storage, "_indexes", {})
-    folder_item_refs = 0
-    folder_row_refs = 0
-    for index in indexes.values():
-        materialized = getattr(index, "_items", None)
-        if materialized is not None:
-            folder_item_refs += len(materialized)
-        folder_row_refs += len(getattr(index, "_item_rows", ()) or ())
-    row_store = getattr(storage, "_row_store", None)
-    row_to_path = getattr(storage, "_row_to_path", {}) or {}
-    if isinstance(row_to_path, dict):
-        row_to_path_entries = len(row_to_path)
-    else:
-        row_to_path_entries = sum(1 for path in row_to_path if path is not None)
+def _storage_counts(storage: TableStorage) -> dict[str, int]:
+    store = storage._require_row_store()
     return {
-        "dense_items": len(getattr(storage, "_items", {}) or {}),
-        "sorted_items": len(getattr(storage, "_sorted_items", []) or []),
-        "folder_item_refs": folder_item_refs,
-        "folder_row_refs": folder_row_refs,
-        "row_to_path_entries": row_to_path_entries,
-        "row_store_materialized_items": getattr(row_store, "materialized_item_count", None),
+        "row_to_path_entries": store.total_rows(),
+        "folder_row_refs": sum(map(len, store.folder_rows.values())),
+        "row_store_materialized_items": store.materialized_item_count,
     }
 
 
-def _sampled_sequence_profile(values: Any) -> dict[str, Any]:
-    import sys
-
-    try:
-        length = len(values)
-    except TypeError:
-        length = None
+def _profile(values: Any) -> dict[str, Any]:
     profile: dict[str, Any] = {
         "type": type(values).__name__,
-        "length": length,
+        "length": len(values) if values is not None else None,
         "container_bytes": sys.getsizeof(values),
     }
     nbytes = getattr(values, "nbytes", None)
     if isinstance(nbytes, int):
         profile["arrow_or_numpy_nbytes"] = nbytes
-    if not length:
-        return profile
-    sample_count = min(int(length), 1024)
-    step = max(1, int(length) // sample_count)
-    sampled = [values[idx] for idx in range(0, int(length), step)][:sample_count]
-    if not sampled:
-        return profile
-    profile["sample_count"] = len(sampled)
-    profile["sample_item_avg_bytes"] = sum(sys.getsizeof(item) for item in sampled) / len(sampled)
-    profile["estimated_items_bytes"] = int(profile["sample_item_avg_bytes"] * int(length))
     return profile
 
 
-def _mapping_profile(values: Any) -> dict[str, Any]:
-    import sys
+def _sampled_sequence_profile(values: Any) -> dict[str, Any]:
+    profile = _profile(values)
+    length = profile["length"]
+    if length:
+        step = max(1, length // 1024)
+        sample = range(0, length, step)[:1024]
+        average = sum(sys.getsizeof(values[i]) for i in sample) / len(sample)
+        profile.update(sample_count=len(sample), sample_item_avg_bytes=average, estimated_items_bytes=int(average * length))
+    return profile
 
-    try:
-        length = len(values)
-    except TypeError:
-        length = None
+
+def _row_store_profile(store: TableRowStore) -> dict[str, Any]:
+    sequences = ("paths", "sources", "names", "sorted_paths", "sorted_rows", "row_to_path", "row_to_slot", "row_dimensions")
     return {
-        "type": type(values).__name__,
-        "length": length,
-        "container_bytes": sys.getsizeof(values),
+        "row_count": store.row_count,
+        **{name: _sampled_sequence_profile(getattr(store, name)) for name in sequences},
+        "path_to_row": _profile(store.path_to_row),
+        "folder_count": len(store.folder_rows.keys() | store.folder_children.keys()),
+        "folder_row_refs": sum(map(len, store.folder_rows.values())),
+        "folder_children_count": len(store.folder_children),
+        "folder_child_refs": sum(map(len, store.folder_children.values())),
+        "size_overlays": len(store.size_overrides),
+        "materialized_item_count": store.materialized_item_count,
     }
 
 
-def _row_store_profile(row_store: Any) -> dict[str, Any]:
-    if row_store is None:
-        return {}
-    folder_rows = getattr(row_store, "folder_rows", {}) or {}
-    folder_children = getattr(row_store, "folder_children", {}) or {}
+def _storage_profile(storage: TableStorage) -> dict[str, Any]:
+    store = storage._require_row_store()
+    data = storage._data
+    cache = storage._thumbnails
     return {
-        "row_count": getattr(row_store, "row_count", None),
-        "paths": _sampled_sequence_profile(getattr(row_store, "paths", ())),
-        "sources": _sampled_sequence_profile(getattr(row_store, "sources", ())),
-        "names": _sampled_sequence_profile(getattr(row_store, "names", ())),
-        "sorted_paths": _sampled_sequence_profile(getattr(row_store, "sorted_paths", ())),
-        "sorted_rows": _sampled_sequence_profile(getattr(row_store, "sorted_rows", ())),
-        "path_to_row": _mapping_profile(getattr(row_store, "path_to_row", {})),
-        "row_to_path": _sampled_sequence_profile(getattr(row_store, "row_to_path", ())),
-        "row_to_slot": _sampled_sequence_profile(getattr(row_store, "row_to_slot", ())),
-        "folder_count": len(folder_rows),
-        "folder_row_refs": sum(len(rows) for rows in folder_rows.values()),
-        "folder_children_count": len(folder_children),
-        "folder_child_refs": sum(len(children) for children in folder_children.values()),
-        "row_dimensions": _sampled_sequence_profile(getattr(row_store, "row_dimensions", ())),
-        "dimension_overlays": len(getattr(row_store, "dimensions", {}) or {}),
-        "size_overlays": len(getattr(row_store, "size_overrides", {}) or {}),
-        "materialized_item_count": getattr(row_store, "materialized_item_count", None),
-    }
-
-
-def _data_column_profile(storage: Any) -> dict[str, Any]:
-    data = getattr(storage, "_data", {}) or {}
-    columns: dict[str, Any] = {}
-    for name, values in data.items():
-        columns[str(name)] = _sampled_sequence_profile(values)
-    return {
-        "column_count": len(data),
-        "columns": columns,
-    }
-
-
-def _storage_profile(storage: Any) -> dict[str, Any]:
-    return {
-        "data_columns": _data_column_profile(storage),
-        "row_store": _row_store_profile(getattr(storage, "_row_store", None)),
+        "data_columns": {
+            "column_count": len(data),
+            "columns": {name: _sampled_sequence_profile(values) for name, values in data.items()},
+        },
+        "row_store": _row_store_profile(store),
         "search_caches": {
-            "paths_lower": _sampled_sequence_profile(
-                getattr(storage, "_search_paths_lower", None) or ()
-            ),
-            "names_lower": _sampled_sequence_profile(
-                getattr(storage, "_search_names_lower", None) or ()
-            ),
-            "sources_lower": _sampled_sequence_profile(
-                getattr(storage, "_search_sources_lower", None) or ()
-            ),
+            f"{field}_lower": _sampled_sequence_profile(vars(store).get(f"search_{field}", ()))
+            for field in ("paths", "names", "sources")
         },
-        "sidecars": _mapping_profile(getattr(storage, "_sidecars", {}) or {}),
-        "thumbnail_cache": {
-            "entries": len(getattr(storage, "_thumbnails", {}) or {}),
-            "bytes": sum(
-                len(value) for value in (getattr(storage, "_thumbnails", {}) or {}).values()
-            ),
-        },
+        "sidecars": _profile(storage._sidecars),
+        "thumbnail_cache": {"entries": len(cache._entries), "bytes": cache._bytes},
     }
 
 
@@ -295,7 +230,7 @@ def _launch_target(parquet: Path, *, source_column: str, path_column: str | None
     )
 
 
-def _measure_recursive_window(storage: Any, limit: int) -> TimedValue:
+def _measure_recursive_window(storage: TableStorage, limit: int) -> TimedValue:
     app = create_app_from_storage(storage)
     with TestClient(app) as client:
         return _timed(
@@ -305,7 +240,7 @@ def _measure_recursive_window(storage: Any, limit: int) -> TimedValue:
         )
 
 
-def _measure_search_miss(storage: Any, query: str, repeats: int) -> dict[str, Any]:
+def _measure_search_miss(storage: TableStorage, query: str, repeats: int) -> dict[str, Any]:
     durations: list[float] = []
     hit_counts: list[int] = []
     for _idx in range(max(1, repeats)):
@@ -323,8 +258,6 @@ def _measure_search_miss(storage: Any, query: str, repeats: int) -> dict[str, An
 
 
 def _target_benchmark(args: argparse.Namespace) -> dict[str, Any]:
-    if not args.parquet.exists():
-        return {"skipped": True, "reason": f"parquet not found: {args.parquet}"}
     gc.collect()
     rss_before = _rss_mib()
     launched = _launch_target(args.parquet, source_column=args.source_column, path_column=args.path_column)
@@ -335,7 +268,8 @@ def _target_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     search = _measure_search_miss(storage, args.search_query, args.search_repeats)
     rss_after_checks = _rss_mib()
     profile_after_checks = _storage_profile(storage)
-    response = recursive.value
+    response = recursive.value.raise_for_status()
+    window = response.json()
     return {
         "skipped": False,
         "parquet": str(args.parquet),
@@ -357,8 +291,8 @@ def _target_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "limit": args.recursive_limit,
             "elapsed_seconds": recursive.elapsed_seconds,
             "status_code": response.status_code,
-            "item_count": len(response.json().get("items", [])) if response.status_code == 200 else None,
-            "total_items": response.json().get("total_items") if response.status_code == 200 else None,
+            "item_count": len(window["items"]),
+            "total_items": window["total_items"],
         },
         "search_miss": search,
     }
@@ -385,7 +319,7 @@ def main() -> int:
     args = _parse_args()
     payload = {
         "small_fixture": _small_fixture_payloads(),
-        "target_500k": None if args.skip_target else _target_benchmark(args),
+        "target_500k": None if args.parquet is None or args.skip_target else _target_benchmark(args),
     }
     exit_code = 0
     if args.compare_json is not None:
@@ -395,8 +329,7 @@ def main() -> int:
             exit_code = 1
     text = json.dumps(payload, indent=2, sort_keys=True, default=str)
     if args.output_json is not None:
-        args.output_json.parent.mkdir(parents=True, exist_ok=True)
-        args.output_json.write_text(text + "\n", encoding="utf-8")
+        atomic_write_text(args.output_json, text + "\n")
     print(text)
     return exit_code
 

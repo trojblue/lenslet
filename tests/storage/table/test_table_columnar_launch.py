@@ -66,7 +66,7 @@ def test_typed_metrics_follow_accepted_rows_across_chunks(tmp_path: Path, source
     assert columns.paths == ("a.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg")
     assert set(columns.metrics) == {"quality", "distance", "empty_int", "no_score"}
     for slot, row in enumerate(columns.row_ids):
-        expected = storage._metrics_for_row(row)
+        expected = storage._require_row_store().columns.metrics_for_row(row)
         for key in columns.metrics:
             assert columns.metric_value(slot, key) == expected.get(key)
     assert columns.metric_value(1, "quality") is None

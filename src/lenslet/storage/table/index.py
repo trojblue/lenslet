@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 import numbers
 from typing import Any
 
@@ -10,7 +11,6 @@ from .display import (
     normalize_display_value,
     normalize_metrics_display_value,
 )
-from .row_scan import IndexColumns
 from .index_types import (
     ProgressCallback,
     TableIndexData,
@@ -35,6 +35,34 @@ __all__ = [
     "extract_row_metrics_map",
     "metric_map_values",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class IndexColumns:
+    source_values: list[Any]
+    path_values: list[Any]
+    name_values: list[Any]
+    mime_values: list[Any]
+    width_values: list[Any]
+    height_values: list[Any]
+    size_values: list[Any]
+    mtime_values: list[Any]
+    metrics_values: list[Any]
+    metric_columns: tuple[tuple[str, list[Any]], ...]
+    metric_sources: frozenset[str]
+    other_numeric_columns: tuple[str, ...]
+    nested_metric_keys: Mapping[object, str]
+    exact_columns: tuple[str, ...] = ()
+    exact_metric_keys: frozenset[str] = frozenset()
+
+    def metrics_for_row(self, row_idx: int) -> dict[str, float]:
+        metrics = {
+            key: value for key, values in self.metric_columns
+            if (value := coerce_finite_metric_value(values[row_idx])) is not None
+        }
+        if self.nested_metric_keys:
+            metrics.update(metric_map_values(self.metrics_values[row_idx], self.nested_metric_keys))
+        return metrics
 
 
 def build_index_columns(

@@ -61,28 +61,6 @@ class SourceBackedServices:
 
 
 class SourceBackedStorageBase(ConfiguredThumbnails, SidecarStateMixin, StorageProgressMixin, Generic[ItemT]):
-    _source_config: SourceBackedConfig
-    _source_services: SourceBackedServices
-    _include_source_in_search: bool
-    _thumbnails: ThumbnailMemoryCache
-    _source_catalog: SourceCatalog[ItemT]
-    _media_reads: MediaReadService
-    _index_state: SourceBackedIndexState[ItemT]
-    _row_index_state: SourceRowIndexState | None
-    _items: dict[str, ItemT]
-    _source_paths: dict[str, str]
-    _row_dimensions: list[tuple[int, int] | None]
-    _path_to_row: dict[str, int]
-    _row_to_path: dict[int, str] | list[str | None]
-    _dimensions: dict[str, tuple[int, int]]
-    _sidecars: dict[str, SidecarState]
-    _normalize_source_item_path: Callable[[str], str]
-    _canonical_source_sidecar_key: Callable[[str], str]
-    _source_is_s3_uri: Callable[[str], bool]
-    _source_is_http_url: Callable[[str], bool]
-    _progress_bar: Any
-    _browse_signature: str
-
     def _initialize_source_backed_state(
         self,
         *,
@@ -98,12 +76,12 @@ class SourceBackedStorageBase(ConfiguredThumbnails, SidecarStateMixin, StoragePr
         self._canonical_source_sidecar_key = services.canonical_sidecar_key
         self._source_is_s3_uri = services.is_s3_uri
         self._source_is_http_url = services.is_http_url
-        self._source_catalog = SourceCatalog(
+        self._source_catalog: SourceCatalog[ItemT] = SourceCatalog(
             SourceBackedIndexState(),
             normalize_item_path=self._normalize_source_item_path,
         )
         self._bind_source_state(self._source_catalog.state)
-        self._row_index_state = None
+        self._row_index_state: SourceRowIndexState | None = None
         self._thumbnails = ThumbnailMemoryCache()
         self._sidecars = {}
         self._media_reads = MediaReadService(

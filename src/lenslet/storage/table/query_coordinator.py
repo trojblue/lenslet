@@ -105,13 +105,11 @@ class TableQueryCoordinator:
             if self._closed:
                 return
             self._closed = True
-            jobs = list(self._jobs.values())
-            self._jobs.clear()
-            self._owner_queues.clear()
-            self._round_robin.clear()
-            for job in jobs:
-                job.cancel_event.set()
             worker = self._worker
+            jobs = self._reset_loop_locked(None)
+            self._filter_cache.clear()
+            self._order_cache.clear()
+            self._sessions.clear()
             if worker is not None:
                 worker.cancel()
         for job in jobs:
@@ -187,17 +185,17 @@ class TableQueryCoordinator:
             }
 
     def _ensure_worker(self) -> asyncio.AbstractEventLoop:
-        if self._closed:
-            raise RuntimeError("analysis coordinator is closed")
         loop = asyncio.get_running_loop()
         with self._state_lock:
+            if self._closed:
+                raise RuntimeError("analysis coordinator is closed")
             if self._loop is not loop:
                 self._reset_loop_locked(loop)
             if self._worker is None or self._worker.done():
                 self._worker = loop.create_task(self._run_worker())
             return loop
 
-    def _reset_loop_locked(self, loop: asyncio.AbstractEventLoop) -> None:
+    def _reset_loop_locked(self, loop: asyncio.AbstractEventLoop | None) -> list[_Job]:
         stale_jobs = list(self._jobs.values())
         self._jobs.clear()
         self._owner_queues.clear()
@@ -206,8 +204,9 @@ class TableQueryCoordinator:
         for job in stale_jobs:
             job.cancel_event.set()
         self._loop = loop
-        self._wake = asyncio.Event()
+        self._wake = asyncio.Event() if loop is not None else None
         self._worker = None
+        return stale_jobs
 
     async def _run_worker(self) -> None:
         while True:
@@ -245,6 +244,8 @@ class TableQueryCoordinator:
                 else:
                     self._emit("completed", job.kind)
                     self._complete_job(job, result=result)
+                # An idle worker must not keep the last page or facet response alive.
+                del result
 
     def _take_next_job(self) -> _Job | None:
         with self._state_lock:

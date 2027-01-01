@@ -3,7 +3,10 @@ from __future__ import annotations
 import hashlib
 from array import array
 from dataclasses import replace
+from typing import Any
 from unittest.mock import patch
+
+import pytest
 
 from lenslet.browse.query import (
     BrowseQuerySpec,
@@ -21,6 +24,7 @@ from lenslet.browse.query import (
     derived_metric_key,
 )
 from lenslet.storage.table import TableStorage, query_numeric
+from lenslet.storage.table.query_engine import TableFilterAnalysis
 from tests.browse.fixtures import GALLERY, GALLERY_BY_NAME, TARGET_FILTER, all_of
 from tests.storage.table.fixtures import gallery_storage
 
@@ -272,13 +276,13 @@ def test_table_query_and_facets_use_columns_and_bound_window_materialization(
     row_store = storage._require_row_store()
     row_store.materialized_item_count = 0
 
-    def fail_row_metric_expansion(_row_idx: int) -> dict[str, float]:
+    def fail_row_metric_expansion(_self: object, _row_idx: int) -> dict[str, float]:
         raise AssertionError("production query paths must read prebuilt columns")
 
     def fail_facet_sort(*_args, **_kwargs):
         raise AssertionError("facet aggregation must not order filtered rows")
 
-    monkeypatch.setattr(storage, "_metrics_for_row", fail_row_metric_expansion)
+    monkeypatch.setattr(type(row_store.columns), "metrics_for_row", fail_row_metric_expansion)
     spec = replace(
         GALLERY_BY_NAME,
         offset=100,
@@ -298,7 +302,46 @@ def test_table_query_and_facets_use_columns_and_bound_window_materialization(
 
     assert facets["total_items"] == 500
     assert facets["metrics"]["q0"]["histogram"]["count"] == 500
+    assert storage.facet_summary_for_scope("/gallery")["metrics"] == facets["metrics"]
     assert row_store.materialized_item_count == 0
+
+
+def test_rating_reuses_unchanged_columns_without_mutating_inflight_queries() -> None:
+    storage = gallery_storage([_image_row(f"{i}.jpg") for i in range(600)])
+    engine = storage.query_engine
+    storage.set_sidecar("/gallery/1.jpg", {"metrics": {"manual": 3.0}})
+    before = storage.analyze_table_filter(GALLERY)
+    assert before._mutable.sparse_metric_slots == (1,)
+
+    storage.set_sidecar("/gallery/0.jpg", {"version": 2, "star": 5})
+    after = storage.refresh_table_filter(GALLERY, before)
+    for field in (
+        "notes", "tags", "search_overrides", "dimension_overrides", "dynamic_metrics", "sparse_metric_slots",
+    ):
+        assert getattr(after._mutable, field) is getattr(before._mutable, field)
+    assert engine.project_sidecar(before, 0)["star"] is None
+    assert engine.project_sidecar(before, 0)["version"] == 1
+    assert engine.project_sidecar(after, 0)["star"] == 5
+    assert engine.project_sidecar(after, 0)["version"] == 2
+
+    storage.replace_sidecars({"/gallery/2.jpg": {"metrics": {"manual": 5.0}}})
+    replaced = storage.refresh_table_filter(GALLERY, after)
+    assert replaced._mutable.sparse_metric_slots == (2,)
+    assert list(engine.iter_metric_values(replaced, "manual")) == [5.0]
+    assert list(engine.iter_metric_values(after, "manual")) == [3.0]
+    assert engine.project_sidecar(after, 0)["star"] == 5
+
+    # Cross the dense threshold in both directions while an old query is live.
+    for i in range(80):
+        storage.set_sidecar(f"/gallery/{i}.jpg", {"metrics": {"manual": float(i)}})
+    dense = storage.refresh_table_filter(GALLERY, replaced)
+    assert dense._mutable.sparse_metric_slots == ()
+    for i in range(79):
+        storage.set_sidecar(f"/gallery/{i}.jpg", {})
+    sparse = storage.refresh_table_filter(GALLERY, dense)
+    assert sparse._mutable.sparse_metric_slots == (79,)
+    assert engine.metric_histogram(sparse, "manual", 5, None)["count"] == 1
+    assert engine.metric_histogram(dense, "manual", 5, None)["count"] == 80
 
 
 def test_table_projects_original_tags_even_when_search_text_does_not_change() -> None:
@@ -339,6 +382,9 @@ def test_dynamic_sidecar_metrics_are_projected_and_faceted() -> None:
     assert "review_score" in result.metric_keys
     assert facets["metric_keys"] == ["review_score", "score"]
     assert facets["metrics"]["review_score"]["histogram"]["count"] == 1
+    assert storage.facet_summary_for_scope("/gallery")["metrics"] == (
+        storage.facet_summary_for_query(GALLERY)["metrics"]
+    )
 
     switched = replace(spec, projection=BrowseWindowProjection(metric_keys=("score",)))
     edited = storage.query_browse_scope(switched).items[0]
@@ -465,6 +511,46 @@ def test_table_query_sorts_by_derived_metric_across_full_scope() -> None:
     assert [item.path for item in result.items] == ["gallery/img4.jpg"]
     assert result.items[0].metrics[key] == 14.0
     assert row_store.materialized_item_count == 1
+
+
+@pytest.mark.parametrize("facets", [False, True])
+def test_source_switch_between_filtering_and_projection_keeps_one_source(facets: bool) -> None:
+    storage = gallery_storage([
+        _image_row("a.jpg", other="https://example.test/new.jpg", score=1.0),
+        _image_row("b.jpg", other=None, score=2.0),
+    ])
+    analyze = storage.query_engine.analyze_filter
+
+    def switch_after_filter(*args: Any, **kwargs: Any) -> TableFilterAnalysis:
+        analysis = analyze(*args, **kwargs)
+        storage.switch_source_column("other")
+        return analysis
+
+    with patch.object(storage.query_engine, "analyze_filter", switch_after_filter):
+        if facets:
+            summary = storage.facet_summary_for_query(GALLERY)
+            assert summary["metrics"]["score"]["histogram"]["count"] == 2
+            assert summary["count_provenance"]["scope_total"] == 2
+        else:
+            assert [item.name for item in storage.query_browse_scope(GALLERY_BY_NAME).items] == ["a.jpg", "b.jpg"]
+    assert [item.name for item in storage.query_browse_scope(GALLERY).items] == ["new.jpg"]
+
+
+def test_lazy_folder_keeps_its_source_when_the_new_column_skips_rows() -> None:
+    storage = gallery_storage([
+        {"path": "Run/a.jpg", "source": "https://img.test/one.jpg", "other": "https://img.test/new.jpg", "q": 1},
+        {"path": "Run/b.jpg", "source": "https://img.test/two.jpg", "other": None, "q": 2},
+    ])
+    original = storage.load_index("/Run")
+    assert original.total_items == 2
+    assert storage._require_row_store().materialized_item_count == 0
+
+    storage.switch_source_column("other")
+    current = storage.load_index("/Run")
+    assert [item.name for item in current.items] == ["new.jpg"]
+    assert [(item.name, item.metrics["q"]) for item in original.items] == [("one.jpg", 1), ("two.jpg", 2)]
+    assert original.items is original.items
+    assert storage._require_row_store().materialized_item_count == 1
 
 
 def test_ordered_folder_kinds_follow_the_query_snapshot_during_source_switch() -> None:

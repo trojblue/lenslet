@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pyarrow as pa
@@ -521,13 +522,24 @@ async def test_concurrent_tabs_share_one_filter_and_only_matching_projections() 
         "filters": {"and": [{"metricRange": {"key": "score", "min": 10, "max": 150}}]},
         "sort": {"kind": "metric", "key": "score", "dir": "desc"},
     }
+    with_ratings = {**body, "facet_fields": {"include_ratings": True}}
     async with _browse_client(app, "shared-tab") as client:
         query, peer, ratings, facets = await asyncio.gather(
             client.post("/folders/query", json=body),
             client.post("/folders/query", json=body, headers={"X-Lenslet-Client-Session": "peer"}),
-            client.post("/folders/query", json={**body, "facet_fields": {"include_ratings": True}}),
+            client.post("/folders/query", json=with_ratings),
             client.post("/folders/facets", json=body),
         )
+        assert storage._require_row_store().materialized_item_count == 40
+        path = query.json()["items"][0]["path"]
+        storage.set_sidecar(path, {"star": 5})
+        with patch.object(storage, "order_table_analysis", side_effect=AssertionError("redundant metric sort")):
+            page, counts = await asyncio.gather(
+                post_folder(client, with_ratings), post_folder(client, with_ratings, "facets"),
+            )
+        assert page["items"][0]["path"] == path
+        assert page["items"][0]["star"] == 5
+        assert counts["rating_counts"]["5"] == 1
         health = await client.get("/health")
 
     assert query.status_code == peer.status_code == ratings.status_code == facets.status_code == 200
@@ -535,7 +547,6 @@ async def test_concurrent_tabs_share_one_filter_and_only_matching_projections() 
     assert query.json() == peer.json()
     assert "star" not in query.json()["dependency_manifest"]["fields"]
     assert "star" in ratings.json()["dependency_manifest"]["fields"]
-    assert storage._require_row_store().materialized_item_count == 40
     assert query.json()["filtered_total"] == facets.json()["total_items"] == 141
     counters = health.json()["hotpath"]["counters"]
     assert counters["analysis_active_work"] == 0

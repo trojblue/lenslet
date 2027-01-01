@@ -9,7 +9,7 @@ import struct
 from threading import RLock
 from time import monotonic
 from types import MappingProxyType
-from typing import NamedTuple, Protocol
+from typing import Generic, NamedTuple, Protocol, TypeVar
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -295,7 +295,7 @@ class _MutableSnapshot:
     stars: bytes
     notes: tuple[str, ...]
     tags: tuple[tuple[str, ...], ...]
-    search_text: tuple[str, ...]
+    search_overrides: tuple[str | None, ...]
     dimension_overrides: tuple[tuple[float | None, float | None] | None, ...]
     dynamic_metrics: tuple[tuple[tuple[str, float], ...], ...]
     available_metric_keys: frozenset[str]
@@ -319,18 +319,53 @@ class _MutableSnapshot:
         return None
 
 
+_Value = TypeVar("_Value")
+
+
+@dataclass(slots=True)
+class _EditableColumn(Generic[_Value]):
+    """Share a read-only column across queries until a value changes."""
+
+    values: list[_Value]
+    _snapshot: tuple[_Value, ...] | None = None
+
+    def update(self, slot: int, value: _Value) -> bool:
+        if self.values[slot] == value:
+            return False
+        self.values[slot] = value
+        self._snapshot = None
+        return True
+
+    def replace(self, values: list[_Value]) -> bool:
+        if self.values == values:
+            return False
+        self.values = values
+        self._snapshot = None
+        return True
+
+    def snapshot(self) -> tuple[_Value, ...]:
+        if self._snapshot is None:
+            self._snapshot = tuple(self.values)
+        return self._snapshot
+
+
 class _MutableColumns:
     def __init__(self, store: TableColumnStore) -> None:
         self._store = store
         self._lock = RLock()
         count = len(store.row_ids)
-        self._versions = [1] * count
+        self._versions = _EditableColumn([1] * count)
         self._stars = bytearray([_MISSING_STAR]) * count
-        self._notes = [""] * count
-        self._tags: list[tuple[str, ...]] = [()] * count
-        self._search_text = list(store.static_search_text)
-        self._dimension_overrides: list[tuple[float | None, float | None] | None] = [None] * count
-        self._dynamic_metrics: list[tuple[tuple[str, float], ...]] = [()] * count
+        self._notes = _EditableColumn([""] * count)
+        self._tags = _EditableColumn[tuple[str, ...]]([()] * count)
+        # Avoid retaining every long source string again on each note edit.
+        self._search_overrides = _EditableColumn[str | None]([None] * count)
+        self._dimension_overrides = _EditableColumn[tuple[float | None, float | None] | None](
+            [None] * count
+        )
+        self._dynamic_metrics = _EditableColumn[tuple[tuple[str, float], ...]]([()] * count)
+        self._metric_slots: set[int] | None = set()
+        self._sparse_slots: tuple[int, ...] | None = None
         self._dynamic_metric_counts: dict[str, int] = {}
         self._star_generation = 0
         self._text_generation = 0
@@ -345,17 +380,17 @@ class _MutableColumns:
             return False
         star, notes, tags, search_text, metrics = _sidecar_columns(self._store, slot, sidecar)
         with self._lock:
-            version = sidecar_version(sidecar)
-            changed = self._versions[slot] != version
-            self._versions[slot] = version
+            changed = self._versions.update(slot, sidecar_version(sidecar))
             if self._stars[slot] != star:
                 self._stars[slot] = star
                 self._star_generation += 1
                 changed = True
-            if self._notes[slot] != notes or self._tags[slot] != tags or self._search_text[slot] != search_text:
-                self._notes[slot] = notes
-                self._tags[slot] = tags
-                self._search_text[slot] = search_text
+            text_changes = (
+                self._notes.update(slot, notes),
+                self._tags.update(slot, tags),
+                self._search_overrides.update(slot, search_text),
+            )
+            if any(text_changes):
                 self._text_generation += 1
                 changed = True
             if self._replace_row_metrics(slot, metrics):
@@ -373,8 +408,7 @@ class _MutableColumns:
         static = (self._store.widths.value(slot), self._store.heights.value(slot))
         override = None if values == static else values
         with self._lock:
-            if self._dimension_overrides[slot] != override:
-                self._dimension_overrides[slot] = override
+            if self._dimension_overrides.update(slot, override):
                 self._dimension_generation += 1
                 self._mutation_generation += 1
                 self._snapshot = None
@@ -386,7 +420,7 @@ class _MutableColumns:
         stars = bytearray([_MISSING_STAR]) * count
         notes = [""] * count
         tags: list[tuple[str, ...]] = [()] * count
-        search_text = list(self._store.static_search_text)
+        search_text: list[str | None] = [None] * count
         metrics: list[tuple[tuple[str, float], ...]] = [()] * count
         for path, sidecar in sidecars.items():
             slot = self._store.slot_for_path(path)
@@ -400,44 +434,48 @@ class _MutableColumns:
             )
 
         with self._lock:
+            versions_changed = self._versions.replace(versions)
             star_changed = stars != self._stars
-            text_changed = notes != self._notes or tags != self._tags or search_text != self._search_text
             if star_changed:
+                self._stars = stars
                 self._star_generation += 1
+            text_changed = any((
+                self._notes.replace(notes),
+                self._tags.replace(tags),
+                self._search_overrides.replace(search_text),
+            ))
             if text_changed:
                 self._text_generation += 1
-            changed_metric_keys = _changed_metric_keys(self._dynamic_metrics, metrics)
-            for key in changed_metric_keys:
-                self._metric_generations[key] = self._metric_generations.get(key, 0) + 1
-            if star_changed or text_changed or changed_metric_keys or versions != self._versions:
+            changed_metric_keys = _changed_metric_keys(self._dynamic_metrics.values, metrics)
+            if changed_metric_keys:
+                self._dynamic_metrics = _EditableColumn(metrics)
+                self._metric_slots = None
+                self._sparse_slots = None
+                self._dynamic_metric_counts = _metric_counts(metrics)
+                for key in changed_metric_keys:
+                    self._metric_generations[key] = self._metric_generations.get(key, 0) + 1
+            if star_changed or text_changed or changed_metric_keys or versions_changed:
                 self._mutation_generation += 1
                 self._snapshot = None
-            self._versions = versions
-            self._stars = stars
-            self._notes = notes
-            self._tags = tags
-            self._search_text = search_text
-            self._dynamic_metrics = metrics
-            self._dynamic_metric_counts = _metric_counts(metrics)
 
     def snapshot(self, spec: BrowseQuerySpec) -> _MutableSnapshot:
         manifest = query_dependency_manifest(spec)
         with self._lock:
             stamp = self._dependency_stamp_locked(manifest)
-            # One immutable copy per annotation generation. Changing the query
-            # may change the dependencies, but never the values we captured.
+            # Freeze only changed columns, under one lock. A rating must not
+            # copy every note or rescan sparse metrics in the gallery.
             if self._snapshot is not None:
                 if self._snapshot.dependency_stamp == stamp:
                     return self._snapshot
                 return replace(self._snapshot, dependency_stamp=stamp)
             self._snapshot = _MutableSnapshot(
-                versions=tuple(self._versions),
+                versions=self._versions.snapshot(),
                 stars=bytes(self._stars),
-                notes=tuple(self._notes),
-                tags=tuple(self._tags),
-                search_text=tuple(self._search_text),
-                dimension_overrides=tuple(self._dimension_overrides),
-                dynamic_metrics=tuple(self._dynamic_metrics),
+                notes=self._notes.snapshot(),
+                tags=self._tags.snapshot(),
+                search_overrides=self._search_overrides.snapshot(),
+                dimension_overrides=self._dimension_overrides.snapshot(),
+                dynamic_metrics=self._dynamic_metrics.snapshot(),
                 dynamic_keys=frozenset(self._dynamic_metric_counts),
                 sparse_metric_slots=self._sparse_metric_slots(),
                 generation=self._mutation_generation,
@@ -451,12 +489,16 @@ class _MutableColumns:
     def _sparse_metric_slots(self) -> tuple[int, ...]:
         # A small set of edits can be applied directly to a copied column.
         # Dense edits already have a compact lookup indexed by source slot.
-        count = len(self._dynamic_metrics)
+        count = len(self._dynamic_metrics.values)
         if count < _PACKED_MIN_ROWS or not self._dynamic_metric_counts:
             return ()
         if query_numeric.use_dense_column(sum(self._dynamic_metric_counts.values()), count):
             return ()
-        return tuple(slot for slot, metrics in enumerate(self._dynamic_metrics) if metrics)
+        if self._metric_slots is None:
+            self._metric_slots = {slot for slot, metrics in enumerate(self._dynamic_metrics.values) if metrics}
+        if self._sparse_slots is None:
+            self._sparse_slots = tuple(self._metric_slots)
+        return self._sparse_slots
 
     def available_metric_keys(self) -> tuple[str, ...]:
         with self._lock:
@@ -491,9 +533,19 @@ class _MutableColumns:
         slot: int,
         metrics: tuple[tuple[str, float], ...],
     ) -> bool:
-        previous = self._dynamic_metrics[slot]
-        if previous == metrics:
+        previous = self._dynamic_metrics.values[slot]
+        if not self._dynamic_metrics.update(slot, metrics):
             return False
+        # Track sparse membership incrementally. Drop the secondary index
+        # for dense edits and rebuild only if they become sparse again.
+        if self._metric_slots is not None and bool(previous) != bool(metrics):
+            self._sparse_slots = None
+            if metrics:
+                self._metric_slots.add(slot)
+                if query_numeric.use_dense_column(len(self._metric_slots), len(self._dynamic_metrics.values)):
+                    self._metric_slots = None
+            else:
+                self._metric_slots.remove(slot)
         previous_map = dict(previous)
         next_map = dict(metrics)
         for key in previous_map.keys() | next_map.keys():
@@ -508,7 +560,6 @@ class _MutableColumns:
                 self._dynamic_metric_counts.pop(key, None)
         for key in next_map:
             self._dynamic_metric_counts[key] = self._dynamic_metric_counts.get(key, 0) + 1
-        self._dynamic_metrics[slot] = metrics
         return True
 
 
@@ -556,6 +607,14 @@ class TableFilterAnalysis:
     @property
     def _slots(self) -> pa.Array | None:
         return self._selection.slots if self._selection is not None else None
+
+    def order_key(self, sort: BrowseSortSpec, semantic_key: str) -> TableOrderKey:
+        # Counts and visible stars use the fresh snapshot. Only a rating sort
+        # (including a tie breaker) can move rows within the same population.
+        generation = self.dependency_stamp.star_generation
+        if generation and not any(term.kind == "builtin" and term.key == "rating" for term in sort_terms(sort)):
+            generation = 0
+        return TableOrderKey(self.key, semantic_key, generation)
 
 
 def table_order_token(key: TableOrderKey, segments: Iterable[Sequence[int]]) -> str:
@@ -692,11 +751,7 @@ class TableQueryEngine:
         analysis: TableFilterAnalysis,
         spec: BrowseQuerySpec,
     ) -> TableOrderKey:
-        return TableOrderKey(
-            filter_key=analysis.key,
-            semantic_key=browse_order_query_key(spec),
-            star_generation=analysis.dependency_stamp.star_generation,
-        )
+        return analysis.order_key(spec.sort, browse_order_query_key(spec))
 
     def window_key(
         self,
@@ -1064,10 +1119,11 @@ class TableQueryEngine:
     ) -> tuple[tuple[int, ...], pa.Array | None]:
         matches = self._matches_filters(filters, mutable, scores, score_key) if filters.and_clauses else None
         needle = text_query.lower() if text_query else None
+        static, overrides = self.columns.static_search_text, mutable.search_overrides
         kept: list[int] = []
         for row in rows:
             slot = self.columns.slot_for_row(row)
-            if (needle is None or needle in mutable.search_text[slot].lower()) and (matches is None or matches(slot)):
+            if (needle is None or needle in (overrides[slot] or static[slot])) and (matches is None or matches(slot)):
                 kept.append(row)
             checkpoint.step()
         matched = tuple(kept)
@@ -1214,11 +1270,7 @@ class TableQueryEngine:
         checkpoint = _CancellationCheckpoint(cancel, self._clock)
         checkpoint.force()
         validate_sort_metrics(sort, analysis.metric_keys)
-        order_key = TableOrderKey(
-            filter_key=analysis.key,
-            semantic_key=browse_order_key(analysis.key.semantic_key, sort, random_seed),
-            star_generation=analysis.dependency_stamp.star_generation,
-        )
+        order_key = analysis.order_key(sort, browse_order_key(analysis.key.semantic_key, sort, random_seed))
         if key is not None and key != order_key:
             raise TableQueryStale("table order changed")
         rows = analysis.row_ids
@@ -1259,9 +1311,8 @@ class TableQueryEngine:
         spec: BrowseQuerySpec,
         stamp: TableDependencyStamp,
     ) -> TableFilterKey:
-        # A rating sort needs fresh stars for ordering, but a stream of edits
-        # cannot invalidate membership unless ratings also affect the filter.
-        if stamp.star_generation and not (spec.facet_fields and spec.facet_fields.include_ratings):
+        # A rating filter is the only way a star edit can change membership.
+        if stamp.star_generation:
             clauses = normalize_filter_ast(spec.filters).and_clauses
             if not any(isinstance(clause, StarsFilter) for clause in clauses):
                 stamp = replace(stamp, star_generation=0)
@@ -1476,13 +1527,17 @@ def _sidecar_columns(
     store: TableColumnStore,
     slot: int,
     sidecar: SidecarState,
-) -> tuple[int, str, tuple[str, ...], str, tuple[tuple[str, float], ...]]:
+) -> tuple[int, str, tuple[str, ...], str | None, tuple[tuple[str, float], ...]]:
     star = normalize_rating(sidecar.get("star"))
     raw_notes = sidecar.get("notes", "")
     notes = raw_notes if isinstance(raw_notes, str) else ""
     raw_tags = sidecar.get("tags", [])
     tags = tuple(tag for tag in raw_tags if isinstance(tag, str)) if isinstance(raw_tags, list) else ()
     sidecar_source, sidecar_url = sidecar_source_fields(sidecar) if store.show_source else (None, None)
+    metrics = tuple(sorted((normalize_metric_mapping(sidecar.get("metrics")) or {}).items()))
+    rating = _MISSING_STAR if star is None else star
+    if not (tags or notes or sidecar_source or sidecar_url):
+        return rating, notes, tags, None, metrics
     row_source = store.sources[slot] if store.include_source_in_search else None
     row_url = store.urls[slot] if store.include_source_in_search else None
     search_source = " ".join(value for value in (row_source, sidecar_source) if value) or None
@@ -1498,8 +1553,7 @@ def _sidecar_columns(
             sidecar_source or sidecar_url
         ),
     )
-    metrics = normalize_metric_mapping(sidecar.get("metrics")) or {}
-    return _MISSING_STAR if star is None else star, notes, tags, search_text, tuple(sorted(metrics.items()))
+    return rating, notes, tags, search_text, metrics
 
 
 def _changed_metric_keys(

@@ -30,7 +30,11 @@ def build_search_haystack(
     tag_text = " ".join(str(tag) for tag in tags if tag is not None) if tags else ""
     parts = [name, normalize_search_path(logical_path), tag_text, notes]
     if include_source_fields:
-        parts.extend((source or "", url or ""))
+        # HTTP sources usually fill both fields with the same long URL.
+        if source:
+            parts.append(source)
+        if url and url != source:
+            parts.append(url)
     return " ".join(filter(None, parts)).lower()
 
 

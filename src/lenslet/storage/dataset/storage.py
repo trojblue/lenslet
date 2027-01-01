@@ -16,7 +16,7 @@ from .paths import (
     dataset_relative_path,
     dataset_source_prefixes,
 )
-from ..index_assembly import ScannedRow, assemble_indexes
+from ..index_assembly import CachedBrowseItem, ScannedRow, assemble_indexes
 from ..progress import ProgressBar
 from ..source.backed import SourceBackedConfig, SourceBackedServices, SourceBackedStorageBase
 from ..source.probe import RemoteDimensionTask
@@ -24,7 +24,6 @@ from ..source.state import SourceBackedIndexState, SourceRowIndexState
 from ..image_media import (
     DEFAULT_THUMB_QUALITY,
     DEFAULT_THUMB_SIZE,
-    ImageMime,
     read_dimensions_from_bytes,
 )
 from ..source.paths import (
@@ -39,20 +38,8 @@ from ..source.paths import (
 )
 
 
-@dataclass
-class DatasetBrowseItem:
-    """In-memory cached browse facts for an image."""
-
-    path: str
-    name: str
-    mime: ImageMime
-    width: int
-    height: int
-    size: int
-    mtime: float
-    url: str | None = None
-    source: str | None = None
-    metrics: dict[str, float] = field(default_factory=dict)
+class DatasetBrowseItem(CachedBrowseItem):
+    """An indexed image in a programmatic dataset."""
 
 
 @dataclass

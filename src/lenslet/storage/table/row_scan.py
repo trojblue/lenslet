@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from dataclasses import dataclass
 from stat import S_ISREG
-from typing import Any, Literal
+from typing import Literal
 
 from ..image_media import ImageMime, normalize_image_mime, read_dimensions_fast
 from ..local_io import map_local_io
 from .dimension_cache import local_dimension_key
+from .index import IndexColumns
 from .index_types import TableIndexData, TableIndexInput
 from ..source.paths import (
     LocalSourcePathError,
@@ -25,25 +26,6 @@ from .schema import coerce_dimension, coerce_int, coerce_timestamp
 from .source_detection import normalized_source_text, table_path_text
 
 _MAX_REPEATED_FILES = 512
-
-
-@dataclass(frozen=True, slots=True)
-class IndexColumns:
-    source_values: list[Any]
-    path_values: list[Any]
-    name_values: list[Any]
-    mime_values: list[Any]
-    width_values: list[Any]
-    height_values: list[Any]
-    size_values: list[Any]
-    mtime_values: list[Any]
-    metrics_values: list[Any]
-    metric_columns: tuple[tuple[str, list[Any]], ...]
-    metric_sources: frozenset[str]
-    other_numeric_columns: tuple[str, ...]
-    nested_metric_keys: Mapping[object, str]
-    exact_columns: tuple[str, ...] = ()
-    exact_metric_keys: frozenset[str] = frozenset()
 
 
 @dataclass(slots=True)

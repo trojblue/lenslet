@@ -172,11 +172,42 @@ def test_table_search_name_cache_preserves_hits_without_materializing_misses() -
 
     assert storage.search(query="definitely-not-present") == []
     assert row_store.materialized_item_count == 0
-    assert storage._search_names_lower is not None
-    assert storage._search_sources_lower is None
+    assert len(vars(row_store)["search_names"]) == 50
+    assert "search_sources" not in vars(row_store)
 
     assert "custom/id-0007.jpg" in _result_paths(storage.search(query="source-name-0007"))
     assert row_store.materialized_item_count == 1
+
+
+def test_annotation_search_uses_source_slots_when_sorted_paths_skip_rows() -> None:
+    storage = table_storage([
+        {"path": "gallery/z.jpg", "source": "https://example.test/z.jpg"},
+        {"path": "gallery/b.jpg", "source": None},
+        {"path": "gallery/a.jpg", "source": "https://example.test/a.jpg"},
+    ], source_column="source", path_column="path")
+    storage.set_sidecar("/gallery/a.jpg", {"tags": ["Night", "sky"], "notes": "High contrast"})
+    storage.set_sidecar("/gallery/z.jpg", {"star": 3})
+    [hit] = storage.search("SKY high", path="/gallery")
+    assert hit.path == "gallery/a.jpg"
+    assert storage.search("night", path="/other") == []
+
+
+def test_search_finishing_after_a_source_switch_cannot_cache_names_on_the_new_column(monkeypatch) -> None:
+    storage = table_storage([{
+        "path": "run/a.jpg", "source": "https://img.test/first.jpg", "other": "https://img.test/second.jpg",
+    }], source_column="source", path_column="path", include_source_in_search=False)
+    store = storage._require_row_store()
+    read_name = type(store).name_for_row
+
+    def switch_while_reading(owner, row):
+        if owner is store:
+            storage.switch_source_column("other")
+        return read_name(owner, row)
+
+    monkeypatch.setattr(type(store), "name_for_row", switch_while_reading)
+    assert [item.name for item in storage.search("first")] == ["first.jpg"]
+    assert [item.name for item in storage.search("second")] == ["second.jpg"]
+    assert storage.search("first") == []
 
 
 def test_table_search_treats_auto_http_path_as_source_alias() -> None:
@@ -199,8 +230,8 @@ def test_table_search_treats_auto_http_path_as_source_alias() -> None:
 
     storage = table_storage(table, source_column="s3key", include_source_in_search=True)
 
-    assert storage._path_column_aliases_source
-    assert storage._source_search_covered_by_path()
+    assert storage._path_column == "path"
+    assert storage._require_row_store().source_in_path
     assert storage._index_context.table.path_column is None
     assert "img.metanomaly.co/r2/one" in _result_paths(storage.search(query="https://img.metanomaly.co/r2/one"))
     assert "img.metanomaly.co/r2/two" in _result_paths(storage.search(query="img.metanomaly.co/r2/two"))
@@ -239,6 +270,11 @@ def test_search_text_helpers_cover_scope_and_haystack_contract() -> None:
     assert "feline tabby" in haystack
     assert "source-token" in haystack
     assert "cdn.example.com" in haystack
+    url = "https://cdn.example.com/media/cat.jpg"
+    assert build_search_haystack(
+        logical_path="cat.jpg", name="cat.jpg", tags=[], notes="",
+        source=url, url=url, include_source_fields=True,
+    ).count(url) == 1
     assert sidecar_source_fields({"source_path": " s3://bucket/cat.jpg ", "source_url": " "}) == (
         "s3://bucket/cat.jpg",
         None,

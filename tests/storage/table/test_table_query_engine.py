@@ -79,7 +79,7 @@ def _generic_records(storage: TableStorage) -> list[BrowseQueryRecord[int]]:
         search_url = " ".join(
             value for value in (row_url, sidecar_url) if value
         ) or None
-        metrics = storage._metrics_for_row(row_id)
+        metrics = row_store.columns.metrics_for_row(row_id)
         metrics.update(normalize_metric_mapping(sidecar.get("metrics")) or {})
         records.append(BrowseQueryRecord(
             payload=row_id,
@@ -297,7 +297,7 @@ def test_visible_filenames_drive_filtering_numeric_order_and_page_boundaries() -
     assert [item.path for item in search.items] == ["gallery/run 2/frame12.jpg"]
 
 
-def test_rating_only_change_reuses_membership_but_invalidates_order_and_rating_counts() -> None:
+def test_rating_change_refreshes_counts_and_only_invalidates_dependent_filters_and_sorts() -> None:
     storage = gallery_storage(_parity_rows(20))
     _annotate_parity_rows(storage)
     engine = storage.query_engine
@@ -307,8 +307,10 @@ def test_rating_only_change_reuses_membership_but_invalidates_order_and_rating_c
     before = engine.analyze_filter(rows, spec)
     order = engine.order(before, spec.sort, key=engine.order_key(before, spec))
     assert order.ordered_row_ids == (10, 0)
-    counts = replace(spec, facet_fields=BrowseFacetFields(include_ratings=True))
-    count_key = engine.filter_key(counts)
+    counts = replace(spec, sort=MetricSortSpec("q1"), facet_fields=BrowseFacetFields(include_ratings=True))
+    tied = replace(counts, sort=MetricSortSpec("q1", then_by=(SortTerm("builtin", "rating", "desc"),)))
+    counted = engine.analyze_filter(rows, counts)
+    assert engine.rating_counts(counted)["5"] == 0
     filters = [
         replace(spec, filters=all_of(notes, stars))
         for stars in (StarsInFilter((0,)), StarsNotInFilter((5,)))
@@ -324,7 +326,12 @@ def test_rating_only_change_reuses_membership_but_invalidates_order_and_rating_c
     assert engine.order(refreshed, spec.sort).ordered_row_ids == (0, 10)
     with pytest.raises(ValueError, match="order analysis"):
         storage.query_browse_scope_from_analysis(spec, refreshed, order)
-    assert engine.filter_key(counts) != count_key
+    assert engine.filter_key(counts) == counted.key
+    current = engine.refresh_analysis(counted, counts)
+    assert current.row_ids is counted.row_ids
+    assert engine.rating_counts(current)["5"] == 1
+    assert engine.order_key(current, counts) == engine.order_key(counted, counts)
+    assert engine.order_key(current, tied) != engine.order_key(counted, tied)
     for request, analysis in previous:
         with pytest.raises(TableQueryStale):
             engine.refresh_analysis(analysis, request)

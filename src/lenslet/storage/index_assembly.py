@@ -1,7 +1,26 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import defaultdict
+from dataclasses import dataclass, field
 from typing import Any, Callable
+
+from .image_media import ImageMime
+
+
+@dataclass
+class CachedBrowseItem:
+    """In-memory cached browse facts for an image."""
+
+    path: str
+    name: str
+    mime: ImageMime
+    width: int
+    height: int
+    size: int
+    mtime: float
+    url: str | None = None
+    source: str | None = None
+    metrics: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -43,7 +62,7 @@ def assemble_indexes(
     path_to_row: dict[str, int] = {}
     row_to_path: dict[int, str] = {}
     dimensions: dict[str, tuple[int, int]] = {}
-    dir_children: dict[str, set[str]] = {}
+    dir_children: dict[str, set[str]] = defaultdict(set)
 
     def create_index(norm: str) -> Any:
         index = index_factory(path="/" + norm, generated_at=generated_at, items=[], dirs=[])
@@ -51,14 +70,14 @@ def assemble_indexes(
         return index
 
     for row in rows:
-        items[row.logical_path] = row.item
-        source_paths[row.logical_path] = row.source
-        row_dimensions[row.row_idx] = (row.item.width, row.item.height)
-        path_to_row[row.logical_path] = row.row_idx
-        row_to_path[row.row_idx] = row.logical_path
-
+        path, idx, item = row.logical_path, row.row_idx, row.item
+        items[path] = item
+        source_paths[path] = row.source
+        row_dimensions[idx] = (item.width, item.height)
+        path_to_row[path] = idx
+        row_to_path[idx] = path
         if row.discovered_dims:
-            dimensions[row.logical_path] = row.discovered_dims
+            dimensions[path] = row.discovered_dims
 
         index = indexes.get(row.folder_norm)
         if index is None:
@@ -66,8 +85,8 @@ def assemble_indexes(
             parts = row.folder_norm.split("/") if row.folder_norm else []
             for depth, child in enumerate(parts):
                 parent = "/".join(parts[:depth])
-                dir_children.setdefault(parent, set()).add(child)
-        index.items.append(row.item)
+                dir_children[parent].add(child)
+        index.items.append(item)
 
     if "" not in indexes:
         create_index("")

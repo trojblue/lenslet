@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 import logging
 import os
 
-from ..image_media import ImageMime
+from ..index_assembly import CachedBrowseItem
 
 
 def indexing_reason(exc: BaseException) -> str:
@@ -44,20 +44,8 @@ class MemoryIndexBuildError(RuntimeError):
         return cls(item_path, stage, indexing_reason(exc))
 
 
-@dataclass
-class MemoryBrowseItem:
-    """In-memory cached browse facts for an image."""
-
-    path: str
-    name: str
-    mime: ImageMime
-    width: int
-    height: int
-    size: int
-    mtime: float
-    url: str | None = None
-    source: str | None = None
-    metrics: dict[str, float] = field(default_factory=dict)
+class MemoryBrowseItem(CachedBrowseItem):
+    """A local image in a cached folder listing."""
 
 
 @dataclass

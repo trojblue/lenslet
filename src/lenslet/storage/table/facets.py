@@ -67,7 +67,7 @@ def facet_summary(
 
 def build_table_query_facet_summary(
     *,
-    spec: BrowseQuerySpec,
+    spec: BrowseQuerySpec | None,
     engine: TableQueryEngine,
     analysis: TableFilterAnalysis,
     scope_total: int,
@@ -78,7 +78,7 @@ def build_table_query_facet_summary(
     bins: int,
     cancel: CancellationProbe | None = None,
 ) -> dict[str, Any]:
-    domains = dict(spec.facet_fields.histogram_domains) if spec.facet_fields else {}
+    domains = dict(spec.facet_fields.histogram_domains) if spec and spec.facet_fields else {}
 
     with request_phase("facet"):
         histograms = {
@@ -90,14 +90,17 @@ def build_table_query_facet_summary(
             for key in _requested_fields(categorical_keys, cancel)
         }
 
+        summary = facet_summary(
+            path=canonical_path,
+            generated_at=generated_at,
+            total=len(analysis.row_ids),
+            histograms=histograms,
+            categorical_counts=categorical_counts,
+        )
+        if spec is None:
+            return summary
         return {
-            **facet_summary(
-                path=canonical_path,
-                generated_at=generated_at,
-                total=len(analysis.row_ids),
-                histograms=histograms,
-                categorical_counts=categorical_counts,
-            ),
+            **summary,
             "analysis_query_key": browse_analysis_query_key(spec),
             "rating_counts": (
                 engine.rating_counts(analysis)

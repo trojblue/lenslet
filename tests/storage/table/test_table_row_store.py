@@ -28,6 +28,7 @@ def test_row_store_preserves_http_aliases_duplicates_scope_and_original_rows() -
         "height": [9, 8, 7],
         "size": [120, 100, 110],
         "mtime": [1.0, 2.0, 3.0],
+        "metrics": [{"row": float(row)} for row in range(3)],
     }
     context = index_input(
         values,
@@ -60,10 +61,11 @@ def test_row_store_preserves_http_aliases_duplicates_scope_and_original_rows() -
     assert store.materialized_item_count == 0
     assert not hasattr(store, "items")
 
-    item = store.materialize_item(2, metrics_provider=lambda row_idx: {"row": float(row_idx)})
+    item = store.materialize_item(2)
 
     assert item.path == "logical/dup-2.jpg"
     assert item.row_idx == 2
+    assert item._metrics is None
     assert item.metrics == {"row": 2.0}
     assert store.materialized_item_count == 1
 
@@ -133,6 +135,13 @@ def test_row_source_adapter_reads_media_and_uses_overlays_without_item_map(tmp_p
 
     item = store.materialize_item(0)
     assert (item.width, item.height, item.size) == (13, 7, 321)
+    store.update_dimensions(item.path, (26, 14))
+    item.size = 456
+    assert adapter.get_dimensions(item.path) == (26, 14)
+    store.update_size(item.path, 789)
+    item.width = 27
+    assert adapter.size(item.path) == 789
+    assert adapter.get_dimensions(item.path) == (27, 14)
 
 
 def test_row_store_allocates_slot_map_only_when_rows_are_skipped() -> None:

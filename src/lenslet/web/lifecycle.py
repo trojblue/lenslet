@@ -27,8 +27,7 @@ async def lenslet_lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await _run_lifecycle_handler(handler)
             yield
         finally:
-            # Refresh can register another writer after startup. Run every
-            # cleanup in reverse order even if a worker fails before flush.
+            # Close workers in reverse order and always attempt the final flush.
             for handler in getattr(app.state, _SHUTDOWN_HANDLERS, []):
                 shutdown.push_async_callback(_run_lifecycle_handler, handler)
 

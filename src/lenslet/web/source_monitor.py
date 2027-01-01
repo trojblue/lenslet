@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from contextlib import suppress
 
 from ..storage.base import BrowseAppStorage
@@ -14,21 +15,22 @@ logger = logging.getLogger(__name__)
 class TableSourceMonitor:
     def __init__(
         self,
-        storage: BrowseAppStorage,
+        get_storage: Callable[[], BrowseAppStorage],
         broker: EventBroker,
         *,
         poll_interval: float = 1.0,
     ) -> None:
-        self._storage = storage
+        self._get_storage = get_storage
         self._broker = broker
         self._poll_interval = poll_interval
         self._task: asyncio.Task[None] | None = None
 
+    def _pollable(self) -> bool:
+        pollable = getattr(self._get_storage(), "source_refresh_pollable", None)
+        return callable(pollable) and pollable()
+
     def start(self) -> None:
-        if self._task is not None:
-            return
-        pollable = getattr(self._storage, "source_refresh_pollable", None)
-        if not callable(pollable) or not pollable():
+        if self._task is not None or not self._pollable():
             return
         self._task = asyncio.create_task(self._run(), name="lenslet-table-source-monitor")
 
@@ -42,7 +44,7 @@ class TableSourceMonitor:
             await task
 
     async def poll_once(self) -> bool:
-        poll = getattr(self._storage, "poll_source_refresh", None)
+        poll = getattr(self._get_storage(), "poll_source_refresh", None)
         if not callable(poll):
             return False
         status, changed = await asyncio.to_thread(poll)
@@ -52,8 +54,7 @@ class TableSourceMonitor:
         return True
 
     async def _run(self) -> None:
-        pollable = getattr(self._storage, "source_refresh_pollable", None)
-        while callable(pollable) and pollable():
+        while self._pollable():
             await asyncio.sleep(self._poll_interval)
             try:
                 await self.poll_once()

@@ -15,15 +15,9 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 SESSION_COOKIE_NAME = "lenslet_session"
 SESSION_COOKIE_PATH = "/"
-REQUEST_IDENTITY_ATTR = "lenslet_request_identity"
+_SESSION_ID = "lenslet_session_id"
 MUTATION_POLICY_ATTR = "lenslet_mutation_policy"
 _LOCAL_HOST_ALIASES = frozenset({"localhost", "test", "testserver"})
-
-
-@dataclass(frozen=True, slots=True)
-class RequestIdentity:
-    session_id: str
-    actor_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,22 +85,24 @@ class RequestIdentityMiddleware:
             await self.app(scope, receive, send)
             return
 
-        request = Request(scope, receive=receive)
-        bind_request_identity(request)
+        existing = _normalize_session_id(Request(scope).cookies.get(SESSION_COOKIE_NAME))
+        session = existing or secrets.token_hex(16)
+        scope.setdefault("state", {})[_SESSION_ID] = session
+        if existing:
+            await self.app(scope, receive, send)
+            return
 
-        async def send_with_identity(message: Message) -> None:
+        async def send_with_cookie(message: Message) -> None:
             if message["type"] == "http.response.start":
-                cookie_headers = _session_cookie_headers(request)
-                if cookie_headers:
-                    message = dict(message)
-                    message["headers"] = list(message.get("headers", [])) + cookie_headers
+                response = Response()
+                response.raw_headers = list(message.get("headers", ()))
+                response.set_cookie(
+                    SESSION_COOKIE_NAME, session, httponly=True, samesite="lax", path=SESSION_COOKIE_PATH,
+                )
+                message = {**message, "headers": response.raw_headers}
             await send(message)
 
-        await self.app(scope, receive, send_with_identity)
-
-
-def install_request_identity_middleware(app: FastAPI) -> None:
-    app.add_middleware(RequestIdentityMiddleware)
+        await self.app(scope, receive, send_with_cookie)
 
 
 def set_mutation_policy(app: FastAPI, policy: MutationPolicy) -> MutationPolicy:
@@ -121,55 +117,13 @@ def get_mutation_policy(app: FastAPI) -> MutationPolicy:
     return READ_ONLY_MUTATION_POLICY
 
 
-def bind_request_identity(request: Request) -> RequestIdentity:
-    existing = getattr(request.state, REQUEST_IDENTITY_ATTR, None)
-    if isinstance(existing, RequestIdentity):
-        return existing
-    session_id = _normalize_session_id(request.cookies.get(SESSION_COOKIE_NAME))
-    if session_id is None:
-        session_id = secrets.token_hex(16)
-    identity = RequestIdentity(session_id=session_id, actor_id=f"session:{session_id[:8]}")
-    setattr(request.state, REQUEST_IDENTITY_ATTR, identity)
-    return identity
+def request_client_id(request: Request) -> str:
+    return request.scope["state"][_SESSION_ID]
 
 
-def ensure_request_identity(request: Request) -> RequestIdentity:
-    existing = getattr(request.state, REQUEST_IDENTITY_ATTR, None)
-    if isinstance(existing, RequestIdentity):
-        return existing
-    return bind_request_identity(request)
-
-
-def persist_request_identity(request: Request, response: Response) -> None:
-    identity = ensure_request_identity(request)
-    current = _normalize_session_id(request.cookies.get(SESSION_COOKIE_NAME))
-    if current == identity.session_id:
-        return
-    response.set_cookie(
-        key=SESSION_COOKIE_NAME,
-        value=identity.session_id,
-        httponly=True,
-        samesite="lax",
-        path=SESSION_COOKIE_PATH,
-    )
-
-
-def _session_cookie_headers(request: Request) -> list[tuple[bytes, bytes]]:
-    response = Response()
-    persist_request_identity(request, response)
-    return [header for header in response.raw_headers if header[0].lower() == b"set-cookie"]
-
-
-def request_actor_id(request: Request | None) -> str:
-    if request is None:
-        return "server"
-    return ensure_request_identity(request).actor_id
-
-
-def request_client_id(request: Request | None) -> str | None:
-    if request is None:
-        return None
-    return ensure_request_identity(request).session_id
+def request_actor_id(request: Request) -> str:
+    """Resolve annotation attribution at the write boundary, independently of presence."""
+    return f"session:{request_client_id(request)[:8]}"
 
 
 def request_can_mutate(request: Request, *, writes_enabled: bool) -> bool:

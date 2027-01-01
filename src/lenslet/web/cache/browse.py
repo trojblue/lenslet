@@ -7,10 +7,11 @@ import hashlib
 import json
 import os
 import threading
+import zlib
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Iterable, Literal
+from typing import Any, Iterable, Literal
 
 from ...atomic_write import atomic_write_gzip_json
 from ..paths import canonical_path
@@ -29,6 +30,7 @@ RecursiveCachePersistStatus = Literal["written", "queued", "skipped"]
 CACHE_PERSIST_WRITTEN: RecursiveCachePersistStatus = "written"
 CACHE_PERSIST_QUEUED: RecursiveCachePersistStatus = "queued"
 CACHE_PERSIST_SKIPPED: RecursiveCachePersistStatus = "skipped"
+CacheKey = tuple[str, str, str]
 
 
 def _scopes_overlap(scope: str, changed: str) -> bool:
@@ -51,17 +53,14 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
         self._cache_name = "browse"
         self._last_failure = None
         self._lock = threading.Lock()
-        self._memory: OrderedDict[tuple[str, str, str], RecursiveSnapshotWindow] = OrderedDict()
+        self._memory: OrderedDict[CacheKey, RecursiveSnapshotWindow] = OrderedDict()
         self._max_memory_entries = max(1, int(max_memory_entries))
         self._max_disk_bytes = max(0, int(max_disk_bytes))
         self._cache_dir = Path(cache_dir) if cache_dir is not None else None
         self._persistence_enabled = self._enable_persistence()
-        self._warm_executor = ThreadPoolExecutor(
-            max_workers=1,
-            thread_name_prefix="lenslet-recursive-cache-warm",
-        )
-        self._warm_jobs: dict[tuple[str, str, str], threading.Event] = {}
-        self._persist_jobs: dict[tuple[str, str, str], threading.Event] = {}
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lenslet-recursive-cache")
+        self._closed = False
+        self._persist_jobs: dict[CacheKey, tuple[threading.Event, RecursiveSnapshotWindow]] = {}
         if self._persistence_enabled:
             self._evict_disk_to_cap()
 
@@ -77,9 +76,12 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
     def max_disk_bytes(self) -> int:
         return self._max_disk_bytes
 
-    def pending_warm_count(self) -> int:
+    def close(self) -> None:
+        """Drain accepted disk writes without invalidating the next launch's cache."""
         with self._lock:
-            return len(self._warm_jobs)
+            self._closed = True
+            self._memory.clear()
+        self._executor.shutdown(wait=True)
 
     def load(
         self,
@@ -89,6 +91,8 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
     ) -> tuple[RecursiveSnapshotWindow, str] | None:
         key = self._cache_key(scope_path, sort_mode, generation)
         with self._lock:
+            if self._closed:
+                return None
             cached = self._memory.get(key)
             if cached is not None:
                 self._memory.move_to_end(key)
@@ -102,7 +106,8 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
             return None
 
         with self._lock:
-            self._insert_memory_locked(key, loaded)
+            if not self._closed:
+                self._insert_memory_locked(key, loaded)
         return loaded, "disk"
 
     def save(
@@ -119,15 +124,14 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
             scope_path=key[0], sort_mode=sort_mode, generation=generation, items=tuple(items),
         )
         with self._lock:
+            if self._closed:
+                return window, CACHE_PERSIST_SKIPPED
             self._insert_memory_locked(key, window)
-        if defer_persist and self._persistence_enabled:
-            queued = self._schedule_job(
-                "persist", key, lambda cancel: self._save_disk_window(window, cancel_event=cancel),
-            )
-            status = CACHE_PERSIST_QUEUED if queued else CACHE_PERSIST_SKIPPED
-        else:
-            status = CACHE_PERSIST_WRITTEN if self._save_disk_window(window) else CACHE_PERSIST_SKIPPED
-        return window, status
+            if defer_persist and self._persistence_enabled:
+                queued = self._queue_write_locked(key, window)
+                return window, CACHE_PERSIST_QUEUED if queued else CACHE_PERSIST_SKIPPED
+        written = self._save_disk_window(window)
+        return window, CACHE_PERSIST_WRITTEN if written else CACHE_PERSIST_SKIPPED
 
     def invalidate_path(self, path: str | None = None) -> None:
         scope = canonical_path(path) if path is not None else None
@@ -135,47 +139,13 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
             for key in list(self._memory):
                 if scope is None or _scopes_overlap(key[0], scope):
                     del self._memory[key]
-            for jobs in (self._warm_jobs, self._persist_jobs):
-                for key in list(jobs):
-                    if scope is None or _scopes_overlap(key[0], scope):
-                        jobs.pop(key).set()
+            for key in list(self._persist_jobs):
+                if scope is None or _scopes_overlap(key[0], scope):
+                    self._persist_jobs.pop(key)[0].set()
         self._clear_disk(scope)
 
     def clear(self) -> None:
         self.invalidate_path(None)
-
-    def schedule_warm(
-        self,
-        scope_path: str,
-        sort_mode: str,
-        generation: str,
-        producer: Callable[[threading.Event], Iterable[RecursiveCachedItemSnapshot] | None],
-        *,
-        delay_seconds: float = 0.0,
-        on_saved: Callable[[RecursiveCachePersistStatus], None] | None = None,
-    ) -> bool:
-        key = self._cache_key(scope_path, sort_mode, generation)
-
-        def _run(cancel_event: threading.Event) -> None:
-            persist_status = CACHE_PERSIST_SKIPPED
-            try:
-                if delay_seconds > 0 and cancel_event.wait(timeout=delay_seconds):
-                    return
-                snapshots = producer(cancel_event)
-                if snapshots is None or cancel_event.is_set():
-                    return
-                _window, persist_status = self.save(scope_path, sort_mode, generation, snapshots)
-            except (OSError, RuntimeError, TypeError, ValueError) as exc:
-                self._record_failure("warm", target=self._cache_dir, exc=exc)
-                return
-            finally:
-                if on_saved is not None:
-                    try:
-                        on_saved(persist_status)
-                    except (RuntimeError, TypeError, ValueError) as exc:
-                        self._record_failure("warm-callback", target=self._cache_dir, exc=exc)
-
-        return self._schedule_job("warm", key, _run)
 
     def disk_usage_bytes(self) -> int:
         if not self._persistence_enabled:
@@ -188,12 +158,12 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
                 continue
         return total
 
-    def _cache_key(self, scope_path: str, sort_mode: str, generation: str) -> tuple[str, str, str]:
+    def _cache_key(self, scope_path: str, sort_mode: str, generation: str) -> CacheKey:
         return (canonical_path(scope_path), sort_mode, generation)
 
     def _insert_memory_locked(
         self,
-        key: tuple[str, str, str],
+        key: CacheKey,
         window: RecursiveSnapshotWindow,
     ) -> None:
         self._memory[key] = window
@@ -201,38 +171,35 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
         while len(self._memory) > self._max_memory_entries:
             self._memory.popitem(last=False)
 
-    def _schedule_job(
-        self,
-        kind: Literal["warm", "persist"],
-        key: tuple[str, str, str],
-        operation: Callable[[threading.Event], object],
-    ) -> bool:
-        jobs = self._warm_jobs if kind == "warm" else self._persist_jobs
-        with self._lock:
-            if key in jobs or (kind == "warm" and key in self._memory):
-                return False
-            cancel_event = threading.Event()
-            jobs[key] = cancel_event
-
-        def _release() -> None:
-            with self._lock:
-                # Invalidation can replace this job before its worker returns.
-                if jobs.get(key) is cancel_event:
-                    del jobs[key]
-
-        def _run() -> None:
-            try:
-                operation(cancel_event)
-            finally:
-                _release()
-
+    def _queue_write_locked(self, key: CacheKey, window: RecursiveSnapshotWindow) -> bool:
+        # A slow disk must not retain an unbounded queue of full folder snapshots.
+        jobs = self._persist_jobs
+        if key in jobs or len(jobs) >= self._max_memory_entries:
+            return False
+        cancel = threading.Event()
+        jobs[key] = cancel, window
         try:
-            self._warm_executor.submit(_run)
+            # Keep snapshots in one map. Invalidating an enqueued write then
+            # releases its rows without waiting for an earlier disk operation.
+            self._executor.submit(self._persist, key, cancel)
             return True
         except RuntimeError as exc:
-            self._record_failure(f"{kind}-submit", target=self._cache_dir, exc=exc)
-            _release()
+            del jobs[key]
+            self._record_failure("persist-submit", target=self._cache_dir, exc=exc)
             return False
+
+    def _persist(self, key: CacheKey, cancel: threading.Event) -> None:
+        with self._lock:
+            if cancel.is_set():
+                return
+            _, window = self._persist_jobs[key]
+        try:
+            self._save_disk_window(window, cancel_event=cancel)
+        finally:
+            with self._lock:
+                # Invalidation may already have queued a newer copy.
+                if not cancel.is_set():
+                    del self._persist_jobs[key]
 
     def _enable_persistence(self) -> bool:
         if self._cache_dir is None:
@@ -388,7 +355,7 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
         if not self._persistence_enabled:
             return
         for path in self._iter_cache_files():
-            if scope is not None:
+            if scope not in (None, "/"):
                 disk_scope = self._read_disk_scope(path)
                 if disk_scope is None or not _scopes_overlap(disk_scope, scope):
                     continue
@@ -399,7 +366,7 @@ class RecursiveBrowseCache(BestEffortCacheMixin):
         try:
             with gzip.open(path, "rt", encoding="utf-8") as handle:
                 payload = json.load(handle)
-        except (OSError, gzip.BadGzipFile, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (EOFError, OSError, ValueError, zlib.error) as exc:
             self._record_failure("read", target=path, exc=exc)
             self._safe_unlink(path)
             return None

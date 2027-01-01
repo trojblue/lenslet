@@ -15,8 +15,7 @@ from ..storage.base import BrowseAppStorage
 from ..workspace import Workspace
 from .runtime import AppRuntime
 
-_APP_CONTEXT_ATTR = "lenslet_app_context"
-_REQUEST_CONTEXT_ATTR = "lenslet_app_context"
+_CONTEXT_ATTR = "lenslet_app_context"
 
 
 @dataclass
@@ -30,24 +29,35 @@ class AppContext:
     storage_origin: str | None
     indexing: IndexingLifecycle
 
+    def close_browse_cache(self) -> None:
+        if self.recursive_browse_cache is not None:
+            self.recursive_browse_cache.close()
+
 
 class RequestContextMiddleware:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http":
-            bind_request_context(Request(scope, receive=receive))
-        await self.app(scope, receive, send)
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        state = scope.setdefault("state", {})
+        state[_CONTEXT_ATTR] = get_app_context(scope["app"])
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            # Keep-alive connections can retain the last completed request.
+            state.pop(_CONTEXT_ATTR, None)
 
 
 def set_app_context(app: FastAPI, context: AppContext) -> AppContext:
-    setattr(app.state, _APP_CONTEXT_ATTR, context)
+    setattr(app.state, _CONTEXT_ATTR, context)
     return context
 
 
 def get_app_context(app: FastAPI) -> AppContext:
-    context = getattr(app.state, _APP_CONTEXT_ATTR, None)
+    context = getattr(app.state, _CONTEXT_ATTR, None)
     if context is None:
         raise RuntimeError("lenslet app context is not initialized")
     return context
@@ -63,14 +73,7 @@ def replace_app_runtime(app: FastAPI, runtime: AppRuntime) -> AppContext:
     return set_app_context(app, updated)
 
 
-def bind_request_context(request: Request) -> AppContext:
-    context = get_app_context(request.app)
-    setattr(request.state, _REQUEST_CONTEXT_ATTR, context)
-    return context
-
-
-def get_request_context(request: Request) -> AppContext:
-    context = getattr(request.state, _REQUEST_CONTEXT_ATTR, None)
-    if context is not None:
-        return context
-    return get_app_context(request.app)
+def get_request_context(request: Request, *, detach: bool = False) -> AppContext:
+    state = request.scope.get("state", {})
+    context = state.pop(_CONTEXT_ATTR, None) if detach else state.get(_CONTEXT_ATTR)
+    return context if context is not None else get_app_context(request.app)

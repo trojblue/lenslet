@@ -766,7 +766,6 @@ class BrowseCacheHealthPayload(BaseModel):
     persisted: bool
     path: str | None = None
     max_bytes: int
-    pending_warms: int
 
 
 class CompareExportHealthPayload(BaseModel):

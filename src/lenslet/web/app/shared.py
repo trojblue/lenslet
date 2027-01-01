@@ -25,14 +25,15 @@ from ..auth import (
     trusted_local_mutation_policy,
 )
 from ..cache.thumbs import ThumbCache
-from ..context import AppContext
+from ..context import AppContext, get_app_context, get_app_runtime
 from ..lifecycle import register_lifecycle_handlers
 from ..media import thumb_worker_count
 from ..models import RefreshResponse
 from ..runtime import AppRuntime, build_app_runtime
 from ..sync.events import IdempotencyCache
 from ..sync.persistence import LabelWriteBuffer
-from .base import browse_workspace_id, create_api_app
+from ..workspace_scope import browse_workspace_id
+from .base import create_api_app
 from .options import BrowseAppOptions, EmbeddingAppOptions
 
 _BYTES_PER_MIB = 1024 * 1024
@@ -108,7 +109,6 @@ def build_embedding_manager(
 
 
 def runtime_for_workspace(
-    app: FastAPI,
     runtime: AppRuntime,
     workspace: Workspace,
     storage: BrowseAppStorage,
@@ -133,7 +133,6 @@ def runtime_for_workspace(
             thumb_cache=thumb_cache,
         )
         label_writer.start()
-        register_lifecycle_handlers(app, shutdown=label_writer.close)
         return updated
     except BaseException:
         label_writer.close()
@@ -152,16 +151,28 @@ def create_browse_app(
     source = root_path if root_path is not None else storage
     app = create_api_app(description=description, workspace_id=browse_workspace_id(source, workspace))
     set_mutation_policy(app, mutation_policy)
-    # Validate thumbnail settings before taking a writer lock. A failed
-    # factory call never enters the lifespan that would release it.
+    # Validate thumbnail settings before taking a writer lock. A read-only
+    # gallery can still use a writable thumbnail cache.
+    labels = replace(workspace, can_write=False) if mutation_policy.mode == "read_only" else workspace
     runtime = build_app_runtime(
-        app,
         storage,
-        workspace,
+        labels,
         options,
+        current_storage=lambda: get_app_context(app).storage,
         thumb_workers=thumb_worker_count(),
         thumb_cache=thumb_cache_from_workspace(workspace, options.thumb_cache_mib),
     )
+    # Refresh replaces the writer and index. Resolve them only at the time
+    # of use so callbacks never pin retired workspaces or close an old writer.
+    register_lifecycle_handlers(
+        app,
+        startup=lambda: get_app_runtime(app).label_writer.start(),
+        shutdown=lambda: get_app_runtime(app).label_writer.close(),
+    )
+    register_lifecycle_handlers(app, shutdown=lambda: get_app_context(app).close_browse_cache())
+    for worker in (runtime.thumb_queue, runtime.query_coordinator, runtime.table_source_monitor):
+        register_lifecycle_handlers(app, startup=worker.start, shutdown=worker.close)
+    register_lifecycle_handlers(app, shutdown=runtime.previews.close)
     return app, runtime
 
 

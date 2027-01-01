@@ -59,6 +59,36 @@ async def test_reopening_a_temporary_folder_cannot_write_into_the_permanent_work
         assert (await client.post("/views", json=folder)).status_code == 403
 
 
+@pytest.mark.anyio
+async def test_changing_directories_keeps_refresh_and_writes_on_the_open_album(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, other = tmp_path / "work", tmp_path / "elsewhere"
+    for parent, photo in ((first, "one"), (other, "two")):
+        folder = parent / "album"
+        folder.mkdir(parents=True)
+        Image.new("RGB", (12, 8)).save(folder / f"{photo}.jpg")
+    monkeypatch.chdir(first)
+    options = LocalAppOptions(trusted_write_origins=(LOCAL_ORIGIN,))
+    async with local_client(create_app("album", options=options)) as client:
+        scope = (await client.get("/health")).json()["workspace_id"]
+        client.headers["X-Lenslet-Workspace"] = scope
+        monkeypatch.chdir(other)
+        view = {"id": "crop", "name": "Crop", "pool": {"kind": "folder", "path": "/"}, "view": {}}
+        (await client.post("/views", json=view)).raise_for_status()
+        (await client.patch(
+            "/item?path=/one.jpg", headers={"Idempotency-Key": "rate"}, json={"base_version": 1, "set_star": 4},
+        )).raise_for_status()
+        (await client.post("/refresh")).raise_for_status()
+        assert [i["path"] for i in (await client.get("/folders?path=/")).json()["items"]] == ["/one.jpg"]
+
+    assert not (other / "album" / ".lenslet").exists()
+    async with local_client(create_app(str(first / "album"), options=options)) as client:
+        assert (await client.get("/health")).json()["workspace_id"] == scope
+        assert (await client.get("/item?path=/one.jpg")).json()["star"] == 4
+        assert (await client.get("/views")).json()["views"][0]["id"] == "crop"
+
+
 @pytest.mark.parametrize("on_disk", [False, True], ids=["in-memory", "items.parquet"])
 @pytest.mark.anyio
 async def test_replacing_a_table_rejects_stale_edits_to_the_same_logical_path(

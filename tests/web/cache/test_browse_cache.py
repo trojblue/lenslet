@@ -5,7 +5,6 @@ import json
 import logging
 import math
 import threading
-import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -229,74 +228,58 @@ def test_recursive_browse_cache_invalidate_path_keeps_unrelated_persisted_entrie
     assert cache.load("/other", "scan", "gen-other") is not None
 
 
-def test_recursive_browse_cache_invalidate_path_cancels_pending_persist_write(
+def test_deferred_writes_bound_pending_windows_and_release_cancelled_slots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    cache = _disk_cache(tmp_path, max_entries=4)
+    cache = _disk_cache(tmp_path, max_entries=2)
     started = threading.Event()
     release = threading.Event()
     original_save = cache._save_disk_window
 
     def _blocking_save(window, *, cancel_event=None):
         started.set()
-        release.wait(timeout=1.0)
+        release.wait(timeout=5.0)
         return original_save(window, cancel_event=cancel_event)
 
     monkeypatch.setattr(cache, "_save_disk_window", _blocking_save)
 
-    _window, queued_status = cache.save(
-        "/gallery",
-        "scan",
-        "gen-1",
-        [_snapshot("/gallery/persist-later.jpg", seed=99)],
-        defer_persist=True,
-    )
-    assert queued_status == CACHE_PERSIST_QUEUED
-    assert started.wait(timeout=1.0) is True
+    def defer(folder: str, name: str) -> str:
+        item = _snapshot(f"{folder}/{name}.jpg", seed=99)
+        return cache.save(folder, "scan", "gen-1", [item], defer_persist=True)[1]
 
-    _window, duplicate_status = cache.save(
-        "/gallery",
-        "scan",
-        "gen-1",
-        [_snapshot("/gallery/duplicate.jpg", seed=100)],
-        defer_persist=True,
-    )
-    assert duplicate_status == CACHE_PERSIST_SKIPPED
+    try:
+        assert defer("/gallery", "active") == CACHE_PERSIST_QUEUED
+        assert started.wait(timeout=2.0)
+        assert defer("/gallery", "duplicate") == CACHE_PERSIST_SKIPPED
+        assert defer("/gallery/sub", "waiting") == CACHE_PERSIST_QUEUED
+        assert defer("/other", "overflow") == CACHE_PERSIST_SKIPPED
+        assert cache.load("/other", "scan", "gen-1")[1] == "memory"
+        cache.invalidate_path("/gallery")
+        assert defer("/gallery/sub", "replacement") == CACHE_PERSIST_QUEUED
+    finally:
+        release.set()
+        cache.close()
 
-    cache.invalidate_path("/gallery")
-    release.set()
-
-    deadline = time.monotonic() + 2.0
-    while cache._persist_jobs and time.monotonic() < deadline:
-        time.sleep(0.01)
-
-    assert cache._persist_jobs == {}
-    assert cache.load("/gallery", "scan", "gen-1") is None
+    reopened = _disk_cache(tmp_path)
+    assert reopened.load("/gallery", "scan", "gen-1") is None
+    assert reopened.load("/other", "scan", "gen-1") is None
+    window, source = reopened.load("/gallery/sub", "scan", "gen-1")
+    assert source == "disk" and window.items == (_snapshot("/gallery/sub/replacement.jpg", seed=99),)
 
 
-def test_recursive_browse_cache_invalidate_path_cancels_pending_warm(tmp_path: Path) -> None:
-    cache = _disk_cache(tmp_path, max_entries=4)
-    started = threading.Event()
-    release = threading.Event()
-
-    def _producer(_cancel_event: threading.Event):
-        started.set()
-        release.wait(timeout=1.0)
-        return [_snapshot("/gallery/later.jpg", seed=42)]
-
-    scheduled = cache.schedule_warm("/gallery", "scan", "gen-1", _producer)
-    assert scheduled is True
-    assert started.wait(timeout=1.0) is True
-
-    cache.invalidate_path("/gallery")
-    release.set()
-
-    deadline = time.monotonic() + 2.0
-    while cache.pending_warm_count() > 0 and time.monotonic() < deadline:
-        time.sleep(0.01)
-
-    assert cache.pending_warm_count() == 0
-    assert cache.load("/gallery", "scan", "gen-1") is None
+def test_close_finishes_queued_writes_and_releases_snapshots(tmp_path: Path) -> None:
+    cache = _disk_cache(tmp_path, max_entries=1)
+    first = _snapshot("/gallery/a.jpg", seed=1)
+    assert cache.save("/gallery", "scan", "old", [first], defer_persist=True)[1] == CACHE_PERSIST_QUEUED
+    cache.close()
+    cache.close()
+    assert not cache._memory and not cache._persist_jobs
+    # A request holding the retired context can finish without restarting its worker.
+    assert cache.save("/gallery", "scan", "late", [first], defer_persist=True)[1] == CACHE_PERSIST_SKIPPED
+    reopened = _disk_cache(tmp_path, max_entries=1)
+    window, source = reopened.load("/gallery", "scan", "old")
+    assert source == "disk" and window.items == (first,)
+    assert reopened.load("/gallery", "scan", "late") is None
 
 
 def test_recursive_cache_persist_status_metrics_are_distinct() -> None:
@@ -312,13 +295,20 @@ def test_recursive_cache_persist_status_metrics_are_distinct() -> None:
     assert counters["folders_recursive_cache_persist_skipped_total"] == 1
 
 
+@pytest.mark.parametrize("payload", [
+    pytest.param(b"not a gzip payload", id="invalid-header"),
+    pytest.param(gzip.compress(b"{}")[:-4], id="truncated"),
+    pytest.param(gzip.compress(b"{}")[:10] + b"\x07", id="invalid-deflate"),
+    pytest.param(gzip.compress(b"\xff"), id="invalid-utf8"),
+    pytest.param(gzip.compress(b"{"), id="invalid-json"),
+])
 def test_recursive_browse_cache_records_invalid_disk_payload(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, payload: bytes,
 ) -> None:
     cache = _disk_cache(tmp_path)
     disk_path = cache._disk_path_for("/gallery", "scan", "gen-1")
     disk_path.parent.mkdir(parents=True, exist_ok=True)
-    disk_path.write_bytes(b"not a gzip payload")
+    disk_path.write_bytes(payload)
 
     with caplog.at_level(logging.WARNING):
         assert cache.load("/gallery", "scan", "gen-1") is None
@@ -326,3 +316,15 @@ def test_recursive_browse_cache_records_invalid_disk_payload(
     assert cache.last_failure is not None
     assert cache.last_failure.operation == "read"
     assert "browse cache read failed" in caplog.text
+    assert not disk_path.exists()
+
+
+def test_root_invalidation_removes_all_windows_without_decoding_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = _disk_cache(tmp_path)
+    cache.save("/gallery/child", "scan", "gen", [_snapshot("/gallery/child/a.jpg", 1)])
+    assert cache.disk_usage_bytes() > 0
+    monkeypatch.setattr(cache, "_read_disk_scope", lambda _path: pytest.fail("read payload on full clear"))
+    cache.invalidate_path("/")
+    assert cache.disk_usage_bytes() == 0

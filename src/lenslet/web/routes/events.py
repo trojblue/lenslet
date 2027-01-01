@@ -27,7 +27,9 @@ def register_event_routes(app: FastAPI) -> None:
 
     @app.get("/events")
     async def events(request: Request) -> StreamingResponse:
-        broker = get_request_context(request).runtime.broker
+        # Only the broker lives across refreshes. Keeping a request snapshot
+        # for the lifetime of the stream would pin an entire retired index.
+        broker = get_request_context(request, detach=True).runtime.broker
         broker.ensure_loop()
         queue = broker.register()
         last_event_id = last_event_id_from_request(request)

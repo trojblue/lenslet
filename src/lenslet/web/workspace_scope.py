@@ -3,16 +3,38 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from pathlib import Path
 
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from ..storage.base import BrowseGenerationStorage
+from ..workspace import Workspace
 from .responses import error_response
 
 
 def opaque_workspace_id(seed: str) -> str:
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
+
+
+def browse_workspace_id(source: str | Path | BrowseGenerationStorage, workspace: Workspace) -> str:
+    """Pin the collection and its annotation store together at launch."""
+    views = workspace.views_path
+    state = str(views.resolve()) if views is not None else None
+    if isinstance(source, (str, Path)):
+        # A directory can refresh or change its indexing backend in place.
+        seed = ["folder", str(Path(source).resolve()), state]
+    else:
+        # Replacing a table can give a logical path a different image even
+        # when the sidecar is unchanged. A live column switch stays in scope.
+        root = getattr(source, "root", None)
+        seed = [
+            type(source).__name__, str(Path(root).resolve()) if root else None,
+            source.browse_cache_signature(), state,
+        ]
+    return opaque_workspace_id(json.dumps(seed))
 
 
 class WorkspaceScopeMiddleware:

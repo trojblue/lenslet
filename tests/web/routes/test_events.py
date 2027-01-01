@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import socket
+from pathlib import Path
+from weakref import ref
 
 import httpx
 import pytest
 import uvicorn
 from fastapi import Request
 
-from lenslet.server import create_app_from_datasets
+from lenslet.server import LocalAppOptions, create_app, create_app_from_datasets
 from lenslet.web.context import get_app_context
 from lenslet.web.serve import _BrowseServer
 from lenslet.web.sync.events import EventBroker
-from tests.helpers import app_client
+from tests.helpers import LOCAL_ORIGIN, app_client, make_image
 
 
 def test_replay_distinguishes_missing_history_from_unused_event_ids() -> None:
@@ -72,25 +75,39 @@ async def test_idle_event_stream_connects_before_waiting_for_updates(
 
 
 @pytest.mark.anyio
-async def test_shutdown_finishes_with_an_open_gallery_tab() -> None:
-    """Exercise the real shutdown order. Closing the client first hides a deadlock."""
-    app = create_app_from_datasets({"demo": []})
+async def test_refresh_and_shutdown_with_an_open_gallery_tab(tmp_path: Path) -> None:
+    """An event stream outlives the index. Closing the client first can also hide a shutdown deadlock."""
+    make_image(tmp_path / "first.jpg")
+    app = create_app(str(tmp_path), options=LocalAppOptions(trusted_write_origins=(LOCAL_ORIGIN,)))
     broker = get_app_context(app).runtime.broker
+    old_index = ref(get_app_context(app).storage)
+    cache = get_app_context(app).recursive_browse_cache
+    assert cache is not None
 
     async def check() -> None:
         server = _BrowseServer(uvicorn.Config(app, log_config=None, ws="none"))
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
-            url = f"http://127.0.0.1:{sock.getsockname()[1]}/events"
+            url = f"http://127.0.0.1:{sock.getsockname()[1]}"
             serving = asyncio.create_task(server.serve(sockets=[sock]))
             try:
                 while not server.started and not serving.done():
                     await asyncio.sleep(0.01)
-                async with httpx.AsyncClient(trust_env=False) as client:
-                    async with client.stream("GET", url) as response:
+                async with httpx.AsyncClient(base_url=url, trust_env=False) as client:
+                    async with client.stream("GET", "/events") as response:
                         lines = response.aiter_lines()
                         assert await anext(lines) == ": connected"
                         assert broker.diagnostics()["connected_sse_clients"] == 1
+                        make_image(tmp_path / "second.jpg")
+                        (await client.post("/refresh", headers={"Origin": LOCAL_ORIGIN})).raise_for_status()
+                        assert await anext(lines) == ""
+                        assert await anext(lines) == "event: table-source"
+                        assert (await anext(lines)).startswith("id: ")
+                        assert (await anext(lines)).startswith("data: ")
+                        gc.collect()
+                        assert old_index() is None
+                        assert get_app_context(app).recursive_browse_cache is cache
+                        assert cache.save("/", "scan", "fresh", [], defer_persist=True)[1] == "queued"
                         server.should_exit = True
                         await asyncio.wait_for(asyncio.shield(serving), timeout=3)
                         assert [line async for line in lines] == [""]
@@ -100,3 +117,4 @@ async def test_shutdown_finishes_with_an_open_gallery_tab() -> None:
         assert broker.diagnostics()["connected_sse_clients"] == 0
 
     await asyncio.wait_for(check(), timeout=10)
+    assert cache.save("/", "scan", "late", [], defer_persist=True)[1] == "skipped"

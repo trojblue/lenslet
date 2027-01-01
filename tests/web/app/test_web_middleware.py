@@ -18,6 +18,7 @@ def test_request_identity_middleware_sets_session_cookie() -> None:
 
     with TestClient(app) as client:
         response = client.get("/ping")
+        assert "set-cookie" not in client.get("/ping").headers
 
     assert response.status_code == 200
     assert SESSION_COOKIE_NAME in response.cookies

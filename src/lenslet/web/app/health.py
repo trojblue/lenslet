@@ -201,14 +201,12 @@ def _browse_cache_health_payload(cache: RecursiveBrowseCache | None) -> BrowseCa
             enabled=False,
             persisted=False,
             max_bytes=0,
-            pending_warms=0,
         )
     return BrowseCacheHealthPayload(
         enabled=True,
         persisted=cache.persistence_enabled,
         path=str(cache.cache_dir) if cache.cache_dir is not None else None,
         max_bytes=cache.max_disk_bytes,
-        pending_warms=cache.pending_warm_count(),
     )
 
 

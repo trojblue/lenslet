@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -348,7 +348,8 @@ def refresh_preindex_storage(
             preindex_storage.replace_sidecars(annotations)
 
     if not workspace_rebound:
-        updated_context = _stage_context(context.runtime)
+        # The cache belongs to the workspace. Keep unrelated folders warm.
+        updated_context = replace(context, storage=preindex_storage, workspace=updated_workspace)
         with context.runtime.sidecar_lock:
             if get_app_context(app) is not context:
                 raise HTTPException(409, "application context changed during refresh; retry")
@@ -369,7 +370,6 @@ def refresh_preindex_storage(
         updated_runtime = context.runtime
         try:
             updated_runtime = runtime_for_workspace(
-                app,
                 context.runtime,
                 updated_workspace,
                 preindex_storage,
@@ -382,16 +382,17 @@ def refresh_preindex_storage(
                 set_app_context(app, updated_context)
                 updated_runtime.label_writer.publish_status()
         except BaseException:
-            if updated_runtime is not context.runtime:
-                updated_runtime.label_writer.close()
-            context.runtime.label_writer.resume_admission()
+            try:
+                if updated_runtime is not context.runtime:
+                    updated_runtime.label_writer.close()
+            finally:
+                context.runtime.label_writer.resume_admission()
             raise
         try:
             context.runtime.label_writer.close()
         except LabelPersistenceError as exc:
             print(f"[lenslet] Warning: failed to stop replaced label writer: {exc}")
-    if context.recursive_browse_cache is not None:
-        context.recursive_browse_cache.invalidate_path(path)
+        context.close_browse_cache()
     if updated_context.recursive_browse_cache is not None:
         updated_context.recursive_browse_cache.invalidate_path(path)
     # A rebuilt index has a new image publication even when the paths and
@@ -407,6 +408,7 @@ def create_local_app(
     table_launch: TableLaunchResult | None = None,
 ) -> FastAPI:
     """Create a browse app for a local image directory or local items.parquet."""
+    root_path = str(Path(root_path).absolute())
     options = options or LocalAppOptions()
     browse_options = options.browse
     embedding_options = options.embedding
@@ -444,7 +446,7 @@ def create_local_app(
             storage=storage,
             workspace=workspace,
             runtime=runtime,
-            indexing=initialize_local_indexing(app, storage, browse_options),
+            indexing=initialize_local_indexing(app, browse_options),
             storage_mode=startup.storage_mode,
             storage_origin=startup.storage_origin,
             og_preview=options.og_preview,
@@ -458,7 +460,6 @@ def create_local_app(
 
 def initialize_local_indexing(
     app: FastAPI,
-    storage: BrowseAppStorage,
     browse_options: BrowseAppOptions,
 ) -> IndexingLifecycle:
     indexing = IndexingLifecycle(scope="/")
@@ -472,7 +473,7 @@ def initialize_local_indexing(
             return
         started = True
         indexing.start(scope="/")
-        _start_index_warmup(storage, indexing, warmup_errors=_INDEX_WARMUP_ERRORS)
+        _start_index_warmup(get_app_context(app).storage, indexing, warmup_errors=_INDEX_WARMUP_ERRORS)
 
     register_lifecycle_handlers(app, startup=_start_indexing)
     return indexing

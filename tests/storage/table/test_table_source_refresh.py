@@ -120,7 +120,7 @@ async def test_monitor_does_not_start_for_untracked_or_permanent_source(permanen
     tracker = TableSourceRefreshTracker.restart_required("restart") if permanent else None
     rows = [{"source": "https://example.test/a.jpg", "path": "a.jpg"}]
     storage = table_storage(rows, source_refresh_tracker=tracker)
-    monitor = TableSourceMonitor(storage, EventBroker())
+    monitor = TableSourceMonitor(lambda: storage, EventBroker())
     monitor.start()
     assert monitor._task is None
 

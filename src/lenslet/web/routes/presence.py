@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from ..auth import request_client_id
@@ -69,10 +69,7 @@ def _presence_mutation_context(request: Request) -> tuple[AppRuntime, str] | JSO
     context = get_request_context(request)
     if denied := deny_if_mutation_forbidden(request, writes_enabled=context.workspace.can_write):
         return denied
-    client_id = request_client_id(request)
-    if not client_id:
-        raise HTTPException(500, "presence identity unavailable")
-    return context.runtime, client_id
+    return context.runtime, request_client_id(request)
 
 
 def register_presence_routes(app: FastAPI) -> None:

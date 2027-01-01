@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { SidecarReceipts, type AcceptedAnnotation } from '../sidecarReceipts'
 import { recoveryEntry, storeSidecarRecovery, takeSidecarRecovery } from '../sidecarRecovery'
 
 describe('annotation recovery across a reload', () => {
@@ -55,7 +56,7 @@ describe('annotation recovery across a reload', () => {
       ['/other', { notes: 0 }, { version: 42 }], ['/other', { notes: 1 }, { star: 2 }],
       ['/other', { notes: 2 }, { notes: 0 }], ['/other', { notes: '0' }, { notes: 0 }],
     ]) {
-      raw = JSON.stringify({ workspace: 'a', notes: ['draft', 'before'], columns: [{ ...original, edits: [note, entry], receipts: [] }] })
+      raw = JSON.stringify({ workspace: 'a', texts: ['draft', 'before'], columns: [{ ...original, edits: [note, entry], receipts: [] }] })
       expect(takeSidecarRecovery('a')).toEqual([])
       expect(raw).toBeNull()
     }
@@ -65,7 +66,7 @@ describe('annotation recovery across a reload', () => {
     const entries = ['/one', '/two'].map(path => ({
       ...original, edits: [[path, { notes: 0 }, { notes: 1 }]], receipts: [],
     }))
-    raw = JSON.stringify({ workspace: 'a', notes: ['draft', 'before'], columns: entries })
+    raw = JSON.stringify({ workspace: 'a', texts: ['draft', 'before'], columns: entries })
     expect(takeSidecarRecovery('a')).toEqual([])
   })
 
@@ -86,6 +87,62 @@ describe('annotation recovery across a reload', () => {
     expect(takeSidecarRecovery('a')).toEqual([])
   })
 
+  it('keeps both saves of a bulk note when only one proposal per photo can be exported', () => {
+    const first = 'a'.repeat(10_000)
+    const last = 'b'.repeat(10_000)
+    const pending = new SidecarReceipts()
+    for (let i = 0; i < 300; i++) {
+      pending.remember(`/${i}`, {
+        fields: { notes: first }, before: { notes: '' }, version: 2, epoch: 'a', eventId: i + 1,
+      })
+      pending.remember(`/${i}`, {
+        fields: { notes: last }, before: { notes: first }, version: 3, epoch: 'a', eventId: i + 301,
+      })
+    }
+    expect(storeSidecarRecovery('a', [{ ...original, edits: [], receipts: pending.unconfirmed() }])).toBe(true)
+    expect(raw!.length).toBeLessThan(100_000)
+    const [restored] = takeSidecarRecovery('a')
+    expect(restored.receipts).toHaveLength(600)
+    const pair = restored.receipts.filter(([path]) => path === '/299').map(([, receipt]) => receipt)
+    expect(pair).toMatchObject([{ fields: { notes: first } }, { fields: { notes: last }, before: { notes: first } }])
+  })
+
+  it('keeps both accepted revisions across a bulk edit within the tab budget', () => {
+    const epoch = '0'.repeat(32)
+    const receipts = Array.from({ length: 8_000 }, (_, i): [string, AcceptedAnnotation] => [
+      `/batch_20260715/source/frame-${i % 4_000}.jpg`,
+      {
+        fields: { notes: i < 4_000 ? 'First' : 'Last' },
+        before: { notes: i < 4_000 ? '' : 'First' },
+        version: i < 4_000 ? 2 : 3, epoch, eventId: i + 1,
+      },
+    ])
+    expect(storeSidecarRecovery('a', [{ ...original, edits: [], receipts }])).toBe(true)
+    const [restored] = takeSidecarRecovery('a')
+    expect(restored.receipts).toHaveLength(receipts.length)
+    for (const i of [0, 3999, 4000, 7999]) expect(restored.receipts[i]).toEqual(receipts[i])
+  })
+
+  it('charges the same path separately in each column and preserves drafts if receipts overflow', () => {
+    const notes = 'x'.repeat(400_000)
+    const edits = Array.from({ length: 10 }, (_, i) => recoveryEntry(`/${i}`, { fields: { notes: 'Draft' } }))
+    const receipts = Array.from({ length: 11 }, (_, i): [string, AcceptedAnnotation] => [
+      `/${i}`, { fields: { notes }, before: { notes: '' }, version: 2, epoch: 'a', eventId: i + 1 },
+    ])
+    const stage = (count: number) => storeSidecarRecovery('a', [
+      { ...original, edits, receipts: receipts.slice(0, 10) },
+      { ...alternate, edits: [], receipts: receipts.slice(0, count) },
+    ])
+    expect(stage(10)).toBe(true)
+    const saved = JSON.parse(raw!)
+    expect(takeSidecarRecovery('a')).toHaveLength(2)
+    saved.columns[1].receipts.push(['/extra', ...saved.columns[1].receipts[0].slice(1)])
+    raw = JSON.stringify(saved)
+    expect(takeSidecarRecovery('a')).toEqual([])
+    expect(stage(11)).toBe(true)
+    expect(takeSidecarRecovery('a')).toEqual([{ ...original, edits, receipts: [] }])
+  })
+
   it('bounds expanded notes and drops oversized receipts without keeping their text', () => {
     const draft = recoveryEntry('/one', { fields: { notes: 'Draft' } })
     const fields = { notes: 'private'.repeat(145_000) }
@@ -98,7 +155,7 @@ describe('annotation recovery across a reload', () => {
     const edits = Array.from({ length: 21 }, (_, index) => recoveryEntry(`/${index}`, { fields: { notes } }))
     expect(storeSidecarRecovery('a', [{ ...original, edits, receipts: [] }])).toBe(false)
     const rows = edits.map(([path]) => [path, { notes: 0 }, { notes: 1 }])
-    raw = JSON.stringify({ workspace: 'a', notes: [notes, ''], columns: [{ ...original, edits: rows, receipts: [] }] })
+    raw = JSON.stringify({ workspace: 'a', texts: [notes, ''], columns: [{ ...original, edits: rows, receipts: [] }] })
     expect(takeSidecarRecovery('a')).toEqual([])
   })
 

@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { BlobLRUCache } from '../../../../lib/blobCache'
+import { BlobLRUCache, previewCache } from '../../../../lib/blobCache'
 import { fetchBlob } from '../../../../lib/fetcher'
 import { ThumbnailObjectUrlCache } from '../thumbnailObjectUrlCache'
 
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+  previewCache.clear()
+  vi.unstubAllGlobals()
+})
 
 function createCache(maxEntries = 2, maxBytes = 10) {
   let sequence = 0
@@ -22,6 +25,61 @@ function createCache(maxEntries = 2, maxBytes = 10) {
 
 describe('ThumbnailObjectUrlCache', () => {
   const invalid = { category: 'decode', status: 422, retryable: false, message: 'Invalid image' } as const
+
+  it('shares a viewed preview only while needed, leaving real thumbnail bytes and replacements alone', async () => {
+    const { cache, blobs, revokeObjectURL } = createCache()
+    const path = '/remote.jpg'
+    const blob = new Blob(['view'])
+    previewCache.set(path, blob)
+    expect(cache.acquireExisting(path)).toBeNull()
+    cache.offerPreview({ blob, pixels: 1280 * 720 })
+    const inspector = cache.acquireExisting(path)!
+    const grid = cache.acquireExisting(path)!
+    expect(grid.url).toBe(inspector.url)
+    expect(grid.borrowed).toBe(true)
+    expect(blobs.has(path)).toBe(false)
+    inspector.release()
+    expect(revokeObjectURL).not.toHaveBeenCalled()
+    grid.release()
+    await Promise.resolve()
+    expect(cache.peekUrl(path)).toBeNull()
+    expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith(grid.url)
+
+    const returned = cache.acquireExisting(path)!
+    const next = new Blob(['new'])
+    previewCache.set(path, next)
+    cache.discard(path, returned.url)
+    returned.release()
+    expect(previewCache.get(path)).toBe(next)
+    expect(cache.acquireExisting(path)).toBeNull()
+    cache.offerPreview({ blob: next, pixels: 1024 })
+    const thumb = new Blob(['thumb'])
+    const pending = blobs.getOrFetch(path, () => Promise.resolve(thumb))
+    expect(cache.acquireExisting(path)).toBeNull()
+    await pending
+    expect(cache.acquireExisting(path)).toBeNull()
+    expect(blobs.get(path)).toBe(thumb)
+  })
+
+  it('bounds live decoded previews through invalidation and falls back after failed decode', () => {
+    const { cache } = createCache()
+    for (const path of ['/one', '/two', '/three']) {
+      const blob = new Blob(['p'])
+      previewCache.set(path, blob)
+      cache.offerPreview({ blob, pixels: 2048 * 2048 })
+    }
+    const one = cache.acquireExisting('/one')!
+    const two = cache.acquireExisting('/two')!
+    cache.evictPrefix('/one')
+    expect(cache.acquireExisting('/three')).toBeNull()
+    one.release()
+    const three = cache.acquireExisting('/three')!
+    cache.discard('/three', three.url)
+    expect(previewCache.has('/three')).toBe(false)
+    expect(cache.acquireExisting('/three')).toBeNull()
+    two.release()
+    three.release()
+  })
 
   it('discards damaged bytes for retry while another consumer still holds the URL', () => {
     const { cache, blobs, revokeObjectURL } = createCache()

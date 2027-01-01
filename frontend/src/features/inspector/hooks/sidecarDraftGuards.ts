@@ -1,4 +1,4 @@
-import type { PendingSidecarEdit } from '../../../api/items'
+import { applyTagChanges, type EditBaseline, type PendingSidecarEdit } from '../../../api/sidecarEdits'
 import { tagsEqual } from '../../../lib/tags'
 import type { BrowseItemPayload, Sidecar } from '../../../lib/types'
 
@@ -18,13 +18,27 @@ export type SidecarDraftPatch = {
 }
 
 type Annotation = Pick<Sidecar, 'notes' | 'tags'>
-export type BulkDraftItem = Annotation & Pick<BrowseItemPayload, 'path' | 'version' | 'star'>
+export type DraftItem = Annotation & Pick<BrowseItemPayload, 'path' | 'version' | 'star'>
 
-// An earlier batch can finish while the next draft is open. Advance each
+// The value shown when typing starts can include a save still in flight.
+// Use it for both the editor and the comparison if a peer later reverts it.
+export function draftItem(path: string, saved?: EditBaseline, edit?: PendingSidecarEdit): DraftItem {
+  const source = edit?.conflict ?? saved
+  const star = edit?.fields.star
+  return {
+    path,
+    version: saved?.version,
+    star: star !== undefined ? star : saved?.star ?? null,
+    notes: edit?.fields.notes ?? source?.notes ?? '',
+    tags: applyTagChanges(source?.tags ?? [], edit?.fields.tags),
+  }
+}
+
+// An earlier save can finish while the next draft is open. Advance each
 // revision only if the edited fields still match what the user started with.
-export function bulkDraftBaselines(
-  original: BulkDraftItem[],
-  current: BulkDraftItem[],
+export function draftBaselines(
+  original: DraftItem[],
+  current: DraftItem[],
   dirty: SidecarDraftDirtyFields,
 ) {
   if (original === current) return original

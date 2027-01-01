@@ -47,9 +47,12 @@ function projection(mutationId: string) {
 }
 
 describe('AnnotationReconciler', () => {
-  it.each(['known', 'unprojected', 'unloaded', 'anchored'])(
+  it.each([
+    ['fixed', true], ['interior', true], ['tied minimum', true], ['sole minimum', false],
+    ['unprojected', false], ['unloaded', false], ['anchored', false],
+  ] as const)(
     'keeps the ordered window and sparse chart on one result for a %s rating contribution',
-    async (kind) => {
+    async (kind, immediate) => {
       const client = new QueryClient()
       const edit = projection('rated')
       const { path } = edit.item
@@ -62,9 +65,10 @@ describe('AnnotationReconciler', () => {
         { ...page, offset: offset + 2, item_paths: ['/c.jpg', '/d.jpg'] },
       ] }
       const domain = { min: 0, max: 1 }
+      const auto = kind === 'interior' || kind === 'tied minimum' || kind === 'sole minimum'
       const fields = {
         metric_keys: ['q', '__proto__'], categorical_keys: [],
-        histogram_domains: { q: domain, ['__proto__']: domain },
+        histogram_domains: auto ? undefined : { q: domain, ['__proto__']: domain },
       }
       const key = [...FACET_KEY, JSON.stringify(fields)]
       const counts = {
@@ -72,12 +76,14 @@ describe('AnnotationReconciler', () => {
         count_provenance: { source: 'backend_query', scope_total: 7, query_filtered_total: 5 },
         metrics: {
           q: { categories: [], histogram: { ...domain, count: 1, bins: [0, 1] } },
-          ['__proto__']: { categories: [], histogram: { ...domain, count: 2, bins: [1, 1] } },
+          ['__proto__']: { categories: [], histogram: { ...domain, count: 3, bins: [2, 1] } },
         },
       }
       const after = {
         ...counts, total_items: 4,
-        metrics: { ['__proto__']: { categories: [], histogram: { ...domain, count: 1, bins: [0, 1] } } },
+        metrics: { ['__proto__']: { categories: [], histogram: {
+          min: kind === 'sole minimum' ? 0.2 : 0, max: 1, count: 2, bins: [1, 1],
+        } } },
         count_provenance: { ...counts.count_provenance, query_filtered_total: 4 },
       }
       client.setQueryData(QUERY_KEY, before)
@@ -99,13 +105,15 @@ describe('AnnotationReconciler', () => {
           projection: { metric_keys: kind === 'unprojected' ? [] : fields.metric_keys, categorical_keys: [] },
         } },
       }).subscribe(() => {})
-      browseEntityStore.ingest([makeItem(path, {
-        width: 8, height: 8, has_metadata: false, star: null, metrics: { q: 1, ['__proto__']: 0 },
-      })])
+      // Another value in the same bin only preserves the scale if it is exactly the minimum.
+      browseEntityStore.ingest([
+        makeItem(path, { star: null, metrics: { q: 1, ['__proto__']: kind === 'interior' ? 0.2 : 0 } }),
+        makeItem('/b.jpg', { metrics: { ['__proto__']: kind === 'sole minimum' ? 0.2 : 0 } }),
+      ])
       try {
         const sync = new AnnotationReconciler(client, patch => browseEntityStore.patch(patch))
         sync.accept(edit)
-        if (kind === 'known') {
+        if (immediate) {
           expect(client.getQueryData(QUERY_KEY)).toMatchObject({ pages: [
             { filtered_total: 4, offset: 0, item_paths: ['/b.jpg'] },
             { filtered_total: 4, offset: 1, item_paths: ['/c.jpg', '/d.jpg'] },
@@ -117,13 +125,14 @@ describe('AnnotationReconciler', () => {
           expect(client.getQueryData(key)).toBe(counts)
         }
         await sync.whenIdle()
-        expect(reloadChart).toHaveBeenCalledTimes(kind === 'known' ? 0 : 1)
+        expect(reloadChart).toHaveBeenCalledTimes(immediate ? 0 : 1)
         expect(client.getQueryData(QUERY_KEY)).toEqual(repaired)
         expect(client.getQueryData(key)).toEqual(after)
       } finally {
         stopCounts()
         stopGallery()
         browseEntityStore.evict(path)
+        browseEntityStore.evict('/b.jpg')
         client.clear()
       }
     },

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { useItemDetail, useSidecar } from '../../../api/items'
 import { api } from '../../../api/client'
 import { thumbCache } from '../../../lib/blobCache'
+import { useLatestRef } from '../../../shared/hooks/useLatestRef'
 import {
   mediaErrorFromUnknown,
   mediaErrorSummary,
@@ -108,15 +109,25 @@ function useDecodedInspectorPreview(
 
   // A newer request may already be queued when the previous decode
   // resolves. Settle only the exact stage still in the state queue.
+  const candidateRef = useLatestRef(candidate)
   const failStage = useCallback((stage: InspectorPreviewStage) => {
-    setCandidate((current) => current !== stage || stage.status !== 'staging' ? current : {
+    if (stage.status !== 'staging' || candidateRef.current !== stage) return
+    const lease = leasesRef.current.get(stage.resourceKey)
+    if (lease?.borrowed && lease.url === stage.url) {
+      thumbnailObjectUrlCache.discard(stage.path, lease.url)
+      lease.release()
+      leasesRef.current.delete(stage.resourceKey)
+      retry()
+      return
+    }
+    setCandidate((current) => current !== stage ? current : {
       path: stage.path,
       status: 'error',
       resourceKey: stage.resourceKey,
       message: mediaErrorSummary(thumbnailDecodeError),
       retry,
     })
-  }, [retry])
+  }, [candidateRef, retry])
 
   const decodeStage = useCallback((image: HTMLImageElement, stage: InspectorPreviewStage) => {
     void decodeThumbnailBeforeReveal(image).then(() => {

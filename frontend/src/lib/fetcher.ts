@@ -169,6 +169,7 @@ export function fetchJSON<T>(url: string, opts: FetchOpts & { scope?: RequestSco
 // it with the exact bytes through prefetch, eviction and image-column changes.
 export type ImageDimensions = Readonly<{ width: number; height: number }>
 const imageDimensions = new WeakMap<Blob, ImageDimensions>()
+const thumbnailPreviewPixels = new WeakMap<Blob, number>()
 const noStoreBlobs = new WeakSet<Blob>()
 const compactThumbnails = new WeakSet<Blob>()
 
@@ -184,10 +185,16 @@ export function originalImageDimensions(blob: Blob) {
   return imageDimensions.get(blob)
 }
 
+export function reusablePreviewPixels(blob: Blob) {
+  return thumbnailPreviewPixels.get(blob)
+}
+
 async function readBlob(res: Response, signal: AbortSignal) {
   const blob = await res.blob()
   signal.throwIfAborted()
   if (res.headers.get('x-lenslet-thumbnail') === 'compact') compactThumbnails.add(blob)
+  const pixels = Number(res.headers.get('X-Lenslet-Thumbnail-Preview-Pixels'))
+  if (pixels > 0 && Number.isSafeInteger(pixels)) thumbnailPreviewPixels.set(blob, pixels)
   if (/(?:^|,)\s*no-store\s*(?:,|$)/i.test(res.headers.get('cache-control') ?? '')) noStoreBlobs.add(blob)
   const value = res.headers.get('X-Lenslet-Image-Dimensions')
   if (value && /^[1-9]\d{0,9}x[1-9]\d{0,9}$/.test(value)) {

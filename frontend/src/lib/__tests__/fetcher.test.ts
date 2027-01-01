@@ -1,18 +1,18 @@
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { FetchError, fetchBlob, fetchJSON, retryImageRead } from '../fetcher'
 import {
-  bindWorkspace, confirmImageColumn, rejectedImageColumn, setImagePublication, subscribeColumnRejection,
+  bindWorkspace, confirmImageColumn, rejectedImageColumn, setImageSource, subscribeColumnRejection,
 } from '../workspace'
 
 afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function setupWorkspace(id: string, imageColumn?: () => string | null, publication?: string) {
+function setupWorkspace(id: string, imageColumn?: string, publication?: string) {
   const origin = 'http://gallery.test'
   const changed = vi.fn()
   vi.stubGlobal('window', { location: new URL(origin) })
-  onTestFinished(bindWorkspace(id, origin, changed, imageColumn, publication))
+  onTestFinished(bindWorkspace(id, origin, changed, { source_column_id: imageColumn, source_publication: publication }))
   return changed
 }
 
@@ -144,10 +144,9 @@ describe('workspace preconditions', () => {
     const read = rejectImageColumn()
     const change = vi.fn()
     onTestFinished(subscribeColumnRejection(change))
-    let column = 'original'
-    setupWorkspace('gallery', () => column)
+    setupWorkspace('gallery', 'original')
     const retired = fetchBlob('/file').promise
-    column = 'replacement'
+    setImageSource({ source_column_id: 'replacement' })
     await expectFetchError(retired)
     await expectFetchError(fetchBlob('https://images.test/file').promise)
     await expectFetchError(fetchJSON('/item').promise)
@@ -167,12 +166,12 @@ describe('workspace preconditions', () => {
 
   it('ignores delayed rejections after the same image column is published again', async () => {
     const send = rejectImageColumn()
-    setupWorkspace('gallery', () => 'same', 'first')
+    setupWorkspace('gallery', 'same', 'first')
     const item = (method: string, headers?: HeadersInit) => expectFetchError(
       fetchJSON('/item', { method, scope: 'image-column', headers }).promise,
     )
     const early = [item('GET'), item('PATCH')]
-    setImagePublication('returned')
+    setImageSource({ source_column_id: 'same', source_publication: 'returned' })
     const retry = item('PATCH', { 'X-Lenslet-Image-Publication': 'first' })
     await Promise.all([...early, retry])
     expect(rejectedImageColumn()).toBeNull()
@@ -187,15 +186,14 @@ describe('workspace preconditions', () => {
   it('checks only media and explicit image-column reads on this workspace’s origin', async () => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () => jsonResponse({}, 200))
     vi.stubGlobal('fetch', fetch)
-    let column: string | null = 'original'
-    setupWorkspace('gallery', () => column)
+    setupWorkspace('gallery', 'original')
     await fetchBlob('/file', { headers: { 'X-Lenslet-Prefetch': 'viewer' } }).promise
     await fetchJSON('/folders').promise
     await fetchJSON('/folders', { scope: 'image-column' }).promise
     await fetchBlob('https://images.test/file').promise
-    column = 'replacement'
+    setImageSource({ source_column_id: 'replacement' })
     await fetchBlob('/export-comparison', { method: 'POST' }).promise
-    column = null
+    setImageSource(null)
     await fetchBlob('/thumb').promise
     const sent = fetch.mock.calls.map(([, request]) => new Headers(request?.headers))
     expect(sent[0].get('X-Lenslet-Prefetch')).toBe('viewer')

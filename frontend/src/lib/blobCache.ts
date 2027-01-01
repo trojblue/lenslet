@@ -56,6 +56,10 @@ export class BlobLRUCache {
     return this.store.has(key)
   }
 
+  isPending(key: string): boolean {
+    return this.inflight.has(key)
+  }
+
   hasHandoff(key: string): boolean {
     return this.inflight.get(key)?.handoff === true
   }

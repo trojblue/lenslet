@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { deferred } from '../../lib/__tests__/fixtures'
 import { mockAbortableFetch } from './browser'
 import { api } from '../client'
+import { thumbnailPreview } from '../media'
 import { BlobLRUCache, fileCache, previewCache, thumbCache } from '../../lib/blobCache'
 import { mediaErrorFromUnknown } from '../../lib/mediaResourceState'
 import { getBrowseRequestBudgetSnapshot, resetBrowseRequestBudgetForTests, runWithRequestBudget } from '../requestBudget'
@@ -147,6 +148,22 @@ describe('file prefetch api contract', () => {
       '/preview?path=%2Flarge.png&edge=1280', '/preview?path=%2Flarge.png',
     ])
     expect(fileCache.has(path)).toBe(false)
+  })
+
+  it('only offers a completed, eligible preview without changing thumbnail and download sources', async () => {
+    const path = '/photo.jpg'
+    const read = vi.spyOn(globalThis, 'fetch').mockImplementation(async url =>
+      new Response(String(url), { headers: { 'X-Lenslet-Thumbnail-Preview-Pixels': String(1280 * 640) } }))
+    const pending = api.getPreview(path, undefined, 'compact')
+    expect(thumbnailPreview(path, 'compact')).toBeUndefined()
+    const blob = await pending
+    expect(thumbnailPreview(path, 'compact')).toEqual({ blob, pixels: 1280 * 640 })
+    expect(thumbnailPreview(path, 'standard')).toBeUndefined()
+    expect(await (await api.getThumb(path)).text()).toContain('/thumb?')
+    expect(await (await api.getFile(path)).text()).toContain('/file?')
+    read.mockResolvedValueOnce(new Response('wide', { headers: { 'X-Lenslet-Image-Dimensions': '8000x400' } }))
+    await api.getPreview(path)
+    expect(thumbnailPreview(path, 'compact')).toBeUndefined()
   })
 
   it('shares active no-store reads without retaining previews, thumbnails or originals', async () => {

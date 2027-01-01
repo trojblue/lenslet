@@ -1,3 +1,9 @@
+import type { TableLaunchStatusPayload } from './types'
+
+// Even an indexed directory can have a generated source. Pin requests to
+// the live publication without using it to identify saved drafts or links.
+type ImageSource = Pick<TableLaunchStatusPayload, 'source_column_id' | 'source_publication'> | null
+
 // A tab keeps one workspace for its lifetime. A new server can reuse the same
 // address and file paths, so the address alone cannot identify a collection.
 type Workspace = {
@@ -5,8 +11,7 @@ type Workspace = {
   origin: string
   changed: boolean
   onChange: () => void
-  imageColumn?: () => string | null
-  publication?: string | null
+  source?: ImageSource
   rejectedColumn?: string
 }
 
@@ -16,9 +21,9 @@ const columnListeners = new Set<() => void>()
 export type RequestScope = 'workspace' | 'image-column'
 
 export function bindWorkspace(
-  id: string, origin: string, onChange: () => void, imageColumn?: Workspace['imageColumn'], publication?: string | null,
+  id: string, origin: string, onChange: () => void, source?: ImageSource,
 ) {
-  const current = { id, origin, changed: false, onChange, imageColumn, publication }
+  const current = { id, origin, changed: false, onChange, source }
   active = current
   return () => { if (current === active) active = null }
 }
@@ -28,11 +33,11 @@ export function workspaceId(): string | undefined {
 }
 
 export function imagePublication(): string | null {
-  return active?.publication ?? null
+  return active?.source?.source_publication ?? null
 }
 
-export function setImagePublication(publication?: string | null) {
-  if (active) active.publication = publication
+export function setImageSource(source: ImageSource) {
+  if (active) active.source = source
 }
 
 export function notifyWorkspaceChanged(): void {
@@ -51,7 +56,7 @@ export function rejectedImageColumn(): string | null {
 }
 
 export function confirmImageColumn(column?: string | null): boolean {
-  if (!active?.rejectedColumn || active.imageColumn?.() !== column) return false
+  if (!active?.rejectedColumn || active.source?.source_column_id !== column) return false
   active.rejectedColumn = undefined
   columnListeners.forEach(listener => listener())
   return true
@@ -71,10 +76,10 @@ export function startWorkspaceRequest(
   }
   const headers = new Headers(options.headers)
   headers.set('X-Lenslet-Workspace', owner.id)
-  const column = scope === 'image-column' && owner.imageColumn?.()
+  const column = scope === 'image-column' && owner.source?.source_column_id
   if (column) headers.set('X-Lenslet-Image-Column', column)
   // A retry carries the publication from its original submission.
-  const publication = headers.get('X-Lenslet-Image-Publication') ?? owner.publication
+  const publication = headers.get('X-Lenslet-Image-Publication') ?? owner.source?.source_publication
   if (scope === 'image-column' && publication && (options.method === 'PATCH' || options.method === 'PUT')) {
     headers.set('X-Lenslet-Image-Publication', publication)
   }
@@ -83,8 +88,8 @@ export function startWorkspaceRequest(
   // A delayed rejection from a previous visit to this same column must
   // never unmount the current editor or commit its draft on blur.
   const rejectColumn = () => {
-    if (owner !== active || owner.changed || owner.rejectedColumn || owner.imageColumn?.() !== column) return
-    if (publication !== owner.publication) return
+    if (owner !== active || owner.changed || owner.rejectedColumn || owner.source?.source_column_id !== column) return
+    if (publication !== owner.source?.source_publication) return
     owner.rejectedColumn = column
     columnListeners.forEach(listener => listener())
   }

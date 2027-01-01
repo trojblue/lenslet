@@ -10,6 +10,12 @@ export type BootHealthState = {
   workspaceId: string
 }
 
+// An index is a faster way to read the same directory. Only a table's
+// own image columns partition the user's browser history and annotations.
+export function galleryImageSource(health: HealthResponse) {
+  return health.storage_origin === 'preindex' ? null : health.table_launch_status
+}
+
 export function parseBootHealth(health: HealthResponse): BootHealthState {
   const workspaceId = health?.workspace_id?.trim()
   if (health?.ok !== true || !workspaceId) throw new Error('Workspace unavailable')

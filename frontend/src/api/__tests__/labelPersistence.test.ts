@@ -7,7 +7,7 @@ import type {
   SidecarMutationResponse,
 } from '../../lib/types'
 import { FetchError } from '../../lib/fetcher'
-import { bindWorkspace, setImagePublication } from '../../lib/workspace'
+import { bindWorkspace, setImageSource } from '../../lib/workspace'
 import { api } from '../client'
 import { identity, mockDelayedPatch, mockPatchConflict, persistenceStatus } from './sidecars'
 import { takeSidecarRecovery, type AnnotationColumn } from '../sidecarRecovery'
@@ -293,6 +293,116 @@ describe('local annotation recovery after an interrupted server flush', () => {
     const pending = await restart(current, [identity('unrelated', 99), identity('first', 2)])
     expect(pending?.fields).toEqual({ tags: ['new'], star: 4 })
     expect(save).toHaveBeenCalledTimes(2)
+  })
+
+  async function consecutiveSaves() {
+    const draft = { notes: 'Draft', star: 2 as const, tags: ['private', 'draft'] }
+    const first = { ...initial, ...draft, version: 2 }
+    const fields = { notes: 'Final', star: 5 as const, tags: ['private', 'final'] }
+    const save = acceptSaves(first, { ...first, ...fields, version: 3 })
+    const request = queueSidecarUpdate(path, draft, initial)
+    await Promise.resolve()
+    void queueSidecarUpdate(path, fields, initial)
+    await request
+    expect(save).toHaveBeenCalledTimes(2)
+    return { first, fields, save }
+  }
+
+  it.each(['live', 'reload', 'none'])('compares consecutive saves with the durable prefix (%s)', async prefix => {
+    const { first, fields, save } = await consecutiveSaves()
+    if (prefix === 'live') labelPersistenceTracker.observeStatus(persistenceStatus('first', 2, 'pending'))
+    else reload()
+    const current = prefix === 'none' ? initial : first
+    const pending = await restart(current, prefix === 'reload' ? [identity('first', 2)] : [])
+    expect(pending).toMatchObject({ recovered: true, fields })
+    expect(pending?.conflict).toBeUndefined()
+    expect(save).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the independent note if the reviewer accepts a replacement rating and tags after a partial restore', async () => {
+    const { first, fields, save } = await consecutiveSaves()
+    reload()
+    const peer = { ...first, version: 3, star: 1 as const, tags: ['peer'] }
+    const pending = await restart(peer, [identity('first', 2)])
+    expect(pending?.conflict).toEqual(peer)
+    expect(splitSidecarConflict(pending!)).toEqual({
+      review: { star: fields.star, tags: fields.tags }, keep: { notes: fields.notes },
+    })
+    discardSidecarEdit(path)
+    expect(pendingSidecarEdit(path)?.fields).toEqual({ notes: fields.notes })
+    expect(save).toHaveBeenCalledTimes(2)
+  })
+
+  it('offers a missing note for review when a peer reused its revision after a partial restore', async () => {
+    const first = { ...initial, version: 2, notes: 'Draft 1' }
+    const second = { ...first, version: 3, notes: 'Draft 2' }
+    const save = acceptSaves(first, second)
+    await queueSidecarUpdate(path, { notes: first.notes }, initial)
+    await queueSidecarUpdate(path, { notes: second.notes }, first)
+    reload()
+    const peer = { ...second, notes: 'Peer note', tags: ['peer'] }
+    const pending = await restart(peer, [identity('first', 2)])
+    expect(pending).toMatchObject({ conflict: peer, fields: { notes: second.notes } })
+    expect(save).toHaveBeenCalledTimes(2)
+  })
+
+  it('removes a peer reversal from every pending save while retaining an independent rating', async () => {
+    const { first, fields } = await consecutiveSaves()
+    const peer = { ...first, version: 4, star: fields.star, tags: [...first.tags, 'peer'] }
+    observeSidecarUpdate(path, peer, accepted(peer))
+    expect(pendingSidecarChanges()).toEqual([{ path, star: fields.star }])
+    reload()
+    expect((await restart({ ...initial, version: 3 }))?.fields).toEqual({ star: fields.star })
+  })
+
+  it('keeps both baselines when a later peer event arrives before the second acknowledgement', async () => {
+    const first = { ...initial, version: 2, notes: 'Draft' }
+    const next = { ...first, version: 3, notes: 'Final' }
+    const peer = { ...next, version: 4, tags: ['peer'] }
+    const reply = deferred<SidecarMutationResponse>()
+    acceptSaves(first).mockReturnValueOnce(reply.promise)
+    await queueSidecarUpdate(path, { notes: first.notes }, initial)
+    const request = queueSidecarUpdate(path, { notes: next.notes }, first)
+    await Promise.resolve()
+    observeSidecarUpdate(path, peer, accepted(peer))
+    reply.resolve(accepted(next))
+    await request
+    reload()
+    const current = { ...initial, version: 3, tags: ['another'] }
+    expect(await restart(current)).toMatchObject({ recovered: true, fields: { notes: next.notes } })
+  })
+
+  it.each(['rejected', 'reload'])('honors a reversal during an unrelated submission (%s)', async outcome => {
+    const first = { ...initial, version: 2, notes: 'Draft', tags: ['private', 'draft'] }
+    const peer = { ...initial, version: 3 }
+    const reply = deferred<SidecarMutationResponse>()
+    acceptSaves(first).mockReturnValueOnce(reply.promise)
+    await queueSidecarUpdate(path, { notes: first.notes, tags: first.tags }, initial)
+    const request = queueSidecarUpdate(path, { star: 5 }, first)
+    await Promise.resolve()
+    observeSidecarUpdate(path, peer, accepted(peer))
+    if (outcome === 'reload') reload()
+    reply.reject(new FetchError(403, 'Read only', '/item'))
+    expect(await request).toBe(false)
+    if (outcome === 'reload') await restart(initial)
+    expect(pendingSidecarChanges()).toEqual([{ path, star: 5 }])
+  })
+
+  it('keeps an unanswered draft in conflict when a peer cleared its baseline just before reload', async () => {
+    const first = { ...initial, version: 2, notes: 'Draft' }
+    const peer = { ...initial, version: 3 }
+    const reply = deferred<SidecarMutationResponse>()
+    acceptSaves(first).mockReturnValueOnce(reply.promise)
+    await queueSidecarUpdate(path, { notes: first.notes }, initial)
+    const request = queueSidecarUpdate(path, { notes: 'Final' }, first)
+    await Promise.resolve()
+    observeSidecarUpdate(path, peer, accepted(peer))
+    reload()
+    reply.reject(new FetchError(403, 'Read only', '/item'))
+    await request
+    await restart(initial)
+    observeSidecarUpdate(path, initial)
+    expect(pendingSidecarEdit(path)).toMatchObject({ fields: { notes: 'Final' }, conflict: initial })
   })
 
   it('does not turn an unchanged retry into a new recovery claim', async () => {
@@ -581,7 +691,7 @@ describe('local annotation recovery after an interrupted server flush', () => {
   })
 
   it('preserves the publication through transport retries and refreshes it for a new decision', async () => {
-    const unbind = bindWorkspace('photos', 'http://gallery.test', vi.fn(), () => 'a', 'first')
+    const unbind = bindWorkspace('photos', 'http://gallery.test', vi.fn(), { source_column_id: 'a', source_publication: 'first' })
     vi.useFakeTimers()
     try {
       const save = vi.spyOn(api, 'patchSidecar')
@@ -590,7 +700,7 @@ describe('local annotation recovery after an interrupted server flush', () => {
         .mockResolvedValueOnce(accepted({ ...initial, notes: 'Submitted', version: 2 }))
       const request = queueSidecarUpdate(path, { notes: 'Submitted' }, initial)
       await vi.advanceTimersByTimeAsync(0)
-      setImagePublication('next')
+      setImageSource({ source_column_id: 'a', source_publication: 'next' })
       await vi.advanceTimersByTimeAsync(1100)
       await expect(request).resolves.toBe(false)
       await expect(retrySidecarEdit(path)).resolves.toBe(true)

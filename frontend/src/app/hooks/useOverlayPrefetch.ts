@@ -1,5 +1,6 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef } from 'react'
 import { api, type FullFilePrefetchContext } from '../../api/client'
+import { thumbnailPreview } from '../../api/media'
 import { canPrefetchViewerFile } from '../../features/browse/model/prefetchPolicy'
 import { thumbnailObjectUrlCache } from '../../features/browse/model/thumbnailObjectUrlCache'
 import { directOriginalImageUrl } from '../../features/media/originalImageResource'
@@ -34,6 +35,17 @@ export function useOverlayPrefetch({
   pending?: string | null
   previewFrame?: Size
 }) {
+  // Share an already transferred copy with the Inspector and the covered
+  // return row before either asks the server to read a remote original again.
+  useLayoutEffect(() => {
+    if (context !== 'preview' || !pending || !previewFrame) return
+    const item = items?.get(pending)
+    const source = item?.original_media?.source_kind
+    if (source !== 'http' && source !== 's3') return
+    const preview = thumbnailPreview(pending, previewSizeFor(item, previewFrame))
+    if (preview) thumbnailObjectUrlCache.offerPreview(preview)
+  }, [context, pending, items, previewFrame, scope])
+
   const requests = useRef(new Map<string, Request>())
   const forecast = useRef<{ paths: readonly string[]; previous?: readonly string[] }>()
   useEffect(() => {

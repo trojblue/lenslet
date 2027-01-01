@@ -2,7 +2,6 @@ import { useCallback, useLayoutEffect, useMemo, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useUnsavedChangesWarning } from '../../../shared/hooks/useUnsavedChangesWarning'
 import {
-  applyTagChanges,
   bulkUpdateSidecars,
   currentSidecarColumn,
   discardSidecarEdit,
@@ -13,21 +12,21 @@ import {
   sidecarQueryKey,
   splitSidecarConflict,
   usePendingSidecarEdits,
-  type PendingSidecarEdit,
   type SidecarDraftBatch,
 } from '../../../api/items'
 import type { BrowseItemPayload, Sidecar } from '../../../lib/types'
 import {
   buildSidecarDraft,
   buildDirtySidecarDraftPatch,
-  bulkDraftBaselines,
+  draftBaselines,
+  draftItem,
   editsForReview,
   hasSemanticTagsChange,
   mergeAuthoritativeSidecarDraft,
   previousValues,
   sharedAnnotations,
   sharedTagChanges,
-  type BulkDraftItem,
+  type DraftItem,
   type SidecarDraft,
   type SidecarDraftDirtyFields,
 } from './sidecarDraftGuards'
@@ -53,22 +52,10 @@ type Draft = {
   baseline: SidecarDraft
   values: SidecarDraft
   dirty: SidecarDraftDirtyFields
-  sidecar?: Sidecar
-  items: BulkDraftItem[]
+  items: DraftItem[]
 }
 
 const clean = { notes: false, tags: false }
-
-function annotatedValues(
-  saved: { notes?: string | null; tags?: string[] } | undefined,
-  edit: PendingSidecarEdit | undefined,
-) {
-  const source = edit?.conflict ?? saved
-  return {
-    notes: edit?.fields.notes ?? source?.notes ?? '',
-    tags: applyTagChanges(source?.tags ?? [], edit?.fields.tags),
-  }
-}
 
 export function useInspectorSidecarWorkflow({
   path, selectedPaths, items, scopeKey, resetKey, sourceKey, multi, sidecar,
@@ -80,18 +67,12 @@ export function useInspectorSidecarWorkflow({
   const edit = !multi && path ? selected.get(path) : undefined
   const owner = JSON.stringify([scopeKey, path, selectedPaths])
   const [draft, setDraft] = useState<Draft | null>(null)
-  const projected = useMemo(() => multi ? items.map((item) => {
-    const pending = selected.get(item.path)
-    const star = pending?.fields.star
-    return {
-      path: item.path,
-      version: item.version,
-      star: star !== undefined ? star : item.star ?? null,
-      ...annotatedValues(item, pending),
-    }
-  }) : [], [items, multi, selected])
+  const projected = useMemo(() => {
+    if (multi) return items.map(item => draftItem(item.path, item, selected.get(item.path)))
+    return path ? [draftItem(path, sidecar, edit)] : []
+  }, [edit, items, multi, path, selected, sidecar])
   const shared = useMemo(() => multi ? sharedAnnotations(projected) : null, [multi, projected])
-  const authoritative = shared ?? buildSidecarDraft(annotatedValues(sidecar, edit))
+  const authoritative = shared ?? buildSidecarDraft(projected[0])
   const active = draft?.owner === owner ? draft : null
   const values = active
     ? mergeAuthoritativeSidecarDraft(active.values, authoritative, active.dirty)
@@ -128,7 +109,7 @@ export function useInspectorSidecarWorkflow({
   function change(field: keyof SidecarDraft, value: string) {
     if (!path) return
     const current = active ?? {
-      owner, sourceKey, column: currentSidecarColumn(), paths, baseline: authoritative, dirty: clean, sidecar, items: projected,
+      owner, sourceKey, column: currentSidecarColumn(), paths, baseline: authoritative, dirty: clean, items: projected,
     }
     setDraft({
       ...current,
@@ -139,23 +120,11 @@ export function useInspectorSidecarWorkflow({
 
   const prepare = useCallback((): SidecarDraftBatch | null => {
     if (!draft || draft.sourceKey !== sourceKey || draft.column !== currentSidecarColumn() || !hasDraft) return null
-    const { paths, baseline, dirty } = draft
     // Back/Forward can retire the folder before blur. The original paths
     // still own this edit unless the workspace or image source changed.
-    if (paths.length > 1) {
-      const items = draft.owner === owner ? bulkDraftBaselines(draft.items, projected, dirty) : draft.items
-      return { paths, fields: patch, items }
-    }
-    // A previous save can finish while the next field has focus. Advance
-    // only when the fields being edited still match their original values.
-    const changed = (dirty.notes && baseline.notes !== authoritative.notes)
-      || (dirty.tags && baseline.tags !== authoritative.tags)
-    const base = draft.owner === owner && !changed ? sidecar : draft.sidecar
-    return { paths, fields: patch, items: base ? [{ ...base, path: paths[0] }] : [] }
-  }, [
-    authoritative.notes, authoritative.tags, draft, hasDraft,
-    owner, patch, projected, sidecar, sourceKey,
-  ])
+    const items = draft.owner === owner ? draftBaselines(draft.items, projected, draft.dirty) : draft.items
+    return { paths: draft.paths, fields: patch, items }
+  }, [draft, hasDraft, owner, patch, projected, sourceKey])
   useLayoutEffect(() => hasDraft ? registerSidecarDraft(prepare) : undefined, [hasDraft, prepare])
 
   const commit = useCallback(() => {
@@ -176,7 +145,7 @@ export function useInspectorSidecarWorkflow({
   // Capture only on activation. A pending edit is immutable, and another
   // failed save may have joined the group since the button was pressed.
   function readDecision() {
-    const values = problems.length ? problems.flat() : projected.map(item => item.star)
+    const values = problems.length ? problems.flat() : multi ? projected.map(item => item.star) : []
     return [sourceKey, owner, ...values]
   }
 

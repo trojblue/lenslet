@@ -27,7 +27,7 @@ function describeSelection(size: FacetSelectionSize, available: number): string 
   if (size === 'pending') return 'Selected: —'
   if (size === 'error') return 'Value unavailable'
   if (size === 'excluded') return 'Outside results'
-  if (size === 0) return 'No selection'
+  if (size === 0) return 'No image selected'
   if (size <= available) return `${size.toLocaleString()} selected`
   if (size === 1) return 'Value: Missing'
   return `${size.toLocaleString()} selected, ${(size - available).toLocaleString()} missing`

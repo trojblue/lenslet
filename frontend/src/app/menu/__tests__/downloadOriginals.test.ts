@@ -38,7 +38,7 @@ describe('original image downloads', () => {
   it('requests just the ordered logical paths with workspace and column guards, then saves one ZIP', async () => {
     const origin = 'http://localhost'
     vi.stubGlobal('window', { location: { href: origin, origin, hostname: 'localhost' } })
-    const unbind = bindWorkspace('collection', origin, vi.fn(), () => 'column')
+    const unbind = bindWorkspace('collection', origin, vi.fn(), { source_column_id: 'column' })
     const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(archive))
     const save = vi.spyOn(files, 'downloadBlob').mockImplementation(() => {})
     const selection = items.map(item => ({ ...item, source: 'private' })).reverse()

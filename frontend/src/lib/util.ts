@@ -1,5 +1,10 @@
 import { finiteMetricValue } from './metrics'
 
+export function randomId(): string {
+  // getRandomValues is also available when the gallery is served over HTTP.
+  return crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-')
+}
+
 export function formatBytes(n: number): string {
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
   let idx = 0

@@ -3,6 +3,8 @@ import {
   applyFilterAst,
   getMetricMissingFilter,
   getMetricRangeFilter,
+  getStarsInFilter,
+  getStarsNotInFilter,
   normalizeFilterAst,
   setNotesContainsFilter,
   setNotesNotContainsFilter,
@@ -78,6 +80,24 @@ describe('filter AST', () => {
     const filters = setStarsInFilter({ and: [] }, [5])
     const result = applyFilterAst(items, filters)
     expect(result.map((i) => i.path)).toEqual(['a'])
+  })
+
+  it('edits the effective rating selections from a shared view with repeated conditions', () => {
+    const filters = { and: [
+      { starsIn: { values: [1, 2] } }, { starsIn: { values: [2, 3] } },
+      { starsNotIn: { values: [1, 5] } }, { starsNotIn: { values: [5, 0] } },
+    ] }
+    expect(getStarsInFilter(filters)).toEqual([2])
+    expect(getStarsNotInFilter(filters)).toEqual([1, 5, 0])
+    const changed = toggleRating(filters, 'include', 3)
+    expect(getStarsInFilter(changed)).toEqual([2, 3])
+    expect(getStarsNotInFilter(changed)).toEqual([1, 5, 0])
+
+    const disjoint = { and: [{ starsIn: { values: [3] } }, { starsIn: { values: [5] } }] }
+    expect(getStarsInFilter(disjoint)).toEqual([])
+    const excluded = toggleRating(disjoint, 'exclude', 4)
+    expect(applyFilterAst([baseItem({ star: 5 })], excluded)).toEqual([])
+    expect(getStarsInFilter(toggleRating(excluded, 'include', 1))).toEqual([1])
   })
 
   it('filters by excluded stars', () => {

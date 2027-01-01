@@ -47,9 +47,9 @@ import {
 import { getParentPath, sanitizePath } from '../lib/paths'
 import { middleTruncate } from '../lib/util'
 import { isImageColumnError } from '../lib/fetcher'
-import { setImagePublication } from '../lib/workspace'
+import { setImageSource } from '../lib/workspace'
+import { galleryImageSource } from './boot/bootHealth'
 import {
-  countActiveFilters,
   getStarsInFilter,
   setCategoricalInFilter,
   setMetricRangeFilter,
@@ -142,7 +142,7 @@ import {
 import { useSimilaritySearchWorkflow } from './hooks/useSimilaritySearchWorkflow'
 import { similarityFailure, useSimilarityState } from './hooks/useSimilarityState'
 import { useSmartFolders } from './hooks/useSmartFolders'
-import { buildFilterChips, createFilterChipActions } from './model/filterChips'
+import { buildFilterChips } from './model/filterChips'
 import { buildActionErrorMessage, retryFeedback, type ActionFeedback } from './model/actionFeedback'
 import { resolveLensletDocumentTitle } from './model/launchSessionTitle'
 import { applyThemePreset, type ThemePresetId } from '../theme/runtime'
@@ -234,10 +234,9 @@ export default function AppShell({
   } = preferences
   const compressedPreviews = preferences.viewerQuality === 'preview'
   const [tableSourceColumns, setTableSourceColumns] = useState<TableSourceColumnsPayload | null>(null)
-  // Directory indexes use the same media guards as tables. Their generated
-  // path and source fields both refer to the file the user opened.
-  const hasImageColumns = !!initialHealth.table_launch_status && initialHealth.storage_origin !== 'preindex'
-  const bootColumn = initialHealth.table_launch_status?.source_column ?? null
+  const gallerySource = galleryImageSource(initialHealth)
+  const hasImageColumns = !!gallerySource
+  const bootColumn = gallerySource?.source_column ?? null
   const activeColumn = tableSourceColumns?.current ?? bootColumn
   const localColumnRequest = useRef<string | null>(null)
   const [urlUnsupportedMetricIntent, setUrlUnsupportedMetricIntent] = useState(initialSharedViewState.unsupportedMetricIntent)
@@ -422,12 +421,12 @@ export default function AppShell({
     },
   })
   const starsInFilter = useMemo(() => getStarsInFilter(viewState.filters), [viewState.filters])
-  const activeFilterCount = useMemo(() => countActiveFilters(viewState.filters), [viewState.filters])
+  const activeFilterCount = viewState.filters.and.length
   const metricSortKey = similarityState ? null : (viewState.sort.kind === 'metric' ? viewState.sort.key : null)
   const targetMetricsFilteredItemsComplete = browseTargetSettled && (
     similarityState !== null || items.length >= filteredCount
   )
-  const unfilteredFolder = !similarityState && viewState.filters.and.length === 0 && normalizedQ === ''
+  const unfilteredFolder = !similarityState && activeFilterCount === 0 && normalizedQ === ''
   const targetMetricsPopulationItemsComplete = browseTargetSettled && (
     similarityState !== null || (unfilteredFolder && items.length >= scopeTotal)
   )
@@ -754,11 +753,12 @@ export default function AppShell({
     : null
 
   useLayoutEffect(() => {
+    if (!hasImageColumns) return setImageSource(reportedTableStatus)
     const column = reportedTableStatus?.source_column
     if (column) reconcileTableSourceColumn(
       queryClient, column, bootColumn, reportedTableStatus.source_column_id, reportedTableStatus.source_publication,
     )
-  }, [bootColumn, queryClient, reportedTableStatus])
+  }, [bootColumn, hasImageColumns, queryClient, reportedTableStatus])
 
   useEffect(() => {
     if (typeof document === 'undefined') return
@@ -836,7 +836,7 @@ export default function AppShell({
   }, [updateFilters])
 
   const fieldsReady = similarityState ? similarityState.status === 'ready' : browse.browseCapabilityKeysReady
-  const filterChips = useMemo(() => buildFilterChips(viewState.filters, createFilterChipActions(updateFilters), {
+  const filterChips = useMemo(() => buildFilterChips(viewState.filters, updateFilters, {
     unavailableMetricKeys: getUnavailableMetricFilterKeys(
       viewState.filters, derivedMetric, fieldsReady ? derivedMetric.metricKeys : undefined,
     ),
@@ -1013,7 +1013,7 @@ export default function AppShell({
   useLayoutEffect(() => {
     if (!requestedColumns || requestedColumns === tableSourceColumns) return
     setTableSourceColumns(requestedColumns)
-    setImagePublication(requestedColumns.source_publication)
+    setImageSource(requestedColumns)
     if (!requestedColumns.current || requestedColumns.current === activeColumn) return
 
     // A peer may have switched while a field was focused. Capture it

@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { saveSharedFolder, smartFoldersQuery } from '../../api/views'
+import { randomId } from '../../lib/util'
 import type { SavedView, ViewState } from '../../lib/types'
 import {
   buildSmartFolderExport,
@@ -54,7 +55,7 @@ export function useSmartFolders({
       // Keep one ID for retries. Two editors may independently choose names
       // with the same slug, even when their smart folders are distinct.
       if (attempt.current?.name !== name) {
-        const id = crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-')
+        const id = randomId()
         attempt.current = { name, id }
       }
       const { id } = attempt.current

@@ -31,20 +31,21 @@ import type {
   TableSourceColumnsPayload,
   TableSourceRefreshPayload,
 } from '../lib/types'
+import { randomId } from '../lib/util'
 import { notifyWorkspaceChanged } from '../lib/workspace'
 import { apiUrl, workspaceResourceUrl } from './base'
 
 export { cancelBrowseRequests } from './requestBudget'
 export type { HoverPreviewRequest, FullFilePrefetchContext } from './media'
 
-const CLIENT_ID_SESSION_KEY = 'lenslet.client_id.session'
+// A new window can inherit its opener's sessionStorage. Only requests
+// from this document may supersede one another.
+const analysisOwner = randomId()
 const RECONNECT_BASE_MS = 1000
 const RECONNECT_MAX_MS = 30_000
 const RECONNECT_MAX_ATTEMPTS = 5
 
-let cachedClientId: string | null = null
 let eventCursor: { id: number; epoch?: string } | null = null
-let idempotencyCounter = 0
 
 let reconnectTimer: number | null = null
 let reconnectAttempt = 0
@@ -55,28 +56,8 @@ function canUseEventSource(): boolean {
   return typeof window !== 'undefined' && typeof EventSource !== 'undefined'
 }
 
-// Query ownership follows a tab. When session storage is unavailable,
-// keep the same random ID in memory for the lifetime of the page.
-export function ensureClientId(): string {
-  if (cachedClientId) return cachedClientId
-  try {
-    cachedClientId = globalThis.window?.sessionStorage?.getItem(CLIENT_ID_SESSION_KEY) ?? null
-  } catch { /* storage can be disabled */ }
-  if (!cachedClientId) {
-    cachedClientId = globalThis.crypto?.randomUUID?.()
-      ?? `client_${Math.random().toString(36).slice(2, 10)}_${Date.now()}`
-    try {
-      globalThis.window?.sessionStorage?.setItem(CLIENT_ID_SESSION_KEY, cachedClientId)
-    } catch { /* the in-memory ID still owns this session */ }
-  }
-  return cachedClientId
-}
-
 export function makeIdempotencyKey(prefix = 'lenslet'): string {
-  idempotencyCounter += 1
-  const nonce = globalThis.crypto?.randomUUID?.()
-    ?? `nonce_${Math.random().toString(36).slice(2, 10)}_${Date.now()}_${idempotencyCounter}`
-  return `${prefix}:${ensureClientId()}:${nonce}`
+  return `${prefix}:${randomId()}`
 }
 
 function buildEventsUrl(): string {
@@ -264,9 +245,7 @@ export function getEventStatus(): ConnectionStatus {
 }
 
 export function __resetClientStateForTests(): void {
-  cachedClientId = null
   eventCursor = null
-  idempotencyCounter = 0
   resetReconnect()
   reconnectEnabled = true
   notifyPolling(false)
@@ -352,11 +331,10 @@ function analysisOwnershipHeaders(
   queryRevision = 0,
   channel: AnalysisOwnershipChannel = 'browse',
 ): Record<string, string> {
-  const clientSession = ensureClientId()
   return {
     'X-Lenslet-Client-Session': channel === 'browse'
-      ? clientSession
-      : `${clientSession}:${channel}`,
+      ? analysisOwner
+      : `${analysisOwner}:${channel}`,
     'X-Lenslet-Query-Revision': String(queryRevision),
   }
 }
@@ -418,16 +396,6 @@ export const api = {
     const params = buildFolderQuery(path, { recursive: true })
     return runWithRequestBudget('folders', () =>
       fetchJSON<BrowseFieldCapabilitiesPayload>(apiUrl(`/folders/fields?${params}`), { scope: 'image-column' }),
-    ).promise
-  },
-
-  getFolderFacets: (path: string, options?: Pick<GetFolderOptions, 'recursive'>): Promise<BrowseFacetsPayload> => {
-    const facetOptions = { recursive: options?.recursive ?? true }
-    return runWithRequestBudget('folders', () =>
-      fetchJSON<BrowseFacetsPayload>(apiUrl(`/folders/facets?${buildFolderQuery(path, facetOptions)}`), {
-        scope: 'image-column',
-        headers: analysisOwnershipHeaders(),
-      }),
     ).promise
   },
 

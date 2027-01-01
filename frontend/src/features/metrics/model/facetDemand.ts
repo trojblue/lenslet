@@ -106,7 +106,7 @@ export function filteredFacetKeys(
     metric = previous.metric
   }
   if (previous?.categorical && categoricalKeys.includes(previous.categorical)
-      && (!categorical || getCategoricalInFilter(previous.filters, categorical).length)) {
+      && (!categorical || getCategoricalInFilter(previous.filters, categorical) !== null)) {
     categorical = previous.categorical
   }
   return { metric, categorical }

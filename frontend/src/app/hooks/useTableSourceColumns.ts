@@ -164,7 +164,7 @@ export function useTableSourceColumns(
   // Pending and failed must come from the same mutation snapshot. Publishing
   // the error separately can paint an enabled, idle picker between them.
   return {
-    columns: data?.enabled ? data : null,
+    columns: enabled && data?.enabled ? data : null,
     rejected: rejected ? {
       message: isError ? 'Couldn’t load the image column.' : 'The image column changed.',
       onRetry: () => { void checkColumn(true) },

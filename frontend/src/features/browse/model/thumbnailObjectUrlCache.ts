@@ -1,10 +1,11 @@
-import { thumbCache, type BlobLRUCache } from '../../../lib/blobCache'
+import { previewCache, thumbCache, type BlobLRUCache } from '../../../lib/blobCache'
 import { isCompactThumbnail, isNoStoreBlob, originalImageDimensions } from '../../../lib/fetcher'
 import type { MediaResourceError } from '../../../lib/mediaResourceState'
 import { decodeThumbnailBeforeReveal } from './thumbnailReveal'
 
 export type ThumbnailObjectUrlLease = {
   readonly url: string
+  readonly borrowed: boolean
   release: () => void
 }
 
@@ -18,6 +19,7 @@ type CacheEntry = {
   blob: Blob
   url: string
   bytes: number
+  previewPixels: number
   refs: number
   retired: boolean
   revoked: boolean
@@ -40,11 +42,13 @@ function pathMatchesPrefix(path: string, prefix: string): boolean {
 export class ThumbnailObjectUrlCache {
   private readonly entries = new Map<string, CacheEntry | FailedEntry>()
   private totalBytes = 0
+  private previewPixels = 0
+  private readonly viewed = new WeakMap<Blob, number>()
 
   constructor(
     private readonly limits: { maxEntries: number; maxBytes: number },
     private readonly objectUrls: ObjectUrlApi,
-    private readonly blobs: Pick<BlobLRUCache, 'discard' | 'notifyAvailable'>,
+    private readonly blobs: Pick<BlobLRUCache, 'discard' | 'notifyAvailable' | 'isPending' | 'has' | 'canPrefetch'>,
   ) {}
 
   peekUrl(key: string): string | null {
@@ -80,7 +84,8 @@ export class ThumbnailObjectUrlCache {
     const entry = this.entries.get(key)
     if (!entry || !('url' in entry) || entry.url !== url) return
     this.retire(entry)
-    this.blobs.discard(key, entry.blob)
+    if (entry.previewPixels) previewCache.discard(key, entry.blob)
+    else this.blobs.discard(key, entry.blob)
   }
 
   // A terminal decode failure must survive a row remount. It shares the
@@ -92,9 +97,25 @@ export class ThumbnailObjectUrlCache {
     if (this.peekFailure(key)) this.blobs.notifyAvailable(key)
   }
 
+  // Remember eligible bytes, not names. Refresh, eviction and replacement
+  // retire the offer with its preview, even for an unchanged gallery path.
+  offerPreview({ blob, pixels }: { blob: Blob; pixels: number }): void {
+    if (!isNoStoreBlob(blob)) this.viewed.set(blob, pixels)
+  }
+
+  private borrowPreview(key: string): ThumbnailObjectUrlLease | null {
+    if (this.blobs.has(key) || this.blobs.isPending(key) || !this.blobs.canPrefetch(key)) return null
+    const blob = previewCache.get(key)
+    const pixels = blob && this.viewed.get(blob)
+    // Even highly compressed previews can decode to many pixels.
+    if (!blob || !pixels || this.previewPixels + pixels > 2 * 2048 * 2048) return null
+    return this.install(key, blob, this.objectUrls.createObjectURL(blob), pixels)
+  }
+
   acquireExisting(key: string): ThumbnailObjectUrlLease | null {
     const entry = this.entries.get(key)
-    if (!entry || 'error' in entry) return null
+    if (!entry) return this.borrowPreview(key)
+    if ('error' in entry) return null
     this.touch(entry)
     return this.lease(entry)
   }
@@ -127,7 +148,7 @@ export class ThumbnailObjectUrlCache {
     }
   }
 
-  private install(key: string, blob: Blob, url: string): ThumbnailObjectUrlLease {
+  private install(key: string, blob: Blob, url: string, previewPixels = 0): ThumbnailObjectUrlLease {
     const current = this.entries.get(key)
     if (current) this.retire(current)
     const entry: CacheEntry = {
@@ -135,12 +156,14 @@ export class ThumbnailObjectUrlCache {
       blob,
       url,
       bytes: blob.size,
+      previewPixels,
       refs: 0,
       retired: false,
       revoked: false,
     }
     this.entries.set(key, entry)
     this.totalBytes += entry.bytes
+    this.previewPixels += entry.previewPixels
     const lease = this.lease(entry)
     this.trim()
     return lease
@@ -166,12 +189,13 @@ export class ThumbnailObjectUrlCache {
     let released = false
     return {
       url: entry.url,
+      borrowed: !!entry.previewPixels,
       release: () => {
         if (released) return
         released = true
         entry.refs = Math.max(0, entry.refs - 1)
         if (entry.retired && entry.refs === 0) this.finalize(entry)
-        else if (!entry.refs && isNoStoreBlob(entry.blob)) {
+        else if (!entry.refs && (entry.previewPixels || isNoStoreBlob(entry.blob))) {
           // A layout change can move the same active photo to another row.
           queueMicrotask(() => { if (!entry.refs) this.retire(entry) })
         }
@@ -197,6 +221,7 @@ export class ThumbnailObjectUrlCache {
     if (entry.revoked) return
     entry.revoked = true
     this.totalBytes = Math.max(0, this.totalBytes - entry.bytes)
+    this.previewPixels -= entry.previewPixels
     try {
       this.objectUrls.revokeObjectURL(entry.url)
     } catch {

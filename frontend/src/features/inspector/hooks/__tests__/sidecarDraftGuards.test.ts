@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
+import { splitChanges } from '../../../../api/sidecarReview'
 import {
   buildSidecarDraft,
   buildDirtySidecarDraftPatch,
-  bulkDraftBaselines,
+  draftBaselines,
+  draftItem,
   editsForReview,
   hasSemanticNotesChange,
   hasSemanticTagsChange,
@@ -15,6 +17,23 @@ import {
 } from '../sidecarDraftGuards'
 
 describe('inspector sidecar draft guards', () => {
+  it.each([
+    { field: 'notes', first: { notes: 'First' }, next: { notes: 'Second' } },
+    { field: 'tags', first: { tags: ['keep'] }, next: { tags: ['review'] } },
+  ])('reviews a peer clearing $field after a second draft starts during a save', ({ field, first, next }) => {
+    const initial = { v: 1 as const, version: 1, notes: '', tags: [], updated_by: '', updated_at: '' }
+    const start = draftItem('/a', initial, { fields: first })
+    const cleared = { ...initial, version: 3 }
+    const current = draftItem('/a', cleared)
+    const dirty = { notes: field === 'notes', tags: field === 'tags' }
+    const [baseline] = draftBaselines([start], [current], dirty)
+    expect(splitChanges({ fields: next, baseline }, cleared)).toEqual({ review: next, keep: {} })
+
+    // A note can still save through a tag clear, and vice versa.
+    const other = { notes: !dirty.notes, tags: !dirty.tags }
+    expect(draftBaselines([start], [current], other)).toEqual([current])
+  })
+
   it('advances a settled batch per photo without adopting competing edits or a different path', () => {
     const original = ['a', 'b', 'c', 'd'].map((path, index) => ({
       path, version: index + 1, notes: 'Clouds', tags: ['sky'],
@@ -25,9 +44,9 @@ describe('inspector sidecar draft guards', () => {
       { ...original[2], version: 4, tags: ['storm'] },
       { ...original[3], path: 'e', version: 5 },
     ]
-    expect(bulkDraftBaselines(original, current, { notes: true, tags: false }))
+    expect(draftBaselines(original, current, { notes: true, tags: false }))
       .toEqual([current[0], original[1], current[2], original[3]])
-    expect(bulkDraftBaselines(original, current, { notes: false, tags: true }))
+    expect(draftBaselines(original, current, { notes: false, tags: true }))
       .toEqual([current[0], current[1], original[2], original[3]])
   })
 

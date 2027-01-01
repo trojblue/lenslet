@@ -36,7 +36,9 @@ function observeColumns(queryFn: () => Promise<TableSourceColumnsPayload>, stale
 
 describe('table image column ownership', () => {
   it('uses a fresh health report after restart when the picker has never loaded', () => {
-    onTestFinished(bindWorkspace('gallery', 'http://gallery.test', vi.fn(), () => 'stable', 'first'))
+    onTestFinished(bindWorkspace('gallery', 'http://gallery.test', vi.fn(), {
+      source_column_id: 'stable', source_publication: 'first',
+    }))
     reconcileTableSourceColumn(client, 'original', 'original', 'stable', 'first')
     expect(client.getQueryData(tableSourceColumnsKey)).toBeUndefined()
     reconcileTableSourceColumn(client, 'original', 'original', 'stable', 'next')

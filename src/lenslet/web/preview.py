@@ -11,7 +11,7 @@ from fastapi import Request, Response
 
 from ..media_errors import MediaDecodeError
 from ..storage.base import MediaStorage
-from ..storage.image_media import local_image_identity, make_preview
+from ..storage.image_media import local_image_identity, make_preview, preview_dimensions
 from ..storage.thumbnail_cache import ReducedImage, ThumbnailMemoryCache
 from .media import (
     media_cache_key,
@@ -96,7 +96,15 @@ class PreviewService:
         if remember and image.dimensions and image.source_size is not None:
             remember(path, image.dimensions, size=image.source_size, local_file=local)
         # Hash the encoded bytes once for all waiters, off the event loop.
-        return image, media_headers(image.data, image.dimensions, cacheable=image.persistable)
+        headers = media_headers(image.data, image.dimensions, cacheable=image.persistable)
+        # A remote preview can spare another source read if it covers the
+        # configured thumbnail's short edge. Report its decoded pixel cost.
+        profile = getattr(storage, "thumbnail_profile", None)
+        if not local and profile and image.dimensions and image.persistable:
+            width, height = preview_dimensions(image.dimensions, version.edge)
+            if min(width, height) >= min(profile.size, *image.dimensions):
+                headers["X-Lenslet-Thumbnail-Preview-Pixels"] = str(width * height)
+        return image, headers
 
     async def response(
         self, storage: MediaStorage, path: str, request: Request, metrics: HotpathTelemetry,

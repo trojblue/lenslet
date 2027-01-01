@@ -60,6 +60,25 @@ describe('stable metric card regions', () => {
     expect(render(0)).not.toContain('vector-effect="non-scaling-stroke"')
   })
 
+  it('keeps contradictory bounds editable without highlighting a positive interval', () => {
+    const render = (min: number) => renderHistogram({
+      filteredValues: [],
+      filters: { and: [
+        { metricRange: { key: 'quality', min } },
+        { metricRange: { key: 'quality', max: 0 } },
+      ] },
+    })
+    const conflict = render(0.5)
+    expect(conflict).toContain('value="0.5"')
+    expect(conflict).toContain('value="0"')
+    expect(conflict).toContain('data-card-action="clear"')
+    expect(conflict).toContain('Min exceeds Max.')
+    expect(conflict).not.toContain('vector-effect="non-scaling-stroke"')
+    const zero = render(0)
+    expect(zero).not.toContain('aria-invalid')
+    expect(zero).toContain('vector-effect="non-scaling-stroke"')
+  })
+
   it('shows the exact committed bounds, including a full-domain or out-of-domain filter', () => {
     const render = (min: number, max: number) => renderHistogram({
       filteredValues: [],
@@ -99,7 +118,7 @@ describe('stable metric card regions', () => {
     const render = (selectionSize: number, selectedValues: number[]) => (
       renderHistogram({ selectionSize, selectedValues })
     )
-    expect(render(0, [])).toContain('No selection')
+    expect(render(0, [])).toContain('No image selected')
     expect(render(1, [])).toContain('Value: Missing')
     for (const [value, label] of [
       [0, '0'], [0.24016, '0.24016'], [-0.62022, '-0.62022'], [1 + Number.EPSILON, '≈1'],
@@ -153,20 +172,20 @@ describe('stable metric card regions', () => {
   })
 
   it('keeps categorical Clear in one slot without rendering redundant Active copy', () => {
-    const render = (active: boolean) => renderToStaticMarkup(
+    const render = (...conditions: string[][]) => renderToStaticMarkup(
       <CategoricalCard
         categoricalKey="dataset_from"
         buckets={[
           { value: 'gt', populationCount: 793, filteredCount: 793, selectedCount: 1 },
           { value: 'synthetic', populationCount: 792, filteredCount: 792, selectedCount: 0 },
         ]}
-        filters={{ and: active ? [{ categoricalIn: { key: 'dataset_from', values: ['gt'] } }] : [] }}
+        filters={{ and: conditions.map(values => ({ categoricalIn: { key: 'dataset_from', values } })) }}
         onChangeValues={() => {}}
       />,
     )
 
-    const inactive = render(false)
-    const active = render(true)
+    const inactive = render()
+    const active = render(['gt'])
     expect(inactive).toContain('data-card-action="clear"')
     expect(inactive).toContain('invisible')
     expect(active).toContain('data-card-action="clear"')
@@ -180,6 +199,12 @@ describe('stable metric card regions', () => {
     const activeClear = active.match(/<button[^>]*data-card-action="clear"[^>]*>/)?.[0]
     expect(activeClear).toBeDefined()
     expect(activeClear).not.toContain('invisible')
+
+    const overlap = render(['gt', 'synthetic'], ['synthetic', 'other'])
+    expect(overlap.match(/aria-pressed="\w+"/g)).toEqual(['aria-pressed="false"', 'aria-pressed="true"'])
+    const disjoint = render(['gt'], ['synthetic'])
+    expect(disjoint).not.toContain('aria-pressed="true"')
+    expect(disjoint).toMatch(/data-card-action="clear"[^>]*aria-hidden="false"/)
   })
 
   it('keeps metric-category Clear in one slot without rendering redundant Active copy', () => {
@@ -294,7 +319,7 @@ describe('stable metric card regions', () => {
     expect(html).toContain('data-count-role="filtered"')
     expect(html).toContain('Filtered: —')
     expect(html).toContain('data-count-role="selected"')
-    expect(html).toContain('No selection')
+    expect(html).toContain('No image selected')
     expect(html).toContain('data-count-role="row-selected"')
     expect(html).toContain('data-count-role="row-filtered-population"')
   })

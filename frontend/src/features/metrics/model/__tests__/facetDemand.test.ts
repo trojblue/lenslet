@@ -43,6 +43,9 @@ describe('metrics facet demand ownership', () => {
     for (const and of [[...fields(3), ...fields(2)], fields(3), []]) {
       expect(filteredFacetKeys({ and }, metricKeys, categoricalKeys, previous)).toEqual(chosen)
     }
+    const disjoint = { and: [...filters.and, { categoricalIn: { key: categoricalKeys[3], values: ['train'] } }] }
+    expect(filteredFacetKeys({ and: fields(3) }, metricKeys, categoricalKeys, { ...chosen, filters: disjoint }))
+      .toEqual(chosen)
     expect(filteredFacetKeys({ and: fields(4) }, metricKeys, categoricalKeys, previous)).toEqual({
       metric: 'metric_4',
       categorical: 'category_4',

@@ -170,6 +170,7 @@ The React 18 source is under `frontend/src/`. Vite packages it for the Python se
 - `GET /preview?path=<path>` - Get a still image up to 2,048 pixels on the long edge for compressed viewing. Keep downloads on `/file`.
   - Supply one `edge` value, either `1280` or `2048` (default). The browser chooses the smaller copy for originals longer than 2,048 pixels when the fitted photo needs at most 896 physical pixels on its long edge. For hover, both the magnifier and the viewer must qualify.
   - The viewer can prepare up to two images on each side when their reported originals are at most 1 MiB each. For larger or unknown sizes it can prepare one compressed preview in the direction of travel. Loading a preview can require a full source read.
+  - A cacheable remote preview that covers the configured thumbnail size can serve the returning gallery and Inspector. The server reports its decoded pixel count in `X-Lenslet-Thumbnail-Preview-Pixels`. The browser limits how many such pixels it retains and skips previews marked `no-store`.
   - With a live connection and an open Inspector, Lenslet also prepares the next small local photo’s details. The same subscriptions receive peer edits before that photo appears.
 - `GET /file?path=<path>` - Get the original file. Lenslet serves local files directly and streams supported remote responses. Other storage backends can return the original bytes.
   - Prefetch callers must use `x-lenslet-prefetch: viewer|compare`
@@ -179,9 +180,22 @@ The React 18 source is under `frontend/src/`. Vite packages it for the Python se
 - `GET /health` reports the workspace, permissions, indexing progress and current event position.
   - Includes hotpath counters/timers under `hotpath.counters` and `hotpath.timers_ms`
 
+#### Gallery identity and lifetime
+
+Use `Workspace.views_path` to locate a saved gallery without starting the server. Construct the workspace with the same directory or Parquet path and any explicit workspace override. Relative paths are fixed when the workspace opens. Temporary and memory-only workspaces have no durable location to recover after the host disappears.
+
+| Scope | How Lenslet uses it |
+| --- | --- |
+| Open gallery | `GET /health` returns `workspace_id`. Send it as `X-Lenslet-Workspace` to reject requests if the server address starts serving a different collection. A table replacement can change this value even when the saved view file stays put. |
+| Browser document | Send `X-Lenslet-Client-Session` and `X-Lenslet-Query-Revision` together on folder queries and facets. Generate a new owner per document and use a separate owner for each independent analysis. Keep the revision for pages of the same query and increment it when the criteria change. |
+| Annotation | `request_actor_id` sets `updated_by` on a write. It records the last editing session. Tabs can share that session, so the field cannot identify an individual reviewer or attribute each rating separately. |
+| Live connection | A presence lease tracks one page. A restart can invalidate it. Rejoin without the old lease after `invalid_lease`. Event streams follow the broker across folder refreshes and release the previous index. |
+
 #### Protecting edits across column changes and restarts
 
 For table edits, read `source_column_id` and `source_publication` together from `GET /table/source-columns`. Send the ID when present as `X-Lenslet-Image-Column` and the publication as `X-Lenslet-Image-Publication` on PATCH and PUT. The ID stays stable for links. The publication changes on restart, on every column switch and when a folder index is rebuilt. Read the pair again after a `table-source` event. If HTTP 409 reports `image_column_changed`, refresh the column and let the reviewer decide what to save.
+
+For indexed directories, send the live column and publication guards on requests just as for a table. Keep the directory itself as the owner of browser history and drafts. An internal index can appear after an empty directory gains its first image.
 
 After a storage failure, another edit can reuse an unflushed revision number. For PATCH, include the original values of the fields being edited in `before`, such as `{"before":{"notes":"Clouds"},"set_notes":"Rain","base_version":3}`. For `set_tags`, include the entire original list. For `add_tags` and `remove_tags`, include only the affected tags that were originally present. The browser sends these optional checks automatically.
 

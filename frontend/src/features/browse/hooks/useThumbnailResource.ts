@@ -86,9 +86,10 @@ export function useThumbnailResource(
     setState({ status: 'idle' })
   }, [path, state])
 
+  const ready = state.status === 'ready'
   const failed = state.status === 'error' || !!failure || !!(prepared && 'error' in prepared)
   useEffect(() => {
-    if (leaseRef.current || !enabled || failed) return
+    if (leaseRef.current || !enabled || failed || ready) return
 
     const existing = thumbnailObjectUrlCache.acquireExisting(path)
     if (existing) {
@@ -114,7 +115,7 @@ export function useThumbnailResource(
         setState({ status: 'error', error: detail, retry })
       })
     return () => request.abort()
-  }, [adoptLease, compact, enabled, failed, path, priorityRef, retry])
+  }, [adoptLease, compact, enabled, failed, path, priorityRef, ready, retry])
 
   // Let scroll and slider gestures settle before spending bandwidth on
   // sharper pixels. An optional upgrade must never hide a working photo.
@@ -163,7 +164,7 @@ export function useThumbnailResource(
     thumbnailObjectUrlCache.discard(path, lease.url)
     lease.release()
     leaseRef.current = null
-    setState({ status: 'error', error: thumbnailDecodeError, retry })
+    setState(lease.borrowed ? { status: 'idle' } : { status: 'error', error: thumbnailDecodeError, retry })
   }, [path, retry, url])
   return { resource, markFailed }
 }

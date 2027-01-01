@@ -5,18 +5,30 @@ import { histogramBin } from '../../features/metrics/model/histogram'
 import { createFieldRecord, finiteMetricValue } from '../../lib/metrics'
 import type {
   BrowseFacetFields, BrowseFacetsPayload, BrowseItemPayload, BrowseQueryPage, BrowseWindowProjection,
+  MetricHistogramFacet,
 } from '../../lib/types'
 import { browseEntityStore, type BrowseEntityPatch } from './browseEntityStore'
 
-// On a fixed population scale, removing one known score changes exactly
-// one bin. A chart that chooses its own limits needs a fresh server read.
+// An automatically scaled rail can keep its endpoints if the removed value
+// is interior or a visible tie survives. Sharing an outer bin isn't enough.
+function keepsScale(
+  { min, max, bins }: MetricHistogramFacet, value: number, key: string, page: BrowseQueryPage, removedPath: string,
+): boolean {
+  if (value < min || value > max) return false
+  if (min === max || (min < value && value < max)) return true
+  if (bins[value === min ? 0 : bins.length - 1] < 2) return false
+  return page.item_paths.some(path =>
+    path !== removedPath && browseEntityStore.get(path)?.metrics?.[key] === value)
+}
+
 function subtractContributions(
   response: BrowseFacetsPayload, fields: BrowseFacetFields, projection: BrowseWindowProjection, item: BrowseItemPayload,
+  page: BrowseQueryPage,
 ): BrowseFacetsPayload | null {
   if (fields.include_ratings) return null
   const metrics = createFieldRecord(response.metrics)
   for (const key of fields.metric_keys) {
-    if (!projection.metric_keys.includes(key) || !fields.histogram_domains?.[key]) return null
+    if (!projection.metric_keys.includes(key)) return null
     const value = finiteMetricValue(item.metrics?.[key])
     if (value === null) continue
     const facet = metrics[key]
@@ -28,6 +40,7 @@ function subtractContributions(
       delete metrics[key]
       continue
     }
+    if (!fields.histogram_domains?.[key] && !keepsScale(h, value, key, page, item.path)) return null
     const bins = [...h.bins]
     bins[index]--
     metrics[key] = { ...facet, histogram: { ...h, bins, count: h.count - 1 } }
@@ -93,7 +106,7 @@ export function projectRatingRemoval(queries: Query[], edit: BrowseEntityPatch):
     const summary = query.state.data as BrowseFacetsPayload
     if (!summary.analysis_query_key || summary.analysis_query_key !== first.analysis_query_key
       || summary.total_items !== first.filtered_total) return
-    const next = subtractContributions(summary, fields, projection, item)
+    const next = subtractContributions(summary, fields, projection, item, data.pages[at])
     if (!next) return
     summaries.set(query, next)
   }

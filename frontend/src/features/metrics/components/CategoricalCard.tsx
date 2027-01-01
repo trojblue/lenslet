@@ -68,7 +68,7 @@ export default function CategoricalCard({
         selected={(bucket) => activeSet.has(bucket.value)}
         toggle={(bucket) => toggleValue(bucket.value)}
         clear={() => onChangeValues(categoricalKey, null)}
-        active={activeValues.length > 0}
+        active={activeValues !== null}
         scope={scope}
         state={displayState}
         subject="field"

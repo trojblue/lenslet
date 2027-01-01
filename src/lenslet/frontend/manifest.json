@@ -1,28 +1,28 @@
 {
-  "_mediaResourceState-ZJpgaJv9.js": {
-    "file": "assets/mediaResourceState-ZJpgaJv9.js",
+  "_mediaResourceState-F26MgcNB.js": {
+    "file": "assets/mediaResourceState-F26MgcNB.js",
     "name": "mediaResourceState",
     "imports": [
-      "_paths-Bmx-wLor.js"
+      "_paths-PQfnStD5.js"
     ]
   },
-  "_paths-Bmx-wLor.js": {
-    "file": "assets/paths-Bmx-wLor.js",
+  "_paths-PQfnStD5.js": {
+    "file": "assets/paths-PQfnStD5.js",
     "name": "paths"
   },
-  "_sortable.esm-CP_GpCnC.js": {
-    "file": "assets/sortable.esm-CP_GpCnC.js",
+  "_sortable.esm-CUhDT58U.js": {
+    "file": "assets/sortable.esm-CUhDT58U.js",
     "name": "sortable.esm",
     "imports": [
-      "_paths-Bmx-wLor.js",
+      "_paths-PQfnStD5.js",
       "index.html"
     ]
   },
-  "_useZoomPan-AXpqflGE.js": {
-    "file": "assets/useZoomPan-AXpqflGE.js",
+  "_useZoomPan--1FHcAni.js": {
+    "file": "assets/useZoomPan--1FHcAni.js",
     "name": "useZoomPan",
     "imports": [
-      "_paths-Bmx-wLor.js",
+      "_paths-PQfnStD5.js",
       "index.html"
     ],
     "css": [
@@ -34,12 +34,12 @@
     "src": "_useZoomPan-C9JWrTLX.css"
   },
   "index.html": {
-    "file": "assets/index-CWVHusWA.js",
+    "file": "assets/index-ByyZPCv3.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
     "imports": [
-      "_paths-Bmx-wLor.js"
+      "_paths-PQfnStD5.js"
     ],
     "dynamicImports": [
       "src/features/ranking/RankingApp.tsx",
@@ -54,26 +54,26 @@
     ]
   },
   "src/api/items.ts": {
-    "file": "assets/items-CUAK9WLG.js",
+    "file": "assets/items-BqaacCoN.js",
     "name": "items",
     "src": "src/api/items.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_paths-Bmx-wLor.js",
+      "_paths-PQfnStD5.js",
       "index.html"
     ]
   },
   "src/app/AppShell.tsx": {
-    "file": "assets/AppShell-Ck1bMFG7.js",
+    "file": "assets/AppShell-DzuMCueP.js",
     "name": "AppShell",
     "src": "src/app/AppShell.tsx",
     "isDynamicEntry": true,
     "imports": [
-      "_paths-Bmx-wLor.js",
+      "_paths-PQfnStD5.js",
       "index.html",
       "src/api/items.ts",
-      "_mediaResourceState-ZJpgaJv9.js",
-      "_useZoomPan-AXpqflGE.js"
+      "_mediaResourceState-F26MgcNB.js",
+      "_useZoomPan--1FHcAni.js"
     ],
     "dynamicImports": [
       "src/features/inspector/Inspector.tsx",
@@ -88,15 +88,15 @@
     "src": "src/assets/lenslet-sans.woff2"
   },
   "src/features/compare/CompareViewer.tsx": {
-    "file": "assets/CompareViewer-CUVvmp77.js",
+    "file": "assets/CompareViewer-oCe9Gal6.js",
     "name": "CompareViewer",
     "src": "src/features/compare/CompareViewer.tsx",
     "isDynamicEntry": true,
     "imports": [
-      "_useZoomPan-AXpqflGE.js",
-      "_paths-Bmx-wLor.js",
+      "_useZoomPan--1FHcAni.js",
+      "_paths-PQfnStD5.js",
       "src/app/AppShell.tsx",
-      "_mediaResourceState-ZJpgaJv9.js",
+      "_mediaResourceState-F26MgcNB.js",
       "index.html",
       "src/api/items.ts"
     ],
@@ -105,17 +105,17 @@
     ]
   },
   "src/features/inspector/Inspector.tsx": {
-    "file": "assets/Inspector-DvJ_IRqR.js",
+    "file": "assets/Inspector-C16ozuwx.js",
     "name": "Inspector",
     "src": "src/features/inspector/Inspector.tsx",
     "isDynamicEntry": true,
     "imports": [
-      "_mediaResourceState-ZJpgaJv9.js",
-      "_paths-Bmx-wLor.js",
-      "_sortable.esm-CP_GpCnC.js",
+      "_mediaResourceState-F26MgcNB.js",
+      "_paths-PQfnStD5.js",
+      "_sortable.esm-CUhDT58U.js",
       "src/app/AppShell.tsx",
       "index.html",
-      "_useZoomPan-AXpqflGE.js",
+      "_useZoomPan--1FHcAni.js",
       "src/api/items.ts"
     ],
     "css": [
@@ -123,14 +123,14 @@
     ]
   },
   "src/features/ranking/RankingApp.tsx": {
-    "file": "assets/RankingApp-oS1bTzD8.js",
+    "file": "assets/RankingApp-Bh6FX5ZS.js",
     "name": "RankingApp",
     "src": "src/features/ranking/RankingApp.tsx",
     "isDynamicEntry": true,
     "imports": [
-      "_paths-Bmx-wLor.js",
-      "_sortable.esm-CP_GpCnC.js",
-      "_useZoomPan-AXpqflGE.js",
+      "_paths-PQfnStD5.js",
+      "_sortable.esm-CUhDT58U.js",
+      "_useZoomPan--1FHcAni.js",
       "index.html"
     ],
     "css": [

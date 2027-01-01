@@ -101,8 +101,19 @@ export function normalizeFilterAst(raw: unknown): FilterAST | null {
   return { and: normalized }
 }
 
-// These predicates have one editable value per kind. Replacing one leaves
-// unrelated clauses in their original order, including repeated metric keys.
+// A blur can commit an edit between pointer down and click on a filter
+// chip. Keep the edited field in place. Combine repeated conditions only
+// when their editor displays the combined value.
+function editFilter(
+  filters: FilterAST, matches: (entry: FilterClause) => boolean, next: FilterClause | null, combined = false,
+): FilterAST {
+  const index = filters.and.findIndex(matches)
+  if (index < 0) return next ? { and: [next, ...filters.and] } : filters
+  const and = combined ? filters.and.filter(entry => !matches(entry)) : filters.and.slice()
+  and.splice(index, combined ? 0 : 1, ...next ? [next] : [])
+  return { and }
+}
+
 function filterAccessors<Key extends keyof ClauseValues, Value>(
   key: Key,
   valueOf: (entry: ClauseValues[Key] | undefined) => Value,
@@ -113,15 +124,28 @@ function filterAccessors<Key extends keyof ClauseValues, Value>(
     return valueOf(clause?.[key])
   }
   function write(filters: FilterAST, value: Value): FilterAST {
-    const rest = filters.and.filter(entry => !(key in entry))
-    const next = clauseFor(value)
-    return { and: next ? [next, ...rest] : rest }
+    return editFilter(filters, entry => key in entry, clauseFor(value))
   }
   return [read, write] as const
 }
 
 function ratingFilter(key: 'starsIn' | 'starsNotIn') {
-  return filterAccessors(key, entry => entry?.values ?? [], values => ratingClause(key, values))
+  function read(filters: FilterAST) {
+    let selected: number[] | undefined
+    for (const entry of filters.and) {
+      if (key === 'starsIn' && 'starsIn' in entry) {
+        const { values } = entry.starsIn
+        selected = selected ? selected.filter(value => values.includes(value)) : values
+      } else if (key === 'starsNotIn' && 'starsNotIn' in entry) {
+        selected = [...new Set([...(selected ?? []), ...entry.starsNotIn.values])]
+      }
+    }
+    return selected ?? []
+  }
+  function write(filters: FilterAST, values: number[]) {
+    return editFilter(filters, entry => key in entry, ratingClause(key, values), true)
+  }
+  return [read, write] as const
 }
 
 export const [getStarsInFilter, setStarsInFilter] = ratingFilter('starsIn')
@@ -132,13 +156,13 @@ export function withoutRatings(filters: FilterAST): FilterAST {
 }
 
 export function toggleRating(filters: FilterAST, mode: 'include' | 'exclude', value: number): FilterAST {
-  const included = new Set(getStarsInFilter(filters))
-  const excluded = new Set(getStarsNotInFilter(filters))
-  const active = mode === 'include' ? included : excluded
-  const opposite = mode === 'include' ? excluded : included
+  const include = mode === 'include'
+  const active = new Set(include ? getStarsInFilter(filters) : getStarsNotInFilter(filters))
+  const opposite = new Set(include ? getStarsNotInFilter(filters) : getStarsInFilter(filters))
   if (!active.delete(value)) active.add(value)
-  opposite.delete(value)
-  return setStarsNotInFilter(setStarsInFilter(filters, [...included]), [...excluded])
+  const next = (include ? setStarsInFilter : setStarsNotInFilter)(filters, [...active])
+  if (!opposite.delete(value)) return next
+  return (include ? setStarsNotInFilter : setStarsInFilter)(next, [...opposite])
 }
 
 function textClause(build: (value: string) => FilterClause) {
@@ -176,9 +200,7 @@ export function setDateRangeFilter(
   filters: FilterAST,
   range: { from?: string | null; to?: string | null } | null,
 ): FilterAST {
-  const rest = filters.and.filter(entry => !('dateRange' in entry))
-  const next = dateClause(range)
-  return { and: next ? [next, ...rest] : rest }
+  return editFilter(filters, entry => 'dateRange' in entry, dateClause(range))
 }
 
 function dimensionFilter(key: 'widthCompare' | 'heightCompare') {
@@ -202,10 +224,20 @@ export function getMetricMissingFilter(filters: FilterAST, key: string): boolean
 }
 
 export function getMetricRangeFilter(filters: FilterAST, key: string): MetricBounds | null {
+  // Intersect all conditions on this field. Keep disjoint limits visible
+  // for correction: an empty intersection is different from no filter.
+  let range: MetricBounds | null = null
   for (const clause of filters.and) {
-    if ('metricRange' in clause && clause.metricRange.key === key) return clause.metricRange
+    if (!('metricRange' in clause) || clause.metricRange.key !== key) continue
+    if (!range) {
+      range = clause.metricRange
+      continue
+    }
+    const { min, max } = clause.metricRange
+    if (min !== undefined && (range.min === undefined || min > range.min)) range = { ...range, min }
+    if (max !== undefined && (range.max === undefined || max < range.max)) range = { ...range, max }
   }
-  return null
+  return range
 }
 
 export function setMetricRangeFilter(
@@ -213,17 +245,26 @@ export function setMetricRangeFilter(
   key: string,
   range: MetricFilter,
 ): FilterAST {
-  const rest = filters.and.filter(clause => metricFilterKey(clause) !== key)
-  if (range === 'missing') return { and: [{ metricMissing: { key } }, ...rest] }
+  const matches = (clause: FilterClause) => metricFilterKey(clause) === key
+  if (range === 'missing') return editFilter(filters, matches, { metricMissing: { key } }, true)
   const bounds = range && normalizeMetricBounds(range.min, range.max)
-  return { and: bounds ? [{ metricRange: { key, ...bounds } }, ...rest] : rest }
+  return editFilter(filters, matches, bounds ? { metricRange: { key, ...bounds } } : null, true)
 }
 
-export function getCategoricalInFilter(filters: FilterAST, key: string): string[] {
+export function getCategoricalInFilter(filters: FilterAST, key: string): string[] | null {
+  // Each row has one value per categorical column. An empty intersection
+  // is still an active filter the user can clear.
+  let active: string[] | null = null
   for (const clause of filters.and) {
-    if ('categoricalIn' in clause && clause.categoricalIn.key === key) return clause.categoricalIn.values ?? []
+    if (!('categoricalIn' in clause) || clause.categoricalIn.key !== key) continue
+    const { values } = clause.categoricalIn
+    if (active === null) active = values
+    else {
+      const allowed = new Set(values)
+      active = active.filter(value => allowed.has(value))
+    }
   }
-  return []
+  return active
 }
 
 export function setCategoricalInFilter(
@@ -231,14 +272,9 @@ export function setCategoricalInFilter(
   key: string,
   values: string[] | null
 ): FilterAST {
-  const rest = filters.and.filter((c) => !('categoricalIn' in c && c.categoricalIn.key === key))
   const normalized = normalizeCategoricalValues(values)
-  if (!key || !normalized.length) return { and: rest }
-  return { and: [{ categoricalIn: { key, values: normalized } }, ...rest] }
-}
-
-export function countActiveFilters(filters: FilterAST): number {
-  return normalizeFilterAst(filters)?.and.length ?? 0
+  const next = key && normalized.length ? { categoricalIn: { key, values: normalized } } : null
+  return editFilter(filters, c => 'categoricalIn' in c && c.categoricalIn.key === key, next, true)
 }
 
 function normalizeClause(clause: unknown): FilterClause | null {
@@ -263,12 +299,12 @@ function normalizeClause(clause: unknown): FilterClause | null {
   if ('widthCompare' in clause || 'heightCompare' in clause) {
     const key = 'widthCompare' in clause ? 'widthCompare' : 'heightCompare'
     const value = raw[key]?.value
-    return dimensionClause(key, raw[key]?.op, typeof value === 'string' ? Number(value) : value)
+    return dimensionClause(key, raw[key]?.op, numericInput(value))
   }
   if ('metricRange' in clause) {
     const range = raw.metricRange
     if (!range || typeof range !== 'object') return null
-    const key = typeof range.key === 'string' ? range.key : ''
+    const key = typeof range.key === 'string' ? range.key.trim() : ''
     const bounds = normalizeMetricBounds(range.min, range.max)
     return key && bounds ? { metricRange: { key, ...bounds } } : null
   }
@@ -283,12 +319,17 @@ function normalizeClause(clause: unknown): FilterClause | null {
   return null
 }
 
+function numericInput(value: unknown): number | undefined {
+  if (typeof value === 'number') return value
+  if (typeof value === 'string' && value.trim()) return Number(value)
+}
+
 function ratingClause(key: 'starsIn' | 'starsNotIn', input: unknown): RatingClause | null {
   if (!Array.isArray(input)) return null
   const values: number[] = []
   for (const raw of input) {
-    const value = typeof raw === 'string' ? Number(raw) : raw
-    if (STAR_VALUES.has(value) && !values.includes(value)) values.push(value)
+    const value = numericInput(raw)
+    if (value !== undefined && STAR_VALUES.has(value) && !values.includes(value)) values.push(value)
   }
   if (!values.length) return null
   return key === 'starsIn' ? { starsIn: { values } } : { starsNotIn: { values } }

@@ -385,8 +385,12 @@ def _reduce_for_display(
     return image, _display_size(width, height, orientation)
 
 
-def _preview_dimensions(size: tuple[int, int], edge: int) -> tuple[int, int]:
-    scale = min(1.0, edge / max(size))
+def preview_dimensions(size: tuple[int, int], edge: int) -> tuple[int, int]:
+    # Compact copies only apply to sources already being reduced. Resampling
+    # a small diagram can blur text and increase its size.
+    if max(size) <= PREVIEW_MAX_EDGE:
+        return size
+    scale = min(PREVIEW_MAX_EDGE, edge) / max(size)
     return max(1, round(size[0] * scale)), max(1, round(size[1] * scale))
 
 
@@ -402,12 +406,8 @@ def make_preview(
             raise Image.DecompressionBombError("preview source exceeds pixel limit")
         if capture:
             capture.remember(original, source)
-        standard = _preview_dimensions(original.size, PREVIEW_MAX_EDGE)
-        # A compact hint applies only to sources already being reduced.
-        # Resampling a small diagram can blur text and increase its size.
-        target = standard
-        if edge < PREVIEW_MAX_EDGE and standard != original.size:
-            target = _preview_dimensions(original.size, edge)
+        standard = preview_dimensions(original.size, PREVIEW_MAX_EDGE)
+        target = standard if edge == PREVIEW_MAX_EDGE else preview_dimensions(original.size, edge)
         image, dimensions = _reduce_for_display(original, target)
         image.load()
         image.info.clear()

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef } from 'react'
 import { ArrowLeft, ArrowUpToLine, CircleAlert, EqualApproximately, Search, SlidersHorizontal, X } from 'lucide-react'
 import { KEYBOARD_FOCUS } from '../../features/browse/model/gridFocus'
 import { formatMetricValue } from '../../lib/metricDisplay'
@@ -96,14 +96,6 @@ function FilterChipSummary({ summary, fields }: { summary: FilterSummary; fields
   )
 }
 
-function focusAfterRemovingFilter(chip: HTMLButtonElement) {
-  if (chip !== document.activeElement) return
-  const next = chip.nextElementSibling ?? chip.previousElementSibling
-  const target = chip.matches(':focus-visible') && next instanceof HTMLButtonElement && next.matches('.filter-chip')
-    ? next : chip.closest<HTMLElement>('[data-grid-top-rail]')
-  target?.focus({ preventScroll: true })
-}
-
 function restoreSearchFocus(chip: HTMLButtonElement) {
   if (chip !== document.activeElement) return
   const rail = chip.closest('[data-grid-top-rail]')
@@ -113,10 +105,20 @@ function restoreSearchFocus(chip: HTMLButtonElement) {
   })
 }
 
-function FilterButton({ chip, fields }: { chip: FilterChip; fields: ReturnType<typeof compactLabelParts> }) {
-  const ref = useRailItemFocus(focusAfterRemovingFilter)
+function FilterButton({ chip, fields, prepareRemoval }: {
+  chip: FilterChip
+  fields: ReturnType<typeof compactLabelParts>
+  prepareRemoval: (button: HTMLButtonElement) => void
+}) {
+  const ref = useRailItemFocus(prepareRemoval)
   return (
-    <button ref={ref} type="button" className="filter-chip" {...filterAction(chip)} onClick={chip.onRemove}>
+    <button
+      ref={ref} type="button" className="filter-chip" {...filterAction(chip)}
+      onClick={event => {
+        prepareRemoval(event.currentTarget)
+        chip.onRemove()
+      }}
+    >
       {chip.summary
         ? <FilterChipSummary summary={chip.summary} fields={fields} />
         : <span className="truncate">{chip.label}</span>}
@@ -229,6 +231,24 @@ export default function GridTopStack({
   onClearFilters,
 }: GridTopStackProps): JSX.Element {
   const railRef = useRef<HTMLDivElement>(null)
+  // A repeated field can reuse a button for its next condition. Restore
+  // keyboard focus by position after React commits the remaining controls.
+  const removedIndex = useRef<number | null>(null)
+  const prepareRemoval = useCallback((button: HTMLButtonElement) => {
+    const rail = railRef.current
+    if (!rail || button !== document.activeElement) return
+    removedIndex.current = button.matches(':focus-visible')
+      ? Array.from(rail.querySelectorAll('.filter-chip')).indexOf(button) : null
+    rail.focus({ preventScroll: true })
+  }, [])
+  useLayoutEffect(() => {
+    const index = removedIndex.current
+    removedIndex.current = null
+    const rail = railRef.current
+    if (index === null || !rail || document.activeElement !== rail) return
+    const remaining = rail.querySelectorAll<HTMLButtonElement>('.filter-chip')
+    remaining[Math.min(index, remaining.length - 1)]?.focus(KEYBOARD_FOCUS)
+  }, [collapsedSearch?.value, filterChips])
   const bindSearchChip = useRailItemFocus(restoreSearchFocus)
   const reset = useRailItemFocus<HTMLButtonElement>()
   const fields = useMemo(() => compactLabelParts(filterChips.flatMap(({ summary }) =>
@@ -400,7 +420,7 @@ export default function GridTopStack({
             aria-label={`Clear search for “${collapsedSearch.value}”`}
             title={`Clear search for “${collapsedSearch.value}”`}
             onClick={(event) => {
-              focusAfterRemovingFilter(event.currentTarget)
+              prepareRemoval(event.currentTarget)
               collapsedSearch.onClear()
             }}
           >
@@ -409,7 +429,9 @@ export default function GridTopStack({
             <X size={15} aria-hidden />
           </button>
         )}
-        {filterChips.map(chip => <FilterButton key={chip.id} chip={chip} fields={fields} />)}
+        {filterChips.map(chip => (
+          <FilterButton key={chip.id} chip={chip} fields={fields} prepareRemoval={prepareRemoval} />
+        ))}
       </div>
       {filterChips.length > 1 && (
         <button ref={reset} type="button" className="gallery-tool" onClick={() => clear(onClearFilters)}>

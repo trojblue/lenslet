@@ -264,7 +264,7 @@ export function semanticQueryRevision(
   const serialized = JSON.stringify(key)
   const current = semanticQueryRevisionByChannel.get(channel)
   if (current?.key === serialized) return current.revision
-  const revision = (current?.revision ?? Date.now() * 1000) + 1
+  const revision = (current?.revision ?? 0) + 1
   semanticQueryRevisionByChannel.set(channel, { key: serialized, revision })
   return revision
 }

@@ -1,5 +1,7 @@
 import { tagsEqual } from '../lib/tags'
-import { editedBaseline, type EditBaseline, type PendingSidecarEdit, type UpdateFields as Fields } from './sidecarEdits'
+import {
+  editedBaseline, mergeFields, type EditBaseline, type PendingSidecarEdit, type UpdateFields as Fields,
+} from './sidecarEdits'
 import type { LabelPersistenceSnapshot } from './labelPersistence'
 import type { AcceptedEventIdentity, Sidecar, SidecarMutationResponse } from '../lib/types'
 
@@ -13,25 +15,10 @@ export type AcceptedAnnotation = {
 
 export type PeerAnnotation = { event: AcceptedEventIdentity; sidecar: Sidecar }
 
-type LocalWrite = AcceptedAnnotation & {
-  // Keep references to the last group edit only while this page is open.
-  // If the user next replaces every tag, its original order matters.
-  group?: { before: string[]; after: string[] }
-}
-
-function inheritTagBaseline(old: LocalWrite, write: LocalWrite) {
-  const before = write.group?.before ?? write.before.tags
-  const after = old.group?.after ?? old.fields.tags
-  const original = old.group?.before ?? old.before.tags
-  if (!before || !original || !Array.isArray(after) || !tagsEqual(after, before)) return
-  if (write.group) write.group.before = original
-  else if (Array.isArray(write.fields.tags)) write.before.tags = original
-}
-
 // A later tag replacement supersedes the entire list. A group operation
 // only supersedes earlier additions and removals of the same tags. Keep a
 // prior replacement as the starting list until its own event reaches disk.
-function remainingFields(previous: Fields, next: Fields): Fields {
+export function independentFields(previous: Fields, next: Fields): Fields {
   const fields = { ...previous }
   if (next.notes !== undefined) delete fields.notes
   if (next.star !== undefined) delete fields.star
@@ -53,33 +40,20 @@ function tagChanges(tags: NonNullable<Fields['tags']>, before: string[]) {
   return { add: tags.filter(tag => !previous.has(tag)), remove: before.filter(tag => !after.has(tag)) }
 }
 
-// A peer can reverse one part of an edit while the server is still saving
-// the batch. Only the user's remaining changes belong in a recovery offer.
-function afterPeer(write: LocalWrite, current: Sidecar): Fields {
-  const fields = { ...write.fields }
-  if (fields.notes !== current.notes) delete fields.notes
-  if (fields.star !== (current.star ?? null)) delete fields.star
-  const tags = fields.tags
-  if (!tags) return fields
-  const before = write.before.tags ?? []
-  const shared = current.tags
-  const after = Array.isArray(tags) ? tags : write.group?.after
-  if (after && tagsEqual(after, shared)) return fields
-  // A later list can include another reviewer's independent tags. Retain
-  // membership changes only, never restore the old list on top of theirs.
-  const change = tagChanges(tags, before)
-  const present = new Set(shared)
-  const add = change.add.filter(tag => present.has(tag))
-  const remove = change.remove.filter(tag => !present.has(tag))
-  if (add.length || remove.length) fields.tags = { add, remove }
-  else delete fields.tags
-  return fields
+// Compare a peer's list with our final intent. Only retain changes to tags
+// that still agree, never a replacement that would remove their additions.
+function agreedTags(latest: Fields['tags'], current: string[], submitted?: Fields['tags']) {
+  if (!latest) return
+  const choices = [latest]
+  if (submitted) choices.push(mergeFields({ tags: latest }, { tags: submitted }).tags!)
+  if (choices.some(tags => Array.isArray(tags) && tagsEqual(tags, current))) return
+  const intended = choices.map(tags => new Set(Array.isArray(tags) ? tags : tags.add))
+  const present = new Set(current)
+  return (tag: string) => intended.some(tags => tags.has(tag) === present.has(tag))
 }
 
-// A server acknowledgement can precede the write to disk. Keep only the
-// latest local intent for each field, never another reviewer's event.
 export class SidecarReceipts {
-  private readonly writes = new Map<string, LocalWrite[]>()
+  private readonly writes = new Map<string, AcceptedAnnotation[]>()
   private epoch: string | null = null
   private watermark = 0
   private restored: ReadonlyMap<string, number> = new Map()
@@ -95,49 +69,38 @@ export class SidecarReceipts {
     return false
   }
 
-  remember(path: string, write: LocalWrite) {
-    const remaining: LocalWrite[] = []
-    for (const old of this.writes.get(path) ?? []) {
-      // Consecutive edits may all roll back together. Remember where this
-      // field started unless an intervening change supplied a new baseline.
-      if (old.epoch === write.epoch) {
-        if (write.fields.notes !== undefined && old.fields.notes === write.before.notes) {
-          write.before.notes = old.before.notes
-        }
-        if (write.fields.star !== undefined && old.fields.star === write.before.star) {
-          write.before.star = old.before.star
-        }
-        if (write.fields.tags) inheritTagBaseline(old, write)
-      }
-      const fields = remainingFields(old.fields, write.fields)
-      if (Object.keys(fields).length) {
-        const group = write.fields.tags ? undefined : old.group
-        remaining.push({ ...old, fields, group, before: editedBaseline(fields, old.before) })
-      }
+  // Any prefix of consecutive saves can reach disk. Keep each event's own
+  // baseline until the watermark tells us which suffix needs reconciliation.
+  remember(path: string, write: AcceptedAnnotation) {
+    const first = this.writes.get(path)?.[0]
+    if (first && first.epoch !== write.epoch) {
+      this.retain(path, old => old.epoch === write.epoch ? old.fields : independentFields(old.fields, write.fields))
     }
-    if (!this.covered(write)) remaining.push(write)
-    if (remaining.length) this.writes.set(path, remaining)
-    else this.writes.delete(path)
+    if (this.covered(write)) return
+    const writes = this.writes.get(path)
+    if (writes) writes.push(write)
+    else this.writes.set(path, [write])
   }
 
   accept(path: string, edit: PendingSidecarEdit, response: SidecarMutationResponse, peer?: PeerAnnotation) {
-    if (response.persistence !== 'pending') return
     // An unchanged PATCH can share a batch's pending status. Keep the
     // original write's event identity for the subsequent watermark.
-    if (!response.accepted_event && response.sidecar.version === edit.baseline?.version) return
+    if (response.persistence !== 'pending'
+      || (!response.accepted_event && response.sidecar.version === edit.baseline?.version)) {
+      if (peer) this.observePeer(path, peer)
+      return
+    }
     const epoch = response.accepted_event?.boot_epoch ?? response.durable_watermark.boot_epoch
     // A matching GET after a column switch can unblock the next save
-    // before this reply arrives. Fold in revision order so the newest
-    // intent survives while its baseline still includes the earlier edit.
+    // before this reply arrives. Insert late acknowledgements in revision
+    // order without searching the pending sequence on every ordinary save.
     const writes = this.writes.get(path)
-    const newer = writes?.findIndex(write => write.epoch === epoch
-      ? write.version > response.sidecar.version : write.epoch === this.epoch) ?? -1
-    const later = writes && newer >= 0 ? writes.splice(newer) : []
+    const newer = (write: AcceptedAnnotation) => write.epoch === epoch
+      ? write.version > response.sidecar.version : write.epoch === this.epoch
+    const later = writes?.length && newer(writes[writes.length - 1]) ? writes.splice(writes.findIndex(newer)) : []
     this.remember(path, {
       fields: edit.fields,
       before: editedBaseline(edit.fields, edit.baseline),
-      group: edit.fields.tags && !Array.isArray(edit.fields.tags)
-        ? { before: edit.baseline?.tags ?? [], after: response.sidecar.tags } : undefined,
       epoch,
       eventId: response.accepted_event?.event_id ?? null,
       version: response.sidecar.version,
@@ -146,7 +109,7 @@ export class SidecarReceipts {
     for (const write of later) this.remember(path, write)
   }
 
-  private covered({ epoch, eventId }: LocalWrite) {
+  private covered({ epoch, eventId }: AcceptedAnnotation) {
     if (eventId === null) return false
     return eventId <= (epoch === this.epoch ? this.watermark : this.restored.get(epoch) ?? 0)
   }
@@ -167,11 +130,32 @@ export class SidecarReceipts {
     }
   }
 
-  observePeer(path: string, { event, sidecar }: PeerAnnotation) {
+  observePeer(path: string, { event, sidecar }: PeerAnnotation, submitted?: Fields) {
+    const precedes = (write: AcceptedAnnotation) => write.epoch === event.boot_epoch
+      && write.version < sidecar.version && (write.eventId === null || write.eventId < event.event_id)
+    // A peer can retract an entire field or a single shared tag. Remove it
+    // throughout the pending sequence so an older edit cannot resurface.
+    let latest: Fields = {}
+    for (const write of this.writes.get(path) ?? []) {
+      if (precedes(write)) latest = mergeFields(latest, write.fields)
+    }
+    // A peer may already see the next submission before our reply. Defer
+    // only changes it can explain, even if we leave before the reply.
+    const agrees = agreedTags(latest.tags, sidecar.tags, submitted?.tags)
     this.retain(path, write => {
-      if (write.epoch !== event.boot_epoch || sidecar.version <= write.version
-        || (write.eventId !== null && event.event_id <= write.eventId)) return write.fields
-      return afterPeer(write, sidecar)
+      if (!precedes(write)) return write.fields
+      const fields = { ...write.fields }
+      if (latest.notes !== sidecar.notes && submitted?.notes !== sidecar.notes) delete fields.notes
+      const rating = sidecar.star ?? null
+      if (latest.star !== rating && submitted?.star !== rating) delete fields.star
+      if (fields.tags && agrees) {
+        const tags = tagChanges(fields.tags, write.before.tags ?? [])
+        const add = tags.add.filter(agrees)
+        const remove = tags.remove.filter(agrees)
+        if (add.length || remove.length) fields.tags = { add, remove }
+        else delete fields.tags
+      }
+      return fields
     })
   }
 
@@ -180,22 +164,21 @@ export class SidecarReceipts {
       const old = write.fields
       if (fields.tags && !Array.isArray(fields.tags) && Array.isArray(old.tags)) {
         const tags = tagChanges(old.tags, write.before.tags ?? [])
-        return remainingFields({ ...old, tags }, fields)
+        return independentFields({ ...old, tags }, fields)
       }
-      return remainingFields(old, fields)
+      return independentFields(old, fields)
     })
   }
 
-  private retain(path: string, select: (write: LocalWrite) => Fields) {
+  private retain(path: string, select: (write: AcceptedAnnotation) => Fields) {
     const writes = this.writes.get(path)
     if (!writes) return
-    const kept: LocalWrite[] = []
+    const kept: AcceptedAnnotation[] = []
     for (const write of writes) {
       const fields = select(write)
       if (fields === write.fields) kept.push(write)
       else if (Object.keys(fields).length) {
-        const group = fields.tags === write.fields.tags ? write.group : undefined
-        kept.push({ ...write, fields, before: editedBaseline(fields, write.before), group })
+        kept.push({ ...write, fields, before: editedBaseline(fields, write.before) })
       }
     }
     if (kept.length) this.writes.set(path, kept)
@@ -204,7 +187,7 @@ export class SidecarReceipts {
 
   *unconfirmed(): Iterable<[string, AcceptedAnnotation]> {
     for (const [path, writes] of this.writes) {
-      for (const { group: _, ...write } of writes) yield [path, write]
+      for (const write of writes) yield [path, write]
     }
   }
 

@@ -105,7 +105,8 @@ export default function MetricHistogramCard({
   const statusRef = useRef<HTMLDivElement>(null)
   const replacingDraft = useRef(false)
   const result = draft && domain ? resolveRangeDraft(draft, activeRange) : null
-  const error = draft?.showError ? result?.error : undefined
+  const inverted = activeRange?.min !== undefined && activeRange.max !== undefined && activeRange.min > activeRange.max
+  const error = !draft && inverted ? 'order' : draft?.showError ? result?.error : undefined
   usePrepaintEffect(() => {
     if (draft) return
     // An incomplete exponent reads as an empty string. React cannot tell
@@ -139,6 +140,7 @@ export default function MetricHistogramCard({
     onChangeRange: applyRange,
   })
   const displayRange = dragRange ?? activeRange
+  const highlight = dragRange ?? (onlyMissing || inverted ? null : activeRange)
   const selectedValue = selectionSize === 1 ? selectedValues[0] : null
   const displayLabel = metricLabel ?? metricKey
   const selectedHistogram = useMemo(() => {
@@ -204,7 +206,7 @@ export default function MetricHistogramCard({
               <SelectionTicks histogram={selectedHistogram} scaleMax={populationMaxBin} />
             </g>
           )}
-          {displayRange && renderRange(displayRange, domain, !!dragRange)}
+          {highlight && renderRange(highlight, domain, !!dragRange)}
           {selectedValue != null && renderValueMarker(selectedValue, domain, {
             color: 'var(--highlight)',
             strokeWidth: 2,

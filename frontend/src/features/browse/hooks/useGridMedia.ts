@@ -130,6 +130,8 @@ function prepareWindow(
     } catch {
       if (signal.aborted) return null
       thumbnailObjectUrlCache.discard(path, lease.url)
+      lease.release()
+      if (lease.borrowed) return prepare(path)
       return { error: thumbnailDecodeError }
     }
   }

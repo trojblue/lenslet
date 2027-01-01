@@ -2,8 +2,8 @@ import { useEffect, useState } from 'react'
 import { apiBase } from '../api/base'
 import { bindWorkspace } from '../lib/workspace'
 import { downloadBlob } from '../lib/download'
-import { requestBootHealth } from './boot/bootHealth'
-import { bindWorkspaceHistory, currentImageColumnId } from './routing/workspaceHistory'
+import { galleryImageSource, requestBootHealth } from './boot/bootHealth'
+import { bindWorkspaceHistory } from './routing/workspaceHistory'
 import { loadWorkspaceThemePreset } from '../theme/storage'
 import { applyThemePreset } from '../theme/runtime'
 import BootShell, { BootError } from '../shared/ui/BootShell'
@@ -46,12 +46,13 @@ async function loadWorkspace(
   const { health, mode, workspaceId, healthMode } = await requestBootHealth(signal)
   if (signal.aborted) return null
   const pendingEdits: { current: () => unknown[] } = { current: () => [] }
-  const unbindHistory = bindWorkspaceHistory(workspaceId, health.table_launch_status?.source_column_id)
+  const source = galleryImageSource(health)
+  const unbindHistory = bindWorkspaceHistory(workspaceId, source?.source_column_id)
   const unbind = bindWorkspace(workspaceId, apiBase() || window.location.origin, () => {
     // Blur queues a text draft locally, after outgoing requests are blocked.
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
     onChange(<WorkspaceChanged edits={pendingEdits.current()} />)
-  }, currentImageColumnId, health.table_launch_status?.source_publication)
+  }, health.table_launch_status)
   signal.addEventListener('abort', () => {
     unbind()
     unbindHistory()
@@ -69,7 +70,7 @@ async function loadWorkspace(
   ])
   if (signal.aborted) return null
   bindSidecarRecovery(workspaceId, {
-    id: currentImageColumnId(), name: health.table_launch_status?.source_column ?? null,
+    id: source?.source_column_id ?? null, name: source?.source_column ?? null,
   }, health.can_write === true, signal)
   pendingEdits.current = pendingSidecarChanges
   return <AppShell initialHealth={health} themeWorkspaceId={workspaceId} initialTheme={theme} />

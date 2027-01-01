@@ -13,7 +13,7 @@ import { labelPersistenceTracker, requestLabelPersistenceRefresh, type LabelPers
 import {
   bindSidecarHandoff, columnKey, recoveryEntry, takeSidecarRecovery, type AnnotationColumn, type RecoveryEntry,
 } from './sidecarRecovery'
-import { SidecarReceipts, type PeerAnnotation } from './sidecarReceipts'
+import { independentFields, SidecarReceipts, type PeerAnnotation } from './sidecarReceipts'
 import {
   afterSubmission, applyTagChanges, buildPatch, editedBaseline, isEditSatisfied,
   mergeBaseline, mergeFields, remainingFields, type EditBaseline, type PendingSidecarEdit, type UpdateFields,
@@ -367,19 +367,22 @@ function observeAcceptance(path: string, response: SidecarMutationResponse) {
     local.onAccepted?.()
   }
   const peer = { event, sidecar }
-  if (activeColumn !== local?.column && receipts.get(path)) {
-    receipts.observePeer(path, peer)
-    changed = true
-  }
-  for (const paused of pausedColumns.values()) {
-    if (paused.owner !== local?.column && paused.receipts.get(path)) {
-      paused.receipts.observePeer(path, peer)
-      changed = true
-    }
-  }
   for (const mutation of localMutations.values()) {
     if (mutation !== local && !mutation.accepted && mutation.path === path) mutation.peer = peer
   }
+  function reconcile(owner: AnnotationColumn | undefined, pending: SidecarReceipts) {
+    if (owner === local?.column || !pending.get(path)) return
+    let submitted: UpdateFields | undefined
+    for (const mutation of localMutations.values()) {
+      if (mutation.column === owner && mutation.peer === peer && mutation.submitted) {
+        submitted = mutation.submitted.fields
+      }
+    }
+    pending.observePeer(path, peer, submitted)
+    changed = true
+  }
+  reconcile(activeColumn, receipts)
+  for (const paused of pausedColumns.values()) reconcile(paused.owner, paused.receipts)
   if (changed) refreshHandoff?.()
 }
 
@@ -573,6 +576,7 @@ function publishObservedSidecar(path: string, sidecar: Sidecar, baseline?: EditB
 
 async function saveNext(path: string, rebasesLeft = MAX_AUTOMATIC_REBASES): Promise<boolean> {
   const column = activeColumn
+  const pendingReceipts = receipts
   // Keep the whole draft available for a reload, but only submit the
   // fields the user approved in this particular comparison.
   const queued = edits.get(path)
@@ -624,6 +628,7 @@ async function saveNext(path: string, rebasesLeft = MAX_AUTOMATIC_REBASES): Prom
     setEdit(path, { fields: pending.fields, baseline: current })
     return true
   } catch (error) {
+    if (mutation.submitted && mutation.peer) pendingReceipts.observePeer(path, mutation.peer)
     if (column !== activeColumn) return false
     const received = error instanceof FetchError && error.status === 409
       ? (error.body as { current?: Sidecar } | null)?.current
@@ -969,23 +974,28 @@ export function bindSidecarRecovery(
 }
 
 function missingAcceptedEdit(path: string, epoch: string, current: Sidecar): PendingSidecarEdit | null {
-  let missing: UpdateFields = {}
-  const baseline: EditBaseline = {}
+  let missing: PendingSidecarEdit | null = null
+  const { restored } = labelPersistenceTracker.snapshot()
   for (const write of receipts.get(path) ?? []) {
     if (write.epoch === epoch) continue
-    // A peer may already have advanced this revision after the restart.
-    // Don't revive a superseded value or miss an unrelated lost field.
-    const projected = missing.tags ? { ...current, tags: applyTagChanges(current.tags, missing.tags) } : current
-    const before = current.version < write.version ? projected : write.before
-    const { keep } = splitChanges({ fields: write.fields, baseline: before }, projected)
-    if (keep.notes !== undefined) baseline.notes = write.before.notes
-    if (keep.star !== undefined) baseline.star = write.before.star
-    if (keep.tags && !Array.isArray(missing.tags)) {
-      baseline.tags = [...(baseline.tags ?? []), ...(write.before.tags ?? [])]
-    }
-    missing = mergeFields(missing, keep)
+    // Compare each unconfirmed save with the result of the ones before it.
+    // A peer can reuse our revision for a different field after a restart.
+    const projected: Sidecar = missing
+      ? { ...current, ...missing.fields, tags: applyTagChanges(current.tags, missing.fields.tags) }
+      : current
+    // A restored prefix can prove that a replacement at the same revision
+    // never saw our edit. Let recoveredDecision flag overlapping fields.
+    const prefix = restored.get(write.epoch)
+    const lost = current.version < write.version
+      || (prefix !== undefined && write.eventId !== null && write.eventId > prefix)
+    const before = lost ? projected : write.before
+    const { keep, review } = splitChanges({ fields: write.fields, baseline: before }, projected)
+    if (missing && Object.keys(review).length) missing.fields = independentFields(missing.fields, review)
+    if (!Object.keys(keep).length) continue
+    const next = { fields: keep, baseline: write.before }
+    missing = missing ? combineInterruptedEdits(missing, next, current) : next
   }
-  return Object.keys(missing).length ? { fields: missing, baseline } : null
+  return missing && Object.keys(missing.fields).length ? missing : null
 }
 
 function combineInterruptedEdits(first: PendingSidecarEdit, next: PendingSidecarEdit, current: Sidecar) {

@@ -13,7 +13,7 @@ type Counts = {
 }
 
 type OptionId = string | number
-export type FacetPositions = Map<string, { focused: OptionId | null; top: number | 'end' }>
+export type FacetPositions = Map<string, { focused: OptionId | null; top?: number | 'end' }>
 
 interface FacetOptionsProps<T extends Counts> {
   fieldName: string
@@ -58,7 +58,7 @@ export function FacetOptions<T extends Counts>({
     const list = bodyRef.current
     if (!list || !ready) return
     const position = positions?.get(fieldKey)
-    if (position) {
+    if (position?.top !== undefined) {
       list.scrollTop = position.top === 'end' ? list.scrollHeight : position.top
     } else {
       const selected = controlRef.current
@@ -109,7 +109,7 @@ export function FacetOptions<T extends Counts>({
         aria-label={ready ? `${fieldName} filters` : undefined}
         aria-orientation={ready ? 'vertical' : undefined}
         onScroll={({ currentTarget: list }) => {
-          if (!ready || !list.clientHeight) return
+          if (!ready || !list.clientHeight || list.scrollHeight <= list.clientHeight) return
           const end = list.scrollTop > 0 && list.scrollTop + list.clientHeight >= list.scrollHeight - 1
           positions?.set(fieldKey, { focused, top: end ? 'end' : list.scrollTop })
         }}
@@ -131,7 +131,11 @@ export function FacetOptions<T extends Counts>({
               aria-pressed={selected(option)}
               onFocus={() => {
                 setLastFocus({ fieldKey, id })
-                positions?.set(fieldKey, { focused: id, top: positions.get(fieldKey)?.top ?? 0 })
+                // A list that fits has no scroll position to restore. When
+                // Show one shrinks it, reveal the newly selected row.
+                const list = bodyRef.current
+                const top = list && list.scrollHeight > list.clientHeight ? positions?.get(fieldKey)?.top : undefined
+                positions?.set(fieldKey, { focused: id, top })
               }}
               onKeyDown={(event) => navigate(event, index)}
               onClick={() => toggle(option)}

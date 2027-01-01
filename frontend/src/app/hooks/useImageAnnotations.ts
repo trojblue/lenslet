@@ -66,7 +66,10 @@ export function useImageAnnotations({
   // The queue keeps the first blocked path stable while other saves finish.
   // A dismissal covers this occurrence only, never the next failed retry.
   const path = access === 'write' ? syncStatus.reviewPath : undefined
-  const mode = review?.issue === syncStatus ? review.mode : undefined
+  // Restoring a draft can reveal a peer conflict while the Inspector opens.
+  // Carry the focus request across that check, never an earlier decision.
+  const mode = review && review.target === path && (review.mode !== 'shown' || review.issue === syncStatus)
+    ? review.mode : undefined
   const dismissed = (syncStatus.reviewRevision ?? 0) <= reviewAfter
   // A batch shows its oldest blocked photo first. Open a later failure by
   // itself so the user never acts on a different photo than the notice names.
@@ -86,25 +89,29 @@ export function useImageAnnotations({
     if (mode === 'opening' && path) {
       setRightOpen(true)
       setReview({ issue: syncStatus, mode: 'focusing', target: path })
-    } else if (mode === 'focusing' && !reviewPath) {
+    } else if (review && (review.target !== path || (mode === 'focusing' && !reviewPath))) {
       // Closing the panel or leaving a cold photo cancels only the focus
       // request. The unsaved edit is still available for review.
-      setReview(undefined)
+      setReview(current => current === review ? undefined : current)
     }
-  }, [mode, path, reviewPath, setRightOpen, syncStatus])
+  }, [mode, path, review, reviewPath, setRightOpen, syncStatus])
 
   useLayoutEffect(() => {
     if (!syncStatus.reviewRevision && reviewAfter) setReviewAfter(0)
   }, [syncStatus.reviewRevision, reviewAfter, setReviewAfter])
 
   useLayoutEffect(() => {
-    if (!current || !path) return
-    setConfirmation(undefined)
-    const target = inspectorTarget.current
-    if (!mode && showRight && target?.paths.includes(path) && target.reviewVisible()) {
+    if (current) setConfirmation(undefined)
+  }, [current, path, syncStatus])
+
+  // A lazy Inspector may finish mounting after the selection has settled.
+  // Dismiss the matching notice in the commit that presents both decisions.
+  function registerTarget(target: InspectorRatingTarget | null) {
+    inspectorTarget.current = target
+    if (!mode && current && path && showRight && target?.paths.includes(path) && target.reviewVisible()) {
       setReview({ issue: syncStatus, mode: 'shown', target: path })
     }
-  }, [current, path, mode, showRight, syncStatus])
+  }
 
   useLayoutEffect(() => {
     // A missed keystroke can precede the new image by a single frame.
@@ -209,6 +216,7 @@ export function useImageAnnotations({
     notice = {
       kind: scope.recovered ? 'status' : 'error',
       message: scope.message,
+      shortMessage: compact && scope.message.length > 62 ? middleTruncate(scope.message, 62) : undefined,
       recovery: { label: action.label, run: action.onReview },
     }
   } else if (access === 'write' && !path && !dismissed && syncStatus.message) {
@@ -227,7 +235,7 @@ export function useImageAnnotations({
     dismiss,
     review: action,
     inspector: {
-      ratingTarget: inspectorTarget,
+      ratingTarget: registerTarget,
       // A digit pressed on Rate all targets the Inspector's confirmed group.
       onRate: (value: StarRating, origin?: 'shortcut') =>
         rate(value, selectedPaths.length === 1 && origin ? origin : 'inspector'),

@@ -1,6 +1,6 @@
 import { fileCache, previewCache, thumbCache } from '../lib/blobCache'
 import type { RequestPriority } from '../lib/browseHotpath'
-import { fetchBlob, isCompactThumbnail, isNoStoreBlob } from '../lib/fetcher'
+import { fetchBlob, isCompactThumbnail, isNoStoreBlob, reusablePreviewPixels } from '../lib/fetcher'
 import type { PreviewSize } from '../lib/previewSize'
 import { apiUrl } from './base'
 import { getBrowseRequestBudgetSnapshot, runWithRequestBudget } from './requestBudget'
@@ -46,6 +46,13 @@ function fetchThumbnail(path: string, intent?: RequestPriority | 'idle', compact
 // Share the active transfer, even if a resize changes the fit. A later
 // large view can replace a compact copy, never the other way around.
 const compactPreviews = new WeakSet<Blob>()
+
+export function thumbnailPreview(path: string, size: PreviewSize) {
+  const blob = previewCache.get(path)
+  if (!blob || (size === 'standard' && compactPreviews.has(blob))) return
+  const pixels = reusablePreviewPixels(blob)
+  if (pixels) return { blob, pixels }
+}
 
 function fetchPreview(path: string, priority: RequestPriority, size: PreviewSize) {
   const edge = size === 'compact' ? '&edge=1280' : ''

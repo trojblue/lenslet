@@ -13,7 +13,7 @@ import pytest
 from PIL import Image, ImageChops, ImageCms, features
 from PIL.PngImagePlugin import PngInfo
 
-from lenslet.server import TableAppOptions, create_app_from_storage, create_app_from_table
+from lenslet.server import BrowseAppOptions, TableAppOptions, create_app_from_storage, create_app_from_table
 from lenslet.storage.image_header import HeaderCapture
 from lenslet.storage.image_media import ImageMime, _resize_preview, make_preview
 from lenslet.storage.memory import MemoryStorage
@@ -107,16 +107,17 @@ async def test_preview_rejects_unsupported_or_ambiguous_edges_before_reading(tmp
 
 
 @pytest.mark.parametrize(
-    "policy,origin_reads,browser_policy",
+    "policy,origin_reads,browser_policy,thumb_size",
     [
-        ("public, immutable", 1, "private, no-cache"),
-        ("public, max-age=3600", 2, "no-store"),
-        ("no-store", 4, "no-store"),
+        ("public, immutable", 1, "private, no-cache", 384),
+        ("public, immutable", 1, "private, no-cache", 640),
+        ("public, max-age=3600", 2, "no-store", 384),
+        ("no-store", 4, "no-store", 384),
     ],
 )
 @pytest.mark.anyio
 async def test_remote_previews_respect_cache_policy_and_never_forward_source_urls(
-    monkeypatch: pytest.MonkeyPatch, policy: str, origin_reads: int, browser_policy: str,
+    monkeypatch: pytest.MonkeyPatch, policy: str, origin_reads: int, browser_policy: str, thumb_size: int,
 ) -> None:
     source = "https://example.test/photo.png?signature=private-token"
     raw = BytesIO()
@@ -147,6 +148,7 @@ async def test_remote_previews_respect_cache_policy_and_never_forward_source_url
                 {"path": "b.jpg", "source": source.replace("photo.png", "denied.png")},
             ],
             options=TableAppOptions(
+                browse=BrowseAppOptions(thumb_size=thumb_size),
                 source_column="source", path_column="path", show_source=False, skip_dimension_probe=True,
             ),
         )
@@ -167,6 +169,11 @@ async def test_remote_previews_respect_cache_policy_and_never_forward_source_url
                 assert result.headers["X-Lenslet-Image-Dimensions"] == "2560x640"
                 assert result.headers["cache-control"] == browser_policy
                 assert ("etag" in result.headers) == (browser_policy != "no-store")
+                # The compact copy is only 320 px high, below the standard thumbnail size.
+                reusable = edge == 2048 and thumb_size == 384 and browser_policy != "no-store"
+                assert result.headers.get("X-Lenslet-Thumbnail-Preview-Pixels") == (
+                    str(2048 * 512) if reusable else None
+                )
                 with Image.open(BytesIO(result.content)) as decoded:
                     assert decoded.size == (edge, edge // 4)
                     assert decoded.getpixel((20, 20))[3] == 128

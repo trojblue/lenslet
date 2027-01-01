@@ -21,29 +21,43 @@ const MAX_CHARS = 1_000_000
 // photo. Bound that expansion too, even for malformed tab storage.
 const MAX_NOTE_CHARS = 8_000_000
 
-type NotePool = { texts: unknown[]; remaining: number }
+type TextPool = { texts: unknown[]; remaining: number }
 type StoredFields = Omit<Fields, 'notes'> & { notes?: number }
-type StoredReceipt = Omit<AcceptedAnnotation, 'fields' | 'before'> & {
-  fields: StoredFields
-  before: StoredFields
-}
+type StoredReceipt = [
+  path: string, fields: StoredFields, before: StoredFields, epochIndex: number, eventId: number | null, version: number,
+]
 type StoredColumn = AnnotationColumn & {
   edits: [string, StoredFields, StoredFields][]
-  receipts: [string, StoredReceipt][]
+  receipts: StoredReceipt[]
+}
+
+// The download merges edits and receipts into one proposal per photo and
+// image column. Any pending note could survive, but baselines never export.
+function columnNoteBudget(pool: TextPool) {
+  const longest = new Map<string, number>()
+  return (path: string, { notes }: Fields, unique = false) => {
+    if (!notes && !unique) return true
+    const previous = longest.get(path)
+    if (unique && previous !== undefined) return false
+    const length = notes?.length ?? 0
+    if (previous !== undefined && length <= previous) return true
+    pool.remaining -= length - (previous ?? 0)
+    longest.set(path, length)
+    return pool.remaining >= 0
+  }
 }
 
 function tags(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(tag => typeof tag === 'string')
 }
 
-function restoreFields(value: unknown, group: boolean, pool: NotePool): value is Fields {
+function restoreFields(value: unknown, group: boolean, pool: TextPool): value is Fields {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   if ('notes' in value) {
     const id = value.notes
     if (typeof id !== 'number' || !Number.isInteger(id)) return false
     const text = pool.texts[id]
-    if (typeof text !== 'string' || text.length > pool.remaining) return false
-    pool.remaining -= text.length
+    if (typeof text !== 'string') return false
     value.notes = text
   }
   return Object.entries(value).every(([key, field]) => {
@@ -55,7 +69,7 @@ function restoreFields(value: unknown, group: boolean, pool: NotePool): value is
   })
 }
 
-function restoreEntry(value: unknown, pool: NotePool): value is RecoveryEntry {
+function restoreEntry(value: unknown, pool: TextPool): value is RecoveryEntry {
   if (!Array.isArray(value) || value.length !== 3) return false
   const [path, fields, before] = value
   if (typeof path !== 'string' || !path.startsWith('/') || path.length < 2) return false
@@ -64,28 +78,36 @@ function restoreEntry(value: unknown, pool: NotePool): value is RecoveryEntry {
   return names.length > 0 && names.length === Object.keys(before).length && names.every(name => name in before)
 }
 
-function restoreReceipt(value: unknown, pool: NotePool): value is Receipt {
-  if (!Array.isArray(value) || value.length !== 2) return false
-  const [path, pending] = value
-  if (!pending || Object.keys(pending).length !== 5) return false
-  const { fields, before, epoch, eventId, version } = pending
-  return restoreEntry([path, fields, before], pool)
-    && typeof epoch === 'string' && !!epoch && Number.isSafeInteger(version) && version > 0
-    && (eventId === null || (Number.isSafeInteger(eventId) && eventId > 0))
+function restoreReceipt(value: unknown, pool: TextPool): Receipt | null {
+  if (!Array.isArray(value) || value.length !== 6) return null
+  const [path, fields, before, epochIndex, eventId, version] = value
+  const epoch = pool.texts[epochIndex]
+  if (!Number.isInteger(epochIndex) || typeof epoch !== 'string' || !epoch) return null
+  if (!Number.isSafeInteger(version) || version <= 0) return null
+  if (eventId !== null && (!Number.isSafeInteger(eventId) || eventId <= 0)) return null
+  if (!restoreEntry([path, fields, before], pool)) return null
+  return [path, { fields, before, epoch, eventId, version }]
 }
 
 export function recoveryEntry(path: string, edit: PendingSidecarEdit): RecoveryEntry {
   return [path, edit.fields, editedBaseline(edit.fields, edit.baseline)]
 }
 
-function restoreColumn(value: unknown, pool: NotePool): value is RestoredColumn {
+function restoreColumn(value: unknown, pool: TextPool): value is RestoredColumn {
   if (!value || typeof value !== 'object') return false
-  const { id, name, edits, receipts } = value as RestoredColumn
-  return (id === null || (typeof id === 'string' && id.length > 0))
-    && (name === null || typeof name === 'string')
-    && Array.isArray(edits) && edits.every(entry => restoreEntry(entry, pool))
-    && new Set(edits.map(([path]) => path)).size === edits.length
-    && Array.isArray(receipts) && receipts.every(receipt => restoreReceipt(receipt, pool))
+  const column = value as RestoredColumn
+  const { id, name, edits, receipts } = column
+  if (id !== null && (typeof id !== 'string' || !id)) return false
+  if (name !== null && typeof name !== 'string') return false
+  if (!Array.isArray(edits) || !Array.isArray(receipts)) return false
+  const fits = columnNoteBudget(pool)
+  if (!edits.every(entry => restoreEntry(entry, pool) && fits(entry[0], entry[1], true))) return false
+  for (const [i, row] of receipts.entries()) {
+    const receipt = restoreReceipt(row, pool)
+    if (!receipt || !fits(receipt[0], receipt[1].fields)) return false
+    receipts[i] = receipt
+  }
+  return true
 }
 
 // Consume once before mounting. A writable tab may revisit several image
@@ -98,8 +120,8 @@ export function takeSidecarRecovery(workspace: string | null): RestoredColumn[] 
     storage.removeItem(KEY)
     if (!workspace || raw.length > MAX_CHARS) return []
     const saved = JSON.parse(raw)
-    if (saved?.workspace !== workspace || !Array.isArray(saved.columns) || !Array.isArray(saved.notes)) return []
-    const pool: NotePool = { texts: saved.notes, remaining: MAX_NOTE_CHARS }
+    if (saved?.workspace !== workspace || !Array.isArray(saved.columns) || !Array.isArray(saved.texts)) return []
+    const pool: TextPool = { texts: saved.texts, remaining: MAX_NOTE_CHARS }
     if (!saved.columns.every((column: unknown) => restoreColumn(column, pool))) return []
     const columns: RestoredColumn[] = saved.columns
     return new Set(columns.map(columnKey)).size === columns.length ? columns : []
@@ -108,31 +130,30 @@ export function takeSidecarRecovery(workspace: string | null): RestoredColumn[] 
   }
 }
 
-// A shared note can cover thousands of photos. Store each distinct text
-// once, including the original values and unconfirmed server receipts.
+// Thousands of edits can share both a caption and a writer epoch.
 function recoveryBuffer(length: number) {
-  const notes = new Map<string, number>()
+  const ids = new Map<string, number>()
   const texts: string[] = []
-  let remaining = MAX_NOTE_CHARS
-  function pack({ notes: text, ...fields }: Fields | Before): StoredFields {
-    if (text == null) return fields
-    remaining -= text.length
-    let id = notes.get(text)
+  function intern(text: string) {
+    let id = ids.get(text)
     if (id === undefined) {
       id = texts.length
       length += text.length > MAX_CHARS ? MAX_CHARS : JSON.stringify(text).length + 1
-      notes.set(text, id)
+      ids.set(text, id)
       texts.push(text)
     }
-    return { ...fields, notes: id }
+    return id
+  }
+  function pack({ notes, ...fields }: Fields | Before): StoredFields {
+    return notes == null ? fields : { ...fields, notes: intern(notes) }
   }
   function append<T>(rows: T[], row: T) {
     length += JSON.stringify(row).length + 1
-    if (remaining < 0 || length > MAX_CHARS) return false
+    if (length > MAX_CHARS) return false
     rows.push(row)
     return true
   }
-  return { pack, append, texts }
+  return { pack, append, texts, intern }
 }
 
 export function storeSidecarRecovery(workspace: string, sources: SavedColumn[]): boolean {
@@ -140,10 +161,12 @@ export function storeSidecarRecovery(workspace: string, sources: SavedColumn[]):
     const storage = window.sessionStorage
     storage.removeItem(KEY)
     const columns: StoredColumn[] = sources.map(({ id, name }) => ({ id, name, edits: [], receipts: [] }))
-    const { pack, append, texts } = recoveryBuffer(JSON.stringify({ workspace, columns, notes: [] }).length)
+    const { pack, append, texts, intern } = recoveryBuffer(JSON.stringify({ workspace, columns, texts: [] }).length)
+    const pool = { texts, remaining: MAX_NOTE_CHARS }
+    const fits = sources.map(() => columnNoteBudget(pool))
     for (const [i, source] of sources.entries()) {
       for (const [path, fields, before] of source.edits) {
-        if (!append(columns[i].edits, [path, pack(fields), pack(before)])) return false
+        if (!fits[i](path, fields) || !append(columns[i].edits, [path, pack(fields), pack(before)])) return false
       }
     }
     // Keep unsubmitted work ahead of acknowledgements, even when a large
@@ -151,9 +174,9 @@ export function storeSidecarRecovery(workspace: string, sources: SavedColumn[]):
     const editTexts = texts.length
     let keepReceipts = true
     for (const [i, source] of sources.entries()) {
-      for (const [path, record] of source.receipts) {
-        const receipt = { ...record, fields: pack(record.fields), before: pack(record.before) }
-        if (!append(columns[i].receipts, [path, receipt])) {
+      for (const [path, { fields, before, epoch, eventId, version }] of source.receipts) {
+        const row: StoredReceipt = [path, pack(fields), pack(before), intern(epoch), eventId, version]
+        if (!fits[i](path, fields) || !append(columns[i].receipts, row)) {
           keepReceipts = false
           break
         }
@@ -166,7 +189,7 @@ export function storeSidecarRecovery(workspace: string, sources: SavedColumn[]):
     }
     const pending = columns.filter(column => column.edits.length || column.receipts.length)
     if (pending.length) {
-      storage.setItem(KEY, JSON.stringify({ workspace, columns: pending, notes: texts }))
+      storage.setItem(KEY, JSON.stringify({ workspace, columns: pending, texts }))
       return true
     }
   } catch {

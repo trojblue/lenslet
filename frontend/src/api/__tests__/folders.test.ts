@@ -57,17 +57,16 @@ afterEach(() => {
 describe('folder api query helpers', () => {
   it('binds every gallery projection and similarity lookup to the displayed image column', async () => {
     vi.stubGlobal('window', { location: new URL('http://gallery.test') })
-    const unbind = bindWorkspace('gallery', 'http://gallery.test', vi.fn(), () => 'original')
+    const unbind = bindWorkspace('gallery', 'http://gallery.test', vi.fn(), { source_column_id: 'original' })
     const fetchSpy = mockFolderResponse({ items: [], folders: [], total_items: 0 })
     const query = buildBrowseQueryRequest(browseOptions({ path: '/', recursive: true, sort: byName }))
     try {
       await Promise.all([
         api.getFolder('/'), api.getFolderCount('/'), api.getFolderFields('/'), api.getFolderPaths(),
-        api.getFolderFacets('/'), api.queryFolderFacets(query), api.queryFolder(query),
-        api.search('photo', '/'),
+        api.queryFolderFacets(query), api.queryFolder(query), api.search('photo', '/'),
         api.searchEmbeddings({ embedding: 'clip', query: { kind: 'path', path: '/photo.png' } }),
       ])
-      expect(fetchSpy).toHaveBeenCalledTimes(9)
+      expect(fetchSpy).toHaveBeenCalledTimes(8)
       for (const [, init] of fetchSpy.mock.calls) {
         expect(new Headers(init?.headers).get('X-Lenslet-Image-Column')).toBe('original')
       }
@@ -547,6 +546,7 @@ describe('folder api query helpers', () => {
     const base = browseOptions({ recursive: true, textQuery: '' })
     const firstKey = analysisQueryKey(base)
     const first = semanticQueryRevision(firstKey)
+    expect(first).toBe(1)
 
     expect(semanticQueryRevision(analysisQueryKey({ ...base, limit: 20 }))).toBe(first)
     expect(semanticQueryRevision(analysisQueryKey({ ...base, textQuery: 'cat' }))).toBe(first + 1)
@@ -593,17 +593,6 @@ describe('folder api query helpers', () => {
     keys.forEach((key, index) => client.setQueryData(key, { pages: [] }, { updatedAt: index + 1 }))
     pruneBrowseQueryVariants(client, '/shots', keys[4], JSON.stringify(keys[0]))
     expect(keys.filter(key => client.getQueryData(key))).toEqual([keys[0], keys[4], keys[5]])
-  })
-
-  it('starts a reloaded tab above its prior in-memory revision without another storage key', () => {
-    const options = browseOptions()
-    vi.spyOn(Date, 'now').mockReturnValue(100)
-    resetSemanticQueryRevisionForTests()
-    const beforeReload = semanticQueryRevision(analysisQueryKey(options))
-    vi.spyOn(Date, 'now').mockReturnValue(101)
-    resetSemanticQueryRevisionForTests()
-
-    expect(semanticQueryRevision(analysisQueryKey(options))).toBeGreaterThan(beforeReload)
   })
 
   it.each(['applied', 'unavailable'])('distinguishes sparse projected values from %s scores', async status => {

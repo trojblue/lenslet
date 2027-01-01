@@ -988,6 +988,7 @@ def test_table_metric_ranges_preserve_population_scores_bins_and_stable_order() 
         GALLERY, limit=1,
         filters=all_of(MetricRangeFilter("q1", 1.0), MetricRangeFilter("q3", 0.0, 0.98)),
         sort=MetricSortSpec(key, "desc"), derived_metric=score,
+        facet_fields=BrowseFacetFields(include_ratings=True),
     )
     _assert_query_parity(storage, spec)
     population = _scope_rows(storage)
@@ -1004,8 +1005,6 @@ def test_table_metric_ranges_preserve_population_scores_bins_and_stable_order() 
     _assert_query_parity(storage, replace(spec, sort=BuiltinSortSpec("added", "desc")))
     narrowed = replace(spec, filters=all_of(*spec.filters.and_clauses, MetricRangeFilter(key, 0.0)))
     _assert_query_parity(storage, narrowed)
-    empty = replace(spec, filters=all_of(MetricRangeFilter("q1", 100.0)))
-    _assert_query_parity(storage, empty)
 
     source = "/gallery/batch-1/image-001.jpg"
     previous = storage.ensure_sidecar(source)
@@ -1016,12 +1015,24 @@ def test_table_metric_ranges_preserve_population_scores_bins_and_stable_order() 
     assert engine.project_sidecar(fresh, 1)["star"] == 4
     assert engine.project_sidecar(analysis, 1)["star"] is None
 
+    # Changing the score cutoff after a rating updates the visible rows.
+    # The same population still supplies the normalized input values.
+    restricted = engine.analyze_filter(population, narrowed)
+    assert 0 < len(restricted.row_ids) < len(analysis.row_ids)
+    assert restricted.derived_scores is analysis.derived_scores
+    assert engine.rating_counts(fresh)["4"] == 1
+
     previous["metrics"] = {"q2": 1000.0}
     storage.set_sidecar(source, previous)
     assert engine.filter_key(spec) != analysis.key
     _assert_query_parity(storage, spec)
     updated = engine.analyze_filter(population, spec)
     assert updated.derived_scores[1] != analysis.derived_scores[1]
+    storage.set_sidecar(source, {**previous, "metrics": {}})
+    restored = engine.analyze_filter(population, narrowed)
+    assert restored.derived_scores[1] == analysis.derived_scores[1]
+    empty = replace(spec, filters=all_of(MetricRangeFilter("q1", 100.0)))
+    _assert_query_parity(storage, empty)
 
 
 def test_reordered_folders_and_changing_categories_keep_their_own_slot_order() -> None:

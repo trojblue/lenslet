@@ -189,7 +189,7 @@ class _ScopeRows(NamedTuple):
 @dataclass(frozen=True, slots=True)
 class _ScoredPopulation:
     rows: Sequence[int]
-    stamp: TableDependencyStamp
+    metric_generations: tuple[tuple[str, int], ...]
     spec: DerivedMetricSpec
     scores: Mapping[int, float]
     status: DerivedMetricStatus
@@ -899,11 +899,13 @@ class TableQueryEngine:
         packed = slots is not None and bool(spec.numeric_terms or spec.categorical_terms)
         if packed:
             assert slots is not None
-            # A score-range edit follows normalization. Only an identical
-            # ordered input population and unchanged dependencies can share it.
+            # Scores use the ordered population before the score cutoff.
+            # Ratings can change that population, but updating a count alone
+            # cannot change a score. Only metric overrides change input values.
+            generations = mutable.dependency_stamp.metric_generations
             prior = self._last_scores
             stats: Mapping[str, DerivedMetricZStat] = {}
-            if prior is not None and prior.stamp == mutable.dependency_stamp and prior.rows == row_ids:
+            if prior is not None and prior.metric_generations == generations and prior.rows == row_ids:
                 if prior.spec == spec:
                     return prior.scores, prior.status
                 stats = prior.status.z_stats
@@ -933,7 +935,7 @@ class TableQueryEngine:
         checkpoint.force()
         status = applied_derived_metric(spec, len(row_ids), len(frozen), MappingProxyType(z_stats))
         if packed:
-            self._last_scores = _ScoredPopulation(row_ids, mutable.dependency_stamp, spec, frozen, status)
+            self._last_scores = _ScoredPopulation(row_ids, generations, spec, frozen, status)
         return frozen, status
 
     def _derived_z_stats(

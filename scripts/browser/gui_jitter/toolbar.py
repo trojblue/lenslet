@@ -50,20 +50,20 @@ COLD_FIRST_FRAME_INIT_SCRIPT = """(() => {
   const visible = node => {
     if (!(node instanceof HTMLElement)) return false;
     const rect = node.getBoundingClientRect();
-    const style = getComputedStyle(node);
     return rect.width > 0 && rect.height > 0
-      && style.display !== 'none' && style.visibility !== 'hidden';
+      && node.checkVisibility({opacityProperty: true, visibilityProperty: true});
   };
   const capture = now => {
     const shell = document.querySelector('.app-shell');
-    const toolbar = document.querySelector('.toolbar-shell');
-    if (shell instanceof HTMLElement && toolbar instanceof HTMLElement) {
+    // The first mounted shell counts even if its toolbar is missing for a frame.
+    if (shell instanceof HTMLElement) {
+      const toolbar = shell.querySelector('.toolbar-shell');
       state.frames.push({
         now,
         viewportWidth: window.innerWidth,
         viewportHeight: window.innerHeight,
-        toolbarHeight: toolbar.getBoundingClientRect().height,
-        displayedQuery: [...toolbar.querySelectorAll('input[data-toolbar-control^="search-"]')]
+        toolbarHeight: visible(toolbar) ? toolbar.getBoundingClientRect().height : null,
+        displayedQuery: [...shell.querySelectorAll('.toolbar-shell input[data-toolbar-control^="search-"]')]
           .find(visible)?.value,
         layoutMode: shell.getAttribute('data-layout-mode'),
         viewMode: shell.getAttribute('data-view-mode'),
@@ -81,6 +81,8 @@ COLD_FIRST_FRAME_INIT_SCRIPT = """(() => {
         searchToggleVisible: visible(document.querySelector('[data-toolbar-control="search-toggle"]')),
         mobileDrawerVisible: visible(document.querySelector('.mobile-drawer')),
       });
+    } else if (state.frames.length) {
+      state.frames.push({now, shellMissing: true});
     }
     if (state.running) requestAnimationFrame(capture);
   };
@@ -464,6 +466,23 @@ def wait_for_mobile_search(page: Any, *, disabled: bool, browser_timeout_ms: flo
     )
 
 
+def _dropdown_growth_geometry(page: Any) -> dict[str, Any] | None:
+    return page.evaluate(
+        """() => {
+          const panel = document.querySelector('.dropdown-panel[aria-label="Sort by"]');
+          const trigger = document.querySelector('button[aria-label^="Sort by "]');
+          if (!(panel instanceof HTMLElement) || !(trigger instanceof HTMLElement)) return null;
+          const panelRect = panel.getBoundingClientRect();
+          const triggerRect = trigger.getBoundingClientRect();
+          return {
+            panel: { top: panelRect.top, bottom: panelRect.bottom, height: panelRect.height },
+            trigger: { top: triggerRect.top, bottom: triggerRect.bottom },
+            scrollHeight: panel.scrollHeight,
+          };
+        }"""
+    )
+
+
 def _capture_dropdown_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
     trigger = page.locator('button[aria-label^="Sort by "]').first
     trigger_rect = _rect(page, 'button[aria-label^="Sort by "]')
@@ -534,20 +553,7 @@ def _capture_dropdown_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
     trigger.press("Enter")
     panel.wait_for(state="visible", timeout=timeout_ms)
     check_keyboard_focus(selected=True)
-    above_before = page.evaluate(
-        """() => {
-          const panel = document.querySelector('.dropdown-panel[aria-label="Sort by"]');
-          const trigger = document.querySelector('button[aria-label^="Sort by "]');
-          if (!(panel instanceof HTMLElement) || !(trigger instanceof HTMLElement)) return null;
-          const panelRect = panel.getBoundingClientRect();
-          const triggerRect = trigger.getBoundingClientRect();
-          return {
-            panel: { top: panelRect.top, bottom: panelRect.bottom, height: panelRect.height },
-            trigger: { top: triggerRect.top, bottom: triggerRect.bottom },
-            scrollHeight: panel.scrollHeight,
-          };
-        }"""
-    )
+    above_before = _dropdown_growth_geometry(page)
     page.set_viewport_size({"width": 1440, "height": 500})
     page.wait_for_function(
         """() => {
@@ -560,20 +566,7 @@ def _capture_dropdown_surface(page: Any, timeout_ms: float) -> dict[str, Any]:
         }""",
         timeout=timeout_ms,
     )
-    above_after = page.evaluate(
-        """() => {
-          const panel = document.querySelector('.dropdown-panel[aria-label="Sort by"]');
-          const trigger = document.querySelector('button[aria-label^="Sort by "]');
-          if (!(panel instanceof HTMLElement) || !(trigger instanceof HTMLElement)) return null;
-          const panelRect = panel.getBoundingClientRect();
-          const triggerRect = trigger.getBoundingClientRect();
-          return {
-            panel: { top: panelRect.top, bottom: panelRect.bottom, height: panelRect.height },
-            trigger: { top: triggerRect.top, bottom: triggerRect.bottom },
-            scrollHeight: panel.scrollHeight,
-          };
-        }"""
-    )
+    above_after = _dropdown_growth_geometry(page)
     page.keyboard.press("Escape")
     page.evaluate(
         """() => {
@@ -1268,65 +1261,19 @@ def toolbar_slot_deltas(snapshots: ToolbarSnapshots) -> dict[str, float]:
     return slot_deltas
 
 
-def toolbar_size_deltas(snapshots: ToolbarSnapshots) -> dict[str, float]:
+def _toolbar_size_change(
+    name: str, before: dict[str, Any], after: dict[str, Any],
+) -> dict[str, float]:
     return {
-        "desktop_browse_round_trip_height_delta": state_delta(
-            snapshots.desktop_browse,
-            snapshots.desktop_restored,
-            "toolbarHeight",
-        ),
-        "desktop_browse_round_trip_var_delta": state_delta(
-            snapshots.desktop_browse,
-            snapshots.desktop_restored,
-            "toolbarVarPx",
-        ),
-        "narrow_search_round_trip_height_delta": state_delta(
-            snapshots.narrow_closed,
-            snapshots.narrow_restored,
-            "toolbarHeight",
-        ),
-        "narrow_search_round_trip_var_delta": state_delta(
-            snapshots.narrow_closed,
-            snapshots.narrow_restored,
-            "toolbarVarPx",
-        ),
+        f"{name}_height_delta": state_delta(before, after, "toolbarHeight"),
+        f"{name}_var_delta": state_delta(before, after, "toolbarVarPx"),
     }
 
 
-def intentional_toolbar_size_changes(snapshots: ToolbarSnapshots) -> dict[str, float]:
-    return {
-        "narrow_search_open_height_delta": state_delta(
-            snapshots.narrow_closed,
-            snapshots.narrow_open,
-            "toolbarHeight",
-        ),
-        "narrow_search_open_var_delta": state_delta(
-            snapshots.narrow_closed,
-            snapshots.narrow_open,
-            "toolbarVarPx",
-        ),
-    }
-
-
-def toolbar_violations(
-    snapshots: ToolbarSnapshots,
-    *,
-    max_anchor_delta: float,
-    max_toolbar_delta: float,
-    max_delta_px: float,
+def _toolbar_state_violations(
+    snapshots: ToolbarSnapshots, intentional_changes: dict[str, float],
 ) -> list[str]:
     violations: list[str] = []
-    if max_anchor_delta > max_delta_px:
-        violations.append(
-            f"anchor delta {max_anchor_delta:.3f}px exceeded threshold {max_delta_px:.3f}px: "
-            f"{toolbar_slot_deltas(snapshots)!r}"
-        )
-    if max_toolbar_delta > max_delta_px:
-        violations.append(
-            f"toolbar delta {max_toolbar_delta:.3f}px exceeded threshold {max_delta_px:.3f}px: "
-            f"{toolbar_size_deltas(snapshots)!r}"
-        )
-
     if any(state["controls"]["back"] for state in (snapshots.desktop_browse, snapshots.desktop_restored)):
         violations.append("desktop browse state: viewer navigation remained mounted")
     back = snapshots.desktop_viewer["controls"]["back"]
@@ -1348,7 +1295,6 @@ def toolbar_violations(
         violations.append("narrow browse closed state: expected search-row pointer-events=none")
     if snapshots.narrow_open.get("searchRowPointerEvents") == "none":
         violations.append("narrow browse open state: expected search-row pointer-events to be interactive")
-    intentional_changes = intentional_toolbar_size_changes(snapshots)
     if intentional_changes != {
         "narrow_search_open_height_delta": 48.0,
         "narrow_search_open_var_delta": 48.0,
@@ -1363,18 +1309,24 @@ def toolbar_violations(
 
 def toolbar_result(snapshots: ToolbarSnapshots, max_delta_px: float) -> ProbeResult:
     slot_deltas = toolbar_slot_deltas(snapshots)
-    toolbar_deltas = toolbar_size_deltas(snapshots)
+    toolbar_deltas = {
+        **_toolbar_size_change("desktop_browse_round_trip", snapshots.desktop_browse, snapshots.desktop_restored),
+        **_toolbar_size_change("narrow_search_round_trip", snapshots.narrow_closed, snapshots.narrow_restored),
+    }
+    intentional_changes = _toolbar_size_change("narrow_search_open", snapshots.narrow_closed, snapshots.narrow_open)
     max_anchor_delta = max(
         max(slot_deltas.values(), default=0.0),
         float(snapshots.surface_stability.get("max_anchor_delta_px", 0.0)),
     )
     max_toolbar_delta = max(toolbar_deltas.values(), default=0.0)
-    violations = toolbar_violations(
-        snapshots,
-        max_anchor_delta=max_anchor_delta,
-        max_toolbar_delta=max_toolbar_delta,
-        max_delta_px=max_delta_px,
-    )
+    violations = []
+    for label, maximum, deltas in (
+        ("anchor", max_anchor_delta, slot_deltas),
+        ("toolbar", max_toolbar_delta, toolbar_deltas),
+    ):
+        if maximum > max_delta_px:
+            violations.append(f"{label} delta {maximum:.3f}px exceeded threshold {max_delta_px:.3f}px: {deltas!r}")
+    violations.extend(_toolbar_state_violations(snapshots, intentional_changes))
     if violations:
         raise SmokeFailure("; ".join(violations))
     return ProbeResult(
@@ -1385,7 +1337,7 @@ def toolbar_result(snapshots: ToolbarSnapshots, max_delta_px: float) -> ProbeRes
         checks={
             "slot_deltas_px": slot_deltas,
             "toolbar_deltas_px": toolbar_deltas,
-            "intentional_toolbar_changes_px": intentional_toolbar_size_changes(snapshots),
+            "intentional_toolbar_changes_px": intentional_changes,
             "desktop_browse_snapshot": snapshots.desktop_browse,
             "desktop_viewer_snapshot": snapshots.desktop_viewer,
             "desktop_restored_snapshot": snapshots.desktop_restored,
@@ -1402,37 +1354,28 @@ def toolbar_result(snapshots: ToolbarSnapshots, max_delta_px: float) -> ProbeRes
 def run_toolbar_probe(base_url: str, max_delta_px: float, browser_timeout_ms: float) -> ProbeResult:
     playwright_error, playwright_timeout_error, sync_playwright = import_playwright()
     try:
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
+        with sync_playwright() as playwright, playwright.chromium.launch(headless=True) as browser:
             cold_first_frames = capture_cold_first_frames(
-                browser,
-                base_url=base_url,
-                browser_timeout_ms=browser_timeout_ms,
+                browser, base_url=base_url, browser_timeout_ms=browser_timeout_ms,
             )
-            context = browser.new_context(viewport={"width": 1120, "height": 840})
-            page = context.new_page()
-            page.set_default_timeout(browser_timeout_ms)
-            snapshots = exercise_toolbar_probe(
-                page,
-                base_url=base_url,
-                browser_timeout_ms=browser_timeout_ms,
-            )
-            snapshots.cold_first_frames = cold_first_frames
-            context.close()
-            surface_context = browser.new_context(viewport={"width": 1440, "height": 920})
-            surface_context.grant_permissions(["clipboard-read", "clipboard-write"], origin=base_url)
-            surface_context.add_init_script(SURFACE_STABILITY_INIT_SCRIPT)
-            register_embedding_fixture(surface_context)
-            surface_page = surface_context.new_page()
-            surface_page.set_default_timeout(browser_timeout_ms)
-            snapshots.surface_stability = exercise_surface_stability(
-                surface_page,
-                base_url=base_url,
-                timeout_ms=browser_timeout_ms,
-            )
-            surface_context.close()
+            with browser.new_context(viewport={"width": 1120, "height": 840}) as context:
+                page = context.new_page()
+                page.set_default_timeout(browser_timeout_ms)
+                snapshots = exercise_toolbar_probe(
+                    page, base_url=base_url, browser_timeout_ms=browser_timeout_ms,
+                )
+                snapshots.cold_first_frames = cold_first_frames
+
+            with browser.new_context(viewport={"width": 1440, "height": 920}) as surface_context:
+                surface_context.grant_permissions(["clipboard-read", "clipboard-write"], origin=base_url)
+                surface_context.add_init_script(SURFACE_STABILITY_INIT_SCRIPT)
+                register_embedding_fixture(surface_context)
+                surface_page = surface_context.new_page()
+                surface_page.set_default_timeout(browser_timeout_ms)
+                snapshots.surface_stability = exercise_surface_stability(
+                    surface_page, base_url=base_url, timeout_ms=browser_timeout_ms,
+                )
             snapshots.surface_stability["forced_colors"] = exercise_forced_colors(browser, base_url, browser_timeout_ms)
-            browser.close()
     except playwright_timeout_error as exc:
         raise SmokeFailure(f"playwright timeout: {exc}") from exc
     except playwright_error as exc:

@@ -59,6 +59,9 @@ def _presented_frames(page: Any, controls: dict[str, str]) -> list[dict[str, Any
         panel = rows["panel"]
         if not presented and not (panel and panel["attrs"]["data"].get("data-inspector-presented-path")):
             continue
+        notice = rows.pop("notice", None)
+        if notice and notice["visible"]:
+            raise SmokeFailure("The floating reminder still covers the Inspector review")
         _check_drawer_frame(rows, controls)
         presented.append(rows)
     if not presented:
@@ -112,14 +115,25 @@ def _open_recovered_note(page: Any, timeout_ms: float, *, peer_note: str | None 
             "status": "Conflicting edits", "peer_label": "Their notes", "peer": peer_note,
             "save": "Keep mine", "discard": "Keep theirs",
         })
-    start_painted_frame_trace(page, page_id="touch", phase=phase, selectors=_DRAWER | controls)
-    page.get_by_role("button", name="Review", exact=True).tap()
+    prompt = page.get_by_role("button", name="Review", exact=True)
+    prompt.wait_for()
+    if not peer_note:
+        # Opening a photo manually must dismiss its reminder just like Review.
+        page.locator(_CELL).tap()
+    selectors = _DRAWER | controls | {"notice": ".gallery-notice[data-floating]"}
+    start_painted_frame_trace(page, page_id="touch", phase=phase, selectors=selectors)
+    if peer_note:
+        prompt.press("Enter")
+    else:
+        page.get_by_role("button", name="Open inspector", exact=True).tap()
     page.locator(_REVIEW["changes"]).get_by_text("Unsent note", exact=True).wait_for()
     wait_for_animation_frames(page, timeout_ms)
     for index, rows in enumerate(_presented_frames(page, controls)):
         actual = {name: rows[name]["text"] for name in expected}
         if actual != expected:
             raise SmokeFailure(f"Wrong note comparison or actions in {phase} frame {index}: {actual}")
+    if peer_note and not page.locator(_REVIEW["changes"]).evaluate("node => node === document.activeElement"):
+        raise SmokeFailure("Review did not move keyboard focus to the note comparison")
 
 
 def _leave_clean_fields(page: Any) -> None:
@@ -179,7 +193,7 @@ def _recover_note(editor: Any, peer: Any, base_url: str, timeout_ms: float) -> N
         # Leave the draft undecided. A peer edit before the next inspection
         # must open directly on both current values, without a trial save.
         editor.locator(_DRAWER["close"]).tap()
-        editor.get_by_role("button", name="Back to grid", exact=True).tap()
+        editor.locator(_DRAWER["panel"]).wait_for(state="hidden")
         wait_for_grid(editor, timeout_ms)
         editor.once("dialog", lambda dialog: dialog.accept())
         editor.reload(wait_until="domcontentloaded")

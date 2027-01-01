@@ -201,15 +201,8 @@ def verify_browse_presentation_grace(page: Any, timeout_ms: float) -> dict[str, 
     }
 
 
-def verify_browse_ctrl_wheel_and_slider(page: Any, timeout_ms: float) -> dict[str, Any]:
-    page.set_viewport_size({"width": 1440, "height": 920})
-    grid = page.get_by_role("grid", name="Gallery")
-    grid.wait_for(state="visible", timeout=timeout_ms)
-    slider = page.get_by_role("slider", name="Thumbnail size").first
-    slider.wait_for(state="visible", timeout=timeout_ms)
-    before_value = slider.input_value()
-    before_anchor = wait_for_visible_grid_cell_ids(page, minimum_count=1, timeout_ms=timeout_ms)[0]
-    before_viewport = page.evaluate(
+def _viewport_geometry(page: Any) -> dict[str, float]:
+    return page.evaluate(
         """() => {
           const rect = document.querySelector('.app-shell')?.getBoundingClientRect()
           return {
@@ -221,6 +214,17 @@ def verify_browse_ctrl_wheel_and_slider(page: Any, timeout_ms: float) -> dict[st
           }
         }"""
     )
+
+
+def verify_browse_ctrl_wheel_and_slider(page: Any, timeout_ms: float) -> dict[str, Any]:
+    page.set_viewport_size({"width": 1440, "height": 920})
+    grid = page.get_by_role("grid", name="Gallery")
+    grid.wait_for(state="visible", timeout=timeout_ms)
+    slider = page.get_by_role("slider", name="Thumbnail size").first
+    slider.wait_for(state="visible", timeout=timeout_ms)
+    before_value = slider.input_value()
+    before_anchor = wait_for_visible_grid_cell_ids(page, minimum_count=1, timeout_ms=timeout_ms)[0]
+    before_viewport = _viewport_geometry(page)
     grid_box = grid.bounding_box()
     if grid_box is None:
         raise OverallCleanupBrowserFailure("Gallery has no bounding box for Ctrl+wheel check.")
@@ -257,18 +261,7 @@ def verify_browse_ctrl_wheel_and_slider(page: Any, timeout_ms: float) -> dict[st
         raise OverallCleanupBrowserFailure(
             f"Browse Ctrl+wheel moved the top-visible path: {before_anchor!r} -> {after_ctrl_anchor!r}."
         )
-    after_viewport = page.evaluate(
-        """() => {
-          const rect = document.querySelector('.app-shell')?.getBoundingClientRect()
-          return {
-            innerWidth: window.innerWidth,
-            innerHeight: window.innerHeight,
-            visualScale: window.visualViewport?.scale ?? 1,
-            appWidth: rect?.width ?? 0,
-            appHeight: rect?.height ?? 0,
-          }
-        }"""
-    )
+    after_viewport = _viewport_geometry(page)
     for key in ("innerWidth", "innerHeight", "visualScale", "appWidth", "appHeight"):
         if abs(float(after_viewport[key]) - float(before_viewport[key])) > 1.0:
             raise OverallCleanupBrowserFailure(

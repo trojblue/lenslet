@@ -16,16 +16,6 @@ from scripts.browser.viewer_probe.page import (
 def sample_back_button(page: Any) -> dict[str, Any]:
     return page.evaluate(
         """({ xFracs, yFracs }) => {
-          const rectPayload = (rect) => ({
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            left: rect.left,
-            right: rect.right,
-            top: rect.top,
-            bottom: rect.bottom,
-          });
           const stylePayload = (el) => {
             if (!(el instanceof HTMLElement)) return null;
             const style = getComputedStyle(el);
@@ -49,7 +39,7 @@ def sample_back_button(page: Any) -> dict[str, Any]:
               dataToolbarSlot: el.getAttribute('data-toolbar-slot'),
               role: el.getAttribute('role'),
               text: (el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80),
-              rect: rectPayload(el.getBoundingClientRect()),
+              rect: el.getBoundingClientRect().toJSON(),
               style: stylePayload(el),
             };
           };
@@ -60,8 +50,8 @@ def sample_back_button(page: Any) -> dict[str, Any]:
           if (!(back instanceof HTMLElement)) {
             return { missing: true, roleButtonCountByName: 0, points: [] };
           }
-          const backRect = back.getBoundingClientRect();
-          const backStyle = getComputedStyle(back);
+          const backRect = back.getBoundingClientRect().toJSON();
+          const backStyle = stylePayload(back);
           const points = [];
           for (const yFrac of yFracs) {
             for (const xFrac of xFracs) {
@@ -84,21 +74,14 @@ def sample_back_button(page: Any) -> dict[str, Any]:
                   toolbarRight: nearest(hit, '.toolbar-right'),
                   viewerOrDialog: nearest(hit, '[role="dialog"], .z-viewer'),
                 },
-                backRect: rectPayload(backRect),
-                backStyle: {
-                  pointerEvents: backStyle.pointerEvents,
-                  zIndex: backStyle.zIndex,
-                  position: backStyle.position,
-                  opacity: Number(backStyle.opacity || '0'),
-                  visibility: backStyle.visibility,
-                  display: backStyle.display,
-                },
+                backRect,
+                backStyle,
               });
             }
           }
           return {
             missing: false,
-            rect: rectPayload(backRect),
+            rect: backRect,
             ariaLabel: back.getAttribute('aria-label'),
             title: back.getAttribute('title'),
             disabled: Boolean(back.disabled),

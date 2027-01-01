@@ -6,8 +6,71 @@ import json
 from typing import Any
 from urllib.parse import urlencode
 
+from scripts.browser.gui_jitter.grid_order import _wait_for_photos
 from scripts.browser.gui_jitter.shared import set_peer_rating
 from scripts.smoke_harness import SmokeFailure
+
+
+def exercise_rating_scale(page: Any, base_url: str) -> dict[str, int]:
+    """Removing the next-to-highest score keeps the scale. Removing the maximum changes it."""
+    query = urlencode({
+        "filters": json.dumps({"and": [{"starsNotIn": {"values": [5]}}]}),
+        "tool": "metrics", "metric": "quality_score", "sort": "metric:desc:quality_score",
+    })
+    page.goto(f"{base_url}?{query}#/metrics", wait_until="domcontentloaded")
+    _wait_for_photos(page, "item_1584.jpg")
+    page.locator('[data-metric-rail-count="1585"]').wait_for()
+    page.locator('[data-metric-histogram-card] .facet-counts[title]').first.wait_for()
+    page.evaluate("""() => {
+      const check = window.ratingScale = {frames: 0, count: 1585, ready: 0};
+      const expected = {
+        1585: ['item_1584.jpg', 'item_1583.jpg', 1],
+        1584: ['item_1584.jpg', 'item_1582.jpg', 1],
+        1583: ['item_1582.jpg', 'item_1581.jpg', 1582/1584],
+      };
+      const sample = () => {
+        const [a,b] = document.querySelectorAll('.gallery-cell');
+        const photos = [a,b].map(cell => {
+          const img = cell?.querySelector('img[data-thumbnail-reveal="decoded"]');
+          return img?.complete && img.naturalWidth && getComputedStyle(img).opacity === '1' ? img.alt : null;
+        });
+        const rail = document.querySelector('[data-metric-rail]')?.dataset;
+        const n = Number(rail?.metricRailCount);
+        const max = Number(rail?.metricRailMax);
+        const sum = rail?.metricRailBins?.split(',').reduce((total, v) => total + Number(v), 0);
+        const chart = document.querySelector('[data-metric-histogram-card] [data-count-role=filtered]')?.textContent;
+        const total = document.querySelector('.toolbar-count')?.textContent;
+        check.frames++;
+        const [first, second, limit] = expected[n] ?? [];
+        if (sum !== n || !total?.startsWith(n.toLocaleString()+' ') || chart !== 'Filtered: '+n.toLocaleString() ||
+            photos[0] !== first || photos[1] !== second || max !== limit || n > check.count) {
+          check.failure = {photos, n, max, sum, chart, total};
+        } else if (n === 1583) check.ready++;
+        check.count = n;
+        if (!check.failure && check.ready < 3) requestAnimationFrame(sample);
+      };
+      requestAnimationFrame(sample);
+    }""")
+    reads: list[str] = []
+    page.on("request", lambda r: reads.append(r.url) if "/folders/facets" in r.url else None)
+    second, first = "/metrics/item_1583.jpg", "/metrics/item_1584.jpg"
+    try:
+        with page.expect_response("**/folders/query"):
+            set_peer_rating(page, base_url, second, 5)
+        page.wait_for_function("ratingScale.failure || ratingScale.count === 1584")
+        if failure := page.evaluate("ratingScale.failure"):
+            raise SmokeFailure(f"Removing an interior score split the chart and photos: {failure}")
+        if reads:
+            raise SmokeFailure("Removing an interior score fetched its chart again")
+        set_peer_rating(page, base_url, first, 5)
+        page.wait_for_function("ratingScale.failure || ratingScale.ready === 3")
+        check = page.evaluate("ratingScale")
+        if check.get("failure") or not reads:
+            raise SmokeFailure(f"Rating removal split the photos, limits or counts: {check}")
+        return check
+    finally:
+        for path in (second, first):
+            set_peer_rating(page, base_url, path, None)
 
 
 def exercise_page_retry(page: Any, base_url: str, *, previous: bool) -> int:
@@ -74,6 +137,7 @@ def exercise_page_retry(page: Any, base_url: str, *, previous: bool) -> int:
 
 
 def exercise_filter_chips(page: Any, base_url: str) -> dict[str, Any]:
+    _check_shared_filters(page, base_url)
     _check_score_filters(page, base_url)
     lower, upper = 0.16101816972392985, 0.6116995217445491
     filters = {"and": [
@@ -139,6 +203,58 @@ def exercise_filter_chips(page: Any, base_url: str) -> dict[str, Any]:
     rail.wait_for(state="hidden")
     _check_text_filters(page, base_url)
     return {**values, "focused_scroll_left": offset}
+
+
+def _check_shared_filters(page: Any, base_url: str) -> None:
+    """Shared links can describe one interval as two independently removable conditions."""
+    name = {"nameContains": {"value": "item_"}}
+    upper = {"metricRange": {"key": "quality_score", "max": 0.5}}
+    filters = {"and": [name, {"metricRange": {"key": "quality_score", "min": 0.25}}, upper]}
+    query = urlencode({"filters": json.dumps(filters), "tool": "metrics", "metric": "quality_score",
+                       "sort": "builtin:row:asc"})
+    page.set_viewport_size({"width": 1366, "height": 768})
+    page.goto(f"{base_url}?{query}", wait_until="domcontentloaded")
+
+    def wait_for_matches(tab: Any, total: int) -> None:
+        tab.wait_for_function("""n => document.querySelector('.toolbar-count')?.textContent.startsWith(n + ' ')
+          && document.querySelector('[data-metric-histogram-card] [data-count-role=filtered]')
+            ?.textContent === 'Filtered: ' + n""", arg=total)
+
+    wait_for_matches(page, 397)
+    _wait_for_photos(page, "item_0396.jpg")
+    minimum = page.get_by_label("quality_score minimum", exact=True)
+    maximum = page.get_by_label("quality_score maximum", exact=True)
+    if (minimum.input_value(), maximum.input_value()) != ("0.25", "0.5"):
+        raise SmokeFailure("The metric editor lost a bound from the shared link")
+    # A window with an opener inherits sessionStorage. Its newer analysis
+    # must not permanently supersede the original window's filters.
+    with page.expect_popup() as opened:
+        page.evaluate("() => { window.open(location.href, '_blank') }")
+    sibling = opened.value
+    try:
+        wait_for_matches(sibling, 397)
+        sibling.locator(".filter-chip").nth(1).press("Enter")
+        wait_for_matches(sibling, 793)
+        other_limit = sibling.get_by_label("quality_score maximum", exact=True)
+        other_limit.fill("0.25")
+        other_limit.press("Enter")
+        wait_for_matches(sibling, 397)
+        page.bring_to_front()
+        page.locator(".filter-chip").nth(1).press("Enter")
+        wait_for_matches(page, 793)
+    finally:
+        sibling.close()
+    _wait_for_photos(page, "item_0000.jpg")
+    focused = page.locator(".filter-chip:focus-visible")
+    if focused.count() != 1 or focused.get_attribute("title") != "Clear filter quality_score <= 0.5":
+        raise SmokeFailure("Removing one limit failed to retain and focus the other")
+    # Pressing another chip commits the field on blur. The release must hit
+    # that same button even when the filter did not start at the front.
+    maximum.fill("0.51")
+    page.locator(".filter-chip").last.click(delay=125)
+    page.locator('[data-filter-count="1"]').wait_for()
+    if page.evaluate("() => JSON.parse(new URL(location).searchParams.get('filters'))") != {"and": [name]}:
+        raise SmokeFailure("Editing then removing the upper bound changed another filter")
 
 
 def _check_score_filters(page: Any, base_url: str) -> None:

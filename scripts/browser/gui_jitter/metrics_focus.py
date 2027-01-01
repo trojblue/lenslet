@@ -201,7 +201,18 @@ def exercise_field_focus(browser: Any, base_url: str, timeout_ms: float) -> dict
         page.keyboard.press("Tab")
         check_key("Tab", "custom_group", "known-0", following="dataset_from")
         check_key("End", "custom_group", "known-3")
+        page.keyboard.press("Space")
+        chosen_row = page.locator('[data-categorical-card="custom_group"] button[title="known-3"][aria-pressed=true]')
+        chosen_row.wait_for()
         check_key("Tab", "dataset_from", "gt")
+        page.get_by_role("button", name="Show one category").click()
+        chosen_row.wait_for()
+        if not chosen_row.evaluate("""row => new Promise(resolve => requestAnimationFrame(() => {
+          const list = row.closest('.facet-body').getBoundingClientRect();
+          const box = row.getBoundingClientRect();
+          resolve(box.top >= list.top - 1 && box.bottom <= list.bottom + 1);
+        }))"""):
+            violations.append("Switching back to one category hid its active last option")
 
         # Index 24 straddles the first request boundary. Its initial overscan
         # must stay within one batch, even before the other charts arrive.

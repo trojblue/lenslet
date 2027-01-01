@@ -7,16 +7,6 @@ from scripts.browser.overall_cleanup.support import OverallCleanupBrowserFailure
 def collect_surface_bounds(page: Any, selector: str, name: str) -> dict[str, Any]:
     snapshot = page.evaluate(
         """({ selector, name }) => {
-          const rectPayload = (rect) => rect ? ({
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            left: rect.left,
-            right: rect.right,
-            top: rect.top,
-            bottom: rect.bottom,
-          }) : null
           const el = document.querySelector(selector)
           const visualViewport = window.visualViewport ? {
             width: window.visualViewport.width,
@@ -32,7 +22,7 @@ def collect_surface_bounds(page: Any, selector: str, name: str) -> dict[str, Any
           return {
             name,
             selector,
-            rect: el ? rectPayload(el.getBoundingClientRect()) : null,
+            rect: el ? el.getBoundingClientRect().toJSON() : null,
             role: el ? el.getAttribute('role') : null,
             optionCount: el ? el.querySelectorAll('[role="option"]').length : 0,
             menuItemCount: el ? el.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]').length : 0,

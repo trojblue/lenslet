@@ -1,51 +1,18 @@
 from __future__ import annotations
 
-import time
+from functools import partial
 from typing import Any
 from urllib.parse import parse_qs
 
+from scripts.browser import waits
 from scripts.browser.overall_cleanup.support import OverallCleanupBrowserFailure
 
 
-def visible_grid_cell_ids(page: Any) -> list[str]:
-    # Check readiness after ordering. A faster second thumbnail must never
-    # substitute for the pending first photo, which ignores activation.
-    raw = page.evaluate(
-        """() => {
-          const grid = document.querySelector('[role="grid"][aria-label="Gallery"]')
-          if (!grid || grid.closest('[inert]') || grid.dataset.gridPresentationPhase !== 'steady') return []
-          const clip = grid.getBoundingClientRect()
-          const cells = Array.from(grid.querySelectorAll('[role="gridcell"][id^="cell-"]'))
-            .map(cell => ({ cell, rect: cell.querySelector('.gallery-media')?.getBoundingClientRect() }))
-            .filter(({rect}) => rect && rect.bottom > clip.top && rect.top < clip.bottom
-              && rect.right > clip.left && rect.left < clip.right)
-            .sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left)
-          const ready = []
-          for (const {cell} of cells) {
-            const img = cell.querySelector('img[data-thumbnail-reveal="decoded"]')
-            if (cell.ariaDisabled === 'true' || !img?.complete || !img.currentSrc || !img.naturalWidth
-                || !img.naturalHeight || !img.checkVisibility({opacityProperty: true, visibilityProperty: true})
-                || getComputedStyle(img).opacity !== '1') break
-            ready.push(cell.id)
-          }
-          return ready
-        }""",
-    )
-    if not isinstance(raw, list):
-        raise OverallCleanupBrowserFailure("Failed to evaluate visible grid cells.")
-    return [cell_id for cell_id in raw if isinstance(cell_id, str) and cell_id.startswith("cell-")]
+visible_grid_cell_ids = partial(waits.visible_grid_cell_ids, decoded=True, failure=OverallCleanupBrowserFailure)
+wait_for_visible_grid_cell_ids = partial(
+    waits.wait_for_visible_grid_cell_ids, decoded=True, failure=OverallCleanupBrowserFailure,
+)
 
-def wait_for_visible_grid_cell_ids(page: Any, minimum_count: int, timeout_ms: float) -> list[str]:
-    deadline = time.monotonic() + (timeout_ms / 1000.0)
-    latest_ids: list[str] = []
-    while time.monotonic() < deadline:
-        latest_ids = visible_grid_cell_ids(page)
-        if len(latest_ids) >= minimum_count:
-            return latest_ids
-        page.wait_for_timeout(120)
-    raise OverallCleanupBrowserFailure(
-        f"Expected {minimum_count} decoded leading gallery photos; last ready ids={latest_ids!r}."
-    )
 
 def select_two_visible_images(page: Any, timeout_ms: float) -> list[str]:
     cell_ids = wait_for_visible_grid_cell_ids(page, minimum_count=2, timeout_ms=timeout_ms)
@@ -62,25 +29,9 @@ def select_two_visible_images(page: Any, timeout_ms: float) -> list[str]:
 def collect_layout_evidence(page: Any, name: str) -> dict[str, Any]:
     return page.evaluate(
         """(name) => {
-          const rectPayload = (rect) => rect ? ({
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            left: rect.left,
-            right: rect.right,
-            top: rect.top,
-            bottom: rect.bottom,
-          }) : null
-          const rectFor = (selector) => {
-            const el = document.querySelector(selector)
-            return el ? rectPayload(el.getBoundingClientRect()) : null
-          }
+          const rectFor = selector => document.querySelector(selector)?.getBoundingClientRect().toJSON() ?? null
           const visibleCells = Array.from(document.querySelectorAll('[role="gridcell"][id^="cell-"]'))
-            .map((el) => {
-              const rect = el.getBoundingClientRect()
-              return { id: el.id, rect: rectPayload(rect) }
-            })
+            .map(el => ({ id: el.id, rect: el.getBoundingClientRect().toJSON() }))
             .filter((entry) => (
               entry.rect &&
               entry.rect.bottom > 0 &&
@@ -119,18 +70,8 @@ def collect_layout_evidence(page: Any, name: str) -> dict[str, Any]:
 def collect_adaptive_geometry_evidence(page: Any, name: str) -> dict[str, Any]:
     return page.evaluate(
         """(name) => {
-          const rectPayload = (rect) => rect ? ({
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            left: rect.left,
-            right: rect.right,
-            top: rect.top,
-            bottom: rect.bottom,
-          }) : null
           const grid = document.querySelector('[role="grid"][aria-label="Gallery"]')
-          const gridRect = grid ? rectPayload(grid.getBoundingClientRect()) : null
+          const gridRect = grid?.getBoundingClientRect().toJSON() ?? null
           const rows = grid ? Array.from(grid.querySelectorAll('[role="row"][aria-rowindex]')).map(row => {
             const rowRect = row.getBoundingClientRect()
             const cells = Array.from(row.querySelectorAll('[role="gridcell"][id^="cell-"]')).map((cell) => {
@@ -138,12 +79,12 @@ def collect_adaptive_geometry_evidence(page: Any, name: str) -> dict[str, Any]:
               return {
                 id: cell.id,
                 fit: cell.getAttribute('data-adaptive-fit') || null,
-                rect: rectPayload(rect),
+                rect: rect.toJSON(),
               }
             })
             return {
               rowIndex: Number(row.getAttribute('aria-rowindex')) - 1,
-              rect: rectPayload(rowRect),
+              rect: rowRect.toJSON(),
               imageHeight: Number(row.getAttribute('data-adaptive-image-height')),
               cells,
             }

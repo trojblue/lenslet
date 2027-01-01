@@ -15,6 +15,7 @@ _TRACKED_ENDPOINTS = frozenset({"/folders/query", "/folders/facets", "/item"})
 @dataclass
 class BrowserRequestEvidence:
     phase: str = "initial"
+    query_owners: set[str] = field(default_factory=set)
     requests: list[dict[str, Any]] = field(default_factory=list)
     responses: list[dict[str, Any]] = field(default_factory=list)
     failures: list[dict[str, Any]] = field(default_factory=list)
@@ -25,6 +26,8 @@ class BrowserRequestEvidence:
         endpoint = urlparse(request.url).path
         if endpoint not in _TRACKED_ENDPOINTS:
             return
+        if endpoint == "/folders/query":
+            self.query_owners.add(request.headers.get("x-lenslet-client-session", ""))
         request_id = id(request)
         self._request_phases[request_id] = self.phase
         self._inflight_by_phase.setdefault(self.phase, set()).add(request_id)
@@ -165,14 +168,12 @@ def open_wide_metrics(page: Any, timeout_ms: float) -> tuple[float, int]:
         timing.dispose()
 
 
-def run_superseded_filter_sequence(page: Any) -> dict[str, Any]:
+def run_superseded_filter_sequence(page: Any, client_session: str) -> dict[str, Any]:
     stale_body = table_query_body(["metric_000", "metric_001", "metric_002"])
     fresh_body = json.loads(json.dumps(stale_body))
     fresh_body["filters"]["and"][1]["metricRange"]["min"] = 0.2
     return page.evaluate(
-        """async ({staleBody, freshBody}) => {
-          const clientSession = sessionStorage.getItem('lenslet.client_id.session');
-          if (!clientSession) throw new Error('missing Lenslet client session');
+        """async ({staleBody, freshBody, clientSession}) => {
           const staleRevision = Date.now() * 1000 + 100;
           const post = (path, body, revision, signal) => fetch(path, {
             method: 'POST',
@@ -201,7 +202,7 @@ def run_superseded_filter_sequence(page: Any) -> dict[str, Any]:
             fresh_statuses: fresh.map(response => response.status),
           };
         }""",
-        {"staleBody": stale_body, "freshBody": fresh_body},
+        {"staleBody": stale_body, "freshBody": fresh_body, "clientSession": client_session},
     )
 
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -14,6 +13,7 @@ from typing import Any
 if __name__ == "__main__" and not __package__:
     raise SystemExit("Run from the repository root with: python -m scripts.browser.viewer_probe.flicker_back")
 
+from scripts.browser.harness import add_probe_arguments, probe_dataset, write_summary
 from scripts.smoke_harness import (
     choose_port,
     import_playwright,
@@ -21,7 +21,6 @@ from scripts.smoke_harness import (
     running_lenslet_server,
     server_base_url,
     wait_for_health,
-    write_json_evidence,
 )
 from scripts.browser.viewer_probe.back import back_acceptance_failures, run_back_probe
 from scripts.browser.viewer_probe.config import BACK_SWEEP_VIEWPORTS, ViewerProbeFailure
@@ -42,39 +41,14 @@ def parse_args() -> argparse.Namespace:
         choices=("baseline", "viewer", "interactions", "back", "all"),
         default="baseline",
     )
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=7070)
-    parser.add_argument("--dataset-dir", type=Path, default=None)
-    parser.add_argument("--keep-dataset", action="store_true")
-    parser.add_argument("--server-timeout-seconds", type=float, default=60.0)
-    parser.add_argument("--browser-timeout-ms", type=float, default=30_000)
+    add_probe_arguments(parser, output_json=Path(tempfile.gettempdir()) / "lenslet-viewer-flicker-back.json")
     parser.add_argument("--delayed-file-route-ms", type=int, default=350)
-    parser.add_argument("--open-sample-frames", type=int, default=24)
-    parser.add_argument("--open-sample-interval-ms", type=int, default=20)
+    parser.add_argument("--open-sample-frames", type=int, default=24, help="Minimum frames after the last input.")
     parser.add_argument(
-        "--output-json",
-        type=Path,
-        default=Path(tempfile.gettempdir()) / "lenslet-viewer-flicker-back.json",
-        help="Path for machine-readable probe evidence.",
+        "--open-sample-interval-ms", type=int, default=20,
+        help="Minimum recording duration per interval. The probe samples every animation frame.",
     )
     return parser.parse_args()
-
-
-def resolve_dataset(args: argparse.Namespace) -> tuple[Path, bool]:
-    if args.dataset_dir is not None:
-        dataset_dir = args.dataset_dir.resolve()
-        if not dataset_dir.exists():
-            raise SystemExit(f"Dataset directory does not exist: {dataset_dir}")
-        return dataset_dir, False
-
-    dataset_dir = Path(tempfile.mkdtemp(prefix="lenslet-viewer-probe-")).resolve()
-    try:
-        build_fixture_dataset(dataset_dir)
-    except Exception:
-        if not args.keep_dataset:
-            shutil.rmtree(dataset_dir, ignore_errors=True)
-        raise
-    return dataset_dir, not args.keep_dataset
 
 
 def run_browser_checks(base_url: str, args: argparse.Namespace) -> dict[str, Any]:
@@ -126,13 +100,13 @@ def acceptance_failures_for_mode(mode: str, scenarios: dict[str, Any]) -> list[s
     return failures
 
 
-def write_summary(path: Path, summary: dict[str, Any]) -> None:
-    write_json_evidence(path, summary, sort_keys=False)
-
-
 def main() -> int:
     args = parse_args()
-    dataset_dir, cleanup_dataset = resolve_dataset(args)
+    with probe_dataset(args, "lenslet-viewer-probe-", build_fixture_dataset) as dataset_dir:
+        return _run(args, dataset_dir)
+
+
+def _run(args: argparse.Namespace, dataset_dir: Path) -> int:
     port = choose_port(args.host, args.port)
     base_url = server_base_url(args.host, port)
     summary: dict[str, Any] = {
@@ -189,9 +163,6 @@ def main() -> int:
         write_summary(args.output_json, summary)
         print(json.dumps(summary, indent=2), file=sys.stderr)
         return 1
-    finally:
-        if cleanup_dataset:
-            shutil.rmtree(dataset_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

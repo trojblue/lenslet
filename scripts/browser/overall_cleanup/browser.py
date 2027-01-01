@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import subprocess  # nosec B404 - Lenslet is launched with a fixed argv and shell=False.
 import sys
 import tempfile
@@ -24,7 +23,16 @@ if __name__ == "__main__" and not __package__:
     raise SystemExit("Run from the repository root with: python -m scripts.browser.overall_cleanup.browser")
 
 from lenslet.processes import long_running_process, start_process
-from scripts.smoke_harness import choose_port, import_playwright, server_base_url, stop_process, wait_for_health
+from scripts.browser.harness import add_probe_arguments, probe_dataset
+from scripts.smoke_harness import (
+    choose_port,
+    import_playwright,
+    lenslet_command,
+    read_log_tail,
+    server_base_url,
+    stop_process,
+    wait_for_health,
+)
 
 from scripts.browser.overall_cleanup.fixtures import build_fixture_dataset, write_text_atomic
 from scripts.browser.overall_cleanup.focus import (
@@ -88,18 +96,7 @@ COMPARE_IMAGE_B = "img[data-compare-image='b'][data-resource-kind='full']"
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run Lenslet overall-cleanup browser evidence.")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=7070)
-    parser.add_argument("--dataset-dir", type=Path, default=None)
-    parser.add_argument("--keep-dataset", action="store_true")
-    parser.add_argument("--server-timeout-seconds", type=float, default=60.0)
-    parser.add_argument("--browser-timeout-ms", type=float, default=30_000)
-    parser.add_argument(
-        "--output-json",
-        type=Path,
-        default=Path(tempfile.gettempdir()) / "lenslet-overall-cleanup-browser.json",
-        help="Path for machine-readable cleanup evidence.",
-    )
+    add_probe_arguments(parser, output_json=Path(tempfile.gettempdir()) / "lenslet-overall-cleanup-browser.json")
     parser.add_argument(
         "--screenshot-dir",
         type=Path,
@@ -422,6 +419,12 @@ def verify_viewer_resize_focus(page: Any, timeout_ms: float) -> dict[str, Any]:
     page.locator(VIEWER_DIALOG).first.wait_for(state="visible", timeout=timeout_ms)
     viewer_path = path_from_grid_cell_id(first_cell_id)
     wait_for_image_ready(page, image_selector, timeout_ms, expected_path=viewer_path)
+    if page.evaluate("""async () => {
+        if (!history.state?.imageColumnId && !new URL(location.href).searchParams.has("column")) return false
+        const health = await (await fetch("./health")).json()
+        return health.storage_origin === "preindex"
+    }"""):
+        raise OverallCleanupBrowserFailure("A directory link or its history is tied to a generated index column.")
     image_alt = assert_useful_image_alt(page, image_selector, "viewer", {"viewer"})
     toolbar = ".toolbar-shell"
     assert_focus_inside(page, toolbar, "viewer toolbar after open")
@@ -839,17 +842,7 @@ def run_browser_checks(
 
 
 def server_command(dataset_dir: Path, host: str, port: int) -> list[str]:
-    return [
-        sys.executable,
-        "-m",
-        "lenslet.cli",
-        str(dataset_dir),
-        "--host",
-        host,
-        "--port",
-        str(port),
-        "--verbose",
-    ]
+    return lenslet_command(dataset_dir, host=host, port=port, extra_args=["--verbose"])
 
 
 def write_summary(path: Path, summary: dict[str, Any]) -> None:
@@ -858,44 +851,25 @@ def write_summary(path: Path, summary: dict[str, Any]) -> None:
 
 def main() -> int:
     args = parse_args()
-    cleanup_dir = False
-    if args.dataset_dir is not None:
-        dataset_dir = args.dataset_dir.resolve()
-        if not dataset_dir.exists():
-            raise SystemExit(f"Dataset directory does not exist: {dataset_dir}")
-    else:
-        dataset_dir = Path(tempfile.mkdtemp(prefix="lenslet-overall-cleanup-")).resolve()
-        cleanup_dir = not args.keep_dataset
-        try:
-            build_fixture_dataset(dataset_dir)
-        except Exception:
-            if cleanup_dir:
-                shutil.rmtree(dataset_dir, ignore_errors=True)
-            raise
+    with probe_dataset(args, "lenslet-overall-cleanup-", build_fixture_dataset) as dataset_dir:
+        return _run(args, dataset_dir)
 
+
+def _run(args: argparse.Namespace, dataset_dir: Path) -> int:
     port = choose_port(args.host, args.port)
     base_url = server_base_url(args.host, port)
-    log_file = tempfile.NamedTemporaryFile(
-        prefix="lenslet-overall-cleanup-server-",
-        suffix=".log",
-        delete=False,
-    )
-    log_path = Path(log_file.name)
-    log_file.close()
-
-    command = server_command(dataset_dir, args.host, port)
-    server_log = log_path.open("w", encoding="utf-8")
-    try:
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", prefix="lenslet-overall-cleanup-server-", suffix=".log", delete=False,
+    ) as server_log:
+        log_path = Path(server_log.name)
         server_proc = start_process(
-            command,
+            server_command(dataset_dir, args.host, port),
             timeout_policy=long_running_process("Lenslet browser evidence server is stopped in cleanup."),
             cwd=str(Path(__file__).resolve().parents[1]),
             stdout=server_log,
             stderr=subprocess.STDOUT,
             text=True,
         )
-    finally:
-        server_log.close()
 
     summary: dict[str, Any]
     try:
@@ -923,11 +897,7 @@ def main() -> int:
         write_summary(args.output_json, summary)
         return 0
     except _SCRIPT_RUN_ERRORS as exc:
-        tail = ""
-        try:
-            tail = "\n".join(log_path.read_text(encoding="utf-8").splitlines()[-40:])
-        except (OSError, UnicodeDecodeError):
-            tail = "<unavailable>"
+        tail = read_log_tail(log_path)
         summary = {
             "base_url": base_url,
             "dataset_dir": str(dataset_dir),
@@ -942,8 +912,6 @@ def main() -> int:
         return 1
     finally:
         stop_process(server_proc)
-        if cleanup_dir:
-            shutil.rmtree(dataset_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

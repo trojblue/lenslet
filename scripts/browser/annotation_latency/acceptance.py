@@ -494,16 +494,18 @@ def run_browser_scenario(
             wait_for_quiescence(
                 page_churn, evidence_churn, "initial", timeout_ms=timeout_ms,
             )
+            # Check the owners actually sent on each document's gallery requests.
+            sessions = (evidence_a.query_owners, evidence_b.query_owners, evidence_churn.query_owners)
+            if any(len(ids) != 1 or "" in ids for ids in sessions) or len(set.union(*sessions)) != 3:
+                raise SmokeFailure(f"expected one distinct query owner per document: {sessions}")
+            owner_a, owner_b, churn_owner = (next(iter(ids)) for ids in sessions)
             evidence_churn.phase = "superseded_filter"
-            superseded_filter_sequence = run_superseded_filter_sequence(page_churn)
+            superseded_filter_sequence = run_superseded_filter_sequence(page_churn, churn_owner)
             superseded_filter_quiescence = wait_for_quiescence(
                 page_churn, evidence_churn, "superseded_filter", timeout_ms=timeout_ms
             )
 
-            session_ids = {
-                "session_a": page_a.evaluate("sessionStorage.getItem('lenslet.client_id.session')"),
-                "session_b": page_b.evaluate("sessionStorage.getItem('lenslet.client_id.session')"),
-            }
+            session_ids = {"session_a": owner_a, "session_b": owner_b}
             count_labels = counts_after(2)
             final_paths = {
                 "session_a": visible_paths(page_a),
@@ -518,8 +520,6 @@ def run_browser_scenario(
     except playwright_error as exc:
         raise SmokeFailure(f"annotation latency browser failure: {exc}") from exc
 
-    if not all(session_ids.values()) or session_ids["session_a"] == session_ids["session_b"]:
-        raise SmokeFailure(f"browser contexts did not retain independent session IDs: {session_ids}")
     projections = [
         (session, role, result[role]["projection"])
         for session, result, role in (

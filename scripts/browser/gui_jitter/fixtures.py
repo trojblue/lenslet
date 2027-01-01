@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from PIL import Image, PngImagePlugin
 
-from scripts.browser.gui_jitter.shared import write_bytes_atomic, write_json_atomic
+from lenslet.atomic_write import atomic_write_json, atomic_write_path
 
 METRICS_FIXTURE_ROW_COUNT = 1_585
 METRICS_LATE_GROUP_COUNT = 100
@@ -46,9 +46,16 @@ def inspector_storage_payload() -> dict[str, str | None]:
     }
 
 
+def _write_jpeg(path: Path, payload: bytes) -> None:
+    def save(temp: Path) -> None:
+        temp.write_bytes(payload)
+
+    atomic_write_path(path, save)
+
+
 def build_fixture_dataset(root: Path, *, nested_scope: bool = False) -> None:
     for idx in range(12):
-        write_image(
+        _write_jpeg(
             root / f"sample_{idx:03d}.jpg",
             jpeg_payload(
                 color=(32 + idx * 12, 72 + idx * 5, 144 - idx * 4),
@@ -59,74 +66,33 @@ def build_fixture_dataset(root: Path, *, nested_scope: bool = False) -> None:
         folder = root / "scope_a"
         if nested_scope and idx == 1:
             folder /= "variations"
-        write_image(
+        _write_jpeg(
             folder / f"scope_{idx:02d}.jpg",
             jpeg_payload(color=(160 + idx * 30, 64, 48 + idx * 40)),
         )
     build_inspector_fixture_images(root)
-    write_fixture_items_parquet(root)
-    write_metrics_fixture_parquet(root)
-    write_fixture_labels_snapshot(root)
+    write_fixture_catalog(root)
 
 
 def build_inspector_fixture_images(root: Path) -> None:
-    write_png_with_metadata(
-        root / "quick_00_meta.png",
-        itxt_chunks={
-            "qfty_meta": json.dumps(
-                {
-                    "prompt": "alpha prompt",
-                    "model": "alpha-model",
-                    "lora": {"alpha-lora.safetensors": 0.8},
-                }
-            )
-        },
-        color=(72, 36, 120),
-    )
-    write_png_with_metadata(
-        root / "quick_01_meta.png",
-        itxt_chunks={
-            "qfty_meta": json.dumps(
-                {
-                    "prompt": "beta prompt",
-                    "model": "beta-model",
-                    "lora": {"beta-lora.safetensors": 1.2},
-                }
-            )
-        },
-        color=(36, 126, 74),
-    )
-    write_png_with_metadata(
-        root / ".lenslet" / "probe_source_alt" / "quick_01_meta.asset",
-        itxt_chunks={
-            "qfty_meta": json.dumps(
-                {
-                    "prompt": "beta prompt",
-                    "model": "beta-model",
-                    "lora": {"beta-lora.safetensors": 1.2},
-                }
-            )
-        },
-        color=(188, 42, 116),
-    )
+    def write_model(path: str, model: str, weight: float, color: tuple[int, int, int]) -> None:
+        metadata = {
+            "prompt": f"{model} prompt",
+            "model": f"{model}-model",
+            "lora": {f"{model}-lora.safetensors": weight},
+        }
+        write_png_with_metadata(root / path, itxt_chunks={"qfty_meta": json.dumps(metadata)}, color=color)
+
+    write_model("quick_00_meta.png", "alpha", 0.8, (72, 36, 120))
+    # Both beta sources expose the same metadata but distinct pixels.
+    write_model("quick_01_meta.png", "beta", 1.2, (36, 126, 74))
+    write_model(".lenslet/probe_source_alt/quick_01_meta.asset", "beta", 1.2, (188, 42, 116))
     write_png_with_metadata(
         root / "quick_02_plain.png",
         text_chunks={"comment": "no quick-view defaults"},
         color=(148, 72, 34),
     )
-    write_png_with_metadata(
-        root / "quick_03_meta.png",
-        itxt_chunks={
-            "qfty_meta": json.dumps(
-                {
-                    "prompt": "gamma prompt",
-                    "model": "gamma-model",
-                    "lora": {"gamma-lora.safetensors": 0.6},
-                }
-            )
-        },
-        color=(38, 96, 154),
-    )
+    write_model("quick_03_meta.png", "gamma", 0.6, (38, 96, 154))
 
 
 def fixture_image_paths(root: Path) -> list[Path]:
@@ -142,50 +108,43 @@ def fixture_metrics(idx: int, image_path: Path) -> dict[str, float]:
     return values
 
 
-def write_fixture_labels_snapshot(root: Path) -> None:
+def write_fixture_catalog(root: Path) -> None:
+    """Use one ordered set of paths and scores for the table and folder labels."""
     items: dict[str, Any] = {}
+    rows: list[dict[str, Any]] = []
     for idx, image_path in enumerate(fixture_image_paths(root)):
-        path = f"/{image_path.relative_to(root).as_posix()}"
+        rel_path = image_path.relative_to(root).as_posix()
+        metrics = fixture_metrics(idx, image_path)
+        source = str(image_path.resolve())
+        source_alt = source
+        if image_path.name == "quick_01_meta.png":
+            source_alt = str((root / ".lenslet" / "probe_source_alt" / "quick_01_meta.asset").resolve())
+        rows.append({
+            "path": rel_path,
+            "source": source,
+            "source_alt": source_alt,
+            "metrics": metrics,
+        })
+
         sentinel = image_path.stem.replace("quick_", "")
         inspector_fixture = image_path.name.startswith("quick_")
-        item = {
+        items[f"/{rel_path}"] = {
             "tags": [f"tag-{sentinel}"] if inspector_fixture else [],
             "notes": f"notes-{sentinel}" if inspector_fixture else "",
             "star": None,
             "version": 100,
             "updated_at": "",
             "updated_by": "probe",
+            "metrics": metrics,
         }
-        item["metrics"] = fixture_metrics(idx, image_path)
-        items[path] = item
 
-    write_json_atomic(
+    pq.write_table(pa.Table.from_pylist(rows), root / "items.parquet")
+    write_metrics_fixture_parquet(root)
+    atomic_write_json(
         root / ".lenslet" / "labels.snapshot.json",
-        {
-            "version": 1,
-            "last_event_id": len(items),
-            "items": items,
-        },
+        {"version": 1, "last_event_id": len(items), "items": items},
+        sort_keys=False,
     )
-
-
-def write_fixture_items_parquet(root: Path) -> None:
-    rows: list[dict[str, Any]] = []
-    for idx, image_path in enumerate(fixture_image_paths(root)):
-        rel_path = image_path.relative_to(root).as_posix()
-        source_alt = root / rel_path
-        if image_path.name == "quick_01_meta.png":
-            source_alt = root / ".lenslet" / "probe_source_alt" / "quick_01_meta.asset"
-        rows.append(
-            {
-                "path": rel_path,
-                "source": str((root / rel_path).resolve()),
-                "source_alt": str(source_alt.resolve()),
-                "metrics": fixture_metrics(idx, image_path),
-            }
-        )
-    table = pa.Table.from_pylist(rows)
-    pq.write_table(table, root / "items.parquet")
 
 
 def write_metrics_fixture_parquet(root: Path) -> None:
@@ -229,11 +188,6 @@ def jpeg_payload(
     buf = BytesIO()
     Image.new("RGB", size, color=color).save(buf, format="JPEG", quality=80)
     return buf.getvalue()
-
-
-def write_image(path: Path, payload: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_bytes_atomic(path, payload)
 
 
 def write_png_with_metadata(

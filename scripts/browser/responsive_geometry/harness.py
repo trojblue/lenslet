@@ -11,9 +11,9 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-import shutil
 import tempfile
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
@@ -21,6 +21,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 if __name__ == "__main__" and not __package__:
     raise SystemExit("Run from the repository root with: python -m scripts.browser.responsive_geometry.harness")
 
+from scripts.browser import waits
+from scripts.browser.harness import add_probe_arguments, probe_dataset
 from scripts.browser.waits import wait_for_grid_selection_count, wait_for_ui_settled
 from scripts.browser.responsive_geometry.catalog import layout_scenario_catalog
 from scripts.browser.responsive_geometry.fixtures import (
@@ -28,12 +30,13 @@ from scripts.browser.responsive_geometry.fixtures import (
     scenario_storage,
     seed_storage_script,
 )
-from scripts.browser.responsive_geometry.types import BrowserScenario, Scenario, ScenarioRunner
+from scripts.browser.responsive_geometry.types import BrowserScenario, Scenario
 from scripts.smoke_harness import (
     choose_port,
     import_playwright,
     read_log_tail,
     running_lenslet_server,
+    server_base_url,
     wait_for_health,
     write_json_evidence,
 )
@@ -72,9 +75,6 @@ from scripts.browser.responsive_geometry.evidence import (
 )
 
 
-LOCAL_SERVER_SCHEME = "http"
-
-
 @dataclass(frozen=True)
 class BrowserScenarioRun:
     browser: Any
@@ -87,18 +87,7 @@ class BrowserScenarioRun:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run Lenslet responsive layout geometry checks.")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=7070)
-    parser.add_argument("--dataset-dir", type=Path, default=None)
-    parser.add_argument("--keep-dataset", action="store_true")
-    parser.add_argument("--server-timeout-seconds", type=float, default=60.0)
-    parser.add_argument("--browser-timeout-ms", type=float, default=30_000)
-    parser.add_argument(
-        "--output-json",
-        type=Path,
-        default=Path(tempfile.gettempdir()) / "lenslet-responsive-geometry.json",
-        help="Path for machine-readable responsive geometry evidence.",
-    )
+    add_probe_arguments(parser, output_json=Path(tempfile.gettempdir()) / "lenslet-responsive-geometry.json")
     parser.add_argument(
         "--screenshot-dir",
         type=Path,
@@ -113,35 +102,9 @@ def wait_for_shell(page: Any, timeout_ms: float) -> None:
     page.locator("[role='grid']").wait_for(state="visible", timeout=timeout_ms)
 
 
-def visible_grid_cell_ids(page: Any) -> list[str]:
-    raw = page.evaluate(
-        """() => {
-          const cells = Array.from(document.querySelectorAll('[role="gridcell"][id^="cell-"]'))
-            .map((el) => {
-              const rect = el.getBoundingClientRect();
-              return { id: el.id, top: rect.top, left: rect.left, bottom: rect.bottom, right: rect.right };
-            })
-            .filter((entry) => entry.id && entry.bottom > 0 && entry.right > 0 && entry.top < window.innerHeight && entry.left < window.innerWidth);
-          cells.sort((a, b) => (a.top - b.top) || (a.left - b.left));
-          return cells.map((entry) => entry.id);
-        }"""
-    )
-    if not isinstance(raw, list):
-        raise ResponsiveGeometryFailure("Failed to evaluate visible grid cells.")
-    return [candidate for candidate in raw if isinstance(candidate, str) and candidate.startswith("cell-")]
-
-
-def wait_for_visible_grid_cell_ids(page: Any, minimum_count: int, timeout_ms: float) -> list[str]:
-    deadline = time.monotonic() + (timeout_ms * 0.001)
-    latest_ids: list[str] = []
-    while time.monotonic() < deadline:
-        latest_ids = visible_grid_cell_ids(page)
-        if len(latest_ids) >= minimum_count:
-            return latest_ids
-        page.wait_for_timeout(120)
-    raise ResponsiveGeometryFailure(
-        f"Timed out waiting for {minimum_count} visible grid cells. Last visible ids: {latest_ids!r}."
-    )
+wait_for_visible_grid_cell_ids = partial(
+    waits.wait_for_visible_grid_cell_ids, decoded=True, failure=ResponsiveGeometryFailure,
+)
 
 
 def path_from_cell_id(cell_id: str) -> str:
@@ -320,7 +283,7 @@ def _open_gallery(
     wait_for_shell(page, timeout_ms)
 
 
-def run_scenario(page: Any, base_url: str, scenario: Scenario, timeout_ms: float) -> dict[str, Any]:
+def run_scenario(scenario: Scenario, page: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
     _open_gallery(page, base_url, timeout_ms, scenario.storage)
     if scenario.open_mobile_search:
         if scenario.width <= 480:
@@ -705,7 +668,7 @@ def _assert_hover_preview_media_requests(media_requests: list[str], expected_pat
 
 def run_hover_preview_scenario(page: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
     _open_gallery(page, base_url, timeout_ms, {**scenario_storage(), "viewerQuality": "original"})
-    cell_id = wait_for_visible_grid_cell_ids(page, 2, timeout_ms)[-1]
+    cell_id = wait_for_visible_grid_cell_ids(page, 2, timeout_ms, decoded=False)[-1]
     expected_path = path_from_cell_id(cell_id)
     wait_for_cell_thumb_ready(page, cell_id, timeout_ms)
     hotspot = page.locator(f"[id='{cell_id}'] .grid-item-preview-hotspot")
@@ -861,13 +824,6 @@ def run_mobile_drawer_theme_scenario(page: Any, base_url: str, timeout_ms: float
     return {"name": "mobile-drawer-theme-settings", "steps": [before, snapshot, after]}
 
 
-def layout_scenario_runner(scenario: Scenario) -> ScenarioRunner:
-    def runner(page: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
-        return run_scenario(page, base_url, scenario, timeout_ms)
-
-    return runner
-
-
 def browser_scenario_catalog() -> list[BrowserScenario]:
     return [
         *[
@@ -875,7 +831,7 @@ def browser_scenario_catalog() -> list[BrowserScenario]:
                 name=scenario.name,
                 width=scenario.width,
                 height=scenario.height,
-                runner=layout_scenario_runner(scenario),
+                runner=partial(run_scenario, scenario),
                 has_touch=scenario.has_touch,
             )
             for scenario in layout_scenario_catalog()
@@ -965,21 +921,13 @@ def finalize_evidence(evidence: dict[str, Any], started_at: float) -> None:
 
 def main() -> int:
     args = parse_args()
-    repo_root = Path(__file__).resolve().parents[1]
-    dataset_tmp: Path | None = None
-    dataset_dir = args.dataset_dir
-    if dataset_dir is None:
-        dataset_tmp = Path(tempfile.mkdtemp(prefix="lenslet-responsive-fixture-"))
-        dataset_dir = dataset_tmp
-        try:
-            build_fixture_dataset(dataset_dir)
-        except Exception:
-            if not args.keep_dataset:
-                shutil.rmtree(dataset_tmp, ignore_errors=True)
-            raise
+    with probe_dataset(args, "lenslet-responsive-fixture-", build_fixture_dataset) as dataset_dir:
+        return _run(args, dataset_dir)
 
+
+def _run(args: argparse.Namespace, dataset_dir: Path) -> int:
     port = choose_port(args.host, args.port)
-    base_url = f"{LOCAL_SERVER_SCHEME}://{args.host}:{port}"
+    base_url = server_base_url(args.host, port)
     started_at = time.time()
     evidence: dict[str, Any] = {
         "evidenceVersion": 2,
@@ -999,7 +947,7 @@ def main() -> int:
             host=args.host,
             port=port,
             extra_args=["--verbose"],
-            cwd=repo_root,
+            cwd=Path(__file__).resolve().parents[1],
             log_prefix="lenslet-responsive-server-",
         ) as server:
             evidence["baseUrl"] = server.base_url
@@ -1032,9 +980,6 @@ def main() -> int:
         finalize_evidence(evidence, started_at)
         write_json_evidence(args.output_json, evidence)
         raise SystemExit(1) from exc
-    finally:
-        if dataset_tmp is not None and not args.keep_dataset:
-            shutil.rmtree(dataset_tmp, ignore_errors=True)
 
     finalize_evidence(evidence, started_at)
     write_json_evidence(args.output_json, evidence)

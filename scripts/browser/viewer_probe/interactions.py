@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from scripts.browser.viewer_probe.config import DEFAULT_DRAGS, EDGE_DRAGS, ViewerProbeFailure
@@ -117,6 +118,14 @@ def zoom_viewer_with_pinch(page: Any) -> dict[str, Any]:
     return {"before": before, "after": read_viewer_state(page)}
 
 
+def _open_ready_viewer(page: Any, base_url: str, timeout_ms: float) -> str:
+    page.goto(base_url, wait_until="domcontentloaded")
+    wait_for_shell(page, timeout_ms)
+    opened_path, _ = open_first_viewer(page, timeout_ms)
+    wait_for_viewer_ready(page, opened_path, timeout_ms)
+    return opened_path
+
+
 def run_zoom_control_probe(page: Any, base_url: str, timeout_ms: float) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for name, zoom_fn in (
@@ -124,10 +133,7 @@ def run_zoom_control_probe(page: Any, base_url: str, timeout_ms: float) -> list[
         ("toolbar", zoom_viewer_with_toolbar),
         ("pinch", zoom_viewer_with_pinch),
     ):
-        page.goto(base_url, wait_until="domcontentloaded")
-        wait_for_shell(page, timeout_ms)
-        opened_path, _ = open_first_viewer(page, timeout_ms)
-        wait_for_viewer_ready(page, opened_path, timeout_ms)
+        opened_path = _open_ready_viewer(page, base_url, timeout_ms)
         pre_pan = drag_viewer_image(page, -90, 0)
         zoom = zoom_fn(page)
         results.append({
@@ -179,10 +185,7 @@ def drag_to_strict_edge(page: Any, dx: int, dy: int) -> list[dict[str, Any]]:
 def run_default_pan_probe(page: Any, base_url: str, timeout_ms: float) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for name, dx, dy in DEFAULT_DRAGS:
-        page.goto(base_url, wait_until="domcontentloaded")
-        wait_for_shell(page, timeout_ms)
-        opened_path, _ = open_first_viewer(page, timeout_ms)
-        wait_for_viewer_ready(page, opened_path, timeout_ms)
+        opened_path = _open_ready_viewer(page, base_url, timeout_ms)
         drag = drag_viewer_image(page, dx, dy)
         results.append({"name": name, "openedPath": opened_path, "drag": drag})
         close_viewer(page, timeout_ms)
@@ -192,10 +195,7 @@ def run_default_pan_probe(page: Any, base_url: str, timeout_ms: float) -> list[d
 def run_zoom_edge_probe(page: Any, base_url: str, timeout_ms: float) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for name, dx, dy in EDGE_DRAGS:
-        page.goto(base_url, wait_until="domcontentloaded")
-        wait_for_shell(page, timeout_ms)
-        opened_path, _ = open_first_viewer(page, timeout_ms)
-        wait_for_viewer_ready(page, opened_path, timeout_ms)
+        opened_path = _open_ready_viewer(page, base_url, timeout_ms)
         zoom = zoom_viewer_with_wheel(page)
         approach_drags = drag_to_strict_edge(page, dx, dy)
         before_additional = read_viewer_state(page)
@@ -274,63 +274,34 @@ def choose_zoom_slider_point(page: Any) -> dict[str, float]:
 
 
 def run_click_probe(page: Any, base_url: str, timeout_ms: float) -> dict[str, Any]:
-    results: dict[str, Any] = {}
-    for name, point_fn, click_count in (
-        ("singleClickImage", choose_image_point, 1),
-        ("singleClickBackground", choose_background_point, 1),
-        ("doubleClickImage", choose_image_point, 2),
-        ("doubleClickBackground", choose_background_point, 2),
-    ):
-        page.goto(base_url, wait_until="domcontentloaded")
-        wait_for_shell(page, timeout_ms)
-        opened_path, _ = open_first_viewer(page, timeout_ms)
-        wait_for_viewer_ready(page, opened_path, timeout_ms)
-        point = point_fn(page)
-        if click_count == 1:
-            page.mouse.click(point["x"], point["y"])
-        else:
-            page.mouse.dblclick(point["x"], point["y"])
+    def check(
+        choose_point: Callable[[Any], dict[str, float]],
+        click: Callable[[float, float], None],
+        *,
+        after_drag: bool = False,
+    ) -> dict[str, Any]:
+        opened_path = _open_ready_viewer(page, base_url, timeout_ms)
+        drag = drag_viewer_image(page, 90, 0) if after_drag else None
+        point = choose_point(page)
+        click(point["x"], point["y"])
         closed = wait_for_viewer_closed(page, 900)
-        results[name] = {
-            "openedPath": opened_path,
-            "point": point,
-            "closed": closed,
-        }
         if not closed:
             close_viewer(page, timeout_ms)
+        return {
+            "openedPath": opened_path,
+            "point": point,
+            **({"drag": drag} if after_drag else {}),
+            "closed": closed,
+        }
 
-    page.goto(base_url, wait_until="domcontentloaded")
-    wait_for_shell(page, timeout_ms)
-    opened_path, _ = open_first_viewer(page, timeout_ms)
-    wait_for_viewer_ready(page, opened_path, timeout_ms)
-    drag = drag_viewer_image(page, 90, 0)
-    point = choose_image_point(page)
-    page.mouse.dblclick(point["x"], point["y"])
-    closed = wait_for_viewer_closed(page, 900)
-    results["doubleClickAfterDrag"] = {
-        "openedPath": opened_path,
-        "point": point,
-        "drag": drag,
-        "closed": closed,
+    return {
+        "singleClickImage": check(choose_image_point, page.mouse.click),
+        "singleClickBackground": check(choose_background_point, page.mouse.click),
+        "doubleClickImage": check(choose_image_point, page.mouse.dblclick),
+        "doubleClickBackground": check(choose_background_point, page.mouse.dblclick),
+        "doubleClickAfterDrag": check(choose_image_point, page.mouse.dblclick, after_drag=True),
+        "doubleClickToolbarZoom": check(choose_zoom_slider_point, page.mouse.dblclick),
     }
-    if not closed:
-        close_viewer(page, timeout_ms)
-
-    page.goto(base_url, wait_until="domcontentloaded")
-    wait_for_shell(page, timeout_ms)
-    opened_path, _ = open_first_viewer(page, timeout_ms)
-    wait_for_viewer_ready(page, opened_path, timeout_ms)
-    point = choose_zoom_slider_point(page)
-    page.mouse.dblclick(point["x"], point["y"])
-    closed = wait_for_viewer_closed(page, 900)
-    results["doubleClickToolbarZoom"] = {
-        "openedPath": opened_path,
-        "point": point,
-        "closed": closed,
-    }
-    if not closed:
-        close_viewer(page, timeout_ms)
-    return results
 
 
 def run_interactions_probe(context: Any, base_url: str, *, timeout_ms: float) -> dict[str, Any]:

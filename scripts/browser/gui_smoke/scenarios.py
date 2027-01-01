@@ -9,7 +9,12 @@ from urllib.parse import quote, unquote
 from zipfile import ZipFile
 
 from scripts.smoke_harness import SmokeFailure
-from scripts.browser.waits import wait_for_grid_selection_count, wait_for_ui_settled
+from scripts.browser.waits import (
+    visible_grid_cell_ids,
+    wait_for_grid_selection_count,
+    wait_for_ui_settled,
+    wait_for_visible_grid_cell_ids,
+)
 from scripts.browser.gui_smoke.inspector import (
     assert_inspector_separator_position,
     assert_metadata_columns,
@@ -92,42 +97,9 @@ class SmokeResult(
     inspector_compare_over_cap_message: str
 
 
-def visible_grid_cell_ids(page: Page) -> list[str]:
-    # Captions and overscanned rows behind the toolbar are not visible photos.
-    raw = page.evaluate(
-        """() => {
-          const grid = document.querySelector('[role="grid"][aria-label="Gallery"]')
-          if (!grid) return []
-          const clip = grid.getBoundingClientRect()
-          const cells = Array.from(grid.querySelectorAll('[role="gridcell"][id^="cell-"]'))
-            .map(el => ({id: el.id, rect: el.querySelector('.gallery-media')?.getBoundingClientRect()}))
-            .filter(({rect}) => rect && rect.bottom - clip.top >= 1 && clip.bottom - rect.top >= 1 &&
-              rect.right > clip.left && rect.left < clip.right)
-          cells.sort((a, b) => (a.rect.top - b.rect.top) || (a.rect.left - b.rect.left))
-          return cells.map(entry => entry.id)
-        }"""
-    )
-    if not isinstance(raw, list):
-        raise SmokeFailure("Failed to evaluate visible grid cells.")
-    return [cell for cell in raw if isinstance(cell, str) and cell.startswith("cell-")]
-
-
 def paths_from_cell_ids(cell_ids: list[str]) -> list[str]:
     paths = (unquote(cell.removeprefix("cell-")) for cell in cell_ids)
     return [path if path.startswith("/") else f"/{path}" for path in paths]
-
-
-def wait_for_visible_grid_cell_ids(page: Page, minimum_count: int, timeout_ms: float) -> list[str]:
-    deadline = time.monotonic() + (timeout_ms / 1000.0)
-    latest_ids: list[str] = []
-    while time.monotonic() < deadline:
-        latest_ids = visible_grid_cell_ids(page)
-        if len(latest_ids) >= minimum_count:
-            return latest_ids
-        page.wait_for_timeout(120)
-    raise SmokeFailure(
-        f"Timed out waiting for {minimum_count} visible gallery grid cells. Last visible ids: {latest_ids!r}"
-    )
 
 
 def wait_for_visible_grid_paths(
@@ -369,7 +341,7 @@ def run_anchor_and_search_scenario(
 
 
 def select_first_visible_grid_cell(page: Page, timeout_ms: float) -> str:
-    cell_ids = wait_for_visible_grid_cell_ids(page, minimum_count=1, timeout_ms=timeout_ms)
+    cell_ids = wait_for_visible_grid_cell_ids(page, minimum_count=1, timeout_ms=timeout_ms, decoded=True)
     first_cell_id = cell_ids[0]
     page.locator(f"[id='{first_cell_id}']").first.click()
     return first_cell_id
@@ -404,7 +376,7 @@ def wait_for_grid_cell_restored_to_path(page: Page, path: str, timeout_ms: float
 
 
 def run_viewer_restore_scenario(page: Page, timeout_ms: float) -> ViewerRestoreScenarioResult:
-    visible_paths = wait_for_visible_grid_paths(page, minimum_count=4, timeout_ms=timeout_ms)
+    visible_paths = paths_from_cell_ids(wait_for_visible_grid_cell_ids(page, 4, timeout_ms, decoded=True))
     open_path = visible_paths[1]
     navigated_path = visible_paths[2]
     page.locator(f"[id='{grid_cell_id_for_path(open_path)}']").first.dblclick()
@@ -934,11 +906,11 @@ def run_derived_metric_workflow(page: Page, timeout_ms: float) -> DerivedMetricS
 
 def run_compare_export_scenario(page: Page, timeout_ms: float) -> None:
     set_right_panel_open(page, open_state=False, timeout_ms=10_000)
-    visible_cell_ids = wait_for_visible_grid_cell_ids(page, minimum_count=2, timeout_ms=timeout_ms)
+    visible_cell_ids = wait_for_visible_grid_cell_ids(page, minimum_count=2, timeout_ms=timeout_ms, decoded=True)
     first_cell_id = visible_cell_ids[0]
     page.locator(f"[id='{first_cell_id}']").first.click()
 
-    visible_cell_ids = wait_for_visible_grid_cell_ids(page, minimum_count=2, timeout_ms=timeout_ms)
+    visible_cell_ids = wait_for_visible_grid_cell_ids(page, minimum_count=2, timeout_ms=timeout_ms, decoded=True)
     second_cell_id = next((cell_id for cell_id in visible_cell_ids if cell_id != first_cell_id), None)
     if second_cell_id is None:
         raise SmokeFailure(
@@ -957,7 +929,7 @@ def run_compare_export_scenario(page: Page, timeout_ms: float) -> None:
     # A different photo's commands must leave the ordered comparison intact.
     # Scrolling an action button into view can change the first mounted
     # cell. Check focus on the same photo that actually opened the menu.
-    visible = wait_for_visible_grid_cell_ids(page, minimum_count=3, timeout_ms=timeout_ms)
+    visible = wait_for_visible_grid_cell_ids(page, minimum_count=3, timeout_ms=timeout_ms, decoded=True)
     other_id = next(cell_id for cell_id in visible if cell_id not in {first_cell_id, second_cell_id})
     other = page.locator(f"[id='{other_id}'][aria-selected=false]").get_by_role("button", name="Open actions for")
     other.click()
@@ -1009,7 +981,7 @@ def run_compare_export_scenario(page: Page, timeout_ms: float) -> None:
 
 def run_metadata_compare_cap_scenario(page: Page, timeout_ms: float) -> str:
     set_right_panel_open(page, open_state=False, timeout_ms=10_000)
-    over_cap_cell_ids = wait_for_visible_grid_cell_ids(page, minimum_count=7, timeout_ms=timeout_ms)
+    over_cap_cell_ids = wait_for_visible_grid_cell_ids(page, minimum_count=7, timeout_ms=timeout_ms, decoded=True)
     page.locator(f"[id='{over_cap_cell_ids[0]}']").first.click()
     wait_for_grid_selection_count(page, 1, 5_000)
     page.keyboard.down("Control")

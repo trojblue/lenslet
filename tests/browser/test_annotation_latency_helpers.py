@@ -29,7 +29,10 @@ def test_filtered_gallery_url_carries_required_four_filter_scenario() -> None:
 
 
 def _start_request(evidence: BrowserRequestEvidence, endpoint: str) -> SimpleNamespace:
-    request = SimpleNamespace(url=f"http://test/folders/{endpoint}", method="POST")
+    request = SimpleNamespace(
+        url=f"http://test/folders/{endpoint}", method="POST",
+        headers={"x-lenslet-client-session": f"page-{endpoint}"},
+    )
     evidence.on_request(request)
     return request
 
@@ -52,6 +55,7 @@ def test_request_evidence_separates_mutation_window_counts_and_bytes() -> None:
 
     summary = evidence.phase_summary("mutation")
 
+    assert evidence.query_owners == {"page-query"}
     assert summary["query_requests"] == 2
     assert summary["facet_requests"] == 1
     assert summary["query_response_bytes"] == 123

@@ -485,7 +485,7 @@ _WATCH_VIEWER_RETURN = """path => {
       else if (document.querySelector('.grid-top-rail')?.textContent.includes('Retry')) check.failed++;
       else if (!viewer) check.checking++;
     } else if (!selected.length && check.failed && !panel.dataset.inspectorPresentedPath &&
-        values.length === 2 && values.every(value => value === 'No selection')) {
+        values.length === 2 && values.every(value => value === 'No image selected')) {
       check.cleared++;
     } else {
       check.failure = {selected, values, inspector: panel.dataset.inspectorPresentedPath};

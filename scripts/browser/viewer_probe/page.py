@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import json
-import time
+from functools import partial
 from typing import Any
 from urllib.parse import unquote
 
-from scripts.browser.gui_jitter.shared import wait_for_selectable_cell
+from scripts.browser import waits
 from scripts.browser.viewer_probe.config import ViewerProbeFailure
 
-MS_PER_SECOND = 1000.0
 VIEWER_DIALOG_SELECTOR = '[role="dialog"][aria-label="Image viewer"]'
 
 
@@ -46,36 +45,7 @@ def wait_for_shell(page: Any, timeout_ms: float) -> None:
     wait_for_visible_grid_cell_ids(page, 1, timeout_ms)
 
 
-def visible_grid_cell_ids(page: Any) -> list[str]:
-    raw = page.evaluate(
-        """() => {
-          const cells = Array.from(document.querySelectorAll('[role="gridcell"][id^="cell-"]'))
-            .map((el) => {
-              const rect = el.getBoundingClientRect();
-              return { id: el.id, top: rect.top, left: rect.left, bottom: rect.bottom, right: rect.right };
-            })
-            .filter((entry) => entry.id && entry.bottom > 0 && entry.right > 0 &&
-              entry.top < window.innerHeight && entry.left < window.innerWidth);
-          cells.sort((a, b) => (a.top - b.top) || (a.left - b.left));
-          return cells.map((entry) => entry.id);
-        }"""
-    )
-    if not isinstance(raw, list):
-        raise ViewerProbeFailure("Failed to read visible grid cells.")
-    return [item for item in raw if isinstance(item, str) and item.startswith("cell-")]
-
-
-def wait_for_visible_grid_cell_ids(page: Any, minimum_count: int, timeout_ms: float) -> list[str]:
-    deadline = time.monotonic() + (timeout_ms / MS_PER_SECOND)
-    latest: list[str] = []
-    while time.monotonic() < deadline:
-        latest = visible_grid_cell_ids(page)
-        if len(latest) >= minimum_count:
-            return latest
-        page.wait_for_timeout(120)
-    raise ViewerProbeFailure(
-        f"Timed out waiting for {minimum_count} visible grid cells. Last visible ids: {latest!r}."
-    )
+wait_for_visible_grid_cell_ids = partial(waits.wait_for_visible_grid_cell_ids, decoded=True, failure=ViewerProbeFailure)
 
 
 def path_from_cell_id(cell_id: str) -> str:
@@ -87,7 +57,6 @@ def path_from_cell_id(cell_id: str) -> str:
 def open_first_viewer(page: Any, timeout_ms: float, *, wait_for_dialog: bool = True) -> tuple[str, str]:
     first_cell_id = wait_for_visible_grid_cell_ids(page, 1, timeout_ms)[0]
     cell = page.locator(f"[id='{first_cell_id}']")
-    wait_for_selectable_cell(cell)
     cell.dblclick(timeout=timeout_ms)
     if wait_for_dialog:
         dialog = page.locator(VIEWER_DIALOG_SELECTOR)
@@ -182,16 +151,6 @@ def wait_for_viewer_closed(page: Any, timeout_ms: float) -> bool:
 def read_viewer_state(page: Any) -> dict[str, Any]:
     return page.evaluate(
         """() => {
-          const rectPayload = (rect) => ({
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            left: rect.left,
-            right: rect.right,
-            top: rect.top,
-            bottom: rect.bottom,
-          });
           const dialog = document.querySelector('[role="dialog"][aria-label="Image viewer"]');
           const image = dialog?.querySelector('img[data-viewer-image="full"]');
           if (!(dialog instanceof HTMLElement) || !(image instanceof HTMLImageElement)) {
@@ -252,8 +211,8 @@ def read_viewer_state(page: Any) -> dict[str, Any]:
               x: axisBounds(dialogRect.width, imageRect.width),
               y: axisBounds(dialogRect.height, imageRect.height),
             },
-            dialogRect: rectPayload(dialogRect),
-            imageRect: rectPayload(imageRect),
+            dialogRect: dialogRect.toJSON(),
+            imageRect: imageRect.toJSON(),
           };
         }"""
     )

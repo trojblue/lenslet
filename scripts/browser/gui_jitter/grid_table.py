@@ -10,7 +10,7 @@ from scripts.browser.gui_jitter.grid_dom import (
     select_sort_option,
     visible_grid_paths,
 )
-from scripts.browser.gui_jitter.grid_filters import exercise_filter_chips, exercise_page_retry
+from scripts.browser.gui_jitter.grid_filters import exercise_filter_chips, exercise_page_retry, exercise_rating_scale
 from scripts.browser.gui_jitter.grid_media_window import exercise_anchor_refill, exercise_grid_media_window
 from scripts.browser.gui_jitter.grid_order import exercise_grid_order
 from scripts.browser.gui_jitter.grid_resize import exercise_picker_resize
@@ -259,6 +259,9 @@ def exercise_paginated_gallery(
     checks: dict[str, Any] = {}
     # Run before other checks rate photos in the generated table.
     if generated_fixture:
+        with browser.new_page(viewport={"width": 1366, "height": 768}) as visit:
+            visit.set_default_timeout(timeout_ms)
+            checks["rating_scale"] = exercise_rating_scale(visit, base_url)
         for direction in ("previous", "next"):
             with browser.new_page(viewport={"width": 960, "height": 590}) as visit:
                 visit.set_default_timeout(timeout_ms)

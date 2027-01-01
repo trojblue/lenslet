@@ -6,9 +6,10 @@ from __future__ import annotations
 import argparse
 import copy
 import json
-import shutil
 import sys
-import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from typing import Any
 if __name__ == "__main__" and not __package__:
     raise SystemExit("Run from the repository root with: python -m scripts.browser.gui_smoke.acceptance")
 
+from scripts.browser.harness import add_probe_arguments, fixture_directory, probe_dataset, write_summary
 from scripts.browser.gui_smoke.fixtures import (
     build_backend_browse_filter_table_fixture,
     build_derived_metric_table_fixture,
@@ -38,66 +40,18 @@ from scripts.smoke_harness import (
     read_log_tail,
     running_lenslet_server,
     wait_for_health,
-    write_json_evidence,
 )
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run Lenslet browser acceptance smoke checks.")
-    parser.add_argument("--host", default="127.0.0.1", help="Host to bind the Lenslet server (default: 127.0.0.1).")
-    parser.add_argument("--port", type=int, default=7070, help="Preferred port (default: 7070).")
-    parser.add_argument(
-        "--dataset-dir",
-        type=Path,
-        default=None,
-        help="Optional existing dataset directory. If omitted, a temporary fixture dataset is generated.",
-    )
-    parser.add_argument(
-        "--keep-dataset",
-        action="store_true",
-        help="Keep generated temporary dataset after completion.",
-    )
-    parser.add_argument(
-        "--server-timeout-seconds",
-        type=float,
-        default=60.0,
-        help="Timeout for initial /health availability (default: 60).",
-    )
-    parser.add_argument(
-        "--browser-timeout-ms",
-        type=float,
-        default=45_000,
-        help="Playwright default timeout in milliseconds (default: 45000).",
-    )
-    parser.add_argument(
-        "--output-json",
-        type=Path,
-        default=None,
-        help="Optional path for machine-readable smoke summary JSON.",
-    )
+    add_probe_arguments(parser, browser_timeout_ms=45_000)
     parser.add_argument(
         "--strict-reentry-anchor",
         action="store_true",
         help="Fail if re-entry top-anchor is not an exact path match.",
     )
     return parser.parse_args()
-
-
-def resolve_dataset(args: argparse.Namespace) -> tuple[Path, bool]:
-    if args.dataset_dir is not None:
-        dataset_dir = args.dataset_dir.resolve()
-        if not dataset_dir.exists():
-            raise SystemExit(f"Dataset directory does not exist: {dataset_dir}")
-        return dataset_dir, False
-
-    dataset_dir = Path(tempfile.mkdtemp(prefix="lenslet-gui-smoke-")).resolve()
-    try:
-        build_fixture_dataset(dataset_dir)
-    except Exception:
-        if not args.keep_dataset:
-            shutil.rmtree(dataset_dir, ignore_errors=True)
-        raise
-    return dataset_dir, not args.keep_dataset
 
 
 def parse_iso8601_timestamp(raw: Any) -> datetime | None:
@@ -209,134 +163,89 @@ def build_summary(
     }
 
 
-def write_output(path: Path | None, summary: dict[str, Any]) -> None:
-    if path is None:
-        return
-    write_json_evidence(path, summary, sort_keys=False)
+@dataclass
+class _SmokeServer:
+    base_url: str
+    log_path: Path
+    initial_health: dict[str, Any]
+    final_health: dict[str, Any] = field(default_factory=dict)
 
 
 def main() -> int:
     args = parse_args()
-    dataset_dir, cleanup_dir = resolve_dataset(args)
-    backend_filter_dataset_dir = Path(tempfile.mkdtemp(prefix="lenslet-backend-filter-smoke-")).resolve()
-    derived_dataset_dir = Path(tempfile.mkdtemp(prefix="lenslet-derived-metric-smoke-")).resolve()
-    inspector_dataset_dir = Path(tempfile.mkdtemp(prefix="lenslet-inspector-smoke-")).resolve()
+    with (
+        probe_dataset(args, "lenslet-gui-smoke-", build_fixture_dataset) as dataset_dir,
+        fixture_directory("lenslet-backend-filter-smoke-") as backend_dir,
+        fixture_directory("lenslet-derived-metric-smoke-") as derived_dir,
+        fixture_directory("lenslet-inspector-smoke-") as inspector_dir,
+    ):
+        return _run(args, dataset_dir, backend_dir, derived_dir, inspector_dir)
+
+
+def _run(
+    args: argparse.Namespace, dataset_dir: Path, backend_dir: Path, derived_dir: Path, inspector_dir: Path,
+) -> int:
     log_path: Path | None = None
 
-    try:
-        backend_filter_table_path = build_backend_browse_filter_table_fixture(backend_filter_dataset_dir)
-        backend_filter_target_paths = [
-            "/backend-query/target_1004.jpg",
-            "/backend-query/target_1005.jpg",
-        ]
-        derived_table_path = build_derived_metric_table_fixture(derived_dataset_dir)
-        build_inspector_fixture_dataset(inspector_dataset_dir)
-        port = choose_port(args.host, args.port)
-
+    @contextmanager
+    def serve(source: Path, name: str, *, table: bool = False) -> Iterator[_SmokeServer]:
+        nonlocal log_path
+        options = ["--source-column", "image_path", "--no-cache-dimensions"] if table else []
         with running_lenslet_server(
-            dataset_dir,
+            source,
             host=args.host,
-            port=port,
-            extra_args=["--verbose"],
+            port=choose_port(args.host, args.port),
+            extra_args=[*options, "--verbose"],
             cwd=Path(__file__).resolve().parents[1],
-            log_prefix="lenslet-gui-smoke-server-",
+            log_prefix=f"lenslet-{name}-smoke-server-",
         ) as server:
             log_path = server.log_path
-            initial_health = wait_for_health(server.base_url, args.server_timeout_seconds)
+            initial = wait_for_health(server.base_url, args.server_timeout_seconds)
             if server.process.poll() is not None:
                 raise SmokeFailure(f"Lenslet exited unexpectedly with code {server.process.returncode}.")
+            run = _SmokeServer(server.base_url, server.log_path, initial)
+            yield run
+            run.final_health = wait_for_health(server.base_url, args.server_timeout_seconds)
 
-            result = run_browser_checks(server.base_url, args.browser_timeout_ms, args.strict_reentry_anchor)
-            final_health = wait_for_health(server.base_url, args.server_timeout_seconds)
+    try:
+        backend_table = build_backend_browse_filter_table_fixture(backend_dir)
+        derived_table = build_derived_metric_table_fixture(derived_dir)
+        build_inspector_fixture_dataset(inspector_dir)
 
-        backend_filter_port = choose_port(args.host, args.port)
-
-        inspector_port = choose_port(args.host, args.port)
-        with running_lenslet_server(
-            inspector_dataset_dir,
-            host=args.host,
-            port=inspector_port,
-            extra_args=["--verbose"],
-            cwd=Path(__file__).resolve().parents[1],
-            log_prefix="lenslet-inspector-smoke-server-",
-        ) as inspector_server:
-            log_path = inspector_server.log_path
-            _inspector_initial_health = wait_for_health(
-                inspector_server.base_url,
-                args.server_timeout_seconds,
-            )
-            if inspector_server.process.poll() is not None:
-                raise SmokeFailure(f"Lenslet exited unexpectedly with code {inspector_server.process.returncode}.")
+        with serve(dataset_dir, "gui") as gallery:
+            result = run_browser_checks(gallery.base_url, args.browser_timeout_ms, args.strict_reentry_anchor)
+        with serve(inspector_dir, "inspector") as inspector:
             inspector_result = run_inspector_probe(
-                inspector_server.base_url,
-                max_delta_px=1.0,
-                browser_timeout_ms=args.browser_timeout_ms,
+                inspector.base_url, max_delta_px=1.0, browser_timeout_ms=args.browser_timeout_ms,
             )
-            _inspector_final_health = wait_for_health(
-                inspector_server.base_url,
-                args.server_timeout_seconds,
-            )
-
-        with running_lenslet_server(
-            backend_filter_table_path,
-            host=args.host,
-            port=backend_filter_port,
-            extra_args=["--source-column", "image_path", "--no-cache-dimensions", "--verbose"],
-            cwd=Path(__file__).resolve().parents[1],
-            log_prefix="lenslet-backend-filter-smoke-server-",
-        ) as backend_filter_server:
-            log_path = backend_filter_server.log_path
-            _backend_filter_initial_health = wait_for_health(
-                backend_filter_server.base_url,
-                args.server_timeout_seconds,
-            )
-            if backend_filter_server.process.poll() is not None:
-                raise SmokeFailure(f"Lenslet exited unexpectedly with code {backend_filter_server.process.returncode}.")
-            backend_filter_result = run_backend_browse_filter_checks(
-                backend_filter_server.base_url,
+        with serve(backend_table, "backend-filter", table=True) as backend:
+            backend_result = run_backend_browse_filter_checks(
+                backend.base_url,
                 args.browser_timeout_ms,
                 categorical_key="source_column",
                 categorical_value="v0603_ema14k_image_url",
-                expected_paths=backend_filter_target_paths,
+                expected_paths=["/backend-query/target_1004.jpg", "/backend-query/target_1005.jpg"],
             )
-            _backend_filter_final_health = wait_for_health(
-                backend_filter_server.base_url,
-                args.server_timeout_seconds,
-            )
+        with serve(derived_table, "derived-metric", table=True) as derived:
+            derived_result = run_derived_metric_checks(derived.base_url, args.browser_timeout_ms)
 
-        derived_port = choose_port(args.host, args.port)
-        with running_lenslet_server(
-            derived_table_path,
-            host=args.host,
-            port=derived_port,
-            extra_args=["--source-column", "image_path", "--no-cache-dimensions", "--verbose"],
-            cwd=Path(__file__).resolve().parents[1],
-            log_prefix="lenslet-derived-metric-smoke-server-",
-        ) as derived_server:
-            log_path = derived_server.log_path
-            _derived_initial_health = wait_for_health(derived_server.base_url, args.server_timeout_seconds)
-            if derived_server.process.poll() is not None:
-                raise SmokeFailure(f"Lenslet exited unexpectedly with code {derived_server.process.returncode}.")
-            derived_metric_result = run_derived_metric_checks(derived_server.base_url, args.browser_timeout_ms)
-            _derived_final_health = wait_for_health(derived_server.base_url, args.server_timeout_seconds)
-
-            summary = build_summary(
-                base_url=server.base_url,
-                dataset_dir=dataset_dir,
-                server_log=server.log_path,
-                initial_health=initial_health,
-                final_health=final_health,
-                result=result,
-                backend_filter_result=backend_filter_result,
-                backend_filter_server_log=backend_filter_server.log_path,
-                derived_metric_result=derived_metric_result,
-                derived_metric_server_log=derived_server.log_path,
-                inspector_result=inspector_result,
-                inspector_server_log=inspector_server.log_path,
-            )
-            print(json.dumps(summary, indent=2))
-            write_output(args.output_json, summary)
-            return 0
+        summary = build_summary(
+            base_url=gallery.base_url,
+            dataset_dir=dataset_dir,
+            server_log=gallery.log_path,
+            initial_health=gallery.initial_health,
+            final_health=gallery.final_health,
+            result=result,
+            backend_filter_result=backend_result,
+            backend_filter_server_log=backend.log_path,
+            derived_metric_result=derived_result,
+            derived_metric_server_log=derived.log_path,
+            inspector_result=inspector_result,
+            inspector_server_log=inspector.log_path,
+        )
+        print(json.dumps(summary, indent=2))
+        write_summary(args.output_json, summary)
+        return 0
     except Exception as exc:
         tail = read_log_tail(log_path) if log_path is not None else "<unavailable>"
         failure_summary = {
@@ -348,16 +257,10 @@ def main() -> int:
         if isinstance(evidence, dict):
             failure_summary["checks"] = evidence
         print(json.dumps(failure_summary, indent=2), file=sys.stderr)
-        write_output(args.output_json, failure_summary)
+        write_summary(args.output_json, failure_summary)
         print(f"[gui-smoke] FAILED: {exc}", file=sys.stderr)
         print(f"[gui-smoke] Server log tail ({log_path}):\n{tail}", file=sys.stderr)
         return 1
-    finally:
-        if cleanup_dir and dataset_dir is not None:
-            shutil.rmtree(dataset_dir, ignore_errors=True)
-        shutil.rmtree(backend_filter_dataset_dir, ignore_errors=True)
-        shutil.rmtree(derived_dataset_dir, ignore_errors=True)
-        shutil.rmtree(inspector_dataset_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

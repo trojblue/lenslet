@@ -46,14 +46,16 @@ def viewer_image_like_failures(name: str, scenario: dict[str, Any], opened_path:
 
     failures: list[str] = []
     for frame in samples:
-        if isinstance(frame, dict):
-            failures.extend(_frame_image_like_failures(
-                name,
-                frame,
-                opened_path,
-                scenario.get("navigation"),
-                bool(scenario.get("reducedMotion")),
-            ))
+        if not isinstance(frame, dict):
+            failures.append(f"viewer:{name}: malformed frame")
+            continue
+        failures.extend(_frame_image_like_failures(
+            name,
+            frame,
+            opened_path,
+            scenario.get("navigation"),
+            bool(scenario.get("reducedMotion")),
+        ))
     return failures
 
 
@@ -246,8 +248,16 @@ def _visible_image_failures(
         allowed_paths.add(navigation.get("from"))
     if len(visible_images) > 1:
         return [f"viewer:{name}: frame {frame_id}: multiple viewer images were visible"]
+    if not visible_images and frame.get("loadingState") == "ready":
+        return [f"viewer:{name}: frame {frame_id}: ready state painted no image"]
     failures: list[str] = []
     for image in visible_images:
+        if isinstance(image, dict):
+            path = image.get("currentPath")
+            if frame.get("presentedPath", path) != path:
+                failures.append(f"viewer:{name}: frame {frame_id}: presented path did not match visible image")
+            if frame.get("loadingState") == "ready" and frame.get("currentPath", path) != path:
+                failures.append(f"viewer:{name}: frame {frame_id}: ready path did not match visible image")
         failures.extend(_visible_image_payload_failures(
             name, image, allowed_paths, frame_id, navigation, reduced_motion,
         ))

@@ -20,6 +20,7 @@ from scripts.browser.viewer_probe.page import (
     wait_for_viewer_ready,
     wait_for_visible_grid_cell_ids,
 )
+from scripts.browser.waits import wait_for_animation_frames
 
 try:
     from playwright.sync_api import Error as PlaywrightError
@@ -76,17 +77,6 @@ def install_viewer_open_sampler(page: Any, config: ViewerOpenProbeConfig) -> Non
     # Start at the input event so those frames and their elapsed time count.
     page.evaluate(
         """({ frames, intervalMs }) => {
-          const sleep = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
-          const rectPayload = (rect) => ({
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            left: rect.left,
-            right: rect.right,
-            top: rect.top,
-            bottom: rect.bottom,
-          });
           const describeElement = (el) => {
             if (!(el instanceof HTMLElement)) return null;
             const rect = el.getBoundingClientRect();
@@ -103,7 +93,7 @@ def install_viewer_open_sampler(page: Any, config: ViewerOpenProbeConfig) -> Non
               pointerEvents: style.pointerEvents,
               transitionDuration: style.transitionDuration,
               transitionProperty: style.transitionProperty,
-              rect: rectPayload(rect),
+              rect: rect.toJSON(),
             };
           };
           const elementPayloadVisible = (payload) => (
@@ -146,6 +136,7 @@ def install_viewer_open_sampler(page: Any, config: ViewerOpenProbeConfig) -> Non
             return {
               tag: el.tagName,
               token: imageToken(el),
+              rendered: el.checkVisibility({opacityProperty: true, visibilityProperty: true}),
               alt: el.getAttribute('alt'),
               viewerImage: el.getAttribute('data-viewer-image'),
               src: el.currentSrc || el.src || null,
@@ -161,7 +152,7 @@ def install_viewer_open_sampler(page: Any, config: ViewerOpenProbeConfig) -> Non
               transform: style.transform,
               transitionDuration: style.transitionDuration,
               transitionProperty: style.transitionProperty,
-              rect: rectPayload(rect),
+              rect: rect.toJSON(),
             };
           };
           const backgroundPayloads = (dialog) => {
@@ -177,7 +168,7 @@ def install_viewer_open_sampler(page: Any, config: ViewerOpenProbeConfig) -> Non
                 className: typeof el.className === 'string' ? el.className : null,
                 backgroundImage: style.backgroundImage.slice(0, 120),
                 opacity: Number(style.opacity || '0'),
-                rect: rectPayload(rect),
+                rect: rect.toJSON(),
               }];
             });
           };
@@ -188,13 +179,7 @@ def install_viewer_open_sampler(page: Any, config: ViewerOpenProbeConfig) -> Non
               ? Array.from(dialog.querySelectorAll('img')).map(imagePayload).filter(Boolean)
               : [];
             const neutralLoader = describeElement(dialog?.querySelector('[data-viewer-loader="neutral"]'));
-            const visibleImages = images.filter((image) => (
-              image.display !== 'none'
-              && image.visibility !== 'hidden'
-              && image.opacity > 0.01
-              && image.rect.width > 0
-              && image.rect.height > 0
-            ));
+            const visibleImages = images.filter(image => image.rendered && elementPayloadVisible(image));
             const canvases = dialog
               ? Array.from(dialog.querySelectorAll('canvas')).map(describeElement).filter(Boolean)
               : [];
@@ -211,14 +196,15 @@ def install_viewer_open_sampler(page: Any, config: ViewerOpenProbeConfig) -> Non
               dialog: describeElement(dialog),
               dialogCount: document.querySelectorAll('[role="dialog"][aria-label="Image viewer"]').length,
               currentPath: dialog instanceof HTMLElement ? dialog.getAttribute('data-current-path') : null,
+              presentedPath: dialog?.getAttribute('data-presented-path') || null,
               loadingState: dialog instanceof HTMLElement
                 ? dialog.getAttribute('data-viewer-loading-state')
                 : null,
               neutralLoader,
               neutralLoaderVisible: elementPayloadVisible(neutralLoader),
               fallback,
-              thumb: imagePayload(dialog?.querySelector('img[alt="thumb"]')),
-              viewer: imagePayload(dialog?.querySelector('img[data-viewer-image="full"]')),
+              thumb: images.find(image => image.alt === 'thumb') ?? null,
+              viewer: images.find(image => image.viewerImage === 'full') ?? null,
               images,
               visibleImageCount: visibleImages.length,
               visibleImages,
@@ -230,22 +216,34 @@ def install_viewer_open_sampler(page: Any, config: ViewerOpenProbeConfig) -> Non
               },
             };
           };
-          let generation = 0;
-          async function sample(startedAt, current) {
-            const samples = [];
-            await new Promise(resolve => requestAnimationFrame(resolve));
-            for (let frame = 0; frame < frames && current === generation; frame += 1) {
-              samples.push(read(frame, startedAt));
-              if (frame !== frames - 1) await sleep(intervalMs);
-            }
+          // Keep every paint opportunity in a burst. Only the loader clock
+          // and minimum observation window restart on the next arrow.
+          let trace;
+          const start = event => {
+            const startedAt = performance.now();
+            const samples = event.type === 'keydown' && trace?.kind === 'keydown' ? trace.samples : [];
+            const first = samples.length;
+            const current = {kind: event.type, samples};
+            trace = current;
+            const record = () => {
+              if (trace !== current) return;
+              const frame = read(samples.length, startedAt);
+              samples.push(frame);
+              current.enough = samples.length - first >= frames &&
+                frame.elapsedMs - samples[first].elapsedMs >= (frames - 1) * intervalMs;
+              requestAnimationFrame(record);
+            };
+            requestAnimationFrame(record);
+          };
+          window.lensletViewerSamples = () => {
+            if (!trace?.enough) return false;
+            const {samples} = trace;
+            trace = null;
             return samples;
-          }
-          const start = () => {
-            window.lensletViewerSamples = sample(performance.now(), ++generation);
           };
           window.addEventListener('dblclick', start, true);
           window.addEventListener('keydown', event => {
-            if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') start();
+            if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') start(event);
           }, true);
         }""",
         {"frames": config.frames, "intervalMs": config.interval_ms},
@@ -253,16 +251,19 @@ def install_viewer_open_sampler(page: Any, config: ViewerOpenProbeConfig) -> Non
 
 
 def collect_viewer_open_samples(
-    page: Any,
-    *,
-    name: str,
-    frames: int,
-    interval_ms: int,
+    page: Any, name: str, config: ViewerOpenProbeConfig,
 ) -> dict[str, Any]:
-    samples = page.evaluate("() => window.lensletViewerSamples")
-    if not isinstance(samples, list) or len(samples) != frames:
+    # Readiness can arrive between paints after the minimum recording window.
+    # Include the first ready or error frame before retiring the recording.
+    wait_for_animation_frames(page, config.timeout_ms, frames=1)
+    handle = page.wait_for_function("() => window.lensletViewerSamples()", timeout=config.timeout_ms)
+    try:
+        samples = handle.json_value()
+    finally:
+        handle.dispose()
+    if not isinstance(samples, list) or len(samples) < config.frames:
         raise ViewerProbeFailure(f"Missing Viewer samples after {name}.")
-    return {"name": name, "frames": frames, "intervalMs": interval_ms, "samples": samples}
+    return {"name": name, "frames": len(samples), "intervalMs": config.interval_ms, "samples": samples}
 
 
 def install_file_delay_route(page: Any, delayed_ms: int) -> None:
@@ -345,13 +346,8 @@ def run_viewer_open_probe(
     for name, delay_ms in scenarios:
         page, requests = _new_probe_page(context, base_url, config, file_delay_ms=delay_ms)
         opened_path, opened_cell_id = open_first_viewer(page, config.timeout_ms, wait_for_dialog=False)
-        samples = collect_viewer_open_samples(
-            page,
-            name=name,
-            frames=config.frames,
-            interval_ms=config.interval_ms,
-        )
         ready_wait_error = viewer_ready_wait_error(page, opened_path, config.timeout_ms)
+        samples = collect_viewer_open_samples(page, name, config)
         settled = read_viewer_state(page)
         results.append(
             {
@@ -555,17 +551,12 @@ def run_corrupt_navigation_probe(
         for _ in range(corrupt_index):
             page.keyboard.press("ArrowRight")
         wait_for_viewer_path(page, corrupt_path, config.timeout_ms)
-    samples = collect_viewer_open_samples(
-        page,
-        name="corrupt-target",
-        frames=config.frames,
-        interval_ms=config.interval_ms,
-    )
     page.wait_for_function(
         """() => document.querySelector('[role="dialog"][aria-label="Image viewer"]')
           ?.getAttribute('data-viewer-loading-state') === 'error'""",
         timeout=config.timeout_ms,
     )
+    samples = collect_viewer_open_samples(page, "corrupt-target", config)
     settled = page.evaluate(
         """() => {
           const dialog = document.querySelector('[role="dialog"][aria-label="Image viewer"]');
@@ -611,13 +602,8 @@ def collect_navigation_samples(
     requests: list[str],
 ) -> dict[str, Any]:
     wait_for_viewer_path(page, sample.expected_path, config.timeout_ms)
-    samples = collect_viewer_open_samples(
-        page,
-        name=sample.name,
-        frames=config.frames,
-        interval_ms=config.interval_ms,
-    )
     ready_wait_error = viewer_ready_wait_error(page, sample.expected_path, config.timeout_ms)
+    samples = collect_viewer_open_samples(page, sample.name, config)
     settled = read_viewer_state(page)
     return {
         "name": sample.name,

@@ -384,7 +384,6 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             self._source_column = source_column
             if not self.show_source:
                 self._hidden_source_columns |= {source_column}
-            self._categorical_columns = tuple(engine.columns.categoricals)
             self._index_context = context
             self._source_column_warning = warning
             self._browse_signature = engine.columns.source_generation
@@ -431,7 +430,6 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         engine = view._build_query_engine(table, view._media.row_store)
         if view._sidecars:
             engine.replace_sidecars(view._sidecars)
-        view._categorical_columns = tuple(engine.columns.categoricals)
         view._browse_signature = engine.columns.source_generation
         view._media_reads = view._media_reads.for_new_generation()
         view._media = replace(view._media, query_engine=engine, generation=uuid4())
@@ -878,12 +876,6 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         tag_text = " ".join(str(tag) for tag in tags if tag is not None)
         return " ".join(filter(None, (tag_text, notes))).lower()
 
-    def _query_categoricals_for_row(
-        self, row_idx: int, keys: tuple[str, ...] | None = None,
-    ) -> dict[str, str]:
-        columns = self._categorical_columns if keys is None else keys
-        return self.query_engine.project_categoricals(row_idx, columns)
-
     def table_filter_key(self, spec: BrowseQuerySpec) -> TableFilterKey:
         query_execution.query_context(self, spec)
         return self.query_engine.filter_key(spec)
@@ -953,7 +945,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         engine = media.query_engine
         analysis = engine.analyze_filter(rows, spec)
         projection = BrowseWindowProjection(analysis.metric_keys, tuple(engine.columns.categoricals))
-        return [engine.project_row(media.row_store, analysis, row, projection) for row in rows]
+        return list(engine.project_rows(media.row_store, analysis, rows, projection))
 
     def search(self, query: str = "", path: str = "/", limit: int = 100) -> list[TableRowViewItem]:
         if limit <= 0:
@@ -1241,16 +1233,19 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         )
 
     def categorical_keys(self) -> list[str]:
-        return list(self._categorical_columns)
+        return list(self.query_engine.columns.categoricals)
 
     def metric_keys(self) -> list[str]:
         return list(self.query_engine.available_metric_keys())
 
     def categoricals_for_path(self, path: str) -> dict[str, str]:
-        row_idx = self.row_index_for_path(path)
-        if row_idx is None:
+        media = self._media
+        row = media.row_store.row_index_for_path(path)
+        if row is None:
             return {}
-        return self._query_categoricals_for_row(row_idx)
+        columns = media.query_engine.columns
+        slot = columns.slot_for_row(row)
+        return {key: label for key, column in columns.categoricals.items() if (label := column[slot]) is not None}
 
     def _categoricals_for_row(self, row_idx: int, columns: tuple[str, ...]) -> dict[str, str]:
         categoricals: dict[str, str] = {}
@@ -1406,13 +1401,20 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         return self._require_row_store().total_rows()
 
     def sidecar_enrichment_for_path(self, path: str) -> dict[str, Any]:
-        row_idx = self.row_index_for_path(path)
+        # A column switch can change which fields belong to the Inspector.
+        # Capture their owner with the row lookup, then release before I/O.
+        with self._source_lock:
+            store = self._media.row_store
+            context = self._index_context
+            hidden = self._hidden_source_columns
+        row_idx = store.row_index_for_path(path)
         if row_idx is None:
             return {}
         projected = None
-        if self._row_field_provider is not None:
+        provider = self._row_field_provider
+        if provider is not None:
             try:
-                row_values = self._row_field_provider(row_idx)
+                row_values = provider(row_idx)
             except row_field_read_errors() as exc:
                 if not self._row_field_provider_error_logged:
                     self._row_field_provider_error_logged = True
@@ -1423,10 +1425,8 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
                     )
                 row_values = {}
             projected = {key: row_values[key] for key in self._options.table_field_columns if key in row_values}
-        table_fields = extract_row_display_fields(
-            self._index_context, row_idx, columns=self._require_row_store().columns, projected=projected
-        )
-        for name in self._hidden_source_columns:
+        table_fields = extract_row_display_fields(context, row_idx, columns=store.columns, projected=projected)
+        for name in hidden:
             table_fields.pop(name, None)
         if not table_fields:
             return {}

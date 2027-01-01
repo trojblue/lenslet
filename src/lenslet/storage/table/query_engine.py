@@ -340,42 +340,49 @@ class TableQueryEngine:
             _mutable=mutable,
         )
 
-    def project_row(
+    def project_rows(
         self,
         store: TableRowStore,
         analysis: TableFilterAnalysis,
-        row_id: int,
+        rows: Iterable[int],
         projection: BrowseWindowProjection,
-    ) -> TableRowViewItem:
-        """Read the requested fields from the same snapshot that selected this row."""
+    ) -> Iterator[TableRowViewItem]:
+        """Resolve the requested columns once and stream rows from the selecting snapshot."""
         columns = self.columns
-        slot = columns.slot_for_row(row_id)
         mutable = analysis._mutable
-        width, height = mutable.dimension_overrides.at(slot) or (
-            columns.widths.value(slot), columns.heights.value(slot),
-        )
-        item = store.materialize_item(
-            row_id,
-            dimensions=(int(width or 0), int(height or 0)),
-            sidecar_snapshot=mutable.sidecar(slot),
-        )
         keys = projection.metric_keys
-        overrides = mutable.dynamic_metrics.at(slot)
-        if overrides or analysis.derived_metric_status.key is not None:
-            item.metrics = {
-                key: value for key in keys
-                if (value := self._analysis_metric_value(analysis, row_id, slot, key)) is not None
-            }
-            edited = {key for key, _ in overrides}
-            item.mutable_metric_keys = tuple(key for key in keys if key in edited)
-        else:
-            item.metrics = {
-                key: value for key in keys
-                if (value := columns.metric_value(slot, key)) is not None
-            }
-        if projection.categorical_keys:
-            item.categoricals = self.project_categoricals(row_id, projection.categorical_keys)
-        return item
+        metrics = [(key, columns.metrics[key]) for key in keys if key in columns.metrics]
+        categories = [
+            (key, columns.categoricals[key]) for key in projection.categorical_keys if key in columns.categoricals
+        ]
+        derived = analysis.derived_metric_status.key in keys
+        for row_id in rows:
+            slot = columns.slot_for_row(row_id)
+            width, height = mutable.dimension_overrides.at(slot) or (
+                columns.widths.value(slot), columns.heights.value(slot),
+            )
+            item = store.materialize_item(
+                row_id,
+                dimensions=(int(width or 0), int(height or 0)),
+                sidecar_snapshot=mutable.sidecar(slot),
+            )
+            overrides = mutable.dynamic_metrics.at(slot)
+            if overrides or derived:
+                item.metrics = {
+                    key: value for key in keys
+                    if (value := self._analysis_metric_value(analysis, row_id, slot, key)) is not None
+                }
+                if overrides:
+                    edited = {key for key, _ in overrides}
+                    item.mutable_metric_keys = tuple(key for key in keys if key in edited)
+            else:
+                item.metrics = {
+                    key: value for key, column in metrics if (value := column.value(slot)) is not None
+                }
+            for key, column in categories:
+                if (label := column[slot]) is not None:
+                    item.categoricals[key] = label
+            yield item
 
     def project_sidecar(
         self,
@@ -383,19 +390,6 @@ class TableQueryEngine:
         row_id: int,
     ) -> SidecarState:
         return analysis._mutable.sidecar(self.columns.slot_for_row(row_id))
-
-    def project_categoricals(
-        self,
-        row_id: int,
-        categorical_keys: Iterable[str],
-    ) -> dict[str, str]:
-        slot = self.columns.slot_for_row(row_id)
-        values: dict[str, str] = {}
-        for key in categorical_keys:
-            value = self.columns.categorical_value(slot, key)
-            if value is not None:
-                values[key] = value
-        return values
 
     def _analysis_slots(self, analysis: TableFilterAnalysis) -> Iterable[int]:
         if analysis._slots is not None:

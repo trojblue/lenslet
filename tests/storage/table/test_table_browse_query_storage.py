@@ -556,6 +556,30 @@ def test_source_switch_between_filtering_and_projection_keeps_one_source(facets:
     assert [item.name for item in storage.query_browse_scope(GALLERY).items] == ["new.jpg"]
 
 
+@pytest.mark.parametrize(("method", "path"), [
+    ("categoricals_for_path", "/gallery/b.jpg"),
+    ("sidecar_enrichment_for_path", "/gallery/a.jpg"),
+])
+def test_table_row_details_keep_one_source_during_a_column_switch(method: str, path: str) -> None:
+    storage = gallery_storage([
+        _image_row("a.jpg", other="https://example.test/new.jpg", category="day"),
+        _image_row("b.jpg", other=None, category="night"),
+    ], categorical_keys=("category",))
+    read = getattr(storage, method)
+    before = read(path)
+    store = storage._require_row_store()
+    lookup = store.row_index_for_path
+
+    def switch_after_lookup(value: str) -> int | None:
+        row = lookup(value)
+        storage.switch_source_column("other")
+        return row
+
+    with patch.object(store, "row_index_for_path", switch_after_lookup):
+        assert read(path) == before
+    assert read(path) != before
+
+
 def test_lazy_folder_keeps_its_source_when_the_new_column_skips_rows() -> None:
     storage = gallery_storage([
         {"path": "Run/a.jpg", "source": "https://img.test/one.jpg", "other": "https://img.test/new.jpg", "q": 1},

@@ -96,7 +96,7 @@ def _generic_records(storage: TableStorage) -> list[BrowseQueryRecord[int]]:
             source=source,
             url=url,
             metrics=metrics,
-            categoricals=storage._query_categoricals_for_row(row_id),
+            categoricals=storage.categoricals_for_path(path),
             star=sidecar.get("star"),
             notes=sidecar.get("notes", ""),
             search_text=build_search_haystack(

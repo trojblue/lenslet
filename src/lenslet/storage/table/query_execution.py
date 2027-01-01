@@ -106,8 +106,7 @@ def query_scope_from_analysis(
             window = ordered.ordered_row_ids[start:start + max(0, spec.limit)]
         # Convert one row at a time so a web response only retains its
         # validated items. Storage callers still receive the raw snapshots.
-        project = storage.query_engine.project_row
-        snapshots = (project(row_store, analysis, row, spec.projection) for row in window)
+        snapshots = storage.query_engine.project_rows(row_store, analysis, window, spec.projection)
         items = tuple(snapshots if convert is None else map(convert, snapshots))
     return BrowseQueryResult(
         path=_canonical_path(norm),

@@ -1,27 +1,29 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { persistenceStatus } from '../../../api/__tests__/sidecars'
+import { labelPersistenceTracker } from '../../../api/labelPersistence'
 import SyncIndicator from '../SyncIndicator'
 
 const BASE_PROPS = {
   state: 'live' as const,
-  syncStatus: { state: 'idle' as const },
+  reviewAfter: 0,
   readOnly: false,
   hasDraft: false,
   connectionLabel: 'Connected',
-  lastEditedLabel: 'just now',
-  hasEdits: true,
-  recentTouches: [{ path: '/sample.jpg', label: 'sample.jpg', timeLabel: '1m ago' }],
+  recentTouches: [{ path: '/sample.jpg', ts: 3000 }],
   isNarrow: false,
 }
 
 describe('SyncIndicator stable text slots', () => {
+  afterEach(() => labelPersistenceTracker.reset())
+
   it('keeps a failed write discoverable while another person is present and typing resumes', () => {
+    labelPersistenceTracker.observeStatus({ ...persistenceStatus('first', 0, 'failed'), error: 'Review this edit' })
     const html = renderToStaticMarkup(
       <SyncIndicator
         {...BASE_PROPS}
         state="unstable"
         hasDraft
-        syncStatus={{ state: 'error', message: 'Review this edit' }}
         viewerCount={2}
       />,
     )
@@ -59,11 +61,15 @@ describe('SyncIndicator stable text slots', () => {
   })
 
   it('keeps read-only access clear while another reviewer saves', () => {
+    labelPersistenceTracker.observeStatus(persistenceStatus('first', 0, 'pending'))
+    expect(renderToStaticMarkup(<SyncIndicator {...BASE_PROPS} />)).toContain('Sync status, Saving…')
     const html = renderToStaticMarkup(
-      <SyncIndicator {...BASE_PROPS} readOnly viewerCount={2} syncStatus={{ state: 'saving' }} />,
+      <SyncIndicator {...BASE_PROPS} readOnly viewerCount={2} />,
     )
     expect(html).toContain('aria-label="Sync status, Read-only, Connected"')
     expect(html).not.toContain('Saving')
     expect(html).not.toContain('viewing')
+    labelPersistenceTracker.observeStatus(persistenceStatus('first', 1))
+    expect(renderToStaticMarkup(<SyncIndicator {...BASE_PROPS} />)).toContain('Sync status, Saved, Connected')
   })
 })

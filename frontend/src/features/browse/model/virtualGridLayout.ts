@@ -3,6 +3,8 @@ import { flatLayout } from './layouts'
 import { computeAdaptiveRows } from './adaptive'
 import type { BrowseItemPayload, ViewMode } from '../../../lib/types'
 
+type Dimensions = Pick<BrowseItemPayload, 'width' | 'height'>
+
 export type GridOptions = {
   gap: number
   targetCell: number
@@ -23,7 +25,7 @@ type FlatVirtualGridLayout = {
 
 export type VirtualGridLayout = AdaptiveVirtualGridLayout | FlatVirtualGridLayout
 
-function buildAdaptiveLayout(width: number, items: BrowseItemPayload[], opts: GridOptions): AdaptiveVirtualGridLayout {
+function buildAdaptiveLayout(width: number, items: Dimensions[], opts: GridOptions): AdaptiveVirtualGridLayout {
   const rows = computeAdaptiveRows({
     items,
     containerWidth: width,
@@ -34,7 +36,7 @@ function buildAdaptiveLayout(width: number, items: BrowseItemPayload[], opts: Gr
   return { mode: 'adaptive', rows }
 }
 
-function buildGridLayout(width: number, items: BrowseItemPayload[], opts: GridOptions): FlatVirtualGridLayout {
+function buildGridLayout(width: number, items: Dimensions[], opts: GridOptions): FlatVirtualGridLayout {
   const { columns, cellW, mediaH, rowH } = flatLayout({
     containerW: width,
     gap: opts.gap,
@@ -48,7 +50,7 @@ function buildGridLayout(width: number, items: BrowseItemPayload[], opts: GridOp
 
 export function buildVirtualGridLayout(
   width: number,
-  items: BrowseItemPayload[],
+  items: Dimensions[],
   options: GridOptions,
 ): VirtualGridLayout {
   return options.viewMode === 'adaptive'

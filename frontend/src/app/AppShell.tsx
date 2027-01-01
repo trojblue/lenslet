@@ -32,7 +32,7 @@ import { useFolderFacets } from '../api/folders'
 import {
   switchSidecarColumn,
   useLongRunningSidecarSave,
-  useSyncStatus,
+  useSyncIssue,
 } from '../api/items'
 import { usePollingEnabled } from '../api/polling'
 import { getPathName, readGalleryRoute, viewerReturnsToImage, writeHash } from './routing/hash'
@@ -280,7 +280,7 @@ export default function AppShell({
 
   const queryClient = useQueryClient()
   const [reviewAfter, setReviewAfter] = useState(0)
-  const syncStatus = useSyncStatus(reviewAfter)
+  const syncIssue = useSyncIssue(reviewAfter)
   const pollingEnabled = usePollingEnabled()
   const longSync = useLongRunningSidecarSave()
   const [hasDraft, setHasDraft] = useState(false)
@@ -806,7 +806,7 @@ export default function AppShell({
   })
 
   const connecting = connectionStatus === 'connecting' || connectionStatus === 'idle'
-  const isUnstable = connectionStatus === 'reconnecting' || pollingEnabled || syncStatus.state === 'error' || longSync
+  const isUnstable = connectionStatus === 'reconnecting' || pollingEnabled || !!syncIssue || longSync
   const indicatorState = connecting && !isUnstable ? 'connecting' : deriveIndicatorState({
     isOffline: connectionStatus === 'offline',
     isUnstable,
@@ -1101,7 +1101,7 @@ export default function AppShell({
   const selectable = membershipSettled && !selectionBlocked && !browseQueryUnavailableReason
     && query === requestedQuery && !overlayActive && !panel
   const annotations = useImageAnnotations({
-    compact, syncStatus, reviewAfter, setReviewAfter,
+    compact, issue: syncIssue, reviewAfter, setReviewAfter,
     gridRef: gridScrollRef,
     access: imageColumnBlocked || compareOpen ? 'blocked' : persistenceEnabled ? 'write' : 'read-only',
     viewerPending: !viewerCurrent || viewerPaging === 'pending',
@@ -1406,14 +1406,12 @@ export default function AppShell({
         syncIndicator={{
           state: indicatorState,
           viewerCount: presence.viewerCount,
-          syncStatus,
+          reviewAfter,
           readOnly: !persistenceEnabled,
           review: annotations.review,
           connectionLabel: presence.connectionLabel,
-          lastEditedLabel: presence.lastEditedLabel,
-          hasEdits: presence.hasEdits,
           hasDraft,
-          recentTouches: presence.recentTouchesDisplay,
+          recentTouches: presence.recentTouches,
         }}
       />
       <div

@@ -19,6 +19,7 @@ import {
   splitSidecarConflict,
   subscribeAnnotationSnapshots,
   subscribeLongRunningSidecarSave,
+  subscribeSyncStatus,
   syncStatusSnapshot,
 } from '../items'
 
@@ -55,6 +56,25 @@ afterEach(() => {
 })
 
 describe('annotation writes', () => {
+  it('shares a write when a save listener adds a field to the same photo', async () => {
+    const patch = vi.spyOn(api, 'patchSidecar').mockResolvedValue({
+      ...saved(4), sidecar: { ...current, version: 4, notes: 'Lake', star: 4 },
+    })
+    let second: Promise<boolean> | undefined
+    let armed = true
+    onTestFinished(subscribeSyncStatus(({ state }) => {
+      if (!armed || state !== 'syncing') return
+      armed = false
+      second = queueSidecarUpdate(path, { notes: 'Lake' }, current)
+    }))
+    const first = queueSidecarUpdate(path, { star: 4 }, current)
+    await Promise.all([first, second])
+    expect(patch).toHaveBeenCalledOnce()
+    expect(second).toBe(first)
+    expect(patch.mock.calls[0][1]).toEqual({ base_version: 3, set_notes: 'Lake', set_star: 4 })
+    expect(pendingSidecarEdit(path)).toBeNull()
+  })
+
   it('publishes a verified local rating immediately and only once when the live event beats PATCH', async () => {
     const reply = deferred<SidecarMutationResponse>()
     const patch = vi.spyOn(api, 'patchSidecar').mockReturnValue(reply.promise)

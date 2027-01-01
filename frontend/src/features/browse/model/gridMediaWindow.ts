@@ -29,10 +29,12 @@ export type GridRestoreRequest = Omit<ResolveRestoreDecisionParams, 'hasPath' | 
   caption: number
 }
 
+type GridImage = Pick<BrowseItemPayload, 'path' | 'width' | 'height' | 'size' | 'original_media'>
+
 export type GridGeometry = {
   width: number
   options: GridOptions
-  items: BrowseItemPayload[]
+  items: GridImage[]
   pathToIndex: ReadonlyMap<string, number>
   layout: VirtualGridLayout
   adaptiveRowMeta: AdaptiveRowMetric[] | null
@@ -41,12 +43,15 @@ export type GridGeometry = {
 // An immutable result order owns one path index and its latest layout.
 // Preparing the visible photos and mounting them use identical measurements.
 // New panel widths and view settings replace the old layout.
-export function createGridOrder(items: BrowseItemPayload[]) {
-  const paths: string[] = []
+export function createGridOrder(source: GridImage[]) {
+  const items = new Array<GridImage>(source.length)
+  const paths = new Array<string>(source.length)
   const pathToIndex = new Map<string, number>()
-  for (const { path } of items) {
-    pathToIndex.set(path, paths.length)
-    paths.push(path)
+  for (let i = 0; i < source.length; i++) {
+    const { path, width, height, size, original_media } = source[i]
+    items[i] = { path, width, height, size, original_media }
+    paths[i] = path
+    pathToIndex.set(path, i)
   }
   let last: GridGeometry | undefined
   function measure(width: number, options: GridOptions): GridGeometry {
@@ -55,7 +60,16 @@ export function createGridOrder(items: BrowseItemPayload[]) {
     last = { items, pathToIndex, width, options, layout, adaptiveRowMeta: getAdaptiveRowMetrics(layout) }
     return last
   }
-  return { paths, pathToIndex, measure }
+  // Edits can replace a row without changing its position, geometry or
+  // eligibility for prefetch. Keep live annotations out of this cache.
+  function matches(rows: GridImage[]) {
+    return items.length === rows.length && items.every((item, i) => {
+      const row = rows[i]
+      return item.path === row.path && item.width === row.width && item.height === row.height
+        && item.size === row.size && item.original_media === row.original_media
+    })
+  }
+  return { paths, pathToIndex, matches, measure }
 }
 
 export type GridOrder = ReturnType<typeof createGridOrder>

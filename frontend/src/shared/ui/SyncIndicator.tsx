@@ -1,6 +1,7 @@
-import { useCallback, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Check, CloudOff, CloudAlert, Cloud, Copy, UsersRound, Pencil, History, LockKeyhole } from 'lucide-react'
-import type { SyncStatus } from '../../api/items'
+import { type SyncStatus, useSyncStatus } from '../../api/items'
+import { recentEditRows, type RecentEdit } from '../../lib/recentEdits'
 import { usePopoverDismiss } from '../hooks/usePopoverDismiss'
 import { ClipboardFallback, useClipboardCopy } from './toolbar/clipboard'
 import { useToolbarPanel } from './toolbar/useToolbarPanel'
@@ -10,18 +11,12 @@ export type SyncIndicatorState = 'connecting' | 'offline' | 'unstable' | 'recent
 export type SyncIndicatorData = {
   state: SyncIndicatorState
   viewerCount?: number
-  syncStatus: SyncStatus
+  reviewAfter: number
   readOnly: boolean
   review?: { path: string; label: string; detail: string; onReview: () => void }
   connectionLabel: string
-  lastEditedLabel: string
-  hasEdits: boolean
   hasDraft: boolean
-  recentTouches: Array<{
-    path: string
-    label: string
-    timeLabel: string
-  }>
+  recentTouches: RecentEdit[]
 }
 
 type SyncIndicatorProps = SyncIndicatorData & {
@@ -47,7 +42,14 @@ function saveLabel(status: SyncStatus, hasDraft: boolean, readOnly: boolean) {
   return status.state === 'saving' ? 'Saving…' : 'Saved'
 }
 
-function RecentEdits({ entries: latest }: { entries: SyncIndicatorData['recentTouches'] }) {
+function RecentEdits({ entries: recent }: { entries: RecentEdit[] }) {
+  // Tick only the open list. A held row keeps its label and copy target.
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 10_000)
+    return () => window.clearInterval(id)
+  }, [])
+  const latest = recentEditRows(recent, now)
   const { copy, copying, state } = useClipboardCopy()
   const [expanded, setExpanded] = useState(false)
   // A new edit can push the focused row behind Show more, or put a
@@ -55,7 +57,7 @@ function RecentEdits({ entries: latest }: { entries: SyncIndicatorData['recentTo
   const [held, setHeld] = useState<typeof latest>()
   const entries = held ?? latest
 
-  function renderEdit({ path, label, timeLabel }: SyncIndicatorData['recentTouches'][number]) {
+  function renderEdit({ path, label, timeLabel }: (typeof latest)[number]) {
     const status = state?.key === path ? state.status : null
     const Icon = status === 'copied' ? Check : Copy
     return (
@@ -108,12 +110,10 @@ function RecentEdits({ entries: latest }: { entries: SyncIndicatorData['recentTo
 export default function SyncIndicator({
   state,
   viewerCount,
-  syncStatus,
+  reviewAfter,
   readOnly,
   review,
   connectionLabel,
-  lastEditedLabel,
-  hasEdits,
   hasDraft,
   recentTouches,
   isNarrow,
@@ -140,6 +140,7 @@ export default function SyncIndicator({
     reviewButton.current = button
   }, [panelProps.ref])
 
+  const syncStatus = useSyncStatus(reviewAfter)
   const syncLabel = saveLabel(syncStatus, hasDraft, readOnly)
   const showDraft = hasDraft && state !== 'unstable' && state !== 'offline'
   const showLock = readOnly && state !== 'offline' && state !== 'unstable'
@@ -197,7 +198,6 @@ export default function SyncIndicator({
               <strong>{syncLabel}</strong><span className="shrink-0 text-muted">{connectionLabel}</span>
             </div>
             {!readOnly && <div className="text-muted mt-1 min-h-[1lh]">{viewing}</div>}
-            {hasEdits && !recentTouches.length && <div className="text-muted">Last edited {lastEditedLabel}</div>}
             {hasDraft && <div className="text-accent">Leave the field to save.</div>}
           </div>
           {review && (

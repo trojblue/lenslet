@@ -1,11 +1,10 @@
 import { useLayoutEffect, useMemo } from 'react'
 import { setLiveRemoteThumbnails } from '../../api/requestBudget'
 import type { HealthResponse } from '../../lib/types'
-import { buildRecentTouchesDisplay, recentUpdatePaths, usePresenceActivity } from '../presenceActivity'
+import { usePresenceActivity } from '../presenceActivity'
 import { getConnectionLabel, useAppSyncEvents } from './useAppSyncEvents'
 import { useAppHealthPolling } from './useAppHealthPolling'
 import { usePresenceLeaseLifecycle } from './usePresenceLeaseLifecycle'
-import { formatTimestampLabel, useRecentEditState } from './useRecentEditState'
 
 type UseAppPresenceSyncParams = {
   initialHealth: HealthResponse
@@ -19,7 +18,6 @@ export function useAppPresenceSync({
   itemPaths,
 }: UseAppPresenceSyncParams) {
   const activity = usePresenceActivity(itemPaths)
-  const edits = useRecentEditState()
   const health = useAppHealthPolling(initialHealth)
 
   const connectionStatus = useAppSyncEvents({
@@ -28,7 +26,6 @@ export function useAppPresenceSync({
     initialEpoch: initialHealth.presence?.replay_epoch,
     markRecentActivity: activity.markRecentActivity,
     markRecentTouch: activity.markRecentTouch,
-    updateLastEdited: edits.updateLastEdited,
   })
 
   const source = health.tableLaunchStatus?.media_source_kind
@@ -45,26 +42,20 @@ export function useAppPresenceSync({
   })
 
   const offViewPaths = useMemo(
-    () => recentUpdatePaths(activity.offViewActivity),
+    () => activity.offViewActivity.map(entry => entry.path),
     [activity.offViewActivity],
-  )
-  const recentTouchesDisplay = useMemo(
-    () => buildRecentTouchesDisplay(activity.recentTouches, edits.lastEditedNow, formatTimestampLabel),
-    [edits.lastEditedNow, activity.recentTouches],
   )
 
   return {
     connectionStatus,
     connectionLabel: getConnectionLabel(connectionStatus),
     viewerCount,
-    recentEditActive: edits.recentEditActive,
-    hasEdits: edits.hasEdits,
-    lastEditedLabel: edits.lastEditedLabel,
+    recentEditActive: activity.recentEditActive,
     ...health,
     highlightedPaths: activity.highlightedPaths,
     onVisiblePathsChange: activity.onVisiblePathsChange,
     offViewPaths,
-    recentTouchesDisplay,
+    recentTouches: activity.recentTouches,
     clearOffViewActivity: activity.clearOffViewActivity,
   }
 }

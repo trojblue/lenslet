@@ -294,7 +294,17 @@ export function syncStatusSnapshot(reviewAfter = 0): SyncStatus {
   return syncState
 }
 
-export function useSyncStatus(reviewAfter = 0) {
+// A save in another tab changes the progress label twice. Only a failure
+// or a new review decision needs to interrupt work in the rest of the app.
+export function useSyncIssue(reviewAfter: number): SyncStatus | undefined {
+  const snapshot = () => {
+    const status = syncStatusSnapshot(reviewAfter)
+    return status.state === 'error' ? status : undefined
+  }
+  return useSyncExternalStore(subscribeSyncStatus, snapshot, snapshot)
+}
+
+export function useSyncStatus(reviewAfter: number) {
   const snapshot = () => syncStatusSnapshot(reviewAfter)
   return useSyncExternalStore(subscribeSyncStatus, snapshot, snapshot)
 }
@@ -694,8 +704,11 @@ async function flushEdits(path: string): Promise<boolean> {
 
 function startFlush(path: string, edit: PendingSidecarEdit): Promise<boolean> {
   const column = activeColumn
-  const running = inflightByPath.get(path)
   setEdit(path, edit)
+  // A listener can queue a second field for this photo in the same turn.
+  // Join the write it started, unless the active column has changed.
+  if (column !== activeColumn) return Promise.resolve(false)
+  const running = inflightByPath.get(path)
   if (running) return running
   const ready = inflightByPath.size < SAVE_CONCURRENCY
     ? Promise.resolve()

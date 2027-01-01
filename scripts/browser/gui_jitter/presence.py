@@ -15,7 +15,21 @@ def _check_recent_edits(page: Any) -> None:
       edit('/quick_01_meta.png');
     }""")
     trigger = page.locator(".sync-indicator-button")
+    trigger.evaluate("""button => {
+      button.addEventListener('click', () => {
+        window.firstEdits = new Promise(resolve => requestAnimationFrame(() => {
+          resolve(Array.from(document.querySelectorAll('.sync-indicator-item-name'), row => [
+            row.querySelector('bdi')?.textContent, row.getAttribute('aria-description'),
+            row.querySelector('.sync-indicator-item-time')?.textContent,
+          ]));
+        }));
+      }, {once: true, capture: true});
+    }""")
     trigger.click()
+    first = page.evaluate("window.firstEdits")
+    names = ["quick_01_meta.png", "quick_00_meta.png"]
+    if first != [[name, "5 minutes ago", "5 minutes ago"] for name in names]:
+        raise SmokeFailure(f"Recent edits opened with stale paths or times: {first!r}")
     rows = page.locator(".sync-indicator-item-name")
     rows.nth(1).focus()
     page.evaluate("""() => new Promise(resolve => {
@@ -46,7 +60,9 @@ def exercise_presence(page: Any, timeout_ms: float) -> dict[str, Any]:
           if (count.gallery_id === '/scope_a') trace.viewing = count.viewing;
         });
         trace.edit = path => this.dispatchEvent(new MessageEvent('item-updated', {
-          data: JSON.stringify({ path, star: 3, changed_fields: ['star'] })
+          data: JSON.stringify({
+            path, star: 3, changed_fields: ['star'], updated_at: new Date(Date.now() - 320_000).toISOString(),
+          })
         }));
       }
     }""")

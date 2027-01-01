@@ -32,7 +32,6 @@ import type {
 } from '../../lib/types'
 import { AnnotationReconciler, ItemQueryPathIndex, patchIndexedItemQueries } from '../model/appShellStateSync'
 import { browseEntityStore, patchBrowseEntity } from '../model/browseEntityStore'
-import type { RecentActivityKind } from '../presenceActivity'
 import { refreshTableSourceColumns } from './useTableSourceColumns'
 import { refreshSmartFolders } from '../../api/views'
 
@@ -95,9 +94,8 @@ export function createBoundedRetryScheduler(
 type UseAppSyncEventsParams = {
   initialEventId: number
   initialEpoch?: string
-  markRecentActivity: (path: string, eventType: RecentActivityKind, eventId: number | null) => void
-  markRecentTouch: (path: string, eventType: RecentActivityKind, updatedAt?: string | null) => void
-  updateLastEdited: (updatedAt?: string | null) => void
+  markRecentActivity: (path: string, eventId: number | null) => void
+  markRecentTouch: (path: string, updatedAt?: string | null) => void
 }
 
 export function getConnectionLabel(status: ConnectionStatus): string {
@@ -132,7 +130,6 @@ export function useAppSyncEvents({
   initialEpoch,
   markRecentActivity,
   markRecentTouch,
-  updateLastEdited,
 }: UseAppSyncEventsParams): ConnectionStatus {
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('idle')
   const queryClient = useQueryClient()
@@ -192,7 +189,7 @@ export function useAppSyncEvents({
 
     const mutationIdentity = (
       payload: { mutation_id?: string; path: string; version?: number; updated_at?: string },
-      eventType: RecentActivityKind,
+      eventType: 'item-updated' | 'metrics-updated',
       eventId: number | null,
     ): string => payload.mutation_id
       || `${eventType}:event:${eventId ?? `${payload.path}:${payload.version ?? 0}:${payload.updated_at ?? ''}`}`
@@ -270,10 +267,9 @@ export function useAppSyncEvents({
       // A read can refresh the revision without editing the photo.
       if (eventId === null && payload.changed_fields?.length === 0) return
       if ((eventId !== null || payload.mutation_id) && !isLocalSidecarMutation(payload.mutation_id)) {
-        markRecentActivity(payload.path, 'item-updated', eventId)
+        markRecentActivity(payload.path, eventId)
       }
-      markRecentTouch(payload.path, 'item-updated', payload.updated_at)
-      updateLastEdited(payload.updated_at)
+      markRecentTouch(payload.path, payload.updated_at)
     }
 
     const offSnapshots = subscribeAnnotationSnapshots(({ path, sidecar, mutationId, acceptedEvent, changedFields }) => {
@@ -354,9 +350,8 @@ export function useAppSyncEvents({
           )
         }
         fieldSchemaRefresh.schedule()
-        markRecentActivity(path, 'metrics-updated', evt.id)
-        markRecentTouch(path, 'metrics-updated', payload.updated_at)
-        updateLastEdited(payload.updated_at)
+        markRecentActivity(path, evt.id)
+        markRecentTouch(path, payload.updated_at)
       }
     })
     let reconnecting = false
@@ -395,7 +390,6 @@ export function useAppSyncEvents({
     markRecentTouch,
     queryClient,
     reconciler,
-    updateLastEdited,
   ])
 
   return connectionStatus

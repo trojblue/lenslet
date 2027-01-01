@@ -182,22 +182,24 @@ def _recover_note(editor: Any, peer: Any, base_url: str, timeout_ms: float) -> N
         if request.method == "PATCH":
             writes.append(request.url)
 
+    def reload_with_draft() -> None:
+        editor.once("dialog", lambda dialog: dialog.accept())
+        with editor.expect_event("dialog", predicate=lambda dialog: dialog.type == "beforeunload"):
+            editor.reload(wait_until="domcontentloaded")
+        wait_for_grid(editor, timeout_ms)
+
     editor.on("request", record)
     try:
         notes = editor.locator(_CONTROLS["notes"])
         notes.fill("Unsent note")
-        editor.once("dialog", lambda dialog: dialog.accept())
-        editor.reload(wait_until="domcontentloaded")
-        wait_for_grid(editor, timeout_ms)
+        reload_with_draft()
         _open_recovered_note(editor, timeout_ms)
         # Leave the draft undecided. A peer edit before the next inspection
         # must open directly on both current values, without a trial save.
         editor.locator(_DRAWER["close"]).tap()
         editor.locator(_DRAWER["panel"]).wait_for(state="hidden")
         wait_for_grid(editor, timeout_ms)
-        editor.once("dialog", lambda dialog: dialog.accept())
-        editor.reload(wait_until="domcontentloaded")
-        wait_for_grid(editor, timeout_ms)
+        reload_with_draft()
         editor.get_by_role("button", name="Review", exact=True).wait_for()
         wait_for_selectable_cell(peer.locator(_CELL))
         peer.locator(_CELL).click()

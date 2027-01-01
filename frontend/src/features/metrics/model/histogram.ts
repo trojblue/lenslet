@@ -89,7 +89,8 @@ export function formatHistogramBounds(domain: Range): [string, string] {
       const coefficient = inward(Number(mantissa) * 10 ** places)
       const rounded = Number(`${coefficient}e${Number(exponent) - places}`)
       if (!fitsHistogramLabel(value, rounded, domain)) continue
-      const compact = formatInputValue(rounded)
+      // Leave room for the sample count between both endpoints.
+      const compact = formatInputValue(rounded, 8)
       return compact.length < label.length ? compact : label
     }
     return label

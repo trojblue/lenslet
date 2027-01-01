@@ -240,12 +240,16 @@ export function useGridPresentation({
     () => targetRatingItems === targetItems ? targetItems : indexBrowseItems(targetRatingItems, targetItems),
     [targetRatingItems, targetItems],
   )
-  const targetOrder = useMemo(() => createGridOrder(targetItems), [targetItems])
   const committed = useRef<{
     snapshot: CommittedBrowseSnapshot
     rows: typeof targetRows
     order: GridOrder
   } | null>(null)
+  const targetOrder = useMemo(() => {
+    const last = committed.current
+    if (last?.snapshot.resetKey === resetKey && last.order.matches(targetItems)) return last.order
+    return createGridOrder(targetItems)
+  }, [resetKey, targetItems])
   const latestTargetKeyRef = useRef(targetKey)
   const [expiredTargetKey, setExpiredTargetKey] = useState<string | null>(null)
   latestTargetKeyRef.current = targetKey

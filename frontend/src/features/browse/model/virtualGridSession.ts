@@ -167,7 +167,7 @@ export function trackViewportPhotos(
 }
 
 export function getTopAnchorPathForVisibleRows(
-  items: BrowseItemPayload[],
+  items: readonly Pick<BrowseItemPayload, 'path'>[],
   layout: VirtualGridLayoutLike,
   virtualRows: readonly VirtualRowLike[],
   scrollTop: number,

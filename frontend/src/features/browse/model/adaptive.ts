@@ -26,7 +26,7 @@ export function computeAdaptiveRows({
   gap,
   captionH,
 }: {
-  items: BrowseItemPayload[]
+  items: Pick<BrowseItemPayload, 'width' | 'height'>[]
   containerWidth: number
   targetHeight: number
   gap: number

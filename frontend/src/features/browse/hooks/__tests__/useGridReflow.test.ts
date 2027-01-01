@@ -1,16 +1,29 @@
 import { describe, expect, it } from 'vitest'
-import type { BrowseItemPayload, ViewMode } from '../../../../lib/types'
+import type { ViewMode } from '../../../../lib/types'
 import { createGridOrder } from '../../model/gridMediaWindow'
 import { getGridHeight } from '../../model/virtualGridLayout'
 import { getReorderedFocusTop } from '../useGridReflow'
 
 function frame(paths: string[], viewMode: ViewMode, top = 0, width = 210) {
   const options = { viewMode, gap: 10, captionH: 30, targetCell: 100, aspect: { w: 1, h: 1 } }
-  const items = paths.map(path => ({ path, width: 100, height: 100 } as BrowseItemPayload))
+  const items = paths.map(path => ({ path, width: 100, height: 100, size: 200 }))
   return { ...createGridOrder(items).measure(width, options), top, height: 210, inset: 10, virtualRows: [] }
 }
 
 describe('keyboard focus after a live gallery reorder', () => {
+  it('reuses rows for edits until a layout or thumbnail input changes', () => {
+    const { items } = frame(['a', 'b'], 'adaptive')
+    const order = createGridOrder(items)
+    const edited = { ...items[1], star: 4, notes: 'Approved' }
+    expect(order.matches([items[0], edited])).toBe(true)
+    expect(order.matches([edited, items[0]])).toBe(false)
+    expect(order.matches([items[0]])).toBe(false)
+    const local = { source_kind: 'local', mode: 'local_streaming', proxy_available: true } as const
+    for (const change of [{ width: 80 }, { height: 80 }, { size: 0 }, { original_media: local }]) {
+      expect(order.matches([items[0], { ...edited, ...change }])).toBe(false)
+    }
+  })
+
   it('shares the prepared measurements until the viewport or view changes', () => {
     const { items, options } = frame(['c', 'b', 'a'], 'adaptive')
     const order = createGridOrder(items)

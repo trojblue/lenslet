@@ -85,6 +85,8 @@ describe('metrics histogram model utilities', () => {
     expect(formatHistogramBounds({ min: -0.999999999, max: -1.9141123275e-7 }))
       .toEqual(['-0.9999', '-1.915e-7'])
     expect(formatHistogramBounds({ min: 1e-8, max: 2e-8 })).toEqual(['1e-8', '2e-8'])
+    expect(formatHistogramBounds({ min: 0.00000630028, max: 0.99999999 })).toEqual(['6.301e-6', '0.9999'])
+    expect(formatHistogramBounds({ min: -0.99999999, max: -0.00000630028 })).toEqual(['-0.9999', '-6.301e-6'])
     expect(formatHistogramBounds({ min: 1732300000000, max: 1732300000002 }))
       .toEqual(['1732300000000', '1732300000002'])
   })

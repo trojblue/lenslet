@@ -20,7 +20,7 @@ type Options = {
   access: 'blocked' | 'read-only' | 'write'
   compact: boolean
   gridRef: RefObject<HTMLElement | null>
-  syncStatus: SyncStatus
+  issue?: SyncStatus
   reviewAfter: number
   setReviewAfter: (revision: number) => void
   sourceKey: string
@@ -37,7 +37,7 @@ type Options = {
 }
 
 type ReviewState = {
-  issue: SyncStatus
+  issue?: SyncStatus
   mode: 'opening' | 'focusing' | 'shown'
   target: string
 }
@@ -53,7 +53,7 @@ function ratingMessage(value: StarRating, count: number) {
 }
 
 export function useImageAnnotations({
-  access, compact, gridRef, syncStatus, reviewAfter, setReviewAfter,
+  access, compact, gridRef, issue, reviewAfter, setReviewAfter,
   sourceKey, viewer, viewerPending, selectedPaths, selectedItems, showRight, setRightOpen,
   loaded, setSelectedPaths, openViewer, clearActionFeedback,
 }: Options) {
@@ -65,12 +65,12 @@ export function useImageAnnotations({
   const [review, setReview] = useState<ReviewState>()
   // The queue keeps the first blocked path stable while other saves finish.
   // A dismissal covers this occurrence only, never the next failed retry.
-  const path = access === 'write' ? syncStatus.reviewPath : undefined
+  const path = access === 'write' ? issue?.reviewPath : undefined
   // Restoring a draft can reveal a peer conflict while the Inspector opens.
   // Carry the focus request across that check, never an earlier decision.
-  const mode = review && review.target === path && (review.mode !== 'shown' || review.issue === syncStatus)
+  const mode = review && review.target === path && (review.mode !== 'shown' || review.issue === issue)
     ? review.mode : undefined
-  const dismissed = (syncStatus.reviewRevision ?? 0) <= reviewAfter
+  const dismissed = (issue?.reviewRevision ?? 0) <= reviewAfter
   // A batch shows its oldest blocked photo first. Open a later failure by
   // itself so the user never acts on a different photo than the notice names.
   const { problems, revision } = useBlockedSidecarEdits()
@@ -88,28 +88,28 @@ export function useImageAnnotations({
   useLayoutEffect(() => {
     if (mode === 'opening' && path) {
       setRightOpen(true)
-      setReview({ issue: syncStatus, mode: 'focusing', target: path })
+      setReview({ issue, mode: 'focusing', target: path })
     } else if (review && (review.target !== path || (mode === 'focusing' && !reviewPath))) {
       // Closing the panel or leaving a cold photo cancels only the focus
       // request. The unsaved edit is still available for review.
       setReview(current => current === review ? undefined : current)
     }
-  }, [mode, path, review, reviewPath, setRightOpen, syncStatus])
+  }, [mode, path, review, reviewPath, setRightOpen, issue])
 
   useLayoutEffect(() => {
-    if (!syncStatus.reviewRevision && reviewAfter) setReviewAfter(0)
-  }, [syncStatus.reviewRevision, reviewAfter, setReviewAfter])
+    if (!issue?.reviewRevision && reviewAfter) setReviewAfter(0)
+  }, [issue?.reviewRevision, reviewAfter, setReviewAfter])
 
   useLayoutEffect(() => {
     if (current) setConfirmation(undefined)
-  }, [current, path, syncStatus])
+  }, [current, path, issue])
 
   // A lazy Inspector may finish mounting after the selection has settled.
   // Dismiss the matching notice in the commit that presents both decisions.
   function registerTarget(target: InspectorRatingTarget | null) {
     inspectorTarget.current = target
     if (!mode && current && path && showRight && target?.paths.includes(path) && target.reviewVisible()) {
-      setReview({ issue: syncStatus, mode: 'shown', target: path })
+      setReview({ issue, mode: 'shown', target: path })
     }
   }
 
@@ -179,7 +179,7 @@ export function useImageAnnotations({
       // A shortcut belongs to the selection. The global notice may point
       // to an earlier failure in a different folder.
       setRightOpen(true)
-      setReview({ issue: syncStatus, mode: 'focusing', target: blockedPath })
+      setReview({ issue, mode: 'focusing', target: blockedPath })
       return
     }
 
@@ -197,7 +197,7 @@ export function useImageAnnotations({
     setConfirmation(undefined)
     // Dismiss the complete count the user saw. A subsequent failure gets
     // its own notice, and Sync still offers every unresolved decision.
-    if (syncStatus.reviewRevision) setReviewAfter(path ? revision : syncStatus.reviewRevision)
+    if (issue?.reviewRevision) setReviewAfter(path ? revision : issue.reviewRevision)
   }
 
   function onReview() {
@@ -205,7 +205,7 @@ export function useImageAnnotations({
     setConfirmation(undefined)
     if (scope.picks) setSelectedPaths(scope.picks)
     else if (!current) openViewer(path, [path])
-    setReview({ issue: syncStatus, mode: 'opening', target: path })
+    setReview({ issue, mode: 'opening', target: path })
   }
 
   let notice: ActionFeedback | null = null
@@ -219,9 +219,9 @@ export function useImageAnnotations({
       shortMessage: compact && scope.message.length > 62 ? middleTruncate(scope.message, 62) : undefined,
       recovery: { label: action.label, run: action.onReview },
     }
-  } else if (access === 'write' && !path && !dismissed && syncStatus.message) {
+  } else if (access === 'write' && !path && !dismissed && issue?.message) {
     // Changing the shared column requires an explicit choice in Settings.
-    const message = syncStatus.message
+    const message = issue.message
     const shortMessage = compact && message.length > 62 ? middleTruncate(message, 62) : undefined
     notice = { kind: 'status', message, shortMessage }
   }
@@ -240,7 +240,7 @@ export function useImageAnnotations({
       onRate: (value: StarRating, origin?: 'shortcut') =>
         rate(value, selectedPaths.length === 1 && origin ? origin : 'inspector'),
       reviewPath,
-      onReviewed: () => setReview(reviewPath ? { issue: syncStatus, mode: 'shown', target: reviewPath } : undefined),
+      onReviewed: () => setReview(reviewPath ? { issue, mode: 'shown', target: reviewPath } : undefined),
     },
   }
 }

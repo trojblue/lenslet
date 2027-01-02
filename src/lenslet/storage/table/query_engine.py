@@ -74,6 +74,8 @@ from .row_store import TableRowStore, TableRowViewItem
 
 
 _MAX_HISTOGRAMS = 256
+# Once a scope has paid for Arrow slots, keep them through narrower filters.
+_PACKED_MIN_RESULT = PACKED_MIN_ROWS // 2
 CHECKPOINT_ROWS = 256
 CHECKPOINT_SECONDS = 0.025
 
@@ -199,6 +201,12 @@ class _ScoredPopulation:
     status: DerivedMetricStatus
 
 
+class _SourceOrder(NamedTuple):
+    sort: BrowseSortSpec
+    edits: object | None
+    slots: pa.Array
+
+
 class _EditedMetric(NamedTuple):
     revision: object
     key: str
@@ -221,11 +229,14 @@ class TableQueryEngine:
         self._clock = clock
         self._name_ranks: dict[str, pa.Array] = {}
         self._last_scope: _ScopeRows | None = None
-        self._source_order: tuple[BrowseSortSpec, pa.Array] | None = None
+        self._source_order: _SourceOrder | None = None
         self._last_scores: _ScoredPopulation | None = None
-        self._edited_metric: _EditedMetric | None = None
+        # Keep four edited fields at 250k rows. Limit double buffers to
+        # 8 MiB, or one column if the source is larger than that.
+        self._edited_limit = max(1, min(4, (1 << 20) // max(1, len(columns.row_ids))))
+        self._edited_metrics: tuple[_EditedMetric, ...] = ()
         self._distributions = DistributionIndex(columns)
-        self._histograms: dict[tuple[object, int, str, int, HistogramDomain | None], MetricHistogram] = {}
+        self._histograms: dict[tuple[object, object, str, int, HistogramDomain | None], MetricHistogram] = {}
         if sidecars:
             self._mutable.replace(sidecars)
 
@@ -421,7 +432,12 @@ class TableQueryEngine:
         values = self.columns.categoricals.get(key)
         if values is None:
             return {}
-        return self._distributions.category_counts(key, analysis._slots, self._analysis_slots(analysis), values)
+        return self._distributions.category_counts(key, analysis._selection, self._analysis_slots(analysis), values)
+
+    def _rank_source(self, count: int) -> bool:
+        # Ranking sibling folders costs more than the sort on a short visit.
+        total = len(self.columns.row_ids)
+        return count == total or (count >= 512 and query_numeric.use_dense_column(count, total))
 
     def _tie_ranks(self, sort: BrowseSortSpec, slots: pa.Array | None) -> pa.Array:
         # Only the primary field decides how complete ties break. These three
@@ -437,7 +453,7 @@ class TableQueryEngine:
         # A first visit to a narrow branch should not rank the entire table.
         paths = self.columns.stable_identities
         names = self.columns.names
-        dense = slots is None or query_numeric.use_dense_column(len(slots), len(paths))
+        dense = slots is None or self._rank_source(len(slots))
         if not dense:
             assert slots is not None
             selected = query_numeric.unpack(slots)
@@ -463,11 +479,11 @@ class TableQueryEngine:
         if key not in mutable.dynamic_keys:
             return column.take(slots) if column else query_numeric.float_values(array("d", [math.nan]) * count)
 
-        # Retain one edited column across interval changes. A new edit
-        # changes the token. A reordered folder needs its own gather.
         edits = mutable.dynamic_metrics
-        prior = self._edited_metric
-        if prior and prior.revision is edits.identity and prior.key == key:
+        recent = self._edited_metrics
+        for prior in recent:
+            if prior.revision is not edits.identity or prior.key != key:
+                continue
             if prior.slots is slots:
                 return prior.values
             if prior.slots is None and slots is not None:
@@ -490,7 +506,11 @@ class TableQueryEngine:
                     values[index] = value
                     break
         result = query_numeric.float_values(values)
-        self._edited_metric = _EditedMetric(edits.identity, key, selected, result)
+        # Publish a complete snapshot. Concurrent requests may replace
+        # entries but cannot change a reader's values or slot order.
+        current = _EditedMetric(edits.identity, key, selected, result)
+        others = (item for item in recent if item.revision is edits.identity and item.key != key)
+        self._edited_metrics = (current, *others)[:self._edited_limit]
         return pc.take(result, slots) if selected is None and slots is not None else result
 
     def _numeric_values(
@@ -509,15 +529,16 @@ class TableQueryEngine:
     ) -> MetricHistogram | None:
         if analysis._slots is None:
             return histogram_summary(list(self.iter_metric_values(analysis, key)), bins, domain=domain)
-        # A direction change or page seek can reuse counts. A fresh annotation
-        # snapshot may include an override even for a projection-only field.
-        cache_key = (analysis._population, analysis._mutable.generation, key, bins, domain)
+        # The population changes when an edit affects membership. A metric
+        # override can also change the values of a projection-only field.
+        source = (
+            key in self.columns.metrics and key not in analysis._mutable.dynamic_keys
+            and key != analysis.derived_metric_status.key
+        )
+        revision = None if source else analysis._mutable.dynamic_metrics.identity
+        cache_key = (analysis._population, revision, key, bins, domain)
         summary = self._histograms.get(cache_key)
         if summary is None:
-            source = (
-                key in self.columns.metrics and key not in analysis._mutable.dynamic_keys
-                and key != analysis.derived_metric_status.key
-            )
             summary = self._distributions.histogram(
                 key, bins, domain, analysis._selection if source else None, lambda: self._numeric_values(analysis, key),
             )
@@ -578,13 +599,13 @@ class TableQueryEngine:
                     slots = query_numeric.filter_slots(slots, mask)
             if len(remaining) != len(filters.and_clauses):
                 selected = self.columns.source_rows(slots)
-                if len(slots) < PACKED_MIN_ROWS:
+                if len(slots) < _PACKED_MIN_RESULT:
                     selected, slots = tuple(selected), None
                 filters = BrowseFilterAst(tuple(remaining))
         if filters.and_clauses or text_query is not None:
             selected, slots = self._scan_rows(selected, slots, filters, mutable, checkpoint, text_query=text_query)
         scope = _ScopeRows(key, source_slots, selected, slots, query_numeric.contiguous_start(slots))
-        if len(rows) >= PACKED_MIN_ROWS:
+        if source_slots is not None:
             self._last_scope = scope
         return scope
 
@@ -592,15 +613,15 @@ class TableQueryEngine:
         self, slots: pa.Array, start: int | None, clauses: tuple[BrowseFilterClause, ...],
         mutable: MutableSnapshot, checkpoint: _CancellationCheckpoint,
     ) -> tuple[pa.Array, tuple[BrowseFilterClause, ...]]:
-        # Combine bitmaps on immutable columns before gathering any rows.
+        # Combine bitmaps in source order before gathering any rows.
         # Only the final bitmap has to follow a reordered folder traversal.
         combined = None
         used = 0
         for clause in clauses:
             if not isinstance(clause, MetricFilter) or clause.key not in mutable.available_metric_keys:
                 break
-            if clause.key in mutable.dynamic_keys and (
-                start is None or not mutable.dynamic_metrics.use_source_order(len(slots), len(self.columns.row_ids))
+            if clause.key in mutable.dynamic_keys and not mutable.dynamic_metrics.use_source_order(
+                len(slots), len(self.columns.row_ids),
             ):
                 break
             checkpoint.force()
@@ -611,7 +632,7 @@ class TableQueryEngine:
             combined = mask if combined is None else pc.and_(combined, mask)
             used += 1
             # A selective first clause can leave only a handful of matches.
-            if used < len(clauses) and pc.sum(combined).as_py() * 8 < len(slots):
+            if used < len(clauses) and pc.sum(combined).as_py() * 8 < len(combined):
                 break
         if combined is None:
             return slots, clauses
@@ -656,7 +677,7 @@ class TableQueryEngine:
             else:
                 return (), None
             slots = query_numeric.filter_slots(slots, query_numeric.metric_mask(values, clause))
-        if len(slots) < PACKED_MIN_ROWS:
+        if len(slots) < _PACKED_MIN_RESULT:
             return tuple(self.columns.source_rows(slots)), None
         return self.columns.source_rows(slots), slots
 
@@ -685,7 +706,7 @@ class TableQueryEngine:
                 kept.append(slot)
         if len(kept) == len(rows):
             return rows, slots
-        if len(kept) < PACKED_MIN_ROWS:
+        if slots is None or len(kept) < _PACKED_MIN_RESULT:
             return tuple(map(self.columns.row_ids.__getitem__, kept)), None
         selected = query_numeric.int64_values(kept)
         return self.columns.source_rows(selected), selected
@@ -757,26 +778,30 @@ class TableQueryEngine:
         slots = selection.slots
         terms = sort_terms(sort)
         population = len(self.columns.row_ids)
-        # Only immutable source fields define a reusable order. A derived
-        # score can change when its normalization population changes.
-        static = all(
-            term.key == "added" if term.kind == "builtin" else (
-                term.key in self.columns.metrics and term.key not in analysis._mutable.dynamic_keys
-                and not is_derived_metric_key(term.key)
-            )
-            for term in terms
-        )
+        # Calculated scores depend on the population. A manual override
+        # can keep its order through interval changes until the next edit.
+        reusable = query_numeric.use_dense_column(len(slots), population)
+        edits = None
+        for term in terms:
+            if term.kind == "builtin":
+                reusable &= term.key == "added"
+            elif is_derived_metric_key(term.key):
+                reusable = False
+            elif term.key in analysis._mutable.dynamic_keys:
+                edits = analysis._mutable.dynamic_metrics.identity
         prior = self._source_order
-        reusable = static and query_numeric.use_dense_column(len(slots), population)
-        if reusable and prior is not None and prior[0] == sort and len(slots) <= len(prior[1]):
+        if (
+            reusable and prior is not None and prior.sort == sort and prior.edits is edits
+            and len(slots) <= len(prior.slots)
+        ):
             # Tightening an interval can reuse a partial order. Widening or
             # shifting it can introduce new rows, even with the same count.
-            matched = selection.restrict_order(prior[1])
+            matched = selection.restrict_order(prior.slots)
             if len(matched) == len(slots):
                 return self.columns.source_rows(matched)
 
         # Sorting a narrow selection should never require sorting the table.
-        full = static and 2 * len(slots) >= population
+        full = reusable and edits is None and 2 * len(slots) >= population
         columns = []
         for term in terms:
             if full:
@@ -798,7 +823,7 @@ class TableQueryEngine:
         positions = query_numeric.sort_positions(columns, ranks)
         order = positions if full else pc.take(slots, positions)
         if reusable:
-            self._source_order = sort, order
+            self._source_order = _SourceOrder(sort, edits, order)
         if full:
             order = selection.restrict_order(order)
         return self.columns.source_rows(order)
@@ -839,6 +864,12 @@ class TableQueryEngine:
         ordered: list[int] | memoryview
         if analysis._slots is not None and (numeric or sort.key == "added"):
             ordered = self._packed_order(analysis, sort, checkpoint)
+        elif sort.key == "name" and (
+            analysis._slots is None or ("natural" not in self._name_ranks and not self._rank_source(len(rows)))
+        ):
+            paths = self.columns.stable_identities
+            path = paths.__getitem__ if self.columns.row_to_slot is None else self._identity
+            ordered = sort_by_filename(rows, path, descending=sort.direction == "desc")
         elif analysis._slots is not None and sort.key in ("row", "name"):
             slots = analysis._slots
             # Source slots preserve physical order even when ingestion skipped
@@ -852,8 +883,6 @@ class TableQueryEngine:
             ordered = self._sparse_order(analysis, sort, checkpoint)
         elif sort.key == "random":
             ordered = sorted(rows, key=lambda row: random_order_key(random_seed, self._identity(row)))
-        elif sort.key == "name":
-            ordered = sort_by_filename(rows, self._identity, descending=sort.direction == "desc")
         elif sort.key == "row":
             # Folder traversal yields path order. Row IDs retain the physical
             # source position even when unusable rows left gaps in the table.

@@ -144,7 +144,9 @@ def _startup_column_values(values: Any) -> Any:
 
         if isinstance(values, (pa.Array, pa.ChunkedArray)):
             return numeric_buffer(values, code)
-    return values.to_pylist()
+    # These columns live as long as the index. Immutable sequences of
+    # scalars can leave the collector after the initial table scan.
+    return tuple(values.to_pylist())
 
 
 def table_to_columns(

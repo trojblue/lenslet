@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import numbers
 from typing import Any
@@ -39,16 +39,16 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class IndexColumns:
-    source_values: list[Any]
-    path_values: list[Any]
-    name_values: list[Any]
-    mime_values: list[Any]
-    width_values: list[Any]
-    height_values: list[Any]
-    size_values: list[Any]
-    mtime_values: list[Any]
-    metrics_values: list[Any]
-    metric_columns: tuple[tuple[str, list[Any]], ...]
+    source_values: Sequence[Any]
+    path_values: Sequence[Any]
+    name_values: Sequence[Any]
+    mime_values: Sequence[Any]
+    width_values: Sequence[Any]
+    height_values: Sequence[Any]
+    size_values: Sequence[Any]
+    mtime_values: Sequence[Any]
+    metrics_values: Sequence[Any]
+    metric_columns: tuple[tuple[str, Sequence[Any]], ...]
     metric_sources: frozenset[str]
     other_numeric_columns: tuple[str, ...]
     nested_metric_keys: Mapping[object, str]
@@ -70,9 +70,9 @@ def build_index_columns(
 ) -> IndexColumns:
     table = context.table
     row_count = table.row_count
-    none_values: list[Any] = [None] * row_count
+    none_values = (None,) * row_count
 
-    def values_for(column: str | None) -> list[Any]:
+    def values_for(column: str | None) -> Sequence[Any]:
         if not column:
             return none_values
         return table.column_values.get(column, none_values)
@@ -94,7 +94,7 @@ def build_index_columns(
             same_file = None
     keep_any = same_file is None or any(same_file)
 
-    def file_values_for(column: str | None) -> list[Any]:
+    def file_values_for(column: str | None) -> Sequence[Any]:
         if not column or not keep_any:
             return none_values
         values = values_for(column)
@@ -196,8 +196,8 @@ def _needs_exact_column(values: Any) -> bool:
 
 def _split_numeric_columns(
     context: TableIndexInput,
-) -> tuple[dict[str, list[Any]], tuple[str, ...]]:
-    numeric: dict[str, list[Any]] = {}
+) -> tuple[dict[str, Sequence[Any]], tuple[str, ...]]:
+    numeric: dict[str, Sequence[Any]] = {}
     exact: list[str] = []
     table = context.table
     display = _display_columns(table)

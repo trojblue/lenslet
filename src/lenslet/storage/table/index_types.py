@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeAlias
 
@@ -26,7 +26,7 @@ class TableIndexData:
 
     root: str | None
     row_count: int
-    column_values: dict[str, list[Any]]
+    column_values: Mapping[str, Sequence[Any]]
     columns: list[str]
     source_column: str
     path_column: str | None

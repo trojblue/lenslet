@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 import os
 from typing import Any
@@ -37,7 +37,7 @@ def source_kind(values: Iterable[object]) -> str | None:
 
 
 def path_prefixes(
-    values: list[Any], *, kind: str | None, allow_local: bool,
+    values: Sequence[Any], *, kind: str | None, allow_local: bool,
 ) -> tuple[str | None, dict[str, str], bool]:
     prefixes, use_bucket = ({}, False) if kind in ("http", "local") else compute_s3_prefixes(values)
     local = compute_local_prefix(values) if allow_local and kind not in ("http", "s3") else None
@@ -122,7 +122,7 @@ def _canonical_path(path: str) -> str:
 class RowPaths:
     """A gallery path can belong to only one row, even across image columns."""
 
-    def __init__(self, context: TableIndexInput, paths: list[Any]) -> None:
+    def __init__(self, context: TableIndexInput, paths: Sequence[Any]) -> None:
         self.table = context.table
         self.paths = paths
         self.owners: dict[str, int] = {}

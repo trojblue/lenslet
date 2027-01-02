@@ -70,7 +70,7 @@ def require_source_column(columns: list[str], name: str) -> str:
     return resolved
 
 
-def iter_sample(values: list[Any]) -> Iterable[str]:
+def iter_sample(values: Iterable[Any]) -> Iterable[str]:
     for value in values:
         source = normalized_source_text(value)
         if source is not None:

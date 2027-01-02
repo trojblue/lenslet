@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import copy
-import gc
 import hashlib
 import logging
 import os
@@ -106,21 +105,8 @@ from .row_store import (
 )
 
 
-GC_DISABLE_ROW_THRESHOLD = 100_000
 SOURCE_COLUMN_SAMPLE_SIZE = 100
 _Item = TypeVar("_Item")
-
-
-@contextmanager
-def _bulk_table_gc_pause(row_count: int):
-    if row_count < GC_DISABLE_ROW_THRESHOLD or not gc.isenabled():
-        yield
-        return
-    gc.disable()
-    try:
-        yield
-    finally:
-        gc.enable()
 
 
 @dataclass(slots=True)
@@ -365,13 +351,11 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         # Build rows, metadata and the query engine before publishing any of them.
         context = self._build_index_context(source_column)
         columns = build_index_columns(context, metadata_source_column=self._metadata_source_column)
-        with _bulk_table_gc_pause(self._row_count):
-            # Keep scan-time paths out of the live index and all later media reads.
-            result = build_table_row_store(replace(context, scanned_paths=scanned_paths), columns=columns)
+        # Keep scan-time paths out of the live index and all later media reads.
+        result = build_table_row_store(replace(context, scanned_paths=scanned_paths), columns=columns)
         if result.remote_tasks:
             self._probe_row_remote_dimensions(result.store, result.remote_tasks)
-        with _bulk_table_gc_pause(self._row_count):
-            engine = self._build_query_engine(context.table, result.store)
+        engine = self._build_query_engine(context.table, result.store)
         status = self._source_column_status(source_column, selected=True, context=context)
         warning = status.warning if result.store.total_rows() else (
             "The selected source column produced no loadable gallery entries."

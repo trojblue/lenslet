@@ -16,7 +16,7 @@ from . import query_numeric
 from .query_columns import TableColumnStore
 
 
-_ChartKey = tuple[str, int, HistogramDomain]
+_ChartKey = str | tuple[str, int, HistogramDomain]
 _Counts = dict[int, int]
 _MAX_CHARTS = 128
 
@@ -54,6 +54,8 @@ class _ChartBatch:
         )
 
     def count(self, chart: _ChartKey, codes: pa.Array) -> _Counts:
+        if chart in self.totals:
+            return self.totals[chart]
         changes = self.changes
         prior = changes.totals.get(chart) if changes is not None else None
         if changes is None or prior is None:
@@ -134,13 +136,24 @@ class DistributionIndex:
         allowed = (i for i, label in enumerate(column.labels) if label in wanted)
         return query_numeric.code_mask(pc.take(column.codes, slots), allowed)
 
+    def _counts(self, source: query_numeric.RowSelection, chart: _ChartKey, codes: pa.Array) -> _Counts:
+        if source.slots.nbytes > 8 << 20:
+            return query_numeric.code_counts(codes, source.slots)
+        # Category labels and fixed-scale bins are immutable for this table.
+        # Keep a local reference if a concurrent view changes the active batch.
+        batch = self._batch
+        if batch is None or batch.rows is not source:
+            batch = self._batch = _ChartBatch(source, batch)
+        return batch.count(chart, codes)
+
     def category_counts(
-        self, key: str, slots: pa.Array | None, selected: Iterable[int], values: tuple[str | None, ...],
+        self, key: str, source: query_numeric.RowSelection | None, selected: Iterable[int],
+        values: tuple[str | None, ...],
     ) -> dict[str, int]:
-        if slots is not None and query_numeric.use_dense_column(len(slots), self._size):
+        if source is not None and query_numeric.use_dense_column(len(source.slots), self._size):
             column = self._categories(key)
             if column is not None:
-                counts = query_numeric.code_counts(column.codes, slots)
+                counts = self._counts(source, key, column.codes)
                 return {column.labels[i]: count for i, count in counts.items()}
         return Counter(filter(None, map(values.__getitem__, selected)))
 
@@ -155,17 +168,8 @@ class DistributionIndex:
             and query_numeric.use_dense_column(len(source.slots), self._size)
             and _byte_scale(bins, domain)
         ):
-            chart = (key, bins, domain)
-            codes = self._buckets(*chart)
-            if source.slots.nbytes > 8 << 20:
-                counts = query_numeric.code_counts(codes, source.slots)
-            else:
-                # Concurrent requests can replace the most recent batch.
-                # Each caller keeps its own immutable row identity throughout.
-                batch = self._batch
-                if batch is None or batch.rows is not source:
-                    batch = self._batch = _ChartBatch(source, batch)
-                counts = batch.count(chart, codes)
+            codes = self._buckets(key, bins, domain)
+            counts = self._counts(source, (key, bins, domain), codes)
             return _histogram(counts, bins, domain)
 
         values = selected()

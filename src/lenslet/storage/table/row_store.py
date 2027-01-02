@@ -41,7 +41,7 @@ def _search_key(text: str) -> str:
     return text if text == lowered else lowered
 
 
-@dataclass(kw_only=True, slots=True)
+@dataclass(slots=True)
 class TableRowViewItem:
     """Materialized table-row browse item produced only at API/media boundaries."""
 
@@ -55,11 +55,11 @@ class TableRowViewItem:
     url: str | None
     source: str | None
     row_idx: int
+    _store: TableRowStore = field(repr=False, compare=False)
+    sidecar_snapshot: SidecarState | None = None
     metric_labels: dict[str, str] = field(default_factory=dict)
     categoricals: dict[str, str] = field(default_factory=dict)
     _metrics: dict[str, float] | None = None
-    _store: TableRowStore = field(repr=False, compare=False)
-    sidecar_snapshot: SidecarState | None = None
     mutable_metric_keys: tuple[str, ...] = ()
 
     @property
@@ -330,24 +330,9 @@ class TableRowStore:
         dimensions: tuple[int, int] | None = None,
         sidecar_snapshot: SidecarState | None = None,
     ) -> TableRowViewItem:
-        path, name, mime, width, height, size, mtime, url, source = self.item_fields_for_row(
-            row_idx, dimensions=dimensions,
-        )
+        fields = self.item_fields_for_row(row_idx, dimensions=dimensions)
         self.materialized_item_count += 1
-        return TableRowViewItem(
-            path=path,
-            name=name,
-            mime=mime,
-            _width=width,
-            _height=height,
-            _size=size,
-            mtime=mtime,
-            url=url,
-            source=source,
-            row_idx=row_idx,
-            _store=self,
-            sidecar_snapshot=sidecar_snapshot,
-        )
+        return TableRowViewItem(*fields, row_idx, self, sidecar_snapshot)
 
 
 @dataclass(slots=True)

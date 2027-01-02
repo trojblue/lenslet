@@ -34,9 +34,8 @@ from .row_store import TableRowStore, row_slot
 from .schema import query_column_names
 
 
-# Below a few hundred matches, building Arrow columns can cost more than a
-# scalar scan. Keep ordinary narrow intervals on the columnar path.
-PACKED_MIN_ROWS = 256
+# On short folders a scalar scan costs less than building Arrow columns.
+PACKED_MIN_ROWS = 192
 _POINTER_BYTES = struct.calcsize("P")
 # Keep missing ratings distinct from explicit zero for annotation reads.
 _MISSING_STAR = 6
@@ -141,8 +140,8 @@ class TableColumnStore:
             width, height = row_store.dimensions_for_row(row_id)
             mtime = row_store.mtimes[slot]
             added_ms.append(mtime * 1000.0 if math.isfinite(mtime) and mtime > 0 else 0.0)
-            widths.append(_finite_or_nan(width))
-            heights.append(_finite_or_nan(height))
+            widths.append(_dimension_number(width))
+            heights.append(_dimension_number(height))
             search_text.append(
                 build_search_haystack(
                     logical_path=normalized[slot],
@@ -362,7 +361,6 @@ class MutableSnapshot:
     dynamic_metrics: _ColumnView[_MetricValues]
     available_metric_keys: frozenset[str]
     dynamic_keys: frozenset[str]
-    generation: int
     dependency_stamp: TableDependencyStamp
 
     def sidecar(self, slot: int) -> SidecarState:
@@ -529,7 +527,6 @@ class MutableColumns:
                 dimension_overrides=self._dimension_overrides.view,
                 dynamic_metrics=self._dynamic_metrics.view,
                 dynamic_keys=frozenset(self._dynamic_metric_counts),
-                generation=self._mutation_generation,
                 available_metric_keys=frozenset(
                     (*self._store.metrics.keys(), *self._dynamic_metric_counts.keys())
                 ),
@@ -594,9 +591,12 @@ def normalized_keys(keys: Iterable[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(key.strip() for key in keys if isinstance(key, str) and key.strip()))
 
 
-def _finite_or_nan(value: object) -> float:
-    number = coerce_finite_metric_value(value)
-    return number if number is not None else math.nan
+def _dimension_number(value: int) -> float:
+    # The scan already normalized missing and malformed sizes to zero.
+    try:
+        return float(value)
+    except OverflowError:
+        return math.nan
 
 
 def _finite_dimension(value: object) -> float | None:

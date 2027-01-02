@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from array import array
+from collections import Counter
 import math
 from unittest.mock import patch
 
@@ -37,12 +38,13 @@ def test_chart_counts_follow_equal_length_shifts_and_changed_scales() -> None:
         {
             "path": f"group-{i % 4}/frame-{i}.jpg", "source": "https://example.test/frame.jpg",
             "position": i, "rare": 3 if i == 10 else None,
+            "label": "only once" if i == 10 else str(i % 3),
             **{f"m{k}": None if i % 13 == k else float((i + k) % 17) for k in range(6)},
         }
         for i in range(3200)
     ]
     storage = TableStorage(rows, options=TableStorageOptions(
-        source_column="source", path_column="path", skip_dimension_probe=True,
+        source_column="source", path_column="path", categorical_columns=("label",), skip_dimension_probe=True,
     ))
     engine = storage.query_engine
     scope = storage._require_row_store().rows_in_scope("")
@@ -56,6 +58,13 @@ def test_chart_counts_follow_equal_length_shifts_and_changed_scales() -> None:
                 domain = (1.0, 12.0) if key == "m3" and lo == 1220 else (0.0, 16.0)
                 values = [v for row in rows[lo:hi + 1] if (v := row[key]) is not None]
                 assert engine.metric_histogram(result, key, 8, domain) == histogram_summary(values, 8, domain=domain)
+            assert engine.category_counts(result, "label") == Counter(row["label"] for row in rows[lo:hi + 1])
             if lo == 20:
                 # Only the twenty rows leaving and twenty entering affect the bars.
-                assert sum(len(call.args[1]) for call in count.call_args_list) == 7 * 40
+                assert sum(len(call.args[1]) for call in count.call_args_list) == 8 * 40
+
+    unchanged = engine.metric_histogram(result, "position", 20, None)
+    storage.set_sidecar("/group-0/frame-2000.jpg", {"metrics": {"m1": 3.0}})
+    refreshed = engine.refresh_analysis(result, spec)
+    with patch.object(engine, "_numeric_values", side_effect=AssertionError("reread unedited histogram")):
+        assert engine.metric_histogram(refreshed, "position", 20, None) == unchanged

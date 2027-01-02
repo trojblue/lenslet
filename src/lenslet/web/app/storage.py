@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from dataclasses import dataclass
 from functools import partial
 
@@ -78,7 +79,7 @@ def create_storage_app(
             static_refresh_note=identity.static_refresh_note,
         )
 
-    return finalize_browse_app(
+    app = finalize_browse_app(
         app,
         BrowseAppContextInputs(
             storage=storage,
@@ -100,6 +101,11 @@ def create_storage_app(
             options.embedding_table_path, storage, workspace, options.embedding,
         ),
     )
+    # Scan long-lived table columns at startup, before the first edit would
+    # otherwise trigger a young collection on the request path.
+    if isinstance(storage, TableStorage) and storage.total_items() >= 100_000 and gc.isenabled():
+        gc.collect(1)
+    return app
 
 
 def infer_storage_mode(storage: BrowseAppStorage) -> StorageMode:

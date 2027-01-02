@@ -141,6 +141,15 @@ def test_changing_intervals_keep_source_order_positions_and_respect_edits() -> N
     assert changed.ordered_row_ids[0] == edited
     assert changed.order_token != order.order_token
     assert list(order.ordered_row_ids) == expected
+    storage.set_sidecar(f"/{rows[expected[0]]['path']}", {"star": 4})
+    smaller = replace(spec, filters=all_of(*spec.filters.and_clauses, MetricRangeFilter("quality", 2)))
+    with patch.object(query_numeric, "sort_positions", side_effect=AssertionError("re-sorted edited values")):
+        selection = engine.analyze_filter(scope, smaller)
+        subset = engine.order(selection, sort)
+        assert list(subset.ordered_row_ids) == [i for i in changed.ordered_row_ids if rows[i]["quality"] >= 2]
+    storage.set_sidecar(f"/{rows[edited]['path']}", {"metrics": {"score": 5000.0}})
+    assert engine.order(engine.analyze_filter(scope, smaller), sort).ordered_row_ids[0] != edited
+    assert engine.order(selection, sort).order_token == subset.order_token
     storage.replace_sidecars({})
     assert engine.order(engine.analyze_filter(scope, spec), sort).order_token == order.order_token
 

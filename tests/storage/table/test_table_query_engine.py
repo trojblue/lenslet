@@ -434,20 +434,27 @@ def test_large_rating_filters_keep_ranges_and_normalized_scores_on_packed_slots(
     assert [(item.sidecar_snapshot or {})["star"] for item in result.items] == [0, None]
 
 
-def test_narrowed_order_ranks_only_visible_names_until_full_ranks_are_cached() -> None:
-    storage = gallery_storage(_parity_rows(17_000))
+@pytest.mark.parametrize(("population", "count", "sort"), [
+    (1536, 256, BuiltinSortSpec("name", "desc")),
+    (17_000, 2048, BuiltinSortSpec("rating", "desc", (SortTerm("metric", "q1", "asc"),))),
+])
+def test_narrowed_order_ranks_only_visible_names_until_full_ranks_are_cached(
+    population: int, count: int, sort: BuiltinSortSpec,
+) -> None:
+    storage = gallery_storage(_parity_rows(population))
     engine = storage.query_engine
     rows = _scope_rows(storage)
-    sort = BuiltinSortSpec("rating", "desc", (SortTerm("metric", "q1", "asc"),))
     spec = replace(GALLERY, limit=2, sort=sort)
-    narrow = engine.analyze_filter(rows[:2048], spec)
+    narrow = engine.analyze_filter(rows[:count], spec)
     full = engine.analyze_filter(rows, spec)
     with patch("lenslet.browse.names.natural_name_key", wraps=natural_name_key) as rank:
         first = engine.order(narrow, sort)
         assert 0 < rank.call_count < len(rows)
     ordered = engine.order(full, sort)
     with patch("lenslet.browse.names.natural_name_key", side_effect=AssertionError("parsed cached filename")):
-        assert engine.order(narrow, sort) == first
+        cached = engine.order(narrow, sort)
+        assert cached.order_token == first.order_token
+        assert tuple(cached.ordered_row_ids) == tuple(first.ordered_row_ids)
     included = set(narrow.row_ids)
     assert tuple(first.ordered_row_ids) == tuple(row for row in ordered.ordered_row_ids if row in included)
 
@@ -1093,17 +1100,25 @@ def test_reordered_folders_and_changing_categories_keep_their_own_slot_order() -
         )
     manual = MetricRangeFilter("manual", 0.5, 0.5)
     override = MetricRangeFilter("q2", 70)
+    by_score = replace(GALLERY, filters=all_of(override))
+    by_manual = replace(GALLERY, filters=all_of(manual))
     narrow = forward[:300]
     for rows, expected in (
         (narrow, (205, 211)), (narrow[::-1], (211, 205)), (forward, (205, 211)), (flipped, (211, 205)),
     ):
+        assert tuple(engine.analyze_filter(rows, by_score).row_ids) == expected
+        assert tuple(engine.analyze_filter(rows, by_manual).row_ids) == expected
+        with patch.object(type(engine.columns.metrics["q2"]), "copy_values", side_effect=AssertionError("rebuilt q2")):
+            assert tuple(engine.analyze_filter(rows, by_score).row_ids) == expected
         for terms, wanted in (
-            ((manual,), expected), ((manual, override), expected), ((override, manual), expected),
+            ((manual, override), expected), ((override, manual), expected),
             ((override, MetricMissingFilter("manual")), ()),
         ):
             spec = replace(GALLERY, filters=all_of(*terms))
             result = engine.analyze_filter(rows, spec)
             assert tuple(result.row_ids) == wanted
+    engine.update_sidecar("/gallery/batch-1/image-205.jpg", {})
+    assert tuple(engine.analyze_filter(flipped, by_score).row_ids) == (211,)
 
 
 def test_fixed_scale_and_category_counts_follow_changing_intervals_and_overrides() -> None:
@@ -1125,7 +1140,8 @@ def test_fixed_scale_and_category_counts_follow_changing_intervals_and_overrides
             ]
             assert len(expected) > 2048
             assert list(result.row_ids) == expected
-            assert engine.category_counts(result, "category") == Counter(f"group-{i % 3}" for i in expected)
+            groups = Counter(f"group-{i % 3}" for i in expected)
+            assert engine.category_counts(result, "category") == groups
             values = [float(i * 3 % 17) for i in expected if i % 7]
             original = histogram_summary(values, 10, domain=domain)
             assert engine.metric_histogram(result, "q2", 10, domain) == original
@@ -1134,10 +1150,11 @@ def test_fixed_scale_and_category_counts_follow_changing_intervals_and_overrides
     # The edited label is numeric. It must neither poison the immutable
     # source scale nor reuse the old code for this particular snapshot.
     path = "/gallery/batch-2/image-002.jpg"
-    state = storage.ensure_sidecar(path)
-    state["metrics"] = {"q2": -0.5}
-    storage.set_sidecar(path, state)
+    storage.set_sidecar(path, {"metrics": {"q2": -0.5}})
     updated = engine.refresh_analysis(result, spec)
+    with patch.object(query_engine_module.query_numeric, "code_counts", return_value={}) as recount:
+        assert engine.category_counts(updated, "category") == groups
+        recount.assert_not_called()
     values.remove(6.0)
     values.append(-0.5)
     for bins, scale in ((10, domain), (255, (0.0, 16.0)), (256, None)):
@@ -1159,15 +1176,19 @@ def test_histogram_tracks_projected_edits_without_reordering_a_different_metric(
 
     reverse = replace(spec, sort=MetricSortSpec("q1", "desc"))
     with_ties = replace(reverse, sort=MetricSortSpec("q1", "desc", (SortTerm("metric", "q2", "asc"),)))
+    path = "/gallery/batch-0/image-000.jpg"
+    annotation = storage.ensure_sidecar(path)
     with patch.object(engine, "_numeric_values", wraps=engine._numeric_values) as read:
         for request in (reverse, with_ties):
             same = engine.refresh_analysis(analysis, request)
             assert engine.metric_histogram(same, "q2", 40, None) == original
+        annotation.update(star=3, notes="reviewed")
+        storage.set_sidecar(path, annotation)
+        rated = engine.refresh_analysis(analysis, spec)
+        assert engine.metric_histogram(rated, "q2", 40, None) == original
         assert read.call_count == 0
 
     # This row originally had no q2 score. The q1 order is still valid.
-    path = "/gallery/batch-0/image-000.jpg"
-    annotation = storage.ensure_sidecar(path)
     annotation["metrics"] = {"q2": 999.0, "manual": 0.0}
     storage.set_sidecar(path, annotation)
     refreshed = engine.refresh_analysis(analysis, reverse)

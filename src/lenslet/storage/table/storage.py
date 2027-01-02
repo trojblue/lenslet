@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from copy import copy
+import gc
 import hashlib
 import logging
 import os
@@ -13,8 +14,6 @@ from io import BytesIO
 from threading import RLock
 from typing import Any, Callable, TypeVar
 from uuid import UUID, uuid4
-
-logger = logging.getLogger(__name__)
 
 from ...browse.query import (
     BrowseQueryFolderEntry,
@@ -42,12 +41,7 @@ from .index_types import (
     TableIndexPolicy,
     TableSourceResolver,
 )
-from .input import (
-    TableInput,
-    _startup_column_values,
-    table_to_columns,
-    validate_table_input,
-)
+from .input import TableInput, _startup_column_values, table_to_columns, validate_table_input
 from ..thumbnail_cache import ThumbnailMemoryCache
 from ..image_media import (
     DEFAULT_THUMB_QUALITY,
@@ -105,7 +99,17 @@ from .row_store import (
 )
 
 
+logger = logging.getLogger(__name__)
 _Item = TypeVar("_Item")
+
+
+def collect_after_table_setup(row_count: int) -> None:
+    """Scan new objects after indexing and again after building the web routes.
+
+    Either phase can leave enough live objects to stall a later sort or edit.
+    """
+    if row_count >= 100_000 and gc.isenabled():
+        gc.collect(1)
 
 
 @dataclass(slots=True)
@@ -312,6 +316,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         self._hidden_source_columns = frozenset() if options.show_source else self._private_columns()
         initial = self._rebuild_for_source_column(source_column, initial=True, scanned_paths=_scanned_paths)
         self._launch_dimension_keys = initial.local_dimension_keys
+        collect_after_table_setup(initial.store.total_rows())
 
     def _rebuild_for_source_column(
         self, source_column: str, *, initial: bool = False, scanned_paths: tuple[str | None, ...] | None = None,

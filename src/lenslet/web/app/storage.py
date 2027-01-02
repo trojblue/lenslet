@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gc
 from dataclasses import dataclass
 from functools import partial
 
@@ -12,7 +11,7 @@ from fastapi.responses import JSONResponse
 from ...storage.base import BrowseAppStorage
 from ...storage.dataset.storage import DatasetStorage
 from ...storage.memory.storage import MemoryStorage
-from ...storage.table.storage import TableStorage
+from ...storage.table.storage import TableStorage, collect_after_table_setup
 from ...workspace import Workspace
 from ..browse import build_browse_item
 from ..context import AppContext, get_request_context
@@ -101,10 +100,8 @@ def create_storage_app(
             options.embedding_table_path, storage, workspace, options.embedding,
         ),
     )
-    # Scan long-lived table columns at startup, before the first edit would
-    # otherwise trigger a young collection on the request path.
-    if isinstance(storage, TableStorage) and storage.total_items() >= 100_000 and gc.isenabled():
-        gc.collect(1)
+    if isinstance(storage, TableStorage):
+        collect_after_table_setup(storage.total_items())
     return app
 
 

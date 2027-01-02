@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from typing import Literal
-from urllib.parse import ParseResult, urlparse
+from urllib.parse import SplitResult, urlsplit
 
 
 OriginalMediaPolicyMode = Literal[
@@ -35,16 +35,6 @@ class OriginalMediaPolicy:
     redacted_origin: str | None = None
     warnings: tuple[str, ...] = ()
 
-    def to_payload(self) -> dict[str, object]:
-        return {
-            "mode": self.mode,
-            "source_kind": self.source_kind,
-            "proxy_available": self.proxy_available,
-            "direct_allowed_reason": self.direct_allowed_reason,
-            "redacted_origin": self.redacted_origin,
-            "warnings": list(self.warnings),
-        }
-
 
 _LOCAL_STREAM = OriginalMediaPolicy(
     mode="local_streaming",
@@ -71,7 +61,7 @@ def _media_identity(source: str | None) -> tuple[MediaSourceKind, str | None]:
     if ":" not in value:
         return "local", "[local path]"
     try:
-        parsed = urlparse(value)
+        parsed = urlsplit(value)
     except ValueError:
         if "://" in value:
             return "unknown", "[redacted source]"
@@ -87,7 +77,7 @@ def _media_identity(source: str | None) -> tuple[MediaSourceKind, str | None]:
     return "local", "[local path]"
 
 
-def _safe_port(parsed: ParseResult) -> int | None:
+def _safe_port(parsed: SplitResult) -> int | None:
     try:
         return parsed.port
     except ValueError:

@@ -212,6 +212,16 @@ describe('AnnotationReconciler', () => {
     expect(presented).toEqual([2])
   })
 
+  it('refreshes a stale count without projecting an older edit over the new row', async () => {
+    const { project, reconciler } = activeQueries([], ['star'])
+    const late = { mutationId: 'old', changedFields: ['star'] }
+    expect(reconciler.accept(late)).toBe(true)
+    expect(reconciler.accept(late)).toBe(false)
+    await reconciler.whenIdle()
+    expect(project).not.toHaveBeenCalled()
+    expect(reconciler.diagnostics().reconciliationPasses).toBe(1)
+  })
+
   it('projects an irrelevant star change without query or facet requests', async () => {
     const { invalidate, project, reconciler } = activeQueries(['added_at'], [])
     expect(reconciler.accept(projection('patch-1'))).toBe(true)

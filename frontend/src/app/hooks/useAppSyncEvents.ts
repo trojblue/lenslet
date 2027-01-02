@@ -17,6 +17,7 @@ import {
 import {
   itemDetailQueryKey,
   isLocalSidecarMutation,
+  observeAcceptance,
   observeSidecarUpdate,
   reviewInterruptedSaves,
   setSidecarQueryDataForPath,
@@ -25,40 +26,18 @@ import {
   updateItemDetailQueryDataForPath,
 } from '../../api/items'
 import type {
-  AcceptedEventIdentity,
+  ItemUpdatedEvent,
   LabelPersistenceState,
   Sidecar,
-  StarRating,
 } from '../../lib/types'
 import { AnnotationReconciler, ItemQueryPathIndex, patchIndexedItemQueries } from '../model/appShellStateSync'
 import { browseEntityStore, patchBrowseEntity } from '../model/browseEntityStore'
 import { refreshTableSourceColumns } from './useTableSourceColumns'
 import { refreshSmartFolders } from '../../api/views'
 
-const FIELD_SCHEMA_REFRESH_DEBOUNCE_MS = 250
 const PERSISTENCE_REPAIR_RETRY_DELAYS_MS = [250, 500, 1000, 2000, 4000] as const
 
-type LiveSidecar = Sidecar & { acceptedEvent?: AcceptedEventIdentity }
-
-export function createFieldSchemaRefreshScheduler(
-  refresh: () => void,
-  delayMs = FIELD_SCHEMA_REFRESH_DEBOUNCE_MS,
-): { schedule: () => void; cancel: () => void } {
-  let timer: ReturnType<typeof globalThis.setTimeout> | null = null
-  return {
-    schedule: () => {
-      if (timer !== null) globalThis.clearTimeout(timer)
-      timer = globalThis.setTimeout(() => {
-        timer = null
-        refresh()
-      }, delayMs)
-    },
-    cancel: () => {
-      if (timer !== null) globalThis.clearTimeout(timer)
-      timer = null
-    },
-  }
-}
+type LiveSidecar = Sidecar & { bootEpoch: string | null; lastEventId?: number }
 
 export function createBoundedRetryScheduler(
   retry: () => void,
@@ -140,12 +119,6 @@ export function useAppSyncEvents({
   useEffect(() => index.subscribe(queryClient), [index, queryClient])
 
   useEffect(() => {
-    const fieldSchemaRefresh = createFieldSchemaRefreshScheduler(() => {
-      void queryClient.invalidateQueries({
-        queryKey: ['folder-fields'],
-        refetchType: 'active',
-      })
-    })
     let active = true
     let reconnectStateRequest = 0
     const persistenceRepairRetry = createBoundedRetryScheduler(() => {
@@ -187,43 +160,28 @@ export function useAppSyncEvents({
       }
     }
 
-    const mutationIdentity = (
-      payload: { mutation_id?: string; path: string; version?: number; updated_at?: string },
-      eventType: 'item-updated' | 'metrics-updated',
-      eventId: number | null,
-    ): string => payload.mutation_id
-      || `${eventType}:event:${eventId ?? `${payload.path}:${payload.version ?? 0}:${payload.updated_at ?? ''}`}`
-
-    const applyItemUpdate = (
-      payload: {
-        path: string
-        tags?: string[]
-        notes?: string
-        star?: StarRating | null
-        table_fields?: Sidecar['table_fields']
-        version?: number
-        updated_at?: string
-        updated_by?: string
-        mutation_id?: string
-        changed_fields?: string[]
-        metrics?: Record<string, number | null>
-        accepted_event?: AcceptedEventIdentity | null
-        persistence?: 'pending' | 'saved'
-        durable_watermark?: AcceptedEventIdentity
-      },
-      eventId: number | null,
-    ) => {
-      // A successful PATCH can reach us before an older peer event. Keep
-      // the event position with this photo's cache entry. A different server
-      // session can legitimately start its numbering over.
+    const applyItemUpdate = (payload: Partial<ItemUpdatedEvent> & { path: string }, eventId: number | null) => {
+      // A GET, conflict or PATCH can overtake the event stream. Compare
+      // revisions only within this server run. A restart can restore an
+      // earlier version of the same photo.
       const existing = queryClient.getQueryData<LiveSidecar>(sidecarQueryKey(payload.path))
       const event = payload.accepted_event
-      if (event && existing?.acceptedEvent?.boot_epoch === event.boot_epoch
-        && existing.acceptedEvent.event_id >= event.event_id) return
+      const bootEpoch = event?.boot_epoch ?? labelPersistenceTracker.snapshot().bootEpoch
+      const previous = existing?.bootEpoch === bootEpoch ? existing : undefined
+      const superseded = event && (
+        (previous?.lastEventId ?? -1) >= event.event_id
+        || (payload.version !== undefined && payload.version < Math.max(
+          previous?.version ?? 0,
+          browseEntityStore.versionAt(payload.path, event.boot_epoch) ?? 0,
+        ))
+      )
+      const mutationId = payload.mutation_id || (eventId === null
+        ? `read:${bootEpoch}:${payload.path}:${payload.version}:${payload.updated_at}`
+        : `event:${bootEpoch}:${eventId}`)
       const accepted = reconciler.accept({
-        mutationId: mutationIdentity(payload, 'item-updated', eventId),
+        mutationId,
         changedFields: payload.changed_fields ?? ['unknown'],
-        item: {
+        item: superseded ? undefined : {
           path: payload.path,
           version: payload.version,
           star: payload.star ?? null,
@@ -243,18 +201,16 @@ export function useAppSyncEvents({
         )
       }
       const sidecar: LiveSidecar = {
-        ...existing,
-        acceptedEvent: event ?? existing?.acceptedEvent,
+        bootEpoch,
+        lastEventId: event?.event_id ?? previous?.lastEventId,
         v: 1,
         tags: payload.tags ?? [],
         notes: payload.notes ?? '',
         star: payload.star ?? null,
-        table_fields: payload.table_fields === undefined ? existing?.table_fields : payload.table_fields,
         version: payload.version ?? 1,
         updated_at: payload.updated_at ?? '',
         updated_by: payload.updated_by ?? 'server',
       }
-      setSidecarQueryDataForPath(queryClient, payload.path, sidecar)
       // Only complete, server-issued annotation events can acknowledge a
       // submission. Defaults for display must never retire a missing field.
       const receipt = event && payload.mutation_id && payload.durable_watermark && payload.persistence
@@ -263,6 +219,15 @@ export function useAppSyncEvents({
           mutation_id: payload.mutation_id, accepted_event: event, persistence: payload.persistence,
           durable_watermark: payload.durable_watermark,
         } : undefined
+      if (superseded) {
+        // A lost PATCH response can leave this as the only receipt for
+        // our save. It must not replace a newer note or resolve its draft.
+        if (receipt && isLocalSidecarMutation(receipt.mutation_id)) {
+          observeAcceptance(payload.path, { ...receipt, sidecar })
+        }
+        return
+      }
+      setSidecarQueryDataForPath(queryClient, payload.path, sidecar)
       observeSidecarUpdate(payload.path, sidecar, receipt)
       // A read can refresh the revision without editing the photo.
       if (eventId === null && payload.changed_fields?.length === 0) return
@@ -324,35 +289,7 @@ export function useAppSyncEvents({
         )
         return
       }
-      if (evt.type === 'presence') return
-
-      const path = evt.data?.path
-      if (!path) return
-
-      if (evt.type === 'item-updated') {
-        const payload = evt.data
-        applyItemUpdate({ ...payload, path }, evt.id)
-      } else if (evt.type === 'metrics-updated') {
-        const payload = evt.data
-        const accepted = reconciler.accept({
-          mutationId: mutationIdentity(payload, 'metrics-updated', evt.id),
-          changedFields: payload.changed_fields ?? ['unknown'],
-          item: { path, metrics: payload.metrics },
-          replaceMutableMetrics: true,
-        })
-        if (!accepted) return
-        if (payload.accepted_event && payload.durable_watermark) {
-          labelPersistenceTracker.observeAccepted(
-            path,
-            payload.accepted_event,
-            payload.persistence ?? 'pending',
-            payload.durable_watermark,
-          )
-        }
-        fieldSchemaRefresh.schedule()
-        markRecentActivity(path, evt.id)
-        markRecentTouch(path, payload.updated_at)
-      }
+      if (evt.type === 'item-updated' && evt.data.path) applyItemUpdate(evt.data, evt.id)
     })
     let reconnecting = false
     const offStatus = subscribeEventStatus((status) => {
@@ -374,7 +311,6 @@ export function useAppSyncEvents({
     return () => {
       active = false
       reconnectStateRequest += 1
-      fieldSchemaRefresh.cancel()
       persistenceRepairRetry.cancel()
       snapshotRetry.cancel()
       offSnapshots()

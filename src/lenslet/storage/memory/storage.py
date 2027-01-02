@@ -7,7 +7,6 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from typing import Any
 from ..base import SidecarState, StorageWriteUnsupportedError, join_storage_path
 from ..local.storage import LocalStorage
 from .cache import MemoryCacheInvalidationMixin
@@ -20,7 +19,7 @@ from .index import (
     root_entry_signature,
 )
 from .media import MemoryMediaMixin
-from ..sidecar_state import SidecarStateMixin, copy_sidecar_state, default_sidecar_state
+from ..sidecar_state import SidecarStateMixin
 from ..source.paths import canonical_sidecar_key
 from ..progress import LeafBatchTracker, ProgressBar
 from ..progress_state import StorageProgressMixin
@@ -330,15 +329,6 @@ class MemoryStorage(SidecarStateMixin, MemoryCacheInvalidationMixin, MemoryMedia
                         return results
         return results
 
-    def get_sidecar_readonly(self, path: str) -> SidecarState:
-        key = self._canonical_sidecar_key(path)
-        sidecar = self._sidecars.get(key)
-        if sidecar is not None:
-            return copy_sidecar_state(sidecar)
-
-        w, h = self.get_dimensions(path)
-        return default_sidecar_state(width=w, height=h)
-
     def get_source_path(self, logical_path: str) -> str:
         norm = self._normalize_path(logical_path)
         if not self.exists(norm):
@@ -388,10 +378,6 @@ class MemoryStorage(SidecarStateMixin, MemoryCacheInvalidationMixin, MemoryMedia
         if self._row_index_generation != self._browse_generation:
             self._rebuild_row_index()
         return self._path_to_row.get(norm)
-
-    def sidecar_enrichment_for_path(self, path: str) -> dict[str, Any]:
-        _ = path
-        return {}
 
     def recursive_items_hard_limit(self) -> int | None:
         return self.RECURSIVE_ITEMS_HARD_LIMIT

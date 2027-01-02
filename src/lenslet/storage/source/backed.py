@@ -6,10 +6,10 @@ from dataclasses import dataclass
 from io import BytesIO
 import os
 import stat
-from typing import Any, BinaryIO, Generic
+from typing import BinaryIO, Generic
 
 from ...media_errors import MediaDecodeError, MediaReadError
-from ..sidecar_state import SidecarStateMixin, copy_sidecar_state, default_sidecar_state
+from ..sidecar_state import SidecarStateMixin
 from ..progress_state import StorageProgressMixin
 from ..search_text import build_search_haystack, normalize_search_path, path_in_scope
 from .catalog import SourceCatalog
@@ -21,7 +21,7 @@ from .probe import (
     effective_remote_workers,
     probe_remote_dimensions,
 )
-from ..base import BrowseIndex, SidecarState
+from ..base import BrowseIndex
 from ..image_header import ImageHeader
 from ..image_media import (
     ImageMime, guess_image_mime, image_display_dimensions, local_image_identity, make_webp_thumbnail,
@@ -338,14 +338,6 @@ class SourceBackedStorageBase(ConfiguredThumbnails, SidecarStateMixin, StoragePr
         item.height = height
         return dims
 
-    def _default_sidecar(self, norm: str) -> SidecarState:
-        width, height = self._dimensions.get(norm, (0, 0))
-        if width == 0 or height == 0:
-            item = self._lookup_item(norm)
-            if item is not None:
-                width, height = item.width, item.height
-        return default_sidecar_state(width=width, height=height)
-
     def get_source_path(self, logical_path: str) -> str:
         return self._source_catalog.source_for_path(logical_path)
 
@@ -421,20 +413,8 @@ class SourceBackedStorageBase(ConfiguredThumbnails, SidecarStateMixin, StoragePr
             return item_row_idx
         return None
 
-    def sidecar_enrichment_for_path(self, path: str) -> dict[str, Any]:
-        _ = path
-        return {}
-
     def recursive_items_hard_limit(self) -> int | None:
         return None
-
-    def get_sidecar_readonly(self, path: str) -> SidecarState:
-        norm = self._normalize_source_item_path(path)
-        key = self._canonical_source_sidecar_key(norm)
-        sidecar = self._sidecars.get(key)
-        if sidecar is not None:
-            return copy_sidecar_state(sidecar)
-        return self._default_sidecar(norm)
 
     def search(self, query: str = "", path: str = "/", limit: int = 100) -> list[ItemT]:
         needle = (query or "").lower()

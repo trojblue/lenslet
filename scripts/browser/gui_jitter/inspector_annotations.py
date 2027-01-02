@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from scripts.browser.gui_jitter.inspector_frames import _switch_image_column
@@ -69,10 +71,20 @@ def _presented_frames(page: Any, controls: dict[str, str]) -> list[dict[str, Any
     return presented
 
 
-def _open_drawer(page: Any, timeout_ms: float) -> int:
-    cell = page.locator(_CELL)
-    wait_for_selectable_cell(cell)
-    cell.tap()
+def _open_drawer(
+    page: Any, base_url: str, timeout_ms: float, *, direct: bool = False,
+) -> list[dict[str, Any]]:
+    if direct:
+        # The linked photo is outside the filter. It has no grid row to
+        # supply an initial revision when the Inspector reads disagree.
+        page.goto(f"{base_url}?q=sample_001.jpg#!0/sample_000.jpg", wait_until="domcontentloaded")
+        page.get_by_text("Outside results", exact=True).wait_for(state="attached")
+    else:
+        page.goto(f"{base_url}?sort=builtin:name:asc", wait_until="domcontentloaded")
+        wait_for_grid(page, timeout_ms)
+        cell = page.locator(_CELL)
+        wait_for_selectable_cell(cell)
+        cell.tap()
     start_painted_frame_trace(page, page_id="touch", phase="cold_drawer", selectors=_DRAWER | _CONTROLS)
     page.get_by_role("button", name="Open inspector", exact=True).tap()
     page.locator(".inspector-star-button").last.wait_for()
@@ -84,7 +96,7 @@ def _open_drawer(page: Any, timeout_ms: float) -> int:
     if len(frames) < 3 or not any(rows["panel"]["scrollTop"] > 0 for rows in frames):
         raise SmokeFailure("Missing cold or scrolled drawer frames")
     panel.evaluate("el => el.scrollTop = 0")
-    return len(frames)
+    return frames
 
 
 def _read_only(route: Any) -> None:
@@ -614,19 +626,39 @@ def _recover_group(page: Any, base_url: str, timeout_ms: float) -> None:
         raise SmokeFailure(f"Reviewing or discarding the recovered group issued writes: {writes}")
 
 
-def exercise_annotation_actions(browser: Any, reader: Any, base_url: str, timeout_ms: float) -> int:
+@contextmanager
+def _compact_editor(browser: Any, timeout_ms: float) -> Iterator[Any]:
     editor = browser.new_page(viewport={"width": 640, "height": 420}, has_touch=True)
     try:
         editor.set_default_timeout(timeout_ms)
-        editor.goto(f"{base_url}?sort=builtin:name:asc", wait_until="domcontentloaded")
-        wait_for_grid(editor, timeout_ms)
-        frames = _open_drawer(editor, timeout_ms)
+        yield editor
+    finally:
+        editor.close()
+
+
+def _newer_detail(route: Any) -> None:
+    # A save between the two reads, before the event stream catches up.
+    detail = route.fetch().json()
+    detail.update(version=detail["version"] + 1, notes="Peer note", tags=["checked"], star=3)
+    route.fulfill(json=detail)
+
+
+def exercise_annotation_actions(browser: Any, reader: Any, base_url: str, timeout_ms: float) -> int:
+    for direct in (False, True):
+        with _compact_editor(browser, timeout_ms) as observer:
+            observer.route("**/item/detail?*", _newer_detail)
+            frames = _open_drawer(observer, base_url, timeout_ms, direct=direct)
+            for frame in frames:
+                if (frame["notes"]["value"] != "Peer note" or frame["tags"]["value"] != "checked"
+                        or frame["star3"]["attrs"]["ariaPressed"] != "true"):
+                    raise SmokeFailure(f"Inspector mixed revisions on open (direct={direct})")
+
+    with _compact_editor(browser, timeout_ms) as editor:
+        frames = _open_drawer(editor, base_url, timeout_ms)
         _recover_note(editor, reader, base_url, timeout_ms)
         _review_late_rating(editor, reader, base_url, timeout_ms)
         _peer_edits(editor, reader, timeout_ms)
         _column_draft(browser, base_url, timeout_ms)
         editor.set_viewport_size({"width": 1280, "height": 800})
         _recover_group(editor, base_url, timeout_ms)
-        return frames
-    finally:
-        editor.close()
+        return len(frames)

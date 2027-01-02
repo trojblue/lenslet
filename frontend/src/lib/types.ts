@@ -370,20 +370,6 @@ export type ItemUpdatedEvent = {
   durable_watermark?: AcceptedEventIdentity
 }
 
-export type MetricsUpdatedEvent = {
-  path: string
-  version: number
-  metrics: Record<string, number | null>
-  metric_labels?: Record<string, string> | null
-  updated_at: string
-  updated_by: string
-  mutation_id: string
-  changed_fields: string[]
-  accepted_event?: AcceptedEventIdentity | null
-  persistence?: 'pending' | 'saved'
-  durable_watermark?: AcceptedEventIdentity
-}
-
 export type PresenceEvent = {
   gallery_id: string
   viewing: number

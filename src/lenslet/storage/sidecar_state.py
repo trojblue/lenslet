@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
+from typing import Any
 
 from ..browse.ratings import normalize_rating
 from ..metrics import normalize_metric_mapping
@@ -16,10 +17,8 @@ def copy_sidecar_state(sidecar: SidecarState) -> SidecarState:
     return copied
 
 
-def default_sidecar_state(width: int = 0, height: int = 0) -> SidecarState:
+def default_sidecar_state() -> SidecarState:
     return {
-        "width": width,
-        "height": height,
         "tags": [],
         "notes": "",
         "star": None,
@@ -58,14 +57,18 @@ class SidecarStateMixin:
         raise NotImplementedError
 
     def get_sidecar_readonly(self, path: str) -> SidecarState:
-        raise NotImplementedError
+        sidecar = self._sidecars.get(self._sidecar_snapshot_key(path))
+        return default_sidecar_state() if sidecar is None else copy_sidecar_state(sidecar)
+
+    def sidecar_enrichment_for_path(self, path: str) -> dict[str, Any]:
+        return {}
 
     def ensure_sidecar(self, path: str) -> SidecarState:
         """Get or create the writable in-memory state for one image."""
         key = self._sidecar_snapshot_key(path)
         sidecar = self._sidecars.get(key)
         if sidecar is None:
-            sidecar = self.get_sidecar_readonly(path)
+            sidecar = default_sidecar_state()
             self._sidecars[key] = sidecar
         return sidecar
 

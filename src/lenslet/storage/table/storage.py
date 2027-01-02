@@ -30,7 +30,6 @@ from ...media_errors import MediaDecodeError, MediaReadError
 from ...media_policy import OriginalMediaPolicy, build_original_media_policy
 from ..base import SidecarState, join_storage_path
 from ..progress import ProgressBar
-from ..sidecar_state import default_sidecar_state
 from ..source.backed import SourceBackedConfig, SourceBackedServices, SourceBackedStorageBase
 from ..source.probe import RemoteDimensionTask, probe_remote_sources
 from .categoricals import infer_categorical_columns, normalize_categorical_value
@@ -1117,13 +1116,6 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         owner = media or self._media
         owner.row_store.update_dimensions(path, dimensions, size=size)
         owner.query_engine.update_dimensions(path, dimensions)
-
-    def _default_sidecar(self, norm: str):
-        try:
-            width, height = self._require_row_store().dimensions_for_path(norm)
-        except FileNotFoundError:
-            width, height = 0, 0
-        return default_sidecar_state(width=width, height=height)
 
     @property
     def query_engine(self) -> TableQueryEngine:

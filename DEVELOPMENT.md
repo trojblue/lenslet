@@ -158,6 +158,7 @@ The React 18 source is under `frontend/src/`. Vite packages it for the Python se
 - `GET /table/source-columns` - Read the active image column and available choices. Check `table_launch_status.can_switch_source` in `GET /health` before offering a change.
 - `POST /table/source-column` - Set `source_column` for everyone viewing this table. Workspace editors and browsers matching a configured `trusted_write_origins` entry can switch. This lets local notebook owners choose images while annotations stay read-only.
 - `GET /item?path=<path>` - Read an image’s annotations, metadata and current `version`.
+  - Only the read includes `table_fields`, `exif`, `hash` and `original_position`. PATCH and PUT replies, conflicts and saved retries contain the annotation revision. Keep image details from the matching path and source column. Use `GET /item/detail` for dimensions when indexing skipped the initial probe.
   - Before editing, check `can_write` in `GET /health` from the same client and origin. Default local writes require a trusted browser origin.
 - `PATCH /item?path=<path>` - Edit annotations in a shared review.
   - Send the version you read in `If-Match` or `base_version`. Change only the intended fields with `set_star`, `set_notes`, `set_tags`, `add_tags` or `remove_tags`.

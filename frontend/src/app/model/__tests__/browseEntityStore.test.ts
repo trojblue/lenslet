@@ -8,6 +8,20 @@ function item(path: string, star: BrowseItemPayload['star'] = null) {
 }
 
 describe('BrowseEntityStore', () => {
+  it('knows which server supplied the revision after sorting and reopening', () => {
+    const store = new BrowseEntityStore()
+    const path = '/a.jpg'
+    const read = (bootEpoch: string, version: number) => {
+      store.ingest([makeItem(path, { version })], { ...store.beginRequest(), bootEpoch })
+    }
+    read('first', 3)
+    expect(store.versionAt(path, 'first')).toBe(3)
+    expect(store.versionAt(path, 'reopened')).toBeUndefined()
+    read('reopened', 1)
+    expect(store.versionAt(path, 'reopened')).toBe(1)
+    expect(store.versionAt(path, 'first')).toBeUndefined()
+  })
+
   it('patches one immutable entity and notifies only its path', () => {
     const store = new BrowseEntityStore()
     store.ingest([item('/a.jpg'), item('/b.jpg')])
@@ -31,7 +45,7 @@ describe('BrowseEntityStore', () => {
     const store = new BrowseEntityStore(() => 0, 0, 0)
     const notify = vi.fn()
     const gallery = store.observe(notify)
-    const releaseSelection = store.subscribe(['/b.jpg'])
+    const selection = store.subscribe(['/b.jpg'])
     gallery.replace(['/a.jpg', '/b.jpg', '/c.jpg'])
     store.ingest([item('/a.jpg', 3), item('/b.jpg'), item('/c.jpg')])
     expect(gallery.replace(['/a.jpg', '/b.jpg', '/c.jpg', '/d.jpg'])).toEqual(['/d.jpg'])
@@ -51,7 +65,7 @@ describe('BrowseEntityStore', () => {
     expect(notify).toHaveBeenCalledExactlyOnceWith(['/d.jpg'])
     gallery.replace([])
     expect(store.size()).toBe(1)
-    releaseSelection()
+    store.unsubscribe([selection])
     expect(store.size()).toBe(0)
 
     gallery.replace(paths)
@@ -94,8 +108,8 @@ describe('BrowseEntityStore', () => {
     const [a, b, c] = ['/a', '/b', '/c']
     const gallery = vi.fn((paths: string[]) => paths.map(path => store.get(path)?.star))
     const inspector = vi.fn()
-    const close = store.subscribe([a, b, c], gallery)
-    const deselect = store.subscribe([b, c], inspector)
+    const gridView = store.subscribe([a, b, c], gallery)
+    const inspectorView = store.subscribe([b, c], inspector)
     store.ingest([item(a, 2), item(b, 2), item(c)])
     expect(gallery).toHaveBeenCalledExactlyOnceWith([a, b, c])
     gallery.mockClear()
@@ -113,10 +127,10 @@ describe('BrowseEntityStore', () => {
     store.ingest([item(a, 2), item(b, 2), item(c, 1)], previous)
     expect(gallery).toHaveLastReturnedWith([5, 5, 1])
 
-    close()
+    store.unsubscribe([gridView])
     expect(store.evict(a)).toBe(true)
     expect(store.evict(b)).toBe(false)
-    deselect()
+    store.unsubscribe([inspectorView])
     expect(store.evict(b)).toBe(true)
   })
 
@@ -265,20 +279,28 @@ describe('BrowseEntityStore', () => {
   it('retains active entities and bounds unreferenced entities by count and TTL', () => {
     let now = 0
     const store = new BrowseEntityStore(() => now, 2, 100)
-    const release = store.subscribe(['/a.jpg'], vi.fn())
+    const selection = store.subscribe(['/a.jpg'], vi.fn())
     store.ingest([item('/a.jpg'), item('/b.jpg'), item('/c.jpg'), item('/d.jpg')])
 
     expect(store.get('/a.jpg')).toBeDefined()
     expect(store.evict('/a.jpg')).toBe(false)
     expect(store.size()).toBe(3)
 
+    now = 10
+    store.ingest([item('/c.jpg')])
+    store.ingest([item('/e.jpg')])
+    expect(store.get('/c.jpg')).toBeDefined()
+    expect(store.get('/d.jpg')).toBeUndefined()
+
     now = 101
-    store.prune()
+    expect(store.prune()).toEqual([])
+    now = 110
+    expect(store.prune()).toEqual(['/c.jpg', '/e.jpg'])
     expect(store.size()).toBe(1)
     expect(store.get('/a.jpg')).toBeDefined()
 
-    release()
-    now = 202
+    store.unsubscribe([selection])
+    now = 211
     store.prune()
     expect(store.size()).toBe(0)
   })

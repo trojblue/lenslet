@@ -98,7 +98,7 @@ def build_health_payload(
         storage_origin=context.storage_origin,
         root=root,
         datasets=datasets,
-        total_images=total_images,
+        total_images=table_launch_status.gallery_rows if table_launch_status is not None else total_images,
         refresh=refresh,
         browse_cache=_browse_cache_health_payload(context.recursive_browse_cache),
         compare_export=_compare_export_health_payload(),
@@ -151,7 +151,7 @@ def _table_launch_status_payload(
         ),
         dimension_cache_policy=status.dimension_cache_policy,
         dimension_write_policy=status.dimension_write_policy,
-        original_media_policy=status.original_media_policy.to_payload(),
+        original_media_policy=status.original_media_policy,
         warnings=list(status.warnings),
         source_refresh=(
             TableSourceRefreshPayload.model_validate(status.source_refresh, from_attributes=True)

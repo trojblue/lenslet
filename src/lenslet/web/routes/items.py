@@ -13,7 +13,6 @@ from ..browse import (
     ToItemFn,
     build_image_metadata,
     build_sidecar,
-    build_sidecar_from_state,
     check_image_publication,
     resolve_image_edit,
     resolve_image_request,
@@ -21,6 +20,7 @@ from ..browse import (
 from ..context import get_app_context, get_request_context
 from ..models import (
     ImageMetadataResponse,
+    ItemSidecar,
     Sidecar,
     SidecarConflictResponse,
     SidecarMutationResponse,
@@ -122,13 +122,13 @@ def _baseline_changed(state: SidecarState, patch: SidecarPatch) -> bool:
 
 
 def _version_conflict(
-    storage: ItemRouteStorage, path: str, state: SidecarState, expected: int,
+    state: SidecarState, expected: int,
     patch: SidecarPatch | None = None,
 ) -> IdempotencyPayload | None:
     same_revision = expected == state.get("version", 1)
     if same_revision and (patch is None or not _baseline_changed(state, patch)):
         return None
-    current = build_sidecar_from_state(storage, path, copy_sidecar_state(state)).model_dump()
+    current = Sidecar.from_state(copy_sidecar_state(state)).model_dump()
     return {"error": "version_conflict", "current": current}
 
 
@@ -151,14 +151,14 @@ def _apply_sidecar_patch(
     mutation_id: str,
     fingerprint: str,
 ) -> tuple[int, IdempotencyPayload]:
-    previous = ensure_sidecar_fields(copy_sidecar_state(storage.get_sidecar_readonly(path)))
-    if conflict := _version_conflict(storage, path, previous, expected_version, body):
+    previous = ensure_sidecar_fields(storage.get_sidecar_readonly(path))
+    if conflict := _version_conflict(previous, expected_version, body):
         return 409, conflict
 
     updated = copy_sidecar_state(previous)
     if not apply_patch_to_sidecar(updated, body):
         return 200, {
-            "sidecar": build_sidecar_from_state(storage, path, previous).model_dump(),
+            "sidecar": Sidecar.from_state(previous).model_dump(),
             "mutation_id": mutation_id,
             "persistence": "pending",
         }
@@ -168,7 +168,7 @@ def _apply_sidecar_patch(
     updated["updated_by"] = updated_by
     return 200, commit_update(
         runtime, storage, path, previous, updated,
-        build_sidecar_from_state(storage, path, updated).model_dump(),
+        Sidecar.from_state(updated).model_dump(),
         mutation_id=mutation_id, fingerprint=fingerprint,
     )
 
@@ -200,7 +200,7 @@ def register_item_routes(
     }
 
     @app.get("/item")
-    def get_item(path: str, request: Request) -> Sidecar:
+    def get_item(path: str, request: Request) -> ItemSidecar:
         storage, path = resolve_image_request(path, request)
         return build_sidecar(storage, path)
 
@@ -243,7 +243,7 @@ def register_item_routes(
                         return _stale_context_response()
                     check_image_publication(storage, request)
                     previous_sidecar = storage.get_sidecar_readonly(path)
-                    if conflict := _version_conflict(storage, path, previous_sidecar, expected):
+                    if conflict := _version_conflict(previous_sidecar, expected):
                         return JSONResponse(status_code=409, content=conflict)
                     if not body.model_fields_set.issuperset(ANNOTATION_FIELDS):
                         return error_response(
@@ -257,7 +257,7 @@ def register_item_routes(
                         ensure_sidecar_fields=ensure_sidecar_fields,
                         now_iso=now_iso,
                     )
-                    sidecar = build_sidecar_from_state(storage, path, sidecar_snapshot)
+                    sidecar = Sidecar.from_state(sidecar_snapshot)
                     commit_update(
                         runtime, storage, path, previous_sidecar, sidecar_snapshot,
                         sidecar.model_dump(), mutation_id=f"put:{uuid4()}",

@@ -27,7 +27,7 @@ from lenslet.storage.memory import MemoryStorage
 from lenslet.storage.source.media import HTTP_STREAM_MAX_BYTES, MediaReadService
 from lenslet.storage.table import TableStorage, TableStorageOptions
 from lenslet.web.app.factory import create_app_from_storage
-from lenslet.web.browse import build_image_metadata
+from lenslet.web.browse import build_image_metadata, build_sidecar
 from lenslet.web.media import file_response, thumb_response_async
 from lenslet.web.thumbs import ThumbnailScheduler
 from tests.helpers import app_client, make_image
@@ -131,8 +131,11 @@ def test_table_media_updates_persist_in_row_overlays(tmp_path: Path) -> None:
     row_store = storage._row_store
     assert row_store is not None
 
+    # An annotation made before the image loads must not freeze its dimensions.
+    storage.set_sidecar("/gallery/sample.jpg", {"star": 4})
     before = storage.items_in_scope("/gallery")[0]
     assert (before.width, before.height, before.size) == (0, 0, 0)
+    assert storage.table_launch_status().dimension_coverage.missing == 1
 
     assert storage.load_dimensions("/gallery/sample.jpg") == (8, 8)
     after_load = storage.items_in_scope("/gallery")[0]
@@ -141,10 +144,13 @@ def test_table_media_updates_persist_in_row_overlays(tmp_path: Path) -> None:
         8,
         image_path.stat().st_size,
     )
-    assert storage.get_sidecar_readonly("/gallery/sample.jpg")["width"] == 8
-    assert storage.get_sidecar_readonly("/gallery/sample.jpg")["height"] == 8
+    read = build_sidecar(storage, "/gallery/sample.jpg")
+    assert read.exif == {"width": 8, "height": 8}
+    assert read.star == 4
+    assert storage.table_launch_status().dimension_coverage.known == 1
 
     row_store.update_dimensions("/gallery/sample.jpg", (0, 0), size=0)
+    assert storage.table_launch_status().dimension_coverage.known == 0
     storage.get_or_build_thumbnail("/gallery/sample.jpg")
     after_thumb = storage.items_in_scope("/gallery")[0]
     assert (after_thumb.width, after_thumb.height, after_thumb.size) == (
@@ -152,6 +158,13 @@ def test_table_media_updates_persist_in_row_overlays(tmp_path: Path) -> None:
         8,
         image_path.stat().st_size,
     )
+    assert storage.table_launch_status().dimension_coverage.known == 1
+
+    after_thumb.width = 0
+    assert storage.table_launch_status().dimension_coverage.missing == 1
+    after_thumb.width = 8
+    after_thumb.height = 8
+    assert storage.table_launch_status().dimension_coverage.known == 1
 
 
 def test_source_backed_load_dimensions_maps_source_read_failure_to_read_error(

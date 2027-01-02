@@ -26,7 +26,6 @@ import type {
   EmbeddingSearchResponse,
   PresenceEvent,
   ItemUpdatedEvent,
-  MetricsUpdatedEvent,
   LabelPersistenceState,
   TableSourceColumnsPayload,
   TableSourceRefreshPayload,
@@ -82,7 +81,6 @@ export type ConnectionStatus = 'idle' | 'connecting' | 'live' | 'reconnecting' |
 export type SyncEvent =
   | { type: 'sync-required'; id: number | null; data: { epoch: string } }
   | { type: 'item-updated'; id: number | null; data: ItemUpdatedEvent }
-  | { type: 'metrics-updated'; id: number | null; data: MetricsUpdatedEvent }
   | { type: 'persistence'; id: number | null; data: LabelPersistenceState }
   | { type: 'presence'; id: number | null; data: PresenceEvent }
   | { type: 'table-source'; id: number | null; data: TableSourceRefreshPayload }
@@ -171,7 +169,7 @@ function openEventSource(): void {
   }
 
   const types: SyncEvent['type'][] = [
-    'sync-required', 'item-updated', 'metrics-updated', 'persistence', 'presence', 'table-source', 'views-updated',
+    'sync-required', 'item-updated', 'persistence', 'presence', 'table-source', 'views-updated',
   ]
   for (const type of types) es.addEventListener(type, handle(type))
   es.addEventListener('workspace-changed', () => {
@@ -301,6 +299,9 @@ function jsonPost(payload: unknown, signal?: AbortSignal) {
 function postJSON<T>(path: string, payload: unknown): Promise<T> {
   return fetchJSON<T>(apiUrl(path), jsonPost(payload)).promise
 }
+
+// The detail response always includes all three editable fields and their revision.
+type ItemDetail = BrowseItemPayload & Required<Pick<BrowseItemPayload, 'version' | 'notes' | 'tags' | 'star'>>
 
 function readItem<T>(endpoint: string, path: string, signal?: AbortSignal): Promise<T> {
   return fetchJSON<T>(apiUrl(`${endpoint}?path=${encodeURIComponent(path)}`), {
@@ -446,7 +447,7 @@ export const api = {
   },
 
   getSidecar: (path: string, signal?: AbortSignal) => readItem<Sidecar>('/item', path, signal),
-  getItemDetail: (path: string, signal?: AbortSignal) => readItem<BrowseItemPayload>('/item/detail', path, signal),
+  getItemDetail: (path: string, signal?: AbortSignal) => readItem<ItemDetail>('/item/detail', path, signal),
   getMetadata: (path: string, signal?: AbortSignal) => readItem<ImageMetadataResponse>('/metadata', path, signal),
 
   // Patch writes use If-Match plus idempotency keys so retries do not double-apply edits.

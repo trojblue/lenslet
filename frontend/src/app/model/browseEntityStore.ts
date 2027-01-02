@@ -1,3 +1,4 @@
+import { labelPersistenceTracker } from '../../api/labelPersistence'
 import { createFieldRecord } from '../../lib/metrics'
 import { addedPaths } from '../../lib/paths'
 import type { BrowseItemPayload, BrowseWindowProjection, StarRating } from '../../lib/types'
@@ -76,7 +77,7 @@ export function patchBrowseEntity(
   }
 }
 
-type Subscription = {
+export type BrowseSubscription = {
   paths: Set<string>
   notify?: (changed: string[]) => void
 }
@@ -88,6 +89,7 @@ type RatingDraft = {
 }
 
 export type BrowseEntityRequest = {
+  bootEpoch: string | null
   sequence: number
   mutationVersion: number
   projection: BrowseWindowProjection | 'complete'
@@ -108,7 +110,7 @@ export class BrowseEntityStore {
   private readonly pendingPages = new Set<PageEdits>()
   private readonly ratings = new Map<string, RatingDraft>()
   private readonly changedRatings = new Set<string>()
-  private readonly subscriptions = new Set<Subscription>()
+  private readonly subscriptions = new Set<BrowseSubscription>()
   private readonly unreferencedAt = new Map<string, number>()
   private readonly lastRequest = new Map<string, BrowseEntityRequest>()
   private readonly mutableFieldVersions = new Map<string, MutableFieldVersions>()
@@ -117,10 +119,16 @@ export class BrowseEntityStore {
   private notificationRevision = 0
 
   constructor(
-    private readonly now: () => number = () => Date.now(),
+    private readonly now: () => number = () => performance.now(),
     private readonly maxUnreferenced = BROWSE_ENTITY_MAX_UNREFERENCED,
     private readonly unreferencedTtlMs = BROWSE_ENTITY_UNREFERENCED_TTL_MS,
   ) {}
+
+  // A page can already contain an edit whose live event is still in
+  // transit. Never compare revisions across a server restart.
+  versionAt(path: string, bootEpoch: string): number | undefined {
+    if (this.lastRequest.get(path)?.bootEpoch === bootEpoch) return this.entities.get(path)?.version
+  }
 
   get(path: string): BrowseItemPayload | undefined {
     const item = this.entities.get(path)
@@ -161,6 +169,7 @@ export class BrowseEntityStore {
   ): BrowseEntityRequest {
     this.nextRequestSequence += 1
     return {
+      bootEpoch: labelPersistenceTracker.snapshot().bootEpoch,
       sequence: this.nextRequestSequence,
       mutationVersion: this.mutationVersion,
       projection,
@@ -196,7 +205,6 @@ export class BrowseEntityStore {
       if (item.path) byPath.set(item.path, item)
     }
     const changed: string[] = []
-    const now = this.now()
     for (const path of Array.from(byPath.keys()).sort()) {
       const current = this.entities.get(path)
       const fieldVersions = this.mutableFieldVersions.get(path)
@@ -227,10 +235,9 @@ export class BrowseEntityStore {
         if (Object.keys(updates).length) next = { ...next, ...updates }
       }
       this.entities.set(path, next)
-      if (!this.observed(path)) this.unreferencedAt.set(path, now)
       changed.push(path)
     }
-    this.prune(now)
+    this.retainUnused(changed)
     this.notify(changed)
     return changed
   }
@@ -241,12 +248,8 @@ export class BrowseEntityStore {
       if (item.path && !this.entities.has(item.path)) byPath.set(item.path, item)
     }
     const changed = Array.from(byPath.keys()).sort()
-    const now = this.now()
-    for (const path of changed) {
-      this.entities.set(path, byPath.get(path)!)
-      if (!this.observed(path)) this.unreferencedAt.set(path, now)
-    }
-    this.prune(now)
+    for (const path of changed) this.entities.set(path, byPath.get(path)!)
+    this.retainUnused(changed)
     this.notify(changed)
     return changed
   }
@@ -276,22 +279,28 @@ export class BrowseEntityStore {
     return true
   }
 
-  // An incoming page holds a fixed reservation until the view takes over.
-  subscribe(paths: readonly string[], notify?: Subscription['notify']): () => void {
-    const view = this.observe(notify)
-    view.replace(paths)
-    return view.release
+  subscribe(paths: readonly string[], notify?: BrowseSubscription['notify']): BrowseSubscription {
+    const view = { paths: new Set(paths), notify }
+    this.subscriptions.add(view)
+    for (const path of paths) this.unreferencedAt.delete(path)
+    return view
   }
 
-  // Keep existing rows pinned throughout paging and through a replacement
-  // that overlaps the prior view. Only removed rows become eviction candidates.
-  observe(notify?: Subscription['notify']) {
-    const view: Subscription = { paths: new Set(), notify }
+  unsubscribe(views: Iterable<BrowseSubscription>): void {
+    // An interrupted refresh can discard hundreds of pages together.
+    // Detach all of them before asking which views still need each row.
+    const retired = [...views].filter(view => this.subscriptions.delete(view))
+    for (const view of retired) this.retainUnused(view.paths)
+  }
+
+  // Hold overlapping rows continuously when the grid takes over a page
+  // or switches order. Extensions only have to pin the new edge.
+  observe(notify?: BrowseSubscription['notify']) {
+    let view: BrowseSubscription | undefined
     let previous: readonly string[] = []
     const release = () => {
-      if (!this.subscriptions.delete(view)) return
-      this.retire(view.paths)
-      view.paths.clear()
+      if (view) this.unsubscribe([view])
+      view = undefined
       previous = []
     }
     const replace = (paths: readonly string[]): readonly string[] => {
@@ -301,40 +310,41 @@ export class BrowseEntityStore {
       }
       const added = addedPaths(previous, paths)
       previous = paths
-      const former = view.paths
-      if (!added) {
-        view.paths = new Set()
-        this.subscriptions.add(view)
+      if (!view || !added) {
+        const former = view
+        view = this.subscribe(paths, notify)
+        if (former) this.unsubscribe([former])
+        return paths
       }
-      const incoming = added ?? paths
-      for (const path of incoming) {
+      for (const path of added) {
         view.paths.add(path)
         this.unreferencedAt.delete(path)
       }
-      if (!added && former.size) this.retire(former)
-      return incoming
+      return added
     }
     return { replace, release }
   }
 
-  private retire(paths: ReadonlySet<string>): void {
+  private retainUnused(paths: Iterable<string>): void {
+    // During a refresh each incoming page holds its own reference until
+    // the grid takes over. Check the newest subscription first.
+    const views = [...this.subscriptions].reverse()
     const now = this.now()
     for (const path of paths) {
-      if (this.entities.has(path) && !this.observed(path)) this.unreferencedAt.set(path, now)
+      if (views.some(view => view.paths.has(path)) || !this.entities.has(path)) continue
+      // Map.set alone would leave a refreshed entry in its old position.
+      this.unreferencedAt.delete(path)
+      this.unreferencedAt.set(path, now)
     }
     this.prune(now)
   }
 
-  private observed(path: string): boolean {
-    for (const view of this.subscriptions) if (view.paths.has(path)) return true
-    return false
-  }
-
   evict(path: string): boolean {
-    if (this.observed(path) || !this.entities.delete(path)) return false
+    // Acquiring a reference always removes the path from the queue.
+    if (!this.unreferencedAt.delete(path)) return false
+    this.entities.delete(path)
     const draft = this.ratings.get(path)
     if (draft) this.ratings.set(path, { star: draft.star })
-    this.unreferencedAt.delete(path)
     this.lastRequest.delete(path)
     this.mutableFieldVersions.delete(path)
     return true
@@ -343,15 +353,8 @@ export class BrowseEntityStore {
   prune(now = this.now()): string[] {
     const removed: string[] = []
     for (const [path, since] of this.unreferencedAt) {
-      if (now - since >= this.unreferencedTtlMs && this.evict(path)) removed.push(path)
-    }
-    const overflow = this.unreferencedAt.size - this.maxUnreferenced
-    if (overflow > 0) {
-      const candidates = Array.from(this.unreferencedAt.entries())
-        .sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0]))
-      for (const [path] of candidates.slice(0, overflow)) {
-        if (this.evict(path)) removed.push(path)
-      }
+      if (this.unreferencedAt.size <= this.maxUnreferenced && now - since < this.unreferencedTtlMs) break
+      if (this.evict(path)) removed.push(path)
     }
     return removed
   }

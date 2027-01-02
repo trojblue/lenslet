@@ -20,7 +20,7 @@ import { normalizeSearchQuery, normalizeSearchScopePath } from './search'
 import { isRatingClause, normalizeFilterAst } from '../features/browse/model/filters'
 import { normalizeDerivedMetricSpec } from '../features/metrics/model/derivedMetric'
 import { createFieldRecord } from '../lib/metrics'
-import { browseEntityStore, type BrowseEntityRequest } from '../app/model/browseEntityStore'
+import { browseEntityStore, type BrowseEntityRequest, type BrowseSubscription } from '../app/model/browseEntityStore'
 import { guardBrowseRead } from '../app/model/appShellStateSync'
 import type {
   BrowseFacetsPayload,
@@ -313,7 +313,7 @@ class OrderChanged extends Error {
 // incoming rows referenced until the rendered window takes over. Retrying
 // the same offset replaces its reservation, even if membership has changed.
 class IncomingPages {
-  private readonly releases = new Map<number, () => void>()
+  private readonly pages = new Map<number, BrowseSubscription>()
   private readonly refreshTail = new WeakMap<AbortSignal, BrowseQueryPage>()
   private recovering?: 'window' | 'extension'
   prependAfterRefresh = false
@@ -346,9 +346,9 @@ class IncomingPages {
     }
     const { items, ...page } = response
     const paths = items.map(item => item.path)
-    const release = browseEntityStore.subscribe(paths)
-    this.releases.get(page.offset)?.()
-    this.releases.set(page.offset, release)
+    const prior = this.pages.get(page.offset)
+    this.pages.set(page.offset, browseEntityStore.subscribe(paths))
+    if (prior) browseEntityStore.unsubscribe([prior])
     browseEntityStore.ingest(items, request)
     const result = { ...page, item_paths: paths }
     if (direction) this.recovering = undefined
@@ -358,8 +358,8 @@ class IncomingPages {
 
   release = () => {
     if (this.recovering === 'window') this.recovering = undefined
-    for (const release of this.releases.values()) release()
-    this.releases.clear()
+    browseEntityStore.unsubscribe(this.pages.values())
+    this.pages.clear()
   }
 }
 

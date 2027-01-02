@@ -63,10 +63,9 @@ from .models import (
     MetricHistogramFacetPayload,
     MetricCategoryFacetPayload,
     QueryDependencyManifestPayload,
-    Sidecar,
+    ItemSidecar,
 )
 from .paths import canonical_item_path, canonical_path
-from .sidecars import sidecar_from_state
 from ..storage.base import (
     BrowseAppStorage,
     BrowseItem,
@@ -77,7 +76,6 @@ from ..storage.base import (
     RecursiveLimitStorage,
     SearchStorage,
     SidecarState,
-    SidecarStorage,
 )
 from ..storage.image_header import HeaderCapture
 from ..storage.search_text import build_search_haystack, sidecar_source_fields
@@ -154,17 +152,13 @@ def resolve_image_edit(path: str, request: Request) -> Iterator[tuple[BrowseAppS
         yield storage, _resolved_image_path(storage, path), table.source_column_id if table is not None else None
 
 
-def build_sidecar(storage: SidecarStorage, path: str) -> Sidecar:
-    sidecar_state = storage.get_sidecar_readonly(path)
-    return build_sidecar_from_state(storage, path, sidecar_state)
-
-
-def build_sidecar_from_state(storage: SidecarStorage, path: str, sidecar_state: SidecarState) -> Sidecar:
-    sidecar = sidecar_from_state(sidecar_state)
-    enrichment = storage.sidecar_enrichment_for_path(path)
-    if not enrichment:
-        return sidecar
-    return sidecar.model_copy(update=enrichment)
+def build_sidecar(storage: BrowseAppStorage, path: str) -> ItemSidecar:
+    width, height = storage.get_dimensions(path)
+    return ItemSidecar.from_state(
+        storage.get_sidecar_readonly(path),
+        exif={"width": width, "height": height},
+        **storage.sidecar_enrichment_for_path(path),
+    )
 
 
 def _metadata_source(
@@ -290,7 +284,7 @@ def _item_payload(
         mutable_metric_keys=mutable_metric_keys,
         metric_labels=getattr(cached, "metric_labels", None) or None,
         categoricals=categoricals or None,
-        original_media=original_media.to_payload(),
+        original_media=original_media,
     )
 
 

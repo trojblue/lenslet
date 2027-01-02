@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
@@ -18,8 +18,10 @@ from ..browse.query import (
     derived_metric_key,
     parse_query_date_bound,
 )
-from ..media_policy import MediaSourceKind, OriginalMediaPolicyMode
+from ..media_policy import OriginalMediaPolicy
+from ..storage.base import SidecarState
 from ..storage.image_media import ImageMime
+from ..storage.sidecar_state import ensure_sidecar_fields
 
 JsonObject = dict[str, Any]
 ExportComparisonOutputFormat = Literal["png", "gif"]
@@ -56,16 +58,7 @@ class BrowseItemPayload(BaseModel):
     mutable_metric_keys: list[str] = Field(default_factory=list)
     metric_labels: dict[str, str] | None = None
     categoricals: dict[str, str] | None = None
-    original_media: "OriginalMediaPolicyPayload | None" = None
-
-
-class OriginalMediaPolicyPayload(BaseModel):
-    mode: OriginalMediaPolicyMode
-    source_kind: MediaSourceKind
-    proxy_available: bool
-    direct_allowed_reason: str | None = None
-    redacted_origin: str | None = None
-    warnings: list[str] = Field(default_factory=list)
+    original_media: OriginalMediaPolicy | None = None
 
 
 class BrowseFolderEntryPayload(BaseModel):
@@ -619,13 +612,31 @@ class Sidecar(BaseModel):
     v: int = 1
     tags: list[str] = Field(default_factory=list)
     notes: str = ""
-    exif: JsonObject | None = None
-    hash: str | None = None
-    original_position: str | None = None
     star: StarRating | None = None
     version: int = 1
     updated_at: str = ""
     updated_by: str = "server"
+
+    @classmethod
+    def from_state(cls, state: SidecarState, **details: Any) -> Self:
+        sidecar = ensure_sidecar_fields(state)
+        return cls(
+            tags=sidecar["tags"],
+            notes=sidecar["notes"],
+            star=sidecar["star"],
+            version=sidecar["version"],
+            updated_at=sidecar["updated_at"],
+            updated_by=sidecar["updated_by"],
+            **details,
+        )
+
+
+class ItemSidecar(Sidecar):
+    """Only Inspector reads include the underlying table row."""
+
+    exif: JsonObject | None = None
+    hash: str | None = None
+    original_position: str | None = None
     table_fields: JsonObject | None = None
 
 
@@ -851,7 +862,7 @@ class TableLaunchStatusPayload(BaseModel):
     dimension_coverage: TableDimensionCoveragePayload
     dimension_cache_policy: str
     dimension_write_policy: str
-    original_media_policy: OriginalMediaPolicyPayload
+    original_media_policy: OriginalMediaPolicy
     warnings: list[str] = Field(default_factory=list)
     source_refresh: TableSourceRefreshPayload | None = None
 

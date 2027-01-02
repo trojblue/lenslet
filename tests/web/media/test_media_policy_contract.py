@@ -7,6 +7,7 @@ from lenslet.media_policy import (
     classify_media_source,
     redacted_media_origin,
 )
+from lenslet.web.models import BrowseItemPayload
 
 
 def test_original_media_policy_modes_are_locked() -> None:
@@ -50,7 +51,10 @@ def test_backend_proxy_policy_payload_is_explicit_and_redacted() -> None:
         proxy_available=True,
     )
 
-    assert policy.to_payload() == {
+    item = BrowseItemPayload(
+        path="/a.jpg", name="a.jpg", mime="image/jpeg", width=32, height=16, size=400, original_media=policy,
+    )
+    assert item.model_dump(mode="json")["original_media"] == {
         "mode": "backend_proxy_required",
         "source_kind": "http",
         "proxy_available": True,

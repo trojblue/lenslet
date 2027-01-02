@@ -3,7 +3,7 @@ from __future__ import annotations
 from ..metrics import normalize_metric_mapping
 from ..storage.base import SidecarPayload, SidecarState
 from ..storage.sidecar_state import ensure_sidecar_fields
-from .models import Sidecar, SidecarPatch
+from .models import SidecarPatch
 from .paths import canonical_path
 
 
@@ -19,19 +19,6 @@ def _normalize_tags(values: list[str]) -> list[str]:
         seen.add(val)
         out.append(val)
     return out
-
-
-def sidecar_from_state(sidecar: SidecarState) -> Sidecar:
-    sidecar = ensure_sidecar_fields(sidecar)
-    return Sidecar(
-        tags=list(sidecar.get("tags", [])),
-        notes=sidecar.get("notes", ""),
-        exif={"width": sidecar.get("width", 0), "height": sidecar.get("height", 0)},
-        star=sidecar.get("star"),
-        version=sidecar.get("version", 1),
-        updated_at=sidecar.get("updated_at", ""),
-        updated_by=sidecar.get("updated_by", "server"),
-    )
 
 
 def sidecar_payload(path: str, sidecar: SidecarState) -> SidecarPayload:

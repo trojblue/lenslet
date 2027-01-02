@@ -33,7 +33,7 @@ from lenslet.web.auth import (
 )
 from lenslet.web.context import get_app_context, get_app_runtime, set_app_context
 from lenslet.web.lifecycle import register_lifecycle_handlers
-from lenslet.web.models import SidecarPatch
+from lenslet.web.models import Sidecar, SidecarPatch
 from lenslet.workspace import Workspace
 from tests.helpers import LOCAL_ORIGIN, app_client, local_client, make_image, query_headers
 
@@ -242,7 +242,7 @@ async def test_conditional_replacement_preserves_a_peers_newer_annotations(
         conflict = await edit_client.put(ITEM_URL, headers=headers, json=body)
         assert conflict.status_code == 409
         assert conflict.json() == {"error": "version_conflict", "current": current}
-    assert (await edit_client.get(ITEM_URL)).json() == current
+    assert Sidecar.model_validate((await edit_client.get(ITEM_URL)).json()).model_dump() == current
     assert get_app_runtime(sample_app).label_writer.status()["pending_count"] == 1
     mismatch = await edit_client.put(ITEM_URL, headers={"If-Match": str(stale)}, json=current)
     assert mismatch.status_code == 400
@@ -260,7 +260,7 @@ async def test_conditional_replacement_preserves_a_peers_newer_annotations(
         )
         assert invalid.status_code == 400
         assert invalid.json()["error"] == "incomplete_replacement"
-    assert (await edit_client.get(ITEM_URL)).json() == current
+    assert Sidecar.model_validate((await edit_client.get(ITEM_URL)).json()).model_dump() == current
     assert get_app_runtime(sample_app).label_writer.status()["pending_count"] == 1
     updated = await edit_client.put(ITEM_URL, json={**current, "star": 4})
     assert updated.status_code == 200
@@ -336,7 +336,7 @@ async def test_two_reviewers_can_retry_disjoint_edits_and_reopen_the_result(tmp_
         assert conflict["current"] == final
 
     async with local_client(_trusted_app(tmp_path)) as reopened:
-        assert (await reopened.get(ITEM_URL)).json() == final
+        assert Sidecar.model_validate((await reopened.get(ITEM_URL)).json()).model_dump() == final
         replay = await _patch(reopened, "retry", current["version"], **edits[stale])
         assert replay["sidecar"] == final
         assert replay["accepted_event"] == result["accepted_event"]
@@ -559,6 +559,37 @@ def test_failed_setup_or_workspace_switch_does_not_keep_the_writer_lock(
             )
         with replacement.acquire_labels_lock() as handle:
             assert not handle.closed
+
+
+@pytest.mark.anyio
+async def test_annotation_receipts_never_read_or_persist_table_fields(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    image = tmp_path / "sample.jpg"
+    make_image(image)
+    workspace = Workspace.for_parquet(tmp_path / "photos.parquet", can_write=True)
+    app = create_app_from_table(
+        [{"path": "/sample.jpg", "source": str(image), "caption": "source caption"}],
+        options=TableAppOptions(workspace=workspace, trusted_write_origins=(LOCAL_ORIGIN,)),
+    )
+    async with local_client(app) as client:
+        storage = get_app_context(app).storage
+        with monkeypatch.context() as patch:
+            def unexpected_read(_: str) -> None:
+                pytest.fail("read table during edit")
+
+            patch.setattr(storage, "sidecar_enrichment_for_path", unexpected_read)
+            patch.setattr(storage, "get_dimensions", unexpected_read)
+            first = await _patch(client, "write", 1, set_star=4)
+            assert (await _patch(client, "noop", 2, set_star=4))["sidecar"] == first["sidecar"]
+            assert (await _patch(client, "stale", 1, status=409, set_notes="new"))["current"] == first["sidecar"]
+            second = await client.put(ITEM_URL, json={"version": 2, "star": 2, "tags": [], "notes": "done"})
+            assert "table_fields" not in second.raise_for_status().json()
+            get_app_runtime(app).label_writer.flush_all()
+            assert (await _patch(client, "write", 1, set_star=4))["sidecar"] == first["sidecar"]
+        read = (await client.get(ITEM_URL)).raise_for_status().json()
+        assert read["table_fields"] == {"caption": "source caption"}
+        assert read["star"] == 2
+        assert {"exif", "hash", "original_position", "table_fields"}.isdisjoint(first["sidecar"])
+        assert "source caption" not in str(workspace.read_labels_snapshot())
 
 
 @pytest.mark.parametrize("table", [False, True], ids=["directory", "parquet"])

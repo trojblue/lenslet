@@ -35,17 +35,13 @@ export function setSidecarQueryDataForPath(
   path: string,
   sidecar: Sidecar,
 ): void {
-  const mergeSidecar = (current: Sidecar | undefined): Sidecar => ({
-    ...current,
-    ...sidecar,
-    table_fields: sidecar.table_fields === undefined ? current?.table_fields : sidecar.table_fields,
-  })
-  const existing = queryClient.getQueriesData<Sidecar>({ queryKey: sidecarQueryKey(path) })
-    .find((entry): entry is [readonly unknown[], Sidecar] => entry[1] !== undefined)?.[1]
-  queryClient.setQueryData(sidecarQueryKey(path), mergeSidecar(existing))
+  // An edit updates the annotation baseline. Only a full Inspector
+  // read can settle the row fields for a new scope.
+  const key = sidecarQueryKey(path)
+  queryClient.setQueryData(key, sidecar)
   queryClient.setQueriesData<Sidecar>(
-    { queryKey: sidecarQueryKey(path) },
-    (current) => mergeSidecar(current),
+    { queryKey: key, predicate: q => q.queryKey.length > key.length },
+    current => current && { ...current, ...sidecar, table_fields: current.table_fields },
   )
 }
 
@@ -64,9 +60,11 @@ export type SyncStatus = {
   reviewRevision?: number
 }
 
+type ReadAnnotation = Pick<Sidecar, 'version' | 'star' | 'notes' | 'tags'>
+
 type AnnotationSnapshot = {
   path: string
-  sidecar: Sidecar
+  sidecar: ReadAnnotation
   mutationId?: string
   acceptedEvent?: AcceptedEventIdentity | null
   changedFields: string[]
@@ -360,7 +358,7 @@ function publishAcceptedEdit(mutation: ActiveMutation, edit: PendingSidecarEdit,
 
 // A live acknowledgement can arrive before the HTTP reply, even when
 // that reply never reaches the tab. Match this exact submission only.
-function observeAcceptance(path: string, response: SidecarMutationResponse) {
+export function observeAcceptance(path: string, response: SidecarMutationResponse) {
   const { accepted_event: event, sidecar } = response
   if (!event || event.boot_epoch !== response.durable_watermark.boot_epoch) return
   const local = localMutations.get(response.mutation_id)
@@ -466,7 +464,7 @@ export function useSidecar(path: string, enabled = true, scopeKey?: string, base
         if (live && live.version > data.version) return { ...data, ...live, table_fields: data.table_fields }
         const edit = edits.get(path)
         if (!signal.aborted && (edit?.recovered || edit?.recoveryRead)) observeSidecarUpdate(path, data)
-        if (baseline && !signal.aborted && !edits.has(path)) publishObservedSidecar(path, data, baseline, live)
+        if (!signal.aborted && !edits.has(path)) publishObservedSidecar(path, data, baseline ?? undefined, live)
         return data
       },
     ),
@@ -486,7 +484,19 @@ export function useItemDetail(path: string, enabled = true, scopeKey?: string) {
     structuralSharing: shareFieldData,
     queryFn: ({ signal }) => readWithLiveEdits(
       client, path, () => api.getItemDetail(path, signal),
-      (data, live) => live ? { ...data, version: live.version, notes: live.notes, tags: live.tags, star: live.star } : data,
+      (data, live) => {
+        if (live && live.version > data.version) {
+          return { ...data, version: live.version, notes: live.notes, tags: live.tags, star: live.star ?? null }
+        }
+        // A peer can save between the annotation and detail reads. Publish
+        // the newer revision before showing either response in the Inspector.
+        const row = browseEntityStore.get(path)
+        if (data.path === path && data.version > (row?.version ?? 1) && !signal.aborted && !edits.has(path)) {
+          const { version, notes, tags, star } = data
+          publishObservedSidecar(path, { version, notes: notes ?? '', tags, star }, row, live)
+        }
+        return data
+      },
     ),
     enabled: !!path && enabled,
     staleTime: 30_000,
@@ -571,7 +581,7 @@ function latestSidecar(mutation: ActiveMutation, received: Sidecar) {
 
 // Reads and conflicts may be the only copy of a missed peer edit. A new
 // version can also arrive without a visible change to any annotation.
-function publishObservedSidecar(path: string, sidecar: Sidecar, baseline?: EditBaseline, observed?: Sidecar) {
+function publishObservedSidecar(path: string, sidecar: ReadAnnotation, baseline?: EditBaseline, observed?: Sidecar) {
   if (observed && observed.version >= sidecar.version) return
   const changedFields: string[] = []
   if (baseline) {

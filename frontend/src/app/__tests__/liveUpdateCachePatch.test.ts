@@ -63,7 +63,7 @@ function makeBrowseQueryPages(paths: readonly string[]) {
 }
 
 describe('live update cache patching', () => {
-  it('updates every scoped Inspector cache for one path', () => {
+  it('updates settled Inspector reads without completing a pending one', () => {
     const queryClient = new QueryClient()
     const path = '/shots/a.jpg'
     const item = makeItem(path, { notes: 'old note' })
@@ -75,13 +75,14 @@ describe('live update cache patching', () => {
       updated_at: '2026-07-19T00:00:00Z',
       updated_by: 'remote',
     }
-    const tableFields = { source_alt: '/shots/a.jpg' }
+    const pending = queryClient.getQueryCache().build(queryClient, { queryKey: sidecarQueryKey(path, 'new') })
+    const tableFields = (scope: string) => ({ caption: scope, source_alt: '/shots/a.jpg' })
     for (const scope of ['scope-a', 'scope-b']) {
       queryClient.setQueryData(itemDetailQueryKey(path, scope), item)
       queryClient.setQueryData(sidecarQueryKey(path, scope), {
         ...sidecar,
         notes: 'old note',
-        table_fields: tableFields,
+        table_fields: tableFields(scope),
       })
     }
 
@@ -89,13 +90,16 @@ describe('live update cache patching', () => {
       current ? { ...current, notes: sidecar.notes } : current
     ))
     setSidecarQueryDataForPath(queryClient, path, sidecar)
+    expect(queryClient.getQueryData(sidecarQueryKey(path))).toEqual(sidecar)
+    expect(pending.state.status).toBe('pending')
+    expect(pending.state.data).toBeUndefined()
 
     for (const scope of ['scope-a', 'scope-b']) {
       expect(queryClient.getQueryData<BrowseItemPayload>(itemDetailQueryKey(path, scope))?.notes)
         .toBe('live note')
       expect(queryClient.getQueryData<Sidecar>(sidecarQueryKey(path, scope))).toMatchObject(sidecar)
       expect(queryClient.getQueryData<Sidecar>(sidecarQueryKey(path, scope))?.table_fields)
-        .toEqual(tableFields)
+        .toEqual(tableFields(scope))
     }
   })
 

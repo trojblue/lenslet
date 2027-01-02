@@ -10,8 +10,6 @@ if TYPE_CHECKING:
 
 
 class SidecarState(TypedDict, total=False):
-    width: int
-    height: int
     tags: list[str]
     notes: str
     star: int | None
@@ -157,6 +155,7 @@ class SidecarStateStorage(Protocol):
     """Mutable per-item sidecar state capability."""
 
     def get_sidecar_readonly(self, path: str) -> SidecarState:
+        """Return a detached annotation snapshot without reading the media."""
         ...
 
     def ensure_sidecar(self, path: str) -> SidecarState:

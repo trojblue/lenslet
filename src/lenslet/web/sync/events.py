@@ -14,7 +14,6 @@ from ...storage.base import SidecarPayload
 
 SyncEventName: TypeAlias = Literal[
     "item-updated",
-    "metrics-updated",
     "persistence",
     "presence",
     "table-source",

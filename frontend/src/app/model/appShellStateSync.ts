@@ -21,7 +21,7 @@ type QueryLike = {
 export type AnnotationProjection = {
   mutationId: string
   changedFields: readonly string[]
-  item: BrowseEntityPatch
+  item?: BrowseEntityPatch
   replaceMutableMetrics?: boolean
 }
 
@@ -260,7 +260,8 @@ export class AnnotationReconciler {
     this.seenMutationIds.set(projection.mutationId, now)
     this.pruneSeen(now)
 
-    this.project(projection.item, {
+    // A delayed event can still invalidate an old count or order.
+    if (projection.item) this.project(projection.item, {
       replaceMutableMetrics: projection.replaceMutableMetrics,
     })
     const first = this.invalidateAffected(projection.changedFields, false, this.active ? undefined : projection.item)

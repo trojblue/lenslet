@@ -20,6 +20,7 @@ type CacheEntry = {
   url: string
   bytes: number
   previewPixels: number
+  image?: WeakRef<HTMLImageElement>
   refs: number
   retired: boolean
   revoked: boolean
@@ -54,6 +55,26 @@ export class ThumbnailObjectUrlCache {
   peekUrl(key: string): string | null {
     const entry = this.entries.get(key)
     return entry && 'url' in entry ? entry.url : null
+  }
+
+  // A quick reversal may bring an unmounted photo back before collection.
+  // Keep no nodes alive. A miss takes the normal image.decode() path.
+  rememberDecoded(key: string, image: HTMLImageElement): void {
+    if (typeof WeakRef === 'undefined') return
+    const entry = this.entries.get(key)
+    if (entry && 'url' in entry && entry.url === image.currentSrc && !isNoStoreBlob(entry.blob)) {
+      entry.image = new WeakRef(image)
+    }
+  }
+
+  peekDecoded(key: string): HTMLImageElement | undefined {
+    const entry = this.entries.get(key)
+    if (!entry || !('url' in entry)) return
+    const image = entry.image?.deref()
+    if (image && !image.parentNode && image.dataset.thumbnailReveal === 'decoded'
+      && image.complete && image.naturalWidth && image.src === entry.url && image.currentSrc === entry.url) {
+      return image
+    }
   }
 
   isNoStore(key: string): boolean {

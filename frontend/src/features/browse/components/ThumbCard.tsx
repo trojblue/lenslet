@@ -59,7 +59,8 @@ export default function ThumbCard({
   // Keep the measurement with the decoded photo until its replacement is ready.
   const [photo, setPhoto] = useState<{ url: string; size?: ImageDimensions }>()
   const decoded = !!url && url === photo?.url
-  const reveal = useCallback(() => {
+  const reveal = useCallback((image: HTMLImageElement) => {
+    thumbnailObjectUrlCache.rememberDecoded(path, image)
     if (url) setPhoto({ url, size: thumbnailObjectUrlCache.peekDimensions(path, url) })
   }, [path, url])
   const error = resource.status === 'error' ? resource.error : null

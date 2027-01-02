@@ -23,6 +23,12 @@ function createCache(maxEntries = 2, maxBytes = 10) {
   return { cache, blobs, revokeObjectURL }
 }
 
+function decodedImage(src: string) {
+  return {
+    src, currentSrc: src, complete: true, naturalWidth: 128, dataset: { thumbnailReveal: 'decoded' },
+  } as unknown as HTMLImageElement
+}
+
 describe('ThumbnailObjectUrlCache', () => {
   const invalid = { category: 'decode', status: 422, retryable: false, message: 'Invalid image' } as const
 
@@ -162,12 +168,34 @@ describe('ThumbnailObjectUrlCache', () => {
     }
   })
 
+  it('never moves an image out of a live cell or across a refresh', () => {
+    const { cache } = createCache()
+    const path = '/photo.jpg'
+    const first = cache.acquire(path, new Blob(['a']))
+    const image = decodedImage(first.url)
+    cache.rememberDecoded(path, image)
+    Object.assign(image, { parentNode: {} })
+    expect(cache.peekDecoded(path)).toBeUndefined()
+    Object.assign(image, { parentNode: null })
+    expect(cache.peekDecoded(path)).toBe(image)
+    image.src = 'blob:other'
+    expect(cache.peekDecoded(path)).toBeUndefined()
+    image.src = first.url
+    const next = cache.acquire(path, new Blob(['b']))
+    cache.rememberDecoded(path, image)
+    expect(cache.peekDecoded(path)).toBeUndefined()
+    first.release()
+    next.release()
+  })
+
   it('keeps no-store thumbnails only while a row or the Inspector still needs them', async () => {
     const { cache, revokeObjectURL } = createCache()
     const path = '/restricted.jpg'
     vi.stubGlobal('fetch', async () => new Response('jpg', { headers: { 'Cache-Control': 'no-store' } }))
     const row = cache.acquire(path, await fetchBlob('/thumb').promise)
     expect(cache.isNoStore(path)).toBe(true)
+    cache.rememberDecoded(path, decodedImage(row.url))
+    expect(cache.peekDecoded(path)).toBeUndefined()
     row.release()
     const inspector = cache.acquireExisting(path)
     await Promise.resolve()

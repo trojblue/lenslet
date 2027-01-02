@@ -10,7 +10,7 @@ type Props = {
   draggable?: boolean
   loading?: 'eager' | 'lazy'
   decoded: boolean
-  onReady: () => void
+  onReady: (image: HTMLImageElement) => void
   onError: () => void
 }
 
@@ -65,12 +65,12 @@ export default function ThumbnailImage({
     slot.append(image)
     if (image.src) {
       detached?.delete(src)
-      onReady()
+      onReady(image)
       return
     }
     // The same path may be requested again after a retry or refresh.
     // Only the image still owned by this slot can reveal or fail the card.
-    const ready = () => { if (slot.firstElementChild === image) onReady() }
+    const ready = () => { if (slot.firstElementChild === image) onReady(image) }
     const fail = () => { if (slot.firstElementChild === image) onError() }
     const decode = () => { void image.decode().then(ready, fail) }
     image.decoding = 'async'

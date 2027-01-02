@@ -188,13 +188,15 @@ def _check_pending_photo(page: Any, base_url: str) -> dict[str, Any]:
 
 
 def _check_scroll_reveal(page: Any) -> dict[str, Any]:
-    """A wheel step across the next two rows must expose the same decoded photos."""
+    """Check the first frame of a nearby scroll and a return to rows that unmounted."""
     result = page.locator('.gallery-grid').evaluate("""async grid => {
       const edge = grid.getBoundingClientRect().bottom;
       const rows = [...grid.querySelectorAll('[role=row]:not([data-grid-state])')];
       const next = rows.filter(row => row.getBoundingClientRect().top >= edge).slice(0, 2);
       const photos = next.flatMap(row => [...row.querySelectorAll('.gallery-cell')]);
-      const sources = photos.map(cell => cell.querySelector('img')?.currentSrc);
+      // Hold the actual nodes so this checks reuse independently of garbage collection.
+      const images = photos.map(cell => cell.querySelector('img'));
+      const sources = images.map(image => image?.currentSrc);
       const probe = { rows: next.length, photos: photos.length, frames: 0 };
       if (next.length !== 2 || !photos.length || sources.some(src => !src)) {
         return { ...probe, failure: 'nearby rows missing before scroll' };
@@ -202,15 +204,23 @@ def _check_scroll_reveal(page: Any) -> dict[str, Any]:
       const top = grid.scrollTop;
       grid.scrollTop += next[1].getBoundingClientRect().top - edge + 48;
       for (let i = 0; i < 4; i++) {
+        if (i === 2 && typeof WeakRef !== 'undefined') {
+          const offset = grid.scrollTop;
+          grid.scrollTop += 5 * grid.clientHeight;
+          await new Promise(requestAnimationFrame);
+          if (images.some(img => img.parentNode)) return { ...probe, failure: 'row never unmounted' };
+          grid.scrollTop = offset;
+        }
         await new Promise(requestAnimationFrame);
         probe.frames++;
-        for (const [index, cell] of photos.entries()) {
-          const img = cell.querySelector('img[data-thumbnail-reveal=decoded]');
-          const name = cell.querySelector('.thumb-filename');
-          if (!cell.isConnected || !img?.naturalWidth || img.currentSrc !== sources[index] ||
+        for (const [index, original] of photos.entries()) {
+          const cell = document.getElementById(original.id);
+          const img = cell?.querySelector('img[data-thumbnail-reveal=decoded]');
+          const name = cell?.querySelector('.thumb-filename');
+          if (!img?.naturalWidth || img !== images[index] || img.currentSrc !== sources[index] ||
               img.getBoundingClientRect().top >= edge || getComputedStyle(img).opacity !== '1' ||
               !name || getComputedStyle(name).visibility !== 'visible' || img.alt !== name.textContent) {
-            return { ...probe, failure: cell.id };
+            return { ...probe, failure: original.id };
           }
         }
       }

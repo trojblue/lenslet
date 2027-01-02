@@ -370,6 +370,9 @@ Keep virtual row offsets precise for scrolling. Round each painted translation
 to the nearest device pixel so the compositor does not blur an entire row.
 A reorder may reuse a mounted, decoded thumbnail for the same live URL.
 A cached URL alone does not establish that a new image element is ready.
+On a return visit, reuse a detached element only if it still contains the
+decoded photo for that live URL. Leave it free for the browser to collect.
+If it is gone, decode a new element before revealing the photo.
 When opening a panel only requests additional fields, recheck the mounted
 images as the panel settles. Cleanup for an earlier window must never
 discard a newer decode.

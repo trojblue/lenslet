@@ -37,7 +37,7 @@ export function useThumbnailResource(
   const [state, setState] = useState<ThumbnailResourceState>(() => {
     const existing = thumbnailObjectUrlCache.peekUrl(path)
     return existing
-      ? { status: 'ready', url: existing }
+      ? { status: 'ready', url: existing, image: thumbnailObjectUrlCache.peekDecoded(path) }
       : { status: 'idle' }
   })
   const retry = useCallback(() => setState({ status: 'idle' }), [])

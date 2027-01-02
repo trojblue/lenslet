@@ -12,15 +12,17 @@ from lenslet.browse.query import (
     BrowseQuerySpec,
     BrowseWindowProjection,
     BuiltinSortSpec,
-    DerivedMetricCategoricalTerm,
-    DerivedMetricNumericTerm,
-    DerivedMetricSpec,
     MetricRangeFilter,
     MetricSortSpec,
     NotesContainsFilter,
     SortTerm,
     StarsInFilter,
     WidthCompareFilter,
+)
+from lenslet.metrics import (
+    DerivedMetricCategoricalTerm,
+    DerivedMetricNumericTerm,
+    DerivedMetricSpec,
     derived_metric_key,
 )
 from lenslet.storage.table import TableStorage, query_numeric

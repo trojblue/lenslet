@@ -9,9 +9,6 @@ from lenslet.browse.query import (
     BuiltinSortSpec,
     CategoricalInFilter,
     DateRangeFilter,
-    DerivedMetricCategoricalTerm,
-    DerivedMetricNumericTerm,
-    DerivedMetricSpec,
     HeightCompareFilter,
     MetricMissingFilter,
     MetricRangeFilter,
@@ -27,6 +24,7 @@ from lenslet.browse.query import (
     WidthCompareFilter,
     query_dependency_manifest,
 )
+from lenslet.metrics import DerivedMetricCategoricalTerm, DerivedMetricNumericTerm, DerivedMetricSpec
 
 
 @pytest.mark.parametrize(

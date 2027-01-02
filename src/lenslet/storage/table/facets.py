@@ -3,13 +3,9 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 
-from ...browse.query import (
-    BrowseQuerySpec,
-    browse_analysis_query_key,
-    derived_metric_key,
-)
+from ...browse.query import BrowseQuerySpec, browse_analysis_query_key
 from ...diagnostics import request_phase
-from ...metrics import MetricHistogram
+from ...metrics import MetricHistogram, derived_metric_key
 from .query_engine import CancellationProbe, TableFilterAnalysis, TableQueryCancelled, TableQueryEngine
 
 

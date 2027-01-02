@@ -8,6 +8,7 @@ from typing import TypeVar
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from ...browse import query
+from ...metrics import DerivedMetricCategoricalTerm, DerivedMetricNumericTerm, DerivedMetricSpec
 from ...diagnostics import mark_request_handler_started, request_phase
 from ...storage.base import BrowseStorage
 from ...storage.table.query_coordinator import (
@@ -263,19 +264,19 @@ def _query_filter_clause(clause: models.BrowseQueryFilterClausePayload) -> query
 
 def _query_derived_metric_spec(
     payload: models.BrowseQueryDerivedMetricPayload | None,
-) -> query.DerivedMetricSpec | None:
+) -> DerivedMetricSpec | None:
     if payload is None:
         return None
-    return query.DerivedMetricSpec(
+    return DerivedMetricSpec(
         id=payload.id,
         name=payload.name,
         intercept=payload.intercept,
         numeric_terms=tuple(
-            query.DerivedMetricNumericTerm(term.key, term.weight, term.missing, term.z_normalize)
+            DerivedMetricNumericTerm(term.key, term.weight, term.missing, term.z_normalize)
             for term in payload.numeric_terms
         ),
         categorical_terms=tuple(
-            query.DerivedMetricCategoricalTerm(term.key, term.value, term.weight)
+            DerivedMetricCategoricalTerm(term.key, term.value, term.weight)
             for term in payload.categorical_terms
         ),
     )

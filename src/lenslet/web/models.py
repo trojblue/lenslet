@@ -6,17 +6,19 @@ from typing import Annotated, Any, Literal, Self
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
 from ..browse.query import (
-    DERIVED_METRIC_ID_RE,
-    DERIVED_METRIC_PREFIX,
     BrowseFolderKind,
     BuiltinSortKey,
     CompareOp,
+    SortDirection,
+    parse_query_date_bound,
+)
+from ..metrics import (
+    DERIVED_METRIC_ID_RE,
+    DERIVED_METRIC_PREFIX,
     DerivedMetricNumericMissingPolicy,
     DerivedMetricScoreScope,
     DerivedMetricStatusKind,
-    SortDirection,
     derived_metric_key,
-    parse_query_date_bound,
 )
 from ..media_policy import OriginalMediaPolicy
 from ..storage.base import SidecarState

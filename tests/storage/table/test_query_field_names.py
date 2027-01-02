@@ -11,12 +11,10 @@ from lenslet.browse.query import (
     BrowseQuerySpec,
     BrowseWindowProjection,
     CategoricalInFilter,
-    DerivedMetricCategoricalTerm,
-    DerivedMetricNumericTerm,
-    DerivedMetricSpec,
     MetricRangeFilter,
     MetricSortSpec,
 )
+from lenslet.metrics import DerivedMetricCategoricalTerm, DerivedMetricNumericTerm, DerivedMetricSpec
 from lenslet.storage.table.launch import prepare_table_launch
 from tests.browse.fixtures import all_of
 from tests.helpers import make_image

@@ -17,9 +17,6 @@ from lenslet.browse.query import (
     BuiltinSortSpec,
     CategoricalInFilter,
     DateRangeFilter,
-    DerivedMetricCategoricalTerm,
-    DerivedMetricNumericTerm,
-    DerivedMetricSpec,
     HeightCompareFilter,
     MetricMissingFilter,
     MetricRangeFilter,
@@ -39,8 +36,13 @@ from lenslet.browse.query import (
     browse_order_query_key,
     browse_query_request_token,
     browse_window_request_token,
-    derived_metric_key,
     evaluate_browse_records,
+)
+from lenslet.metrics import (
+    DerivedMetricCategoricalTerm,
+    DerivedMetricNumericTerm,
+    DerivedMetricSpec,
+    derived_metric_key,
 )
 from tests.browse.fixtures import GALLERY, GALLERY_BY_NAME, TARGET_FILTER, all_of
 

@@ -15,9 +15,14 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from ...browse.query import (
-    DerivedMetricSpec, DimensionFilter, MetricFilter, MetricMissingFilter, SortDirection, StarsFilter, StarsNotInFilter,
+    DimensionFilter,
+    MetricFilter,
+    MetricMissingFilter,
+    SortDirection,
+    StarsFilter,
+    StarsNotInFilter,
 )
-from ...metrics import DerivedMetricZStat, HistogramDomain, z_score_stats
+from ...metrics import DerivedMetricSpec, DerivedMetricZStat, HistogramDomain, z_score_stats
 from .pyarrow_runtime import numeric_buffer
 from .row_store import row_slot
 

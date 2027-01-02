@@ -15,14 +15,9 @@ from typing import Generic, TypeVar
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from ...browse.query import (
-    BrowseQuerySpec,
-    QueryDependencyManifest,
-    is_derived_metric_key,
-    query_dependency_manifest,
-)
+from ...browse.query import BrowseQuerySpec, QueryDependencyManifest, query_dependency_manifest
 from ...browse.ratings import normalize_rating
-from ...metrics import coerce_finite_metric_value, normalize_metric_mapping
+from ...metrics import coerce_finite_metric_value, is_derived_metric_key, normalize_metric_mapping
 from ..base import SidecarState
 from ..sidecar_state import sidecar_version
 from ..search_text import build_search_haystack, sidecar_source_fields

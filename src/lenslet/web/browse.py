@@ -22,12 +22,16 @@ from ..browse.query import (
     browse_analysis_query_key,
     browse_query_request_token,
     evaluate_browse_records,
-    is_derived_metric_key,
     query_dependency_manifest,
 )
 from ..browse.ratings import normalize_rating, rating_counts
 from ..diagnostics import request_phase
-from ..metrics import HistogramDomain, histogram_summary, normalize_metric_mapping
+from ..metrics import (
+    HistogramDomain,
+    histogram_summary,
+    is_derived_metric_key,
+    normalize_metric_mapping,
+)
 from ..media_errors import MediaDecodeError, MediaError, MediaReadError
 from ..media_policy import build_original_media_policy
 from .cache.browse import (

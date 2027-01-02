@@ -22,8 +22,6 @@ from ...browse.query import (
     CategoricalInFilter,
     DateRangeFilter,
     DescendingTextSortKey,
-    DerivedMetricSpec,
-    DerivedMetricStatus,
     DimensionFilter,
     MetricFilter,
     MetricSortSpec,
@@ -32,16 +30,12 @@ from ...browse.query import (
     SortTerm,
     StarsFilter,
     WidthCompareFilter,
-    applied_derived_metric,
     browse_filter_query_key,
     browse_order_key,
     browse_order_query_key,
     compile_filters,
-    derived_metric_score,
-    is_derived_metric_key,
     missing_fields_available,
     parse_query_date_bound,
-    prepare_derived_metric,
     random_order_key,
     sort_by_terms,
     sort_terms,
@@ -50,10 +44,16 @@ from ...browse.query import (
 from ...browse.ratings import rating_counts
 from ...browse.windows import nearest_metric_index, selected_window_positions
 from ...metrics import (
+    DerivedMetricSpec,
+    DerivedMetricStatus,
     DerivedMetricZStat,
     HistogramDomain,
     MetricHistogram,
+    applied_derived_metric,
+    derived_metric_score,
     histogram_summary,
+    is_derived_metric_key,
+    prepare_derived_metric,
     z_score_stats,
 )
 from ..base import SidecarState

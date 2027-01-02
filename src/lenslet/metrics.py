@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass, field
 import math
+import re
 import sys
-from typing import TypedDict
+from typing import Literal, TypeVar, TypedDict
 
 
+T = TypeVar("T")
 HistogramDomain = tuple[float, float]
 
 
@@ -15,6 +17,13 @@ class MetricHistogram(TypedDict):
     min: float
     max: float
     count: int
+
+
+DERIVED_METRIC_PREFIX = "@derived/"
+DERIVED_METRIC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
+DerivedMetricNumericMissingPolicy = Literal["zero", "invalid"]
+DerivedMetricStatusKind = Literal["none", "applied", "unavailable", "invalid"]
+DerivedMetricScoreScope = Literal["none", "query_filtered"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +93,150 @@ def z_score_stats(values: Iterable[float | None]) -> DerivedMetricZStat | None:
     shift = center - origin
     residual = (origin - (center - shift)) + (offset - shift)
     return DerivedMetricZStat(count, scale, center, residual, deviation)
+
+
+def derived_metric_key(spec: DerivedMetricSpec | str) -> str:
+    metric_id = spec if isinstance(spec, str) else spec.id
+    return f"{DERIVED_METRIC_PREFIX}{metric_id}"
+
+
+def is_derived_metric_key(key: str | None) -> bool:
+    return (
+        isinstance(key, str)
+        and key.startswith(DERIVED_METRIC_PREFIX)
+        and len(key) > len(DERIVED_METRIC_PREFIX)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class DerivedMetricNumericTerm:
+    key: str
+    weight: float
+    missing: DerivedMetricNumericMissingPolicy
+    z_normalize: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "key", self.key.strip())
+
+
+@dataclass(frozen=True, slots=True)
+class DerivedMetricCategoricalTerm:
+    key: str
+    value: str
+    weight: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "key", self.key.strip())
+        object.__setattr__(self, "value", self.value.strip())
+
+
+@dataclass(frozen=True, slots=True)
+class DerivedMetricSpec:
+    id: str
+    name: str
+    intercept: float
+    numeric_terms: tuple[DerivedMetricNumericTerm, ...] = ()
+    categorical_terms: tuple[DerivedMetricCategoricalTerm, ...] = ()
+    valid: bool = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        # Validate once. Both the evaluators and the cache keys need the
+        # original identity even when the formula cannot be applied.
+        object.__setattr__(self, "id", self.id.strip())
+        valid = (
+            bool(DERIVED_METRIC_ID_RE.fullmatch(self.id))
+            and math.isfinite(self.intercept)
+            and all(
+                term.key and not is_derived_metric_key(term.key) and math.isfinite(term.weight)
+                for term in (*self.numeric_terms, *self.categorical_terms)
+            )
+            and all(term.missing in {"zero", "invalid"} for term in self.numeric_terms)
+            and all(term.value for term in self.categorical_terms)
+        )
+        object.__setattr__(self, "name", self.name.strip() or ("Derived score" if valid else ""))
+        object.__setattr__(self, "valid", valid)
+
+
+@dataclass(frozen=True, slots=True)
+class DerivedMetricStatus:
+    key: str | None = None
+    display_name: str | None = None
+    status: DerivedMetricStatusKind = "none"
+    score_scope: DerivedMetricScoreScope = "none"
+    score_population_count: int = 0
+    valid_count: int = 0
+    invalid_count: int = 0
+    missing_numeric_inputs: tuple[str, ...] = ()
+    unavailable_categorical_inputs: tuple[str, ...] = ()
+    z_stats: Mapping[str, DerivedMetricZStat] = field(default_factory=dict)
+
+
+def prepare_derived_metric(
+    spec: DerivedMetricSpec, population: int, *,
+    metric_keys: Collection[str], categorical_keys: Collection[str],
+) -> DerivedMetricSpec | DerivedMetricStatus:
+    """Return a score ready to evaluate, or the reason it cannot be applied."""
+    if not spec.valid:
+        return DerivedMetricStatus(
+            key=derived_metric_key(spec) if DERIVED_METRIC_ID_RE.fullmatch(spec.id) else None,
+            display_name=spec.name or None,
+            status="invalid",
+            score_population_count=population,
+            invalid_count=population,
+        )
+    missing = {term.key for term in spec.numeric_terms if term.key not in metric_keys}
+    unavailable = {term.key for term in spec.categorical_terms if term.key not in categorical_keys}
+    if not missing and not unavailable:
+        return spec
+    return DerivedMetricStatus(
+        key=derived_metric_key(spec),
+        display_name=spec.name,
+        status="unavailable",
+        score_scope="query_filtered",
+        score_population_count=population,
+        invalid_count=population,
+        missing_numeric_inputs=tuple(sorted(missing)),
+        unavailable_categorical_inputs=tuple(sorted(unavailable)),
+    )
+
+
+def applied_derived_metric(
+    spec: DerivedMetricSpec, population: int, valid: int, z_stats: Mapping[str, DerivedMetricZStat],
+) -> DerivedMetricStatus:
+    return DerivedMetricStatus(
+        key=derived_metric_key(spec),
+        display_name=spec.name,
+        status="applied",
+        score_scope="query_filtered",
+        score_population_count=population,
+        valid_count=valid,
+        invalid_count=population - valid,
+        z_stats=z_stats,
+    )
+
+
+def derived_metric_score(
+    row: T,
+    spec: DerivedMetricSpec,
+    z_stats: Mapping[str, DerivedMetricZStat],
+    metric: Callable[[T, str], float | None],
+    category: Callable[[T, str], str | None],
+) -> float | None:
+    score = spec.intercept
+    for term in spec.numeric_terms:
+        value = metric(row, term.key)
+        if value is None:
+            if term.missing == "invalid":
+                return None
+            continue
+        if term.z_normalize:
+            stats = z_stats.get(term.key)
+            value = stats.normalize(value) if stats else 0.0
+        score += value * term.weight
+    for term in spec.categorical_terms:
+        if category(row, term.key) == term.value:
+            score += term.weight
+    return score if math.isfinite(score) else None
 
 
 def coerce_finite_metric_value(value: object) -> float | None:

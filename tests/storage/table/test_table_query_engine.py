@@ -19,9 +19,6 @@ from lenslet.browse.query import (
     BuiltinSortSpec,
     CategoricalInFilter,
     DateRangeFilter,
-    DerivedMetricCategoricalTerm,
-    DerivedMetricNumericTerm,
-    DerivedMetricSpec,
     HeightCompareFilter,
     MetricMissingFilter,
     MetricRangeFilter,
@@ -36,11 +33,17 @@ from lenslet.browse.query import (
     UnavailableSortMetric,
     UrlContainsFilter,
     WidthCompareFilter,
-    derived_metric_key,
     evaluate_browse_records,
     evaluate_derived_metric_for_records,
 )
-from lenslet.metrics import histogram_summary, normalize_metric_mapping
+from lenslet.metrics import (
+    DerivedMetricCategoricalTerm,
+    DerivedMetricNumericTerm,
+    DerivedMetricSpec,
+    derived_metric_key,
+    histogram_summary,
+    normalize_metric_mapping,
+)
 from lenslet.storage.search_text import build_search_haystack, sidecar_source_fields
 from lenslet.storage.source.paths import normalize_item_path
 from lenslet.storage.table import TableStorage

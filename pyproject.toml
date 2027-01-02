@@ -1,6 +1,6 @@
 [project]
 name = "lenslet"
-version = "0.5.1"
+version = "0.6.0"
 description = "Browse image folders and Parquet datasets, compare model outputs and share annotations"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"

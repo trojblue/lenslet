@@ -53,6 +53,12 @@ export function thumbnailMotion(
   const elapsed = time - previous.time
   if (step * LOOKAHEAD_MS > height * elapsed) {
     const fast = elapsed > 0 && step * FAST_VIEWPORT_MS > height * elapsed
+    // A short movement can expose an unfinished row. Let it finish
+    // before the next rows compete for slow, local decodes.
+    if (busy && !fast && distance < height / 2) {
+      next.lead = { direction, priority: 'adjacent' }
+      return next
+    }
     const extended = busy && distance >= 2 * height && (fast || previous.lead?.extended === true)
     next.lead = { direction, priority: 'incoming', extended }
   } else if (previous.lead) {

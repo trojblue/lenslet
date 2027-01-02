@@ -102,6 +102,18 @@ describe('virtual grid thumb prefetch paths', () => {
     expect(move([160]).lead).toBeUndefined()
   })
 
+  it('keeps slow local reads on visible photos during a small reversal after a jump', () => {
+    const afterJump = (count: number, step: number) => {
+      const { lead } = move([3000, ...Array<number>(count).fill(-step)], true, 16, 724)
+      const range = { startIndex: 12, endIndex: 15, lead }
+      return [12, 11, 9].map(row => rowThumbnailPriority(row, range, true))
+    }
+    expect(afterJump(9, 22)).toEqual(['visible', 'adjacent', 'prefetch'])
+    // Longer travel and fast swipes can still borrow a slot for the incoming rows.
+    expect(afterJump(20, 22)[2]).toBe('incoming')
+    expect(afterJump(2, 160)[2]).toBe('incoming')
+  })
+
   it('extends only the leading side of a fast pass over expensive thumbnails', () => {
     const range = { startIndex: 10, endIndex: 13 }
     const steps = Array<number>(8).fill(160)

@@ -1,5 +1,5 @@
 export type BrowseEndpoint = 'folders' | 'thumb' | 'file'
-export type RequestPriority = 'demand' | 'visible' | 'incoming' | 'prefetch'
+export type RequestPriority = 'demand' | 'visible' | 'incoming' | 'adjacent' | 'prefetch'
 
 type EndpointCounts = Record<BrowseEndpoint, number>
 
@@ -25,137 +25,109 @@ declare global {
   }
 }
 
-const MARKERS = {
-  browseStart: (requestId: number) => `lenslet:browse:load:start:${requestId}`,
-  browseComplete: (requestId: number) => `lenslet:browse:load:complete:${requestId}`,
-  firstGrid: (requestId: number) => `lenslet:browse:first-grid:${requestId}`,
-  firstGridLatency: (requestId: number) => `lenslet:browse:first-grid-latency:${requestId}`,
-  firstThumb: (requestId: number) => `lenslet:browse:first-thumb:${requestId}`,
-  firstThumbLatency: (requestId: number) => `lenslet:browse:first-thumb-latency:${requestId}`,
-} as const
-
-type TelemetryState = {
-  activeRequestId: number | null
-  activeLoadStartedAtMs: number | null
-  firstGridItemLatencyMs: number | null
-  firstGridItemPath: string | null
-  firstThumbnailLatencyMs: number | null
-  firstThumbnailPath: string | null
-  requestBudget: BrowseRequestBudgetSnapshot | null
+type Milestone = { path: string; latencyMs: number }
+type BrowseLoad = {
+  id: number
+  startMs: number
+  complete: boolean
+  grid?: Milestone
+  thumb?: Milestone
 }
 
-const telemetryState: TelemetryState = {
-  activeRequestId: null,
-  activeLoadStartedAtMs: null,
-  firstGridItemLatencyMs: null,
-  firstGridItemPath: null,
-  firstThumbnailLatencyMs: null,
-  firstThumbnailPath: null,
-  requestBudget: null,
-}
+let load: BrowseLoad | undefined
+let requestBudget: BrowseRequestBudgetSnapshot | null = null
 
 function nowMs(): number {
-  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
-    return performance.now()
-  }
-  return Date.now()
+  return globalThis.performance?.now?.() ?? Date.now()
 }
 
-function mark(name: string): void {
-  if (typeof performance === 'undefined' || typeof performance.mark !== 'function') return
+function marker(id: number, event: string): string {
+  return `lenslet:browse:${event}:${id}`
+}
+
+// Observers still receive every event. Keep only this load on the timeline
+// and leave timings from other parts of the page untouched.
+function clearPreviousLoad(): void {
+  if (!load) return
+  const { id } = load
+  const timing = globalThis.performance
   try {
-    performance.mark(name)
+    timing?.clearMarks?.(marker(id, 'load:start'))
+    timing?.clearMarks?.(marker(id, 'load:complete'))
+    for (const event of ['first-grid', 'first-thumb']) {
+      timing?.clearMarks?.(marker(id, event))
+      timing?.clearMeasures?.(marker(id, event + '-latency'))
+    }
   } catch {
-    // Ignore marker errors when unsupported.
+    // Browsing also works with a partial User Timing implementation.
   }
 }
 
-function measure(name: string, start: string, end: string): void {
-  if (typeof performance === 'undefined' || typeof performance.measure !== 'function') return
+function record(id: number, event: string, measure = false): void {
+  const timing = globalThis.performance
   try {
-    performance.measure(name, start, end)
+    const name = marker(id, event)
+    timing?.mark?.(name)
+    if (measure) timing?.measure?.(marker(id, event + '-latency'), marker(id, 'load:start'), name)
   } catch {
-    // Ignore measure errors when markers are missing.
+    // The browser can discard a start mark before a measurement.
   }
 }
 
 function publish(): void {
-  if (typeof window === 'undefined') return
-  window.__lensletBrowseHotpath = getBrowseHotpathSnapshot()
+  if (typeof window !== 'undefined') window.__lensletBrowseHotpath = getBrowseHotpathSnapshot()
 }
 
 export function getBrowseHotpathSnapshot(): BrowseHotpathSnapshot {
   return {
-    firstGridItemLatencyMs: telemetryState.firstGridItemLatencyMs,
-    firstGridItemPath: telemetryState.firstGridItemPath,
-    firstThumbnailLatencyMs: telemetryState.firstThumbnailLatencyMs,
-    firstThumbnailPath: telemetryState.firstThumbnailPath,
-    requestBudget: telemetryState.requestBudget ? { ...telemetryState.requestBudget } : null,
+    firstGridItemLatencyMs: load?.grid?.latencyMs ?? null,
+    firstGridItemPath: load?.grid?.path ?? null,
+    firstThumbnailLatencyMs: load?.thumb?.latencyMs ?? null,
+    firstThumbnailPath: load?.thumb?.path ?? null,
+    requestBudget: requestBudget ? { ...requestBudget } : null,
   }
 }
 
 export function reportBrowseRequestBudget(snapshot: BrowseRequestBudgetSnapshot): void {
-  telemetryState.requestBudget = { ...snapshot }
+  requestBudget = { ...snapshot }
   publish()
 }
 
-type BrowseLoadInput = {
-  requestId: number
-  path: string
-}
-
-export function startBrowseLoad(input: BrowseLoadInput): void {
-  telemetryState.activeRequestId = input.requestId
-  telemetryState.activeLoadStartedAtMs = nowMs()
-  telemetryState.firstGridItemLatencyMs = null
-  telemetryState.firstGridItemPath = null
-  telemetryState.firstThumbnailLatencyMs = null
-  telemetryState.firstThumbnailPath = null
-  mark(MARKERS.browseStart(input.requestId))
+export function startBrowseLoad(requestId: number): void {
+  clearPreviousLoad()
+  load = { id: requestId, startMs: nowMs(), complete: false }
+  record(requestId, 'load:start')
   publish()
 }
 
 export function completeBrowseLoad(requestId: number): void {
-  if (telemetryState.activeRequestId !== requestId) return
-  mark(MARKERS.browseComplete(requestId))
+  if (!load || load.id !== requestId || load.complete) return
+  load.complete = true
+  record(requestId, 'load:complete')
+}
+
+function recordFirst(kind: 'grid' | 'thumb', path: string): void {
+  if (!load || load[kind]) return
+  load[kind] = { path, latencyMs: Math.round(Math.max(0, nowMs() - load.startMs)) }
+  record(load.id, `first-${kind}`, true)
   publish()
+}
+
+export function waitingForGrid(): boolean {
+  return !!load && !load.grid
 }
 
 export function markFirstGridItemVisible(path: string): void {
-  const requestId = telemetryState.activeRequestId
-  const startMs = telemetryState.activeLoadStartedAtMs
-  if (requestId == null || startMs == null) return
-  if (telemetryState.firstGridItemLatencyMs != null) return
-  const latency = Math.max(0, nowMs() - startMs)
-  telemetryState.firstGridItemLatencyMs = Math.round(latency)
-  telemetryState.firstGridItemPath = path
-  const endMarker = MARKERS.firstGrid(requestId)
-  mark(endMarker)
-  measure(MARKERS.firstGridLatency(requestId), MARKERS.browseStart(requestId), endMarker)
-  publish()
+  recordFirst('grid', path)
 }
 
 export function markFirstThumbnailRendered(path: string): void {
-  const requestId = telemetryState.activeRequestId
-  const startMs = telemetryState.activeLoadStartedAtMs
-  if (requestId == null || startMs == null) return
-  if (telemetryState.firstThumbnailLatencyMs != null) return
-  const latency = Math.max(0, nowMs() - startMs)
-  telemetryState.firstThumbnailLatencyMs = Math.round(latency)
-  telemetryState.firstThumbnailPath = path
-  const endMarker = MARKERS.firstThumb(requestId)
-  mark(endMarker)
-  measure(MARKERS.firstThumbLatency(requestId), MARKERS.browseStart(requestId), endMarker)
-  publish()
+  if (load?.grid) recordFirst('thumb', path)
 }
 
 export function resetBrowseHotpathForTests(): void {
-  telemetryState.activeRequestId = null
-  telemetryState.activeLoadStartedAtMs = null
-  telemetryState.firstGridItemLatencyMs = null
-  telemetryState.firstGridItemPath = null
-  telemetryState.firstThumbnailLatencyMs = null
-  telemetryState.firstThumbnailPath = null
-  telemetryState.requestBudget = null
+  clearPreviousLoad()
+  load = undefined
+  requestBudget = null
   publish()
 }

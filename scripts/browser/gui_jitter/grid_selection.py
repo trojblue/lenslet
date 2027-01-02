@@ -11,7 +11,9 @@ from urllib.parse import parse_qs, quote, urljoin, urlsplit
 from PIL import Image
 
 from scripts.browser.gui_jitter.grid_media_window import move_peer_photo_to_front
-from scripts.browser.gui_jitter.grid_order import _SAMPLE, _WATCH, _history_frames, _wait_for_photos
+from scripts.browser.gui_jitter.grid_trace import (
+    SAMPLE_ORDER, WATCH_ORDER, finish_order_trace, wait_for_photos,
+)
 from scripts.browser.gui_jitter.shared import open_filtered_anchor, set_peer_rating
 from scripts.smoke_harness import SmokeFailure
 
@@ -736,12 +738,12 @@ def _resume_missing_anchor(page: Any, base_url: str) -> None:
     anchor, visit = page.wait_for_function("""() => {
       const saved = history.state?.gridPosition;
       if (!(saved?.index > 1200 && saved.index < 1400)) return false;
-      const visit = (""" + _SAMPLE + """)();
+      const visit = (""" + SAMPLE_ORDER + """)();
       return saved.path === '/metrics/' + visit.images[0]?.name &&
         visit.images.every(img => img.src) && [saved, visit];
     }""").json_value()
     page.locator('[role="treeitem"][data-path="/"]').click()
-    _wait_for_photos(page, "item_0000.jpg")
+    wait_for_photos(page, "item_0000.jpg")
     try:
         set_peer_rating(page, base_url, anchor["path"], 5)
         page.locator('.toolbar-count[aria-label^="1,584 / 1,585 items"]').wait_for()
@@ -749,9 +751,9 @@ def _resume_missing_anchor(page: Any, base_url: str) -> None:
         ordinal = anchor["index"] + 1
         for index, image in enumerate(visit["images"], ordinal):
             image["name"] = f"item_{index:04d}.jpg"
-        grid.evaluate(_WATCH, {"visit": visit, "trigger": "popstate"})
+        grid.evaluate(WATCH_ORDER, {"visit": visit, "trigger": "popstate"})
         page.go_back()
-        _history_frames(page)
+        finish_order_trace(page)
         page.locator(".toolbar-count").click()
         field = page.get_by_role("textbox", name="Go to position")
         if field.input_value() != str(ordinal) or page.locator("#position-total").text_content() != "of 1,584":

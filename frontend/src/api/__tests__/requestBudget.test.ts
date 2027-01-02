@@ -121,12 +121,13 @@ describe('browse request budget', () => {
     await complete([task])
   })
 
-  it('matches moving requests to busy workers and admits a promoted destination without waiting', async () => {
+  it.each(['http/1.1', 'h2'])('admits a focused photo during busy %s reads', async nextHopProtocol => {
+    const read = { ...cold, nextHopProtocol }
     const { report } = observeTransfers()
     vi.stubGlobal('navigator', { connection: { effectiveType: '4g', saveData: false } })
     const starts: number[] = []
     const photos = Array.from({ length: 12 }, (_, i) => queueRequest('thumb', 'incoming', () => starts.push(i)))
-    report([cold])
+    report([read])
     await Promise.resolve()
     expect(starts).toEqual([11, 10, 9, 8])
     photos[0].prioritize?.('demand')
@@ -141,7 +142,7 @@ describe('browse request budget', () => {
     await Promise.resolve()
     expect(starts).toHaveLength(7)
     expect(shouldExtendThumbnailLead()).toBe(true)
-    report([{ ...cold, transferSize: 0 }])
+    report([{ ...read, transferSize: 0 }])
     expect(shouldExtendThumbnailLead()).toBe(false)
     expect(shouldExtendThumbnailLead(true)).toBe(true)
     vi.stubGlobal('navigator', { connection: { effectiveType: '4g', saveData: true } })
@@ -149,7 +150,7 @@ describe('browse request budget', () => {
     vi.stubGlobal('navigator', { connection: { effectiveType: '4g', saveData: false } })
     setLiveRemoteThumbnails(true)
     expect(shouldExtendThumbnailLead(true)).toBe(false)
-    report([cold])
+    report([read])
     expect(shouldExtendThumbnailLead()).toBe(false)
     await complete(photos)
     expect(new Set(starts).size).toBe(photos.length + 1)
@@ -169,6 +170,28 @@ describe('browse request budget', () => {
     await complete([photos[1]])
     expect(starts[5]).toBe(5)
     await complete(photos)
+  })
+
+  it('restores visible priority when a fast pass stops during a local decode', async () => {
+    const { report } = observeTransfers()
+    vi.stubGlobal('navigator', { connection: { effectiveType: '4g', saveData: false } })
+    const time = vi.spyOn(performance, 'now').mockReturnValue(20)
+    const starts: number[] = []
+    const photos = Array.from({ length: 12 }, (_, i) => {
+      if (i === 6) report([cold])
+      return queueRequest('thumb', i < 6 ? 'visible' : 'incoming', () => starts.push(i))
+    })
+    try {
+      await Promise.resolve()
+      expect(starts).toEqual([0, 11, 10, 9])
+      time.mockReturnValue(120)
+      await complete([photos[9]])
+      expect(starts[4]).toBe(1)
+    } finally {
+      await complete(photos)
+    }
+    expect(starts).toHaveLength(photos.length)
+    expect(new Set(starts).size).toBe(photos.length)
   })
 
   it.each(['remove', 'demote', 'focus'])('refills the viewport after a queued photo changes (%s)', async action => {
@@ -411,6 +434,7 @@ describe('browse request budget', () => {
 
   it('prioritizes the active photo, then visible photos, then the newest nearby rows', async () => {
     const { started, load, release } = thumbnailBatch()
+    const near = load('one row away', 'adjacent')
     const previous = load('previous', 'prefetch')
     const canceled = load('left the window', 'prefetch')
     const visible = Array.from({ length: 8 }, (_, i) => load(String(i), 'visible'))
@@ -421,8 +445,8 @@ describe('browse request budget', () => {
     expect(started).toEqual(['active', '0', '1', '2', '3', '4'])
     const jump = load('jump', 'demand')
     release()
-    await Promise.all([...visible, previous, next, active, jump].map(task => task.promise))
-    expect(started).toEqual(['active', '0', '1', '2', '3', '4', 'jump', '5', '6', '7', 'next', 'previous'])
+    await Promise.all([...visible, previous, next, active, jump, near].map(task => task.promise))
+    expect(started).toEqual(['active', '0', '1', '2', '3', '4', 'jump', '5', '6', '7', 'one row away', 'next', 'previous'])
     expect(getBrowseRequestBudgetSnapshot().peakInflight.thumb).toBe(6)
   })
 

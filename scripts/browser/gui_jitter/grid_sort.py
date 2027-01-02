@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from PIL import Image
 
 from scripts.browser.gui_jitter.fixtures import METRICS_FIXTURE_ROW_COUNT
-from scripts.browser.gui_jitter.grid_order import _transition, _wait_for_photos
+from scripts.browser.gui_jitter.grid_trace import order_transition, wait_for_photos
 from scripts.browser.gui_jitter.grid_selection import _wait_for_pair, exercise_peer_reorder_draft
 from scripts.browser.gui_jitter.shared import set_local_storage, set_peer_rating
 from scripts.smoke_harness import SmokeFailure
@@ -29,7 +29,7 @@ def exercise_compound_order(browser: Any, base_url: str, timeout_ms: float) -> d
         page.set_default_timeout(timeout_ms)
         page.add_init_script("localStorage.setItem('rightOpen', '0')")
         page.goto(f"{base_url}?sort=builtin:row:asc#/metrics", wait_until="domcontentloaded")
-        _wait_for_photos(page, "item_0000.jpg")
+        wait_for_photos(page, "item_0000.jpg")
         # A pointer dismissal must not capture the next gallery shortcut
         # as a filter in the sort menu.
         page.locator(".gallery-cell").first.click()
@@ -46,7 +46,7 @@ def exercise_compound_order(browser: Any, base_url: str, timeout_ms: float) -> d
             page.get_by_role("button", name=f"Sort field {index}").click()
             page.get_by_role("option", name=name, exact=True).click()
         page.get_by_role("button", name="contrast_score Descending").click()
-        frames = _transition(page, page.get_by_role("button", name="Apply sort"), first="item_1584.jpg")
+        frames = order_transition(page, page.get_by_role("button", name="Apply sort"), first="item_1584.jpg")
         expected = [
             "builtin:rating:desc", "metric:desc:quality_score", "metric:asc:contrast_score",
             "metric:desc:zz_probe_metric_01",
@@ -130,7 +130,7 @@ def _peer_after_rating(page: Any, base_url: str) -> int:
         "filters": json.dumps({"and": [{"starsNotIn": {"values": [1]}}]}),
     })
     page.goto(f"{base_url}?{query}#/metrics", wait_until="domcontentloaded")
-    _wait_for_photos(page, "item_0000.jpg")
+    wait_for_photos(page, "item_0000.jpg")
     page.locator(".gallery-cell").first.press("Enter")
     _viewer_position(page, 0, "1")
     page.keyboard.press("g")
@@ -190,7 +190,7 @@ def _peer_during_paging(page: Any, base_url: str) -> int:
     page.route("**/events**", lambda route: events.append(route))
     page.route("**/folders/query", pause_boundary)
     page.goto(f"{base_url}?sort=builtin:rating:desc#/metrics", wait_until="domcontentloaded")
-    _wait_for_photos(page, "item_0000.jpg")
+    wait_for_photos(page, "item_0000.jpg")
     page.keyboard.press("g")
     field = page.get_by_role("textbox", name="Go to position")
     field.fill("1000")
@@ -341,7 +341,7 @@ def _viewer_position(page: Any, index: int, position: str, *, previous_order: bo
 
 def _filtered_viewer(page: Any, base_url: str, *, change_folder: bool = False) -> dict[str, int]:
     page.goto(f"{base_url}?tool=metrics&metric=quality_score&category=custom_group&sort=builtin:row:asc")
-    _wait_for_photos(page, "item_0000.jpg")
+    wait_for_photos(page, "item_0000.jpg")
     page.locator(".gallery-media").first.dblclick()
     page.locator('img[data-viewer-image="preview"]').wait_for()
     page.evaluate("""size => {
@@ -502,7 +502,7 @@ def _rated_photo(page: Any, base_url: str) -> None:
     # to the front as the only rated item, then back beyond the loaded window.
     name = "item_1584.jpg"
     page.goto(f"{base_url}?sort=builtin:row:desc")
-    _wait_for_photos(page, name)
+    wait_for_photos(page, name)
     cell = page.locator(".gallery-cell", has=page.get_by_title(f"/metrics/{name}", exact=True))
     cell.locator(".gallery-media").click()
     _rate(page, "5", name)
@@ -534,9 +534,9 @@ def _rated_photo(page: Any, base_url: str) -> None:
     cell.locator(".gallery-media").wait_for()
     page.keyboard.press("Escape")
     _select_order(page, "Table order", "row:asc")
-    _wait_for_photos(page, "item_0000.jpg")
+    wait_for_photos(page, "item_0000.jpg")
     page.reload()
-    _wait_for_photos(page, "item_0000.jpg")
+    wait_for_photos(page, "item_0000.jpg")
 
 
 def _rate(page: Any, key: str, name: str) -> None:
@@ -552,10 +552,10 @@ def _group_rating(browser: Any, base_url: str) -> None:
     with browser.new_page(viewport={"width": 1366, "height": 768}) as page:
         page.add_init_script("Object.assign(localStorage, {leftOpen:'1', rightOpen:'1', viewMode:'grid'})")
         page.goto(f"{base_url}?sort=builtin:name:asc#/metrics")
-        _wait_for_photos(page, "item_0000.jpg")
+        wait_for_photos(page, "item_0000.jpg")
         page.get_by_label("Toggle sort direction", exact=True).click()
         names = ["item_1584.jpg", "item_1583.jpg"]
-        _wait_for_photos(page, names[0])
+        wait_for_photos(page, names[0])
         page.locator(".gallery-media").first.click()
         page.locator(".gallery-media").nth(1).click(modifiers=["ControlOrMeta"])
         stars = page.locator('[data-image-rating] [aria-keyshortcuts="3"]')
@@ -580,7 +580,7 @@ def _group_rating(browser: Any, base_url: str) -> None:
         press(page.keyboard, "3")
         page.locator(".smart-folders h2").first.click()
         page.go_back()
-        _wait_for_photos(page, "item_0000.jpg")
+        wait_for_photos(page, "item_0000.jpg")
         paths = [f"/metrics/{name}" for name in names]
         if (json.loads(page.locator("[data-browse-shell]").get_attribute("data-selected-paths")) != paths
                 or page.locator('.gallery-cell[aria-selected="true"]').count()):
@@ -628,7 +628,7 @@ def _rating_return(page: Any, base_url: str) -> dict[str, int]:
         viewer = surface != "inspector"
         page.set_viewport_size({"width": width, "height": height})
         page.goto(f"{base_url}?sort=builtin:rating:desc")
-        _wait_for_photos(page, name)
+        wait_for_photos(page, name)
         photo = page.locator(".gallery-media").first
         if viewer:
             photo.dblclick()
@@ -657,7 +657,7 @@ def _anchored_pair(page: Any, base_url: str) -> dict[str, int]:
     page.set_viewport_size({"width": 1366, "height": 768})
     paths = ["/metrics/item_1583.jpg", "/metrics/item_1584.jpg"]
     page.goto(f"{base_url}?sort=builtin:row:desc")
-    _wait_for_photos(page, "item_1584.jpg")
+    wait_for_photos(page, "item_1584.jpg")
     previous = page.evaluate("localStorage.getItem('compareOrderMode')")
     try:
         page.get_by_label("Settings").first.click()

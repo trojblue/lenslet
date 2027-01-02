@@ -152,10 +152,29 @@ def _leave_clean_fields(page: Any) -> None:
             raise SmokeFailure(f"Escape did not leave just the clean {key} input")
 
 
+def _current_rating(editor: Any) -> int | None:
+    # Read the selection in one DOM snapshot. A peer can clear it between calls.
+    selected = editor.locator('.inspector-star-button[aria-pressed="true"]').evaluate_all(
+        "buttons => buttons.map(button => button.getAttribute('aria-keyshortcuts'))"
+    )
+    if not selected:
+        return None
+    key, = selected
+    return int(key)
+
+
+def _restore_rating(editor: Any, base_url: str, prior: int | None) -> None:
+    set_peer_rating(editor, base_url, "/sample_000.jpg", prior)
+    # The PATCH can finish before the editor receives its event.
+    if prior is None:
+        editor.locator('.inspector-star-button[aria-pressed="true"]').wait_for(state="detached")
+    else:
+        editor.locator(f'.inspector-star-button[aria-keyshortcuts="{prior}"][aria-pressed="true"]').wait_for()
+
+
 def _rate_during_press(editor: Any, base_url: str, timeout_ms: float) -> None:
     """The other reviewer shouldn't turn a pending rating into Clear."""
-    selected = editor.locator('.inspector-star-button[aria-pressed="true"]')
-    prior = int(selected.get_attribute("aria-keyshortcuts")) if selected.count() else None
+    prior = _current_rating(editor)
     target = 4 if prior == 5 else 5
     selector = _CONTROLS[f"star{target}"]
     button = editor.locator(selector)
@@ -171,7 +190,7 @@ def _rate_during_press(editor: Any, base_url: str, timeout_ms: float) -> None:
         if button.get_attribute("aria-pressed") != "true":
             raise SmokeFailure("A peer rating turned an in-progress star press into Clear")
     finally:
-        set_peer_rating(editor, base_url, "/sample_000.jpg", prior)
+        _restore_rating(editor, base_url, prior)
 
 
 def _recover_note(editor: Any, peer: Any, base_url: str, timeout_ms: float) -> None:
@@ -243,8 +262,7 @@ def _review_late_rating(editor: Any, peer: Any, base_url: str, timeout_ms: float
         else:
             route.continue_()
 
-    selected = editor.locator('.inspector-star-button[aria-pressed="true"]')
-    prior = int(selected.get_attribute("aria-keyshortcuts")) if selected.count() else None
+    prior = _current_rating(editor)
     mine, theirs = [value for value in (3, 5, 4) if value != prior][:2]
     editor.route("**/item?*", hold)
     try:
@@ -290,7 +308,7 @@ def _review_late_rating(editor: Any, peer: Any, base_url: str, timeout_ms: float
             raise SmokeFailure("Keeping the peer's notes and rating proposed a new edit")
     finally:
         editor.unroute("**/item?*", hold)
-        set_peer_rating(editor, base_url, "/sample_000.jpg", prior)
+        _restore_rating(editor, base_url, prior)
 
 
 def _peer_edits(editor: Any, reader: Any, timeout_ms: float) -> None:

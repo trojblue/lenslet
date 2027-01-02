@@ -7,7 +7,7 @@ import { galleryScorePrecision } from '../model/metricRail'
 import MetricRailSlot, { type MetricRailSettings } from './MetricScrollbar'
 import { api } from '../../../api/client'
 import { thumbCache } from '../../../lib/blobCache'
-import { getBrowseHotpathSnapshot, markFirstGridItemVisible } from '../../../lib/browseHotpath'
+import { markFirstGridItemVisible, markFirstThumbnailRendered, waitingForGrid } from '../../../lib/browseHotpath'
 import { cssVars } from '../../../lib/cssVars'
 import {
   hasActiveShortcutPopup, hasShortcutModifier, isKeyboardControlTarget, platformModifier, ratingShortcutValue,
@@ -992,18 +992,20 @@ export default function VirtualGrid({
   const hasStatus = Boolean(statusHeading || gridStatus.message)
   const rowCount = layout.mode === 'adaptive' ? layout.rows.length : layout.rowCount
   useEffect(() => {
-    if (!items.length) return
-    if (getBrowseHotpathSnapshot().firstGridItemLatencyMs != null) return
-    const container = parentRef.current
-    if (!container) return
-    const firstCell = container.querySelector<HTMLElement>('[role="gridcell"][id^="cell-"]')
-    if (!firstCell) return
-    const viewport = container.getBoundingClientRect()
-    const rect = firstCell.getBoundingClientRect()
-    const visible = rect.bottom >= viewport.top && rect.top <= viewport.bottom
-    if (!visible) return
-    markFirstGridItemVisible(gridCellPath(firstCell))
-  }, [items, parentRef])
+    if (!tracking || !waitingForGrid()) return
+    // The retained grid and its overscan cannot satisfy the next load.
+    // A prepared photo may already be decoded on the first settled render.
+    for (const path of visiblePaths) {
+      if (!lastVisiblePathsRef.current.has(path)) continue
+      const cell = gridCell(path)
+      if (!cell) continue
+      markFirstGridItemVisible(path)
+      if (cell.querySelector('img[data-thumbnail-reveal="decoded"]')) {
+        markFirstThumbnailRendered(path)
+        break
+      }
+    }
+  }, [tracking, visiblePaths, orderKey])
 
   const grid = (
     <div

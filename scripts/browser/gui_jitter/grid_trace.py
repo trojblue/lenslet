@@ -309,3 +309,121 @@ def _transition_identity_violations(
     ):
         violations.append(f"{name}: terminal target did not advance the presentation epoch")
     return violations
+
+
+SAMPLE_ORDER = """() => {
+    const grid = document.querySelector('.gallery-grid');
+    const bounds = grid.getBoundingClientRect();
+    const visible = [...grid.querySelectorAll('.gallery-cell')].filter(cell => {
+      const rect = cell.querySelector('.gallery-media').getBoundingClientRect();
+      return rect.bottom > bounds.top && rect.top < bounds.bottom;
+    });
+    const images = visible.map(cell => {
+      const img = cell.querySelector('img');
+      const name = cell.querySelector('.thumb-filename');
+      const ready = img?.complete && img.naturalWidth > 0 && img.dataset.thumbnailReveal === 'decoded' &&
+        getComputedStyle(img).opacity === '1' && getComputedStyle(name).visibility === 'visible' &&
+        name.textContent === img.alt && decodeURIComponent(cell.id).endsWith('/' + img.alt);
+      return { name: name.textContent, src: ready ? img.currentSrc : null,
+        score: cell.querySelector('.thumb-metric')?.title ?? null,
+        selected: cell.ariaSelected, tabIndex: cell.tabIndex };
+    });
+    const status = grid.querySelector('.gallery-status.is-centered');
+    const action = status?.querySelector('button');
+    const recovery = status && {
+      message: status.innerText,
+      action: action?.innerText,
+      y: action?.getBoundingClientRect().top,
+      count: document.querySelector('.toolbar-count')?.title,
+    };
+    const sort = document.querySelector('[data-toolbar-control="sort"] button');
+    const direction = document.querySelector('[data-toolbar-control="sort-dir"]');
+    return { top: grid.scrollTop, images, recovery, label: sort?.innerText ?? null,
+      sort: sort?.ariaLabel ?? null, direction: direction?.dataset.sortDirection ?? null };
+}"""
+
+WATCH_ORDER = """(button, { first, selected = [], metric, visit, trigger = 'click' }) => {
+  const grid = document.querySelector('.gallery-grid');
+  const watch = window.orderCheck = { held: 0, promoted: 0, notified: false };
+  if (visit) watch.released = true;
+  const sample = """ + SAMPLE_ORDER + """;
+  const before = sample();
+  // Closing the viewer releases its tab stop while the retained grid is inert.
+  const closingViewer = !!document.querySelector('.toolbar-shell-viewer');
+  const retained = frame => closingViewer && grid.inert
+    ? JSON.stringify(frame, (key, value) => key === 'tabIndex' ? undefined : value)
+    : JSON.stringify(frame);
+  const paint = () => {
+    const now = sample();
+    const phase = grid.dataset.gridPresentationPhase;
+    const note = document.querySelector('.gallery-update');
+    const visibleNote = note.textContent.includes('Updating') && !note.closest('[inert]') &&
+      note.getBoundingClientRect().bottom <= innerHeight && note.offsetHeight;
+    const loading = phase === 'loading';
+    if (phase !== 'steady' && !watch.promoted && grid.inert && grid.ariaBusy === 'true' &&
+        retained(now) === retained(before) && loading === Boolean(visibleNote)) {
+      watch.held++;
+      if (loading) watch.notified = true;
+    } else if (watch.released && phase === 'steady' && !grid.inert && !visibleNote &&
+        (!watch.cancelled || JSON.stringify(now) === JSON.stringify(before)) &&
+        !now.recovery && now.images.length && now.images.every(img => img.src) &&
+        (!metric || (now.label === metric && now.sort === 'Sort by ' + metric &&
+          now.direction === 'desc' && now.images[0].score === metric + ' 1' &&
+          now.images.every(img => img.score?.startsWith(metric + ' ')))) &&
+        (!before.recovery || document.querySelector('.toolbar-count')?.textContent === '1,585 items') &&
+        (visit
+          ? Math.abs(now.top - visit.top) <= 1 && now.images.length === visit.images.length &&
+            now.images.every((img, i) => img.name === visit.images[i].name &&
+              img.selected === String(selected.includes(img.name)))
+          : watch.seek
+          ? now.images.some(img => img.name === watch.seek && img.selected === 'true' &&
+              img.score === watch.score && img.tabIndex === 0) &&
+            document.activeElement.querySelector('.thumb-filename')?.textContent === watch.seek
+          : selected.length
+            ? selected.every(name => now.images.some(img => img.name === name && img.selected === 'true'))
+            : now.images[0].name === first && now.top === 0)) {
+      watch.promoted++;
+    } else if (phase !== 'steady' || watch.held || JSON.stringify(now) !== JSON.stringify(before)) {
+      watch.failure = { before, now, phase, busy: grid.inert, notice: note.textContent };
+      return;
+    }
+    if (watch.promoted < 5) requestAnimationFrame(paint);
+  };
+  const target = trigger === 'popstate' ? window : button;
+  target.addEventListener(trigger, () => requestAnimationFrame(paint), {capture: true, once: true});
+}"""
+
+
+def finish_order_trace(page: Any) -> dict[str, Any]:
+    page.wait_for_function("() => orderCheck.failure || orderCheck.promoted >= 5")
+    result = page.evaluate("orderCheck")
+    if result.get("failure"):
+        raise SmokeFailure(f"Gallery lost a visible photo, selection or position during the change {result!r}")
+    return result
+
+
+def order_transition(
+    page: Any, button: Any, *, first: str = "", selected: tuple[str, ...] = (), metric: str = "",
+) -> dict[str, Any]:
+    button.wait_for()
+    page.evaluate("document.fonts.ready")
+    held: list[Any] = []
+    page.route("**/folders/query", lambda route: held.append(route), times=1)
+    button.evaluate(WATCH_ORDER, {"first": first, "selected": selected, "metric": metric})
+    button.click()
+    reached = "orderCheck.notified" if first else "orderCheck.held >= 3"
+    page.wait_for_function(f"() => {reached} || orderCheck.failure")
+    if held:
+        page.evaluate("orderCheck.released = true")
+        held.pop().continue_()
+    result = finish_order_trace(page)
+    if not result["held"]:
+        raise SmokeFailure(f"Gallery transition did not retain the visible photos {result!r}")
+    return result
+
+
+def wait_for_photos(page: Any, first: str) -> None:
+    page.wait_for_function("""first => document.querySelector('.gallery-cell img')?.alt === first
+        && [...document.querySelectorAll('.gallery-cell')].filter(c =>
+          c.getBoundingClientRect().top < innerHeight).every(c =>
+          c.querySelector('img[data-thumbnail-reveal="decoded"]')?.naturalWidth)""", arg=first)

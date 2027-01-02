@@ -102,8 +102,8 @@ export default function ThumbCard({
   }
 
   useEffect(() => {
-    if (decoded) markFirstThumbnailRendered(path)
-  }, [decoded, path])
+    if (decoded && !paused && rowPriority === 'visible') markFirstThumbnailRendered(path)
+  }, [decoded, path, paused, rowPriority])
 
   const cardClassName = [
     'thumb-card absolute inset-0 bg-surface overflow-hidden select-none',

@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import { thumbnailSize } from '../thumbnailSize'
-import { getDemandThumbPaths, nearbyThumbnailPaths, rowThumbnailPriority, settledLead, thumbnailLead } from '../virtualGridPrefetch'
+import {
+  getDemandThumbPaths, nearbyThumbnailPaths, rowThumbnailPriority, thumbnailMotion, type ThumbnailMotion,
+} from '../virtualGridPrefetch'
+
+function move(steps: number[], busy = false, ms = 25, height = 640) {
+  return steps.reduce<ThumbnailMotion>(
+    (last, delta) => thumbnailMotion(last, delta, last.time + ms, height, busy),
+    { time: 0, distance: 0 },
+  )
+}
 
 describe('thumbnail sizing', () => {
   const portrait = { width: 600, height: 900 }
@@ -63,7 +72,7 @@ describe('virtual grid thumb prefetch paths', () => {
   it('limits prefetch to neighbors of the visible range, independent of mounted overscan', () => {
     const range = { startIndex: 10, endIndex: 11 }
     expect([1, 7, 8, 9, 10, 11, 12, 13, 14, 20].map(i => rowThumbnailPriority(i, range, true))).toEqual([
-      undefined, undefined, 'prefetch', 'prefetch', 'visible', 'visible', 'prefetch', 'prefetch', undefined, undefined,
+      undefined, undefined, 'prefetch', 'adjacent', 'visible', 'visible', 'adjacent', 'prefetch', undefined, undefined,
     ])
   })
 
@@ -75,56 +84,66 @@ describe('virtual grid thumb prefetch paths', () => {
 
   it('borrows one row at speed and lowers its priority as the same gesture slows', () => {
     const range = { startIndex: 10, endIndex: 13 }
-    const down = { ...range, lead: thumbnailLead('forward', 160, 25, 640) }
+    const down = { ...range, lead: move([160, 160]).lead }
     expect(rowThumbnailPriority(16, down, true)).toBe('incoming')
     expect(rowThumbnailPriority(17, down, true)).toBeUndefined()
     expect(rowThumbnailPriority(8, down, true)).toBe('prefetch')
     expect(rowThumbnailPriority(7, down, true)).toBeUndefined()
     expect(rowThumbnailPriority(14, down, false)).toBeUndefined()
-    const slower = { ...range, lead: thumbnailLead('forward', 10, 25, 640, down.lead) }
+    const slower = { ...range, lead: move([160, 160, 10]).lead }
     expect(rowThumbnailPriority(16, slower, true)).toBe('prefetch')
-    const up = { ...range, lead: thumbnailLead('backward', -160, 25, 640) }
+    const up = { ...range, lead: move([-160, -160]).lead }
     expect(rowThumbnailPriority(7, up, true)).toBe('incoming')
     expect(rowThumbnailPriority(16, up, true)).toBeUndefined()
-    expect(thumbnailLead('forward', 90, 67, 724)?.priority).toBe('incoming')
-    expect(thumbnailLead('forward', -160, 25, 640, slower.lead)).toBeUndefined()
-    expect(thumbnailLead('forward', 10, 25, 640)).toBeUndefined()
-    expect(thumbnailLead('forward', 900, 25, 640)).toBeUndefined()
-    expect(thumbnailLead(null, 160, 25, 640)).toBeUndefined()
+    expect(move([90, 90], false, 67, 724).lead?.priority).toBe('incoming')
+    expect(move([160, 160, 10, -160]).lead).toBeUndefined()
+    expect(move([10, 10]).lead).toBeUndefined()
+    expect(move([160, 900]).lead).toBeUndefined()
+    expect(move([160]).lead).toBeUndefined()
   })
 
   it('extends only the leading side of a fast pass over expensive thumbnails', () => {
     const range = { startIndex: 10, endIndex: 13 }
-    const down = thumbnailLead('forward', 160, 25, 640, undefined, true)
-    const up = thumbnailLead('backward', -160, 25, 640, undefined, true)
+    const steps = Array<number>(8).fill(160)
+    const pass = move(steps, true)
+    const down = pass.lead
+    const up = move(steps.map(x => -x), true).lead
     const priorities = (lead: typeof down) =>
-      [3, 4, 8, 10, 13, 15, 19, 20].map(index => rowThumbnailPriority(index, { ...range, lead }, true))
+      [3, 4, 5, 6, 8, 9, 10, 13, 14, 15, 17, 18, 19, 20].map(index =>
+        rowThumbnailPriority(index, { ...range, lead }, true))
     expect(priorities(down)).toEqual([
-      undefined, undefined, 'prefetch', 'visible', 'visible', 'incoming', 'incoming', undefined,
+      undefined, undefined, undefined, undefined, 'prefetch', 'adjacent', 'visible',
+      'visible', 'adjacent', 'prefetch', 'prefetch', 'incoming', 'incoming', undefined,
     ])
-    expect(priorities(up)).toEqual([
-      undefined, 'incoming', 'incoming', 'visible', 'visible', 'prefetch', undefined, undefined,
-    ])
-    expect(thumbnailLead('forward', -160, 25, 640, down, true)).toBeUndefined()
-    expect(thumbnailLead('forward', 800, 25, 640, down, true)).toBeUndefined()
-    expect(priorities(thumbnailLead('forward', 80, 25, 640, down, true))).toEqual(priorities(down))
-    expect(thumbnailLead('forward', 160, 25, 640, down, false)?.window).toBeUndefined()
+    expect(priorities(up).reverse()).toEqual(priorities(down))
+    expect(move(steps.slice(1), true).lead).toBeUndefined()
+    expect(move([...steps, -160], true).lead).toBeUndefined()
+    expect(move([...steps, 800], true).lead).toBeUndefined()
+    expect(move([...steps, 0, 160], true).lead).toBeUndefined()
+    expect(priorities(move([...steps, 80], true).lead)).toEqual(priorities(down))
+    expect(thumbnailMotion(pass, 160, pass.time + 25, 640, false).lead?.extended).toBe(false)
     expect(rowThumbnailPriority(19, { ...range, lead: down }, false)).toBeUndefined()
   })
 
-  it('stays near the leading edge after a cold pass unless the gallery ends there', () => {
-    const range = { startIndex: 5, endIndex: 7, lead: settledLead('backward', 5, 7, 10) }
-    expect([2, 3, 4, 5, 7, 8].map(i => rowThumbnailPriority(i, range, true))).toEqual([
-      undefined, 'prefetch', 'prefetch', 'visible', 'visible', undefined,
-    ])
-    expect(settledLead('backward', 0, 2, 10)).toBeUndefined()
-    expect(settledLead('forward', 7, 9, 10)).toBeUndefined()
-    expect(settledLead(undefined, 5, 7, 10)).toBeUndefined()
+  it('recognizes repeated wheel steps over a screen while keeping isolated jumps local', () => {
+    expect(move([800, 800], true, 100).lead?.extended).toBe(true)
+    expect(move([800, 800], false, 100).lead).toBeUndefined()
+    expect(move([800, -800], true, 100).lead).toBeUndefined()
+    expect(move([800, 1280, 800], true, 100).lead).toBeUndefined()
+  })
+
+  it('keeps the return trip ready at either end of a gallery', () => {
+    const top = { startIndex: 0, endIndex: 2 }
+    const bottom = { startIndex: 7, endIndex: 9 }
+    expect(rowThumbnailPriority(3, top, true)).toBe('adjacent')
+    expect(rowThumbnailPriority(4, top, true)).toBe('prefetch')
+    expect(rowThumbnailPriority(6, bottom, true)).toBe('adjacent')
+    expect(rowThumbnailPriority(5, bottom, true)).toBe('prefetch')
   })
 
   it('limits slow remote reads to the moving viewport and resumes one row in the last direction', () => {
     const range = { startIndex: 10, endIndex: 12, slowDirection: 'forward' } as const
-    const moving = { ...range, lead: thumbnailLead('forward', 160, 25, 640) }
+    const moving = { ...range, lead: move([160, 160]).lead }
     expect([9, 10, 12, 13].map(i => rowThumbnailPriority(i, moving, true))).toEqual([
       undefined, 'incoming', 'incoming', undefined,
     ])

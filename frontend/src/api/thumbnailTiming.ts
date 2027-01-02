@@ -42,12 +42,12 @@ export function watchThumbnailTransfers(liveRemote: boolean, reportWork: (ms: nu
     const elapsed = entry.responseEnd - entry.requestStart
     if (liveRemote) reportWork(thumbnail >= 0.6 * elapsed ? thumbnail : 0)
 
-    // Four source workers can occupy four of the five available HTTP/1.1
-    // connections. Hold the fifth only when server work dominates the
-    // transfer. Warm replies and network-bound reads restore throughput.
-    busy = entry.nextHopProtocol === 'http/1.1' && thumbnail >= LONG_WAIT_MS
-      && thumbnail >= 0.8 * elapsed
-    if (!canExpand || (entry.nextHopProtocol !== 'h2' && entry.nextHopProtocol !== 'h3')) return reset(false)
+    // A gallery behind HTTP/2 can still run out of decode workers.
+    // During live remote reads, only HTTP/1.1 needs a spare connection.
+    const protocol = entry.nextHopProtocol
+    const watchWorkers = protocol === 'http/1.1' || (!liveRemote && protocol === 'h2')
+    busy = watchWorkers && thumbnail >= LONG_WAIT_MS && thumbnail >= 0.8 * elapsed
+    if (!canExpand || (protocol !== 'h2' && protocol !== 'h3')) return reset(false)
 
     const queue = duration('queue')
     const serialize = duration('serialize')

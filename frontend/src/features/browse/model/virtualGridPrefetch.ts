@@ -4,7 +4,7 @@ import type { AdaptiveLayoutLike, VirtualRowLike } from './virtualGridSession'
 
 export type ThumbnailPriority = RequestPriority
 export type Direction = 'forward' | 'backward'
-type Lead = { direction: Direction; priority: 'incoming' | 'prefetch'; window?: 'near' | 'extended' }
+type Lead = { direction: Direction; priority: 'incoming' | 'prefetch'; extended?: boolean }
 export type VisibleRowRange = { startIndex: number; endIndex: number; lead?: Lead; slowDirection?: Direction }
 
 // Two rows on either side, with one extra in the direction of travel.
@@ -14,30 +14,43 @@ export const FAST_ROWS = 6
 const FAST_VIEWPORT_MS = 150
 const LOOKAHEAD_MS = 650
 
-// A single jump or reversal gives no evidence about the next viewport.
-// Look ahead only when the current pace would cross it before a slow reply.
-export function thumbnailLead(
-  previous: Direction | null, delta: number, elapsedMs: number, height: number, buffer?: Lead, canExtend = false,
-): Lead | undefined {
-  const distance = Math.abs(delta)
-  const direction = delta > 0 ? 'forward' : 'backward'
-  if (distance >= height || direction !== previous) return
-  if (distance * LOOKAHEAD_MS > height * elapsedMs) {
-    // Keep the extra rows through timing fluctuations in this gesture.
-    const fast = elapsedMs > 0 && distance * FAST_VIEWPORT_MS > height * elapsedMs
-    const extend = canExtend && (fast || (buffer?.direction === direction && buffer.window === 'extended'))
-    return { direction, priority: 'incoming', window: extend ? 'extended' : undefined }
-  }
-  // A swipe can slow down and speed up again. Lower the extra row's
-  // priority until the gesture ends so its downloads don't start over.
-  if (buffer?.direction === direction) return { direction, priority: 'prefetch' }
+export type ThumbnailMotion = {
+  time: number
+  distance: number
+  direction?: Direction
+  pageStep?: boolean
+  lead?: Lead
 }
 
-// When a slow decode outlasts the gesture, prepare the next two rows.
-// At either end leave the ordinary buffer available for the return trip.
-export function settledLead(direction: Direction | undefined, start: number, end: number, count: number): Lead | undefined {
-  if (!direction || (direction === 'forward' ? end === count - 1 : start === 0)) return
-  return { direction, priority: 'prefetch', window: 'near' }
+// A single jump or reversal gives no evidence about the next viewport.
+// While local decoders are busy, let them finish the first screens of a
+// short swipe before spending their slots on photos farther away.
+export function thumbnailMotion(
+  previous: ThumbnailMotion, delta: number, time: number, height: number, busy = false,
+): ThumbnailMotion {
+  const step = Math.abs(delta)
+  if (!step) return { time, distance: 0, direction: previous.direction }
+
+  const direction = delta > 0 ? 'forward' : 'backward'
+  const pageStep = step >= height
+  // A wheel can advance a little over one screen with each tick. Start
+  // a new measurement when switching between these steps and smooth motion.
+  if (pageStep && (!busy || step >= 2 * height)) return { time, distance: 0, direction }
+  const prior = previous.direction === direction && previous.pageStep === pageStep ? previous.distance : 0
+  const distance = prior + step
+  const next: ThumbnailMotion = { time, distance, direction, pageStep }
+  if (!prior || (busy && distance < 2 * height)) return next
+
+  const elapsed = time - previous.time
+  if (step * LOOKAHEAD_MS > height * elapsed) {
+    const fast = elapsed > 0 && step * FAST_VIEWPORT_MS > height * elapsed
+    const extended = busy && (fast || previous.lead?.extended === true)
+    next.lead = { direction, priority: 'incoming', extended }
+  } else if (previous.lead) {
+    // Keep the extra row subscribed when a swipe slows down.
+    next.lead = { direction, priority: 'prefetch' }
+  }
+  return next
 }
 
 export function rowThumbnailPriority(
@@ -57,11 +70,18 @@ export function rowThumbnailPriority(
   const side = index > visible.endIndex ? 'forward' : 'backward'
   if (visible.slowDirection) return side === visible.slowDirection && distance === 1 ? 'prefetch' : undefined
   const { lead } = visible
-  if (lead?.window === 'near') return side === lead.direction && distance <= PREFETCH_ROWS ? 'prefetch' : undefined
   if (lead?.direction === side) {
-    const rows = lead.window === 'extended' ? FAST_ROWS : PREFETCH_ROWS + 1
+    const rows = lead.extended ? FAST_ROWS : PREFETCH_ROWS + 1
+    // At speed the near rows can pass before a slow decode finishes.
+    // Keep them subscribed but give the outer pair the incoming slots.
+    if (lead.extended && distance <= FAST_ROWS - PREFETCH_ROWS) {
+      return distance === 1 ? 'adjacent' : 'prefetch'
+    }
     if (distance <= rows) return lead.priority
   }
+  // Rows mount in document order. Without a separate priority the
+  // newest, outermost row can start before either adjacent row.
+  if (distance === 1) return 'adjacent'
   if (distance <= PREFETCH_ROWS) return 'prefetch'
 }
 

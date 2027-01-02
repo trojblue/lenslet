@@ -13,6 +13,7 @@ type BudgetFactory<T> = (priority: RequestPriority) => BudgetTask<T>
 type QueueEntry = {
   id: number
   facet: boolean
+  leadUntil?: number
   priority: RequestPriority
   start: (priority: RequestPriority) => void
   reject: (reason?: unknown) => void
@@ -32,9 +33,10 @@ type EndpointState = {
 }
 
 const ENDPOINTS: BrowseEndpoint[] = ['folders', 'thumb', 'file']
-const PRIORITY_ORDER = { demand: 0, visible: 1, incoming: 2, prefetch: 3 }
+const PRIORITY_ORDER: Record<RequestPriority, number> = { demand: 0, visible: 1, incoming: 2, adjacent: 3, prefetch: 4 }
 
 const THUMBNAIL_WORKERS = 4
+const INCOMING_PRIORITY_MS = 75
 const DEFAULT_LIMITS: Record<BrowseEndpoint, number> = {
   folders: 2,
   thumb: 6,
@@ -98,6 +100,10 @@ function baseLimit(endpoint: BrowseEndpoint) {
   return DEFAULT_LIMITS[endpoint]
 }
 
+function isPrefetch(priority?: RequestPriority) {
+  return priority === 'adjacent' || priority === 'prefetch'
+}
+
 function limitFor(endpoint: BrowseEndpoint) {
   if (endpoint === 'folders') {
     const { inflight, queued } = endpointState.folders
@@ -114,7 +120,7 @@ function limitFor(endpoint: BrowseEndpoint) {
   // Don't let speculation overtake the last visible row on a busy
   // server. Focused destinations still have the full request budget.
   if (queued[0]?.priority !== 'demand' && shouldExtendThumbnailLead()
-    && (queued[0]?.priority === 'prefetch' || queued.some(task => task.priority === 'incoming'))) {
+    && (isPrefetch(queued[0]?.priority) || queued.some(task => task.priority === 'incoming'))) {
     return Math.max(THUMBNAIL_WORKERS, inflight.size)
   }
   if (thumbnailTiming?.mayExpand() && queued.some(task => task.priority === 'incoming')) return 10
@@ -172,7 +178,9 @@ function nextRequest(state: EndpointState) {
     active => active.priority === 'demand' || active.priority === 'visible',
   )) {
     const incoming = state.queued.findIndex(entry => entry.priority === 'incoming')
-    if (incoming >= 0) return state.queued.splice(incoming, 1)[0]
+    if (incoming >= 0 && (state.queued[incoming].leadUntil ?? Infinity) > performance.now()) {
+      return state.queued.splice(incoming, 1)[0]
+    }
   }
   return state.queued.shift()
 }
@@ -200,6 +208,11 @@ function deferDrain(endpoint: BrowseEndpoint) {
 }
 
 function enqueue(queue: QueueEntry[], entry: QueueEntry, position: 'first' | 'last'): void {
+  // A gesture can end while the decoders are busy. Give incoming rows
+  // a short head start, then refill the viewport on the next free slot.
+  if (entry.priority === 'incoming') {
+    entry.leadUntil = shouldExtendThumbnailLead() ? performance.now() + INCOMING_PRIORITY_MS : undefined
+  }
   const rank = PRIORITY_ORDER[entry.priority]
   const before = queue.findIndex(other =>
     PRIORITY_ORDER[other.priority] > rank || (position === 'first' && other.priority === entry.priority),
@@ -277,7 +290,7 @@ export function runWithRequestBudget<T>(
 
     // Newly arriving rows precede old ones. Viewer files are already
     // requested nearest first, so preserve that order within the priority.
-    const spare = endpoint === 'thumb' && (priority === 'prefetch' || priority === 'incoming')
+    const spare = endpoint === 'thumb' && (isPrefetch(priority) || priority === 'incoming')
     enqueue(state.queued, { id: taskId, facet: kind === 'facets', priority, start, reject }, spare ? 'first' : 'last')
     if (endpoint === 'thumb' || state.queued.length === 1) deferDrain(endpoint)
     publishSnapshot()

@@ -6,7 +6,7 @@ import json
 from typing import Any
 from urllib.parse import urlencode
 
-from scripts.browser.gui_jitter.grid_order import _wait_for_photos
+from scripts.browser.gui_jitter.grid_trace import wait_for_photos
 from scripts.browser.gui_jitter.shared import set_peer_rating
 from scripts.smoke_harness import SmokeFailure
 
@@ -18,7 +18,7 @@ def exercise_rating_scale(page: Any, base_url: str) -> dict[str, int]:
         "tool": "metrics", "metric": "quality_score", "sort": "metric:desc:quality_score",
     })
     page.goto(f"{base_url}?{query}#/metrics", wait_until="domcontentloaded")
-    _wait_for_photos(page, "item_1584.jpg")
+    wait_for_photos(page, "item_1584.jpg")
     page.locator('[data-metric-rail-count="1585"]').wait_for()
     page.locator('[data-metric-histogram-card] .facet-counts[title]').first.wait_for()
     page.evaluate("""() => {
@@ -221,7 +221,7 @@ def _check_shared_filters(page: Any, base_url: str) -> None:
             ?.textContent === 'Filtered: ' + n""", arg=total)
 
     wait_for_matches(page, 397)
-    _wait_for_photos(page, "item_0396.jpg")
+    wait_for_photos(page, "item_0396.jpg")
     minimum = page.get_by_label("quality_score minimum", exact=True)
     maximum = page.get_by_label("quality_score maximum", exact=True)
     if (minimum.input_value(), maximum.input_value()) != ("0.25", "0.5"):
@@ -244,7 +244,7 @@ def _check_shared_filters(page: Any, base_url: str) -> None:
         wait_for_matches(page, 793)
     finally:
         sibling.close()
-    _wait_for_photos(page, "item_0000.jpg")
+    wait_for_photos(page, "item_0000.jpg")
     focused = page.locator(".filter-chip:focus-visible")
     if focused.count() != 1 or focused.get_attribute("title") != "Clear filter quality_score <= 0.5":
         raise SmokeFailure("Removing one limit failed to retain and focus the other")

@@ -479,36 +479,19 @@ export function useAppDataScope({
     })
   }, [current, queryClient])
 
-  useEffect(() => {
+  // Measure the first grid for each result set. A similarity search gets
+  // its result identity after retrieval, so this measures presentation only.
+  const loadKey = similarityState ? browseTargetIdentity : identity
+  useLayoutEffect(() => {
     loadTokenRef.current += 1
-    startBrowseLoad({ requestId: loadTokenRef.current, path: current })
-  }, [
-    browseQueryUnavailableReason,
-    current,
-    normalizedQ,
-    randomSeed,
-    sessionResetToken,
-    viewState.filters,
-    viewState.sort,
-    analysisUnsupportedMetricIntent,
-  ])
+    startBrowseLoad(loadTokenRef.current)
+  }, [loadKey])
 
   useEffect(() => {
     return () => {
       cancelBrowseRequests()
     }
   }, [current])
-
-  useEffect(() => {
-    if (!browseData?.pages[0]) return
-    const requestId = loadTokenRef.current
-    completeBrowseLoad(requestId)
-  }, [browseData])
-
-  useEffect(() => {
-    if (browseQueryUnavailableReason === null) return
-    completeBrowseLoad(loadTokenRef.current)
-  }, [browseQueryUnavailableReason])
 
   const embeddingsQuery = useEmbeddings()
   const embeddings = embeddingsQuery.data?.embeddings ?? []
@@ -704,6 +687,14 @@ export function useAppDataScope({
     ? undefined : selectedWindow.pending ? { status: 'pending' }
     : selectedWindow.failed ? { status: 'error', retry: selectedWindow.retry } : { status: 'excluded' }
 
+  const browseTargetSettled = similarityState ? similarityState.status === 'ready' : (
+    firstBrowsePage !== undefined && browseQuery.isFetched && !refreshing && !rejected && (!!inspect || !selectedWindow.pending)
+    && !restoringPosition && (!jump || (!!jumpPath && !jumpError))
+  )
+  useEffect(() => {
+    if (browseTargetSettled || browseQueryUnavailableReason) completeBrowseLoad(loadTokenRef.current)
+  }, [loadKey, browseTargetSettled, browseQueryUnavailableReason])
+
   return {
     panelFields,
     browseQueryOptions,
@@ -761,9 +752,6 @@ export function useAppDataScope({
     analysisUnsupportedMetricIntent,
     browseTargetIdentity,
     commitBrowseVisit,
-    browseTargetSettled: similarityState ? similarityState.status === 'ready' : (
-      firstBrowsePage !== undefined && browseQuery.isFetched && !refreshing && !rejected && (!!inspect || !selectedWindow.pending)
-      && !restoringPosition && (!jump || (!!jumpPath && !jumpError))
-    ),
+    browseTargetSettled,
   } as const
 }

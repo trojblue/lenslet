@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from copy import copy
 import hashlib
@@ -27,8 +27,9 @@ from ...browse.query import (
 from ...diagnostics import request_phase
 from ...media_errors import MediaDecodeError, MediaReadError
 from ...media_policy import OriginalMediaPolicy, build_original_media_policy
-from ..base import SidecarState, join_storage_path
+from ..base import PersistedSidecarRecord, SidecarState, join_storage_path
 from ..progress import ProgressBar
+from ..sidecar_state import copy_sidecar_state
 from ..source.backed import SourceBackedConfig, SourceBackedServices, SourceBackedStorageBase
 from ..source.probe import RemoteDimensionTask, probe_remote_sources
 from .categoricals import infer_categorical_columns, normalize_categorical_value
@@ -236,14 +237,20 @@ class TableLaunchStatus:
 @dataclass(frozen=True, slots=True)
 class _TableMedia:
     """One published image column, including the owners of delayed reads."""
-    source_column: str
-    source_kind: str | None
+    context: TableIndexInput
     row_store: TableRowStore
     query_engine: TableQueryEngine
-    thumbnails: ThumbnailMemoryCache
+    warning: str | None
+    skipped_rows: TableSkippedRowCounts
+    thumbnails: ThumbnailMemoryCache = field(default_factory=ThumbnailMemoryCache)
+    generated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     # Unlike the stable column ID used for links, this changes each time
     # a source is published, including when switching back or restarting.
     generation: UUID = field(default_factory=uuid4)
+
+    @property
+    def source_column(self) -> str:
+        return self.context.table.source_column
 
 
 class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
@@ -303,7 +310,6 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         self._source_refresh_tracker = options.source_refresh_tracker
         self._progress_bar = ProgressBar()
 
-        self._row_store: TableRowStore | None = None
         # Preindex scans already project just the startup columns. For other
         # Arrow tables, materialize fields on use so all-null metrics keep their type.
         columns, data, row_count = table_to_columns(
@@ -341,15 +347,15 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         self._metadata_source_column = source_column
         self.show_source = options.show_source
         self._hidden_source_columns = frozenset() if options.show_source else self._image_columns()
-        initial = self._rebuild_for_source_column(source_column, scanned_paths=_scanned_paths)
+        initial = self._rebuild_for_source_column(source_column, initial=True, scanned_paths=_scanned_paths)
         self._launch_dimension_keys = initial.local_dimension_keys
 
     def _rebuild_for_source_column(
-        self, source_column: str, *, scanned_paths: tuple[str | None, ...] | None = None,
+        self, source_column: str, *, initial: bool = False, scanned_paths: tuple[str | None, ...] | None = None,
     ) -> TableRowStoreBuildResult:
         # A denied remote probe must leave the entire previous table usable.
         # Build rows, metadata and the query engine before publishing any of them.
-        context = self._build_index_context(source_column)
+        context = self._build_index_context(source_column, initial=initial)
         columns = build_index_columns(context, metadata_source_column=self._metadata_source_column)
         # Keep scan-time paths out of the live index and all later media reads.
         result = build_table_row_store(replace(context, scanned_paths=scanned_paths), columns=columns)
@@ -364,20 +370,13 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         with self._source_lock:
             if self._sidecars:
                 engine.replace_sidecars(self._sidecars)
-            self._source_column = source_column
             if not self.show_source:
                 self._hidden_source_columns |= {source_column}
-            self._index_context = context
-            self._source_column_warning = warning
-            self._browse_signature = engine.columns.source_generation
-            self._generated_at = datetime.now(timezone.utc).isoformat()
-            if self._row_store is not None:
+            if not initial:
                 self._media_reads = self._media_reads.for_new_generation()
-            self._indexes: dict[str, TableBrowseIndex] = {}
-            self._row_store = result.store
-            self._last_skipped_rows = self._skipped_rows_from_build_result(result)
-            self._thumbnails = ThumbnailMemoryCache()
-            self._media = _TableMedia(source_column, context.table.source_kind, result.store, engine, self._thumbnails)
+            self._media = _TableMedia(
+                context, result.store, engine, warning, self._skipped_rows_from_build_result(result),
+            )
         self._report_row_store_skips(result)
         return result
 
@@ -403,19 +402,23 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         """Restrict an already-built table without re-reading images or changing its caller."""
         if not self.show_source:
             return self
-        view = self.query_snapshot()
-        view._source_catalog = copy(view._source_catalog)
+        with self._source_lock:
+            view = copy(self)
+            view._sidecars = self._sidecars.copy()
+            media = self._media
+            store = media.row_store.fork()
+        view._source_lock = RLock()
         view.show_source = False
         view._include_source_in_search = False
-        view._hidden_source_columns = view._image_columns() | {view._source_column}
-        table = replace(view._index_context.table, categorical_columns=view._source_categories(view._source_column))
-        view._index_context = replace(view._index_context, table=table)
-        engine = view._build_query_engine(table, view._media.row_store)
+        view._hidden_source_columns = view._image_columns() | {media.source_column}
+        table = replace(media.context.table, categorical_columns=view._source_categories(media.source_column))
+        engine = view._build_query_engine(table, store)
         if view._sidecars:
             engine.replace_sidecars(view._sidecars)
-        view._browse_signature = engine.columns.source_generation
         view._media_reads = view._media_reads.for_new_generation()
-        view._media = replace(view._media, query_engine=engine, generation=uuid4())
+        view._media = _TableMedia(
+            replace(media.context, table=table), store, engine, media.warning, media.skipped_rows,
+        )
         return view
 
     @contextmanager
@@ -489,7 +492,6 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
     def _source_column_status(
         self, column: str, *, selected: bool, context: TableIndexInput | None = None,
     ) -> TableSourceColumnStatus:
-        context = context or getattr(self, "_index_context", None)
         priority = source_column_name_priority(column)
 
         def allow_extensionless(row: int, value: str) -> bool:
@@ -549,8 +551,13 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
                 hidden.add(name)
         return frozenset(hidden)
 
-    def _source_column_statuses(self, *, selected: str | None = None) -> tuple[TableSourceColumnStatus, ...]:
-        statuses = (self._source_column_status(name, selected=name == selected) for name in self._source_column_choices)
+    def _source_column_statuses(
+        self, *, selected: str, context: TableIndexInput | None = None,
+    ) -> tuple[TableSourceColumnStatus, ...]:
+        statuses = (
+            self._source_column_status(name, selected=name == selected, context=context)
+            for name in self._source_column_choices
+        )
         return tuple(sorted(
             statuses,
             key=lambda status: (
@@ -563,8 +570,8 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
 
     def table_source_column_state(self) -> TableSourceColumnState:
         media = self._media
-        statuses = self._source_column_statuses(selected=media.source_column)
-        warning = self._source_column_warning
+        statuses = self._source_column_statuses(selected=media.source_column, context=media.context)
+        warning = media.warning
         if warning is None:
             selected_status = next((status for status in statuses if status.selected), None)
             warning = selected_status.warning if selected_status is not None else None
@@ -579,7 +586,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
 
     def switch_source_column(self, source_column: str) -> TableSourceColumnState:
         resolved = require_source_column(self._columns, source_column)
-        if resolved != self._source_column:
+        if resolved != self._media.source_column:
             self._rebuild_for_source_column(resolved)
         return self.table_source_column_state()
 
@@ -606,7 +613,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             return columns
         return tuple(key for key in columns if key != source_column and key not in self._hidden_source_columns)
 
-    def _build_index_context(self, source_column: str) -> TableIndexInput:
+    def _build_index_context(self, source_column: str, *, initial: bool) -> TableIndexInput:
         self._ensure_python_column(source_column)
         sources = self._data.get(source_column, [])
         kind = source_kind(sources)
@@ -641,7 +648,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         # caching can inspect local files without fetching an entire remote
         # collection. An explicit Parquet write needs all missing sizes.
         options = self._options
-        launch_cache = options.dimension_cache_policy if self._row_store is None else "none"
+        launch_cache = options.dimension_cache_policy if initial else "none"
         probe = not options.skip_dimension_probe
         return TableIndexInput(
             table=TableIndexData(
@@ -719,10 +726,12 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         if result.skipped_local_missing:
             print(f"[lenslet] Skipped {result.skipped_local_missing} missing local path(s).")
 
-    def _require_row_store(self) -> TableRowStore:
-        if self._row_store is None:
-            raise RuntimeError("table row store is not initialized")
-        return self._row_store
+    @property
+    def _row_store(self) -> TableRowStore:
+        return self._media.row_store
+
+    def browse_cache_signature(self) -> str:
+        return self.query_engine.columns.source_generation
 
     def _probe_row_remote_dimensions(
         self, row_store: TableRowStore, tasks: list[RemoteDimensionTask],
@@ -910,7 +919,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         )
 
     def _lookup_item(self, norm: str) -> TableRowViewItem | None:
-        store = self._require_row_store()
+        store = self._row_store
         row = store.row_index_for_path(norm)
         return None if row is None else store.materialize_item(row)
 
@@ -988,10 +997,10 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         )
 
     def exists(self, path: str) -> bool:
-        return self._require_row_store().exists(path)
+        return self._row_store.exists(path)
 
     def size(self, path: str) -> int:
-        return self._require_row_store().size_for_path(path)
+        return self._row_store.size_for_path(path)
 
     def etag(self, path: str) -> str | None:
         row_store = self._media.row_store
@@ -1039,7 +1048,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         """Publish the original size measured while generating a reduced image."""
         if local_file:
             self._inspected_dimensions.remember(local_dimension_key(*local_file), dimensions)
-        self._update_dimensions(normalize_item_path(path), dimensions, size=size, media=media)
+        self._update_dimensions(path, dimensions, size=size, media=media)
 
     def _thumbnail_source(self, path: str) -> tuple[str, ThumbnailMemoryCache, Callable[..., None]]:
         media = self._media
@@ -1058,7 +1067,6 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             raise FileNotFoundError(path)
         width, height = row_store.dimensions_for_row(row_idx)
         if width > 0 and height > 0:
-            self._update_dimensions(norm, (width, height), media=media)
             return width, height
 
         source = row_store.source_for_row(row_idx)
@@ -1098,8 +1106,11 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         media: _TableMedia | None = None,
     ) -> None:
         owner = media or self._media
-        owner.row_store.update_dimensions(path, dimensions, size=size)
-        owner.query_engine.update_dimensions(path, dimensions)
+        # Parallel reads can finish for the same image. Publish its size
+        # to the row store and the query index in the same order.
+        with self._source_lock:
+            row = owner.row_store.update_dimensions(path, dimensions, size=size)
+            owner.query_engine.update_dimensions(row, dimensions)
 
     @property
     def query_engine(self) -> TableQueryEngine:
@@ -1107,8 +1118,19 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
 
     def set_sidecar(self, path: str, sidecar: SidecarState) -> None:
         with self._source_lock:
-            super().set_sidecar(path, sidecar)
-            self.query_engine.update_sidecar(path, sidecar)
+            # A failed projection cancels the journal entry. Publish the
+            # revision to item readers only once the index has accepted it.
+            key = self._sidecar_snapshot_key(path)
+            state = copy_sidecar_state(sidecar)
+            self.query_engine.update_sidecar(key, state)
+            self._sidecars[key] = state
+
+    def restore_sidecars(self, records: Mapping[str, PersistedSidecarRecord]) -> None:
+        with self._source_lock:
+            previous = self._sidecars
+            super().restore_sidecars(records)
+            if self._sidecars is not previous:
+                self.query_engine.replace_sidecars(self._sidecars)
 
     def replace_sidecars(self, sidecars: dict[str, SidecarState]) -> None:
         with self._source_lock:
@@ -1116,19 +1138,20 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             self.query_engine.replace_sidecars(self._sidecars)
 
     def is_known_leaf_folder(self, path: str) -> bool:
-        row_store = self._require_row_store()
+        row_store = self._row_store
         return bool(row_store.direct_rows(path)) and not row_store.folder_entries(path)
 
     def load_index(self, path: str) -> TableBrowseIndex | None:
         norm = normalize_path(path)
-        row_store = self._require_row_store()
+        media = self._media
+        row_store = media.row_store
         rows = row_store.direct_rows(norm)
         folders = row_store.folder_entries(norm)
         if not rows and not folders and norm:
             return None
         return TableBrowseIndex(
             path="/" + norm if norm else "/",
-            generated_at=self._generated_at,
+            generated_at=media.generated_at,
             folder_entries=folders,
             total_items=len(rows),
             _item_rows=rows,
@@ -1141,7 +1164,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
     def validate_image_path(self, path: str) -> None:
         if not path:
             raise ValueError("empty path")
-        if not self._require_row_store().exists(path):
+        if not self._row_store.exists(path):
             raise FileNotFoundError(path)
 
     def join(self, *parts: str) -> str:
@@ -1151,15 +1174,15 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         return self.RECURSIVE_ITEMS_HARD_LIMIT
 
     def items_in_scope(self, path: str) -> list[TableRowViewItem]:
-        store = self._require_row_store()
+        store = self._row_store
         return store.materialize_rows(store.rows_in_scope(path))
 
     def items_in_scope_window(self, path: str, offset: int, limit: int) -> list[TableRowViewItem]:
-        store = self._require_row_store()
+        store = self._row_store
         return store.materialize_rows(store.rows_in_scope_window(path, offset, limit))
 
     def count_in_scope(self, path: str) -> int:
-        return self._require_row_store().count_in_scope(path)
+        return self._row_store.count_in_scope(path)
 
     def facet_summary_for_scope(
         self,
@@ -1169,7 +1192,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         bins: int = 40,
     ) -> dict[str, Any]:
         view = self.query_snapshot()
-        row_store = view._require_row_store()
+        row_store = view._row_store
         rows = row_store.rows_in_scope(path) if recursive else row_store.direct_rows(path)
         spec = BrowseQuerySpec(path=path, recursive=recursive, offset=0, limit=0)
         analysis = view.query_engine.analyze_filter(rows, spec)
@@ -1178,7 +1201,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             engine=view.query_engine,
             analysis=analysis,
             scope_total=len(rows),
-            generated_at=view._generated_at,
+            generated_at=view._media.generated_at,
             canonical_path="/" + normalize_path(path),
             metric_keys=analysis.metric_keys,
             categorical_keys=view.categorical_keys(),
@@ -1235,11 +1258,11 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         return categoricals
 
     def row_dimensions(self) -> list[tuple[int, int] | None]:
-        return list(self._require_row_store().row_dimensions)
+        return list(self._row_store.row_dimensions)
 
     def take_launch_dimension_rows(self) -> list[tuple[int, TableCachedRowDimensions]]:
         """Transfer startup fingerprints to the workspace writer before serving."""
-        row_store = self._require_row_store()
+        row_store = self._row_store
         local_keys, self._launch_dimension_keys = self._launch_dimension_keys, None
         rows: list[tuple[int, TableCachedRowDimensions]] = []
         columns = row_store.columns
@@ -1274,13 +1297,9 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         media = self._media
         row_store = media.row_store
         gallery_rows = row_store.total_rows()
-        known_dimensions = sum(
-            1
-            for dims in row_store.row_dimensions
-            if dims is not None and dims[0] > 0 and dims[1] > 0
-        )
+        known = row_store.known_dimensions
         sample_source = next((source for source in row_store.sources if source), None)
-        media_source_kind = media.source_kind or "unknown"
+        media_source_kind = media.context.table.source_kind or "unknown"
         policy_warnings: list[str] = []
         if media_source_kind == "mixed":
             policy_warnings.append("table contains mixed media source kinds; policy is based on a representative row")
@@ -1311,8 +1330,8 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             *self._options.launch_warnings,
             *policy_warnings,
         ]
-        if self._source_column_warning:
-            warnings.append(self._source_column_warning)
+        if media.warning:
+            warnings.append(media.warning)
         return TableLaunchStatus(
             source_column=media.source_column,
             source_column_id=self._source_column_id(media.source_column),
@@ -1324,11 +1343,11 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             workspace_mode=workspace_mode,
             source_table_rows=self._row_count,
             gallery_rows=gallery_rows,
-            skipped_rows=self._last_skipped_rows,
+            skipped_rows=media.skipped_rows,
             media_source_kind=media_source_kind,
             dimension_coverage=TableDimensionCoverage(
-                known=min(known_dimensions, gallery_rows),
-                missing=max(0, gallery_rows - known_dimensions),
+                known=known,
+                missing=gallery_rows - known,
                 total=gallery_rows,
             ),
             dimension_cache_policy=self._options.dimension_cache_policy,
@@ -1368,20 +1387,20 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         return self._source_refresh_tracker.poll()
 
     def path_for_row_index(self, index: int) -> str | None:
-        return self._require_row_store().path_for_row_index(index)
+        return self._row_store.path_for_row_index(index)
 
     def row_index_for_path(self, path: str) -> int | None:
-        return self._require_row_store().row_index_for_path(path)
+        return self._row_store.row_index_for_path(path)
 
     def total_items(self) -> int:
-        return self._require_row_store().total_rows()
+        return self._row_store.total_rows()
 
     def sidecar_enrichment_for_path(self, path: str) -> dict[str, Any]:
         # A column switch can change which fields belong to the Inspector.
         # Capture their owner with the row lookup, then release before I/O.
         with self._source_lock:
             store = self._media.row_store
-            context = self._index_context
+            context = self._media.context
             hidden = self._hidden_source_columns
         row_idx = store.row_index_for_path(path)
         if row_idx is None:
@@ -1409,7 +1428,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         return {"table_fields": table_fields}
 
     def row_index_map(self) -> dict[int, str]:
-        return {row: path for path, row in self._require_row_store().path_to_row.items()}
+        return {row: path for path, row in self._row_store.path_to_row.items()}
 
     def s3_client_creations(self) -> int:
         return self._media_reads.s3_client_creations

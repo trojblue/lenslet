@@ -12,21 +12,11 @@ from typing import Any, BinaryIO
 import pytest
 
 import lenslet.workspace as workspace_module
+from lenslet.storage.dataset import DatasetStorage
 from lenslet.web.sync.events import EventBroker, IdempotencyCache
 from lenslet.web.sync.labels import LabelPersistenceError, LoadedLabelState, load_label_state
 from lenslet.web.sync.persistence import MAX_RESTORED_EPOCHS, LabelWriteBuffer
 from lenslet.workspace import Workspace
-
-
-class _Storage:
-    def __init__(self) -> None:
-        self.sidecars: dict[str, dict] = {}
-
-    def ensure_sidecar(self, path: str) -> dict:
-        return self.sidecars.setdefault(path, {"version": 1})
-
-    def set_sidecar(self, path: str, sidecar: dict) -> None:
-        self.sidecars[path] = dict(sidecar)
 
 
 @pytest.fixture
@@ -46,11 +36,11 @@ def test_load_ratings_recovers_invalid_values_without_rewriting_labels(workspace
     workspace.write_labels_snapshot(snapshot)
     cleared = {"id": 2, "path": "/cleared.jpg", "version": 3, "star": None, "notes": "keep"}
     workspace.append_labels_log(cleared)
-    storage = _Storage()
+    storage = DatasetStorage({})
 
     loaded = load_label_state(storage, workspace)
 
-    for records in (storage.sidecars, loaded.items):
+    for records in (dict(storage.sidecar_items()), loaded.items):
         assert [records[path]["star"] for path in items] == [None] * len(invalid) + [None, 0, 5, None]
         assert all(records[path]["notes"] == "keep" for path in items)
     assert workspace.read_labels_snapshot() == snapshot
@@ -63,10 +53,26 @@ def test_replay_prefers_the_latest_journal_entry_after_a_path_is_reindexed(works
         "last_event_id": 7, "items": {path: {"version": 5, "notes": "previous photo"}},
     })
     workspace.append_labels_log({"id": 9, "path": path, "version": 2, "notes": "current photo"})
-    storage = _Storage()
+    storage = DatasetStorage({})
     loaded = load_label_state(storage, workspace)
-    assert loaded.items[path]["notes"] == storage.sidecars[path]["notes"] == "current photo"
+    assert loaded.items[path]["notes"] == storage.get_sidecar_readonly(path)["notes"] == "current photo"
     assert loaded.last_event_id == 9
+
+
+def test_moving_a_workspace_keeps_preloaded_reviews_at_the_initial_revision(workspace: Workspace) -> None:
+    path = "/run/photo.jpg"
+    initial = DatasetStorage({})
+    initial.set_sidecar(path, {"version": 1, "star": 4, "notes": "sample", "metrics": {"score": 81.0}})
+    writer = LabelWriteBuffer.open(
+        workspace, initial, broker=EventBroker(), idempotency_cache=IdempotencyCache(), migrate=True,
+    )
+    writer.close()
+
+    reopened = DatasetStorage({})
+    saved = load_label_state(reopened, workspace)
+    assert reopened.get_sidecar_readonly(path) == saved.items[path]
+    assert saved.items[path]["notes"] == "sample" and saved.items[path]["star"] == 4
+    assert saved.items[path]["metrics"] == {"score": 81.0}
 
 
 def _writer(
@@ -197,7 +203,7 @@ def test_journal_name_must_be_synced_once_before_reporting_saved(
         assert writer.flush_due(force=True)
         assert calls == [workspace.root, workspace.root]
         assert workspace.read_labels_snapshot() is None
-        recovered = load_label_state(_Storage(), workspace)
+        recovered = load_label_state(DatasetStorage({}), workspace)
         assert recovered.last_event_id == 2
         assert list(recovered.mutations) == ["idem-1", "idem-2"]
     assert workspace.read_labels_snapshot()["last_event_id"] == 2
@@ -219,7 +225,7 @@ def test_snapshot_directory_failure_preserves_the_replay_log(
         assert [entry["id"] for entry in workspace.read_labels_log()] == [1]
         # Simulate losing that rename. The synced journal still stands alone.
         workspace.labels_snapshot_path().unlink()
-        assert load_label_state(_Storage(), workspace).last_event_id == 1
+        assert load_label_state(DatasetStorage({}), workspace).last_event_id == 1
     assert workspace.read_labels_snapshot()["last_event_id"] == 1
     assert workspace.read_labels_log() == []
 
@@ -455,10 +461,10 @@ def test_restart_recovers_durable_prefix_and_repairs_crash_partial_tail(workspac
     with log_path.open("ab") as handle:
         handle.write(b'{"id":2,"accepted_event":{"boot_epoch":"crashed"')
 
-    storage = _Storage()
+    storage = DatasetStorage({})
     loaded = load_label_state(storage, workspace)
     assert loaded.last_event_id == 1
-    assert storage.sidecars["/sample.jpg"]["notes"] == "saved"
+    assert storage.get_sidecar_readonly("/sample.jpg")["notes"] == "saved"
 
     restarted = _writer(workspace, state=loaded)
     _accept_ready(restarted, 2, note="after-restart")
@@ -472,19 +478,19 @@ def test_restart_loads_only_durable_events_and_idempotency(workspace: Workspace)
     writer = _writer(workspace)
     _accept_ready(writer, 1, note="pending")
 
-    before = load_label_state(_Storage(), workspace)
+    before = load_label_state(DatasetStorage({}), workspace)
     assert before.last_event_id == 0
     assert before.items == {}
     assert before.mutations == {}
 
     writer.flush_all()
-    storage = _Storage()
+    storage = DatasetStorage({})
     after = load_label_state(storage, workspace)
     assert after.last_event_id == 1
     assert after.items["/sample.jpg"]["notes"] == "pending"
     assert after.mutations["idem-1"]["payload"]["mutation_id"] == "idem-1"
     assert after.mutations["idem-1"]["payload"]["persistence"] == "saved"
-    assert storage.sidecars["/sample.jpg"]["notes"] == "pending"
+    assert storage.get_sidecar_readonly("/sample.jpg")["notes"] == "pending"
 
 
 def test_restored_watermarks_cover_compacted_edits_and_complete_log_lines(tmp_path: Path) -> None:
@@ -508,7 +514,7 @@ def test_restored_watermarks_cover_compacted_edits_and_complete_log_lines(tmp_pa
     second.close()
 
     with closing(LabelWriteBuffer.open(
-        workspace, _Storage(), broker=EventBroker(), idempotency_cache=IdempotencyCache(),
+        workspace, DatasetStorage({}), broker=EventBroker(), idempotency_cache=IdempotencyCache(),
     )) as writer:
         assert writer.restored_watermarks == (second.accepted_identity(7), first.accepted_identity(3))
         assert "restored_watermarks" not in writer.status()
@@ -532,7 +538,7 @@ def test_restored_watermarks_exclude_unknown_or_failed_acceptances(tmp_path: Pat
         mutations[key] = {"status": status, "payload": {"mutation_id": key, "accepted_event": marker}}
     workspace.write_labels_snapshot({"last_event_id": last, "items": {}, "mutations": mutations})
     with closing(LabelWriteBuffer.open(
-        workspace, _Storage(), broker=EventBroker(), idempotency_cache=IdempotencyCache(),
+        workspace, DatasetStorage({}), broker=EventBroker(), idempotency_cache=IdempotencyCache(),
     )) as reopened:
         assert list(reopened.restored_watermarks) == list(reversed(accepted[-MAX_RESTORED_EPOCHS:]))
 
@@ -588,7 +594,7 @@ def test_save_is_announced_before_snapshot_and_restart_preserves_retry_order(
     writer.close()
 
     assert notices == [["saved"]]
-    assert list(load_label_state(_Storage(), workspace).mutations) == ["idem-9", "idem-10"]
+    assert list(load_label_state(DatasetStorage({}), workspace).mutations) == ["idem-9", "idem-10"]
 
 
 def test_read_only_startup_keeps_saved_edits_during_log_compaction(
@@ -607,7 +613,12 @@ def test_read_only_startup_keeps_saved_edits_during_log_compaction(
         return result
 
     monkeypatch.setattr(reader, "read_labels_snapshot_result", compact_during_read)
-    assert load_label_state(_Storage(), reader).items["/sample.jpg"]["notes"] == "keep"
+    storage = DatasetStorage({})
+    writer = LabelWriteBuffer.open(reader, storage, broker=EventBroker(), idempotency_cache=IdempotencyCache())
+    with closing(writer):
+        assert storage.get_sidecar_readonly("/sample.jpg")["notes"] == "keep"
+        assert writer.status()["durable_watermark"]["event_id"] == 1
+        assert not writer._durable_items
 
 
 @pytest.mark.parametrize("interrupt", [None, "before", "after"])
@@ -658,7 +669,7 @@ def test_compaction_keeps_pending_edits_and_rotates_the_append_handle(
     assert writer.status()["durable_watermark"]["event_id"] == 1
     ids = [1, 2, 3] if interrupt == "before" else [2, 3]
     assert [entry["id"] for entry in workspace.read_labels_log()] == ids
-    restored = load_label_state(_Storage(), workspace)
+    restored = load_label_state(DatasetStorage({}), workspace)
     assert restored.items["/sample.jpg"]["notes"] == "during compaction"
     assert list(restored.mutations) == ["idem-1", "idem-2", "idem-3"]
     writer.close()
@@ -680,7 +691,7 @@ def test_large_snapshot_keeps_order_and_escaped_fields_across_batches(tmp_path: 
 def test_failed_replay_releases_writer_lock_and_shutdown_retires_writer(
     workspace: Workspace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    storage = _Storage()
+    storage = DatasetStorage({})
 
     def open_writer() -> LabelWriteBuffer:
         return LabelWriteBuffer.open(
@@ -710,7 +721,7 @@ def test_failed_replay_releases_writer_lock_and_shutdown_retires_writer(
     _accept_ready(writer, 2)
     writer.close()
     assert handle is not None and handle.closed
-    recovered = load_label_state(_Storage(), workspace)
+    recovered = load_label_state(DatasetStorage({}), workspace)
     assert recovered.items["/first.jpg"]["notes"] == "keep"
     assert recovered.items["/sample.jpg"]["version"] == 3
     reopened = open_writer()

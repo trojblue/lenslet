@@ -74,7 +74,7 @@ def test_only_subsets_can_reuse_an_order_built_on_a_partial_interval() -> None:
         for i in range(7000)
     ])
     engine = storage.query_engine
-    scope = storage._require_row_store().rows_in_scope("gallery")
+    scope = storage._row_store.rows_in_scope("gallery")
     sort = MetricSortSpec("quality", "desc", (SortTerm("metric", "detail", "asc"),))
 
     def check(low: int, size: int) -> None:
@@ -108,7 +108,7 @@ def test_changing_intervals_keep_source_order_positions_and_respect_edits() -> N
     ]
     storage = gallery_storage(rows)
     engine = storage.query_engine
-    scope = storage._require_row_store().rows_in_scope("gallery")
+    scope = storage._row_store.rows_in_scope("gallery")
     sort = MetricSortSpec("quality", "desc", (SortTerm("metric", "score", "asc"),))
     base = replace(GALLERY, limit=3, sort=sort)
     engine.order(engine.analyze_filter(scope, base), sort)
@@ -164,7 +164,7 @@ def test_interval_edits_reuse_matching_scope_until_text_or_dimensions_change() -
         for i in range(3000)
     ])
     engine = storage.query_engine
-    scope = storage._require_row_store().rows_in_scope("gallery")
+    scope = storage._row_store.rows_in_scope("gallery")
     target = "/gallery/img0200.jpg"
     width = WidthCompareFilter(">=", 10)
     initial = replace(
@@ -179,9 +179,9 @@ def test_interval_edits_reuse_matching_scope_until_text_or_dimensions_change() -
         engine.update_sidecar(target, {})
         assert 200 in engine.analyze_filter(scope, interval).row_ids
 
-    engine.update_dimensions(target, (5, 12))
+    storage.remember_image_dimensions(target, (5, 12), size=400)
     assert 200 not in engine.analyze_filter(scope, interval).row_ids
-    engine.update_dimensions(target, (16, 12))
+    storage.remember_image_dimensions(target, (16, 12), size=400)
     assert 200 in engine.analyze_filter(scope, interval).row_ids
     search = replace(interval, text_query="marker")
     assert not engine.analyze_filter(scope, search).row_ids
@@ -207,7 +207,7 @@ def test_ratings_and_filename_share_natural_order_across_interval_changes() -> N
         }
         for i in range(2800)
     ])
-    scope = storage._require_row_store().rows_in_scope("gallery")
+    scope = storage._row_store.rows_in_scope("gallery")
     engine = storage.query_engine
     storage.replace_sidecars({
         f"/gallery/{name(i)}": {"star": star} for i, star in ((200, 0), (201, 5), (202, 4))
@@ -239,7 +239,7 @@ def test_ratings_and_filename_share_natural_order_across_interval_changes() -> N
 
 def test_table_query_centers_a_large_initial_window_on_an_anchor() -> None:
     storage = gallery_storage([_image_row(f"img{i:04}.jpg") for i in range(1_585)])
-    row_store = storage._require_row_store()
+    row_store = storage._row_store
     row_store.materialized_item_count = 0
 
     spec = replace(GALLERY_BY_NAME, limit=1_000, anchor_path="/gallery/img0792.jpg")
@@ -263,7 +263,7 @@ def test_table_anchor_refresh_keeps_neighbors_when_a_rating_removes_the_photo() 
     moved = storage.query_browse_scope(replace(refresh, sort=BuiltinSortSpec("name", "desc")))
     assert moved.offset == 0 and moved.items[0].path == path.lstrip("/")
 
-    sidecar = storage.ensure_sidecar(path)
+    sidecar = storage.get_sidecar_readonly(path)
     sidecar.update(star=5, version=2)
     storage.set_sidecar(path, sidecar)
     remaining = storage.query_browse_scope(refresh)
@@ -282,7 +282,7 @@ def test_table_query_and_facets_use_columns_and_bound_window_materialization(
         for index in range(500)
     ]
     storage = gallery_storage(rows)
-    row_store = storage._require_row_store()
+    row_store = storage._row_store
     row_store.materialized_item_count = 0
 
     def fail_row_metric_expansion(_self: object, _row_idx: int) -> dict[str, float]:
@@ -377,7 +377,7 @@ def test_table_projects_original_tags_even_when_search_text_does_not_change() ->
     storage = _gallery()
     path = "/gallery/img4.jpg"
     spec = replace(GALLERY, limit=1, window_paths=(path,))
-    sidecar = storage.ensure_sidecar(path)
+    sidecar = storage.get_sidecar_readonly(path)
     sidecar["notes"] = "Review later"
     for version, tags in enumerate((["Blue sky", "portrait"], ["blue", "sky portrait"], [], []), start=2):
         sidecar.update(tags=tags, version=version)
@@ -391,7 +391,7 @@ def test_table_projects_original_tags_even_when_search_text_does_not_change() ->
 def test_dynamic_sidecar_metrics_are_projected_and_faceted() -> None:
     storage = _gallery()
     path = "/gallery/img4.jpg"
-    sidecar = storage.ensure_sidecar(path)
+    sidecar = storage.get_sidecar_readonly(path)
     sidecar["metrics"] = {"review_score": 42.0, "score": 0.0}
     storage.set_sidecar(path, sidecar)
     assert storage.metric_keys() == ["review_score", "score"]
@@ -452,6 +452,24 @@ def test_off_page_selection_generation_tracks_membership_and_ordering_edits() ->
     assert storage.query_browse_scope(base).generation_token == moved.generation_token
 
 
+def test_hidden_table_keeps_its_own_reviews_and_measurements() -> None:
+    caller = gallery_storage([_image_row("cat.jpg", width=0, height=0)])
+    path = "gallery/cat.jpg"
+    caller.set_sidecar(path, {"version": 2, "notes": "First"})
+    hidden = caller.with_hidden_sources()
+    assert hidden.get_sidecar_readonly(path)["notes"] == "First"
+    views = ((hidden, "Private", 80), (caller, "Second", 12))
+    for owner, note, width in views:
+        owner.remember_image_dimensions(path, (width, 9), size=width * 10)
+        owner.set_sidecar(path, {"version": 3, "notes": note})
+    for owner, note, width in views:
+        [item] = owner.query_browse_scope(GALLERY).items
+        assert (item.width, item.height) == owner.get_dimensions(path) == (width, 9)
+        assert item.size == owner.size(path) == width * 10
+        assert item.sidecar_snapshot is not None
+        assert item.sidecar_snapshot["notes"] == owner.get_sidecar_readonly(path)["notes"] == note
+
+
 def test_lazy_dimensions_update_column_filters_and_projected_items() -> None:
     storage = gallery_storage([_image_row("img0.jpg", width=0, height=0)])
     spec = replace(GALLERY, filters=all_of(WidthCompareFilter(">=", 8)))
@@ -460,7 +478,8 @@ def test_lazy_dimensions_update_column_filters_and_projected_items() -> None:
     initial = storage.query_browse_scope(spec)
     assert initial.items == ()
 
-    storage._update_dimensions("/gallery/img0.jpg", (8, 6))
+    path = "/gallery/img0.jpg"
+    storage._update_dimensions(path, (8, 6))
     result = storage.query_browse_scope(spec)
 
     assert storage.query_engine.dependency_stamp(spec) != baseline_stamp
@@ -469,6 +488,19 @@ def test_lazy_dimensions_update_column_filters_and_projected_items() -> None:
         ("gallery/img0.jpg", 8, 6),
     ]
 
+    # A thumbnail may finish while a reader returns a cached dimension pair.
+    def delayed_read(row: int) -> tuple[int, int]:
+        storage.remember_image_dimensions(path, (5, 4), size=140)
+        return (8, 6)
+
+    held = storage.analyze_table_filter(spec)
+    with patch.object(storage._row_store, "dimensions_for_row", side_effect=delayed_read):
+        assert storage.load_dimensions(path) == (8, 6)
+    assert storage.get_dimensions(path) == (5, 4)
+    assert storage.query_browse_scope(spec).filtered_total == 0
+    [prior] = storage.query_engine.project_rows(storage._row_store, held, held.row_ids, spec.projection)
+    assert (prior.width, prior.height) == (8, 6)
+
 
 def test_table_query_sidecar_filters_do_not_materialize_unsliced_candidates() -> None:
     storage = _gallery()
@@ -476,7 +508,7 @@ def test_table_query_sidecar_filters_do_not_materialize_unsliced_candidates() ->
     assert row_store is not None
 
     for path in ("/gallery/img4.jpg", "/gallery/img5.jpg"):
-        sidecar = storage.ensure_sidecar(path)
+        sidecar = storage.get_sidecar_readonly(path)
         sidecar["notes"] = "blue target"
         if path == "/gallery/img4.jpg":
             sidecar["star"] = 5
@@ -576,7 +608,7 @@ def test_table_row_details_keep_one_source_during_a_column_switch(method: str, p
     ], categorical_keys=("category",))
     read = getattr(storage, method)
     before = read(path)
-    store = storage._require_row_store()
+    store = storage._row_store
     lookup = store.row_index_for_path
 
     def switch_after_lookup(value: str) -> int | None:
@@ -596,14 +628,14 @@ def test_lazy_folder_keeps_its_source_when_the_new_column_skips_rows() -> None:
     ])
     original = storage.load_index("/Run")
     assert original.total_items == 2
-    assert storage._require_row_store().materialized_item_count == 0
+    assert storage._row_store.materialized_item_count == 0
 
     storage.switch_source_column("other")
     current = storage.load_index("/Run")
     assert [item.name for item in current.items] == ["new.jpg"]
     assert [(item.name, item.metrics["q"]) for item in original.items] == [("one.jpg", 1), ("two.jpg", 2)]
     assert original.items is original.items
-    assert storage._require_row_store().materialized_item_count == 1
+    assert storage._row_store.materialized_item_count == 1
 
 
 def test_ordered_folder_kinds_follow_the_query_snapshot_during_source_switch() -> None:

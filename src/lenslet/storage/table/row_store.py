@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from array import array
 from bisect import bisect_left
+from copy import copy
 from dataclasses import dataclass, field
 from functools import cached_property
 import hashlib
@@ -41,6 +42,10 @@ def _search_key(text: str) -> str:
     return text if text == lowered else lowered
 
 
+def _has_dimensions(dims: tuple[int, int] | None) -> bool:
+    return dims is not None and dims[0] > 0 and dims[1] > 0
+
+
 @dataclass(slots=True)
 class TableRowViewItem:
     """Materialized table-row browse item produced only at API/media boundaries."""
@@ -70,7 +75,7 @@ class TableRowViewItem:
     def width(self, value: int) -> None:
         self._width = value
         _, height = self._store.dimensions_for_row(self.row_idx)
-        self._store.row_dimensions[self.row_idx] = (value, height)
+        self._store._set_row_dimensions(self.row_idx, (value, height))
 
     @property
     def height(self) -> int:
@@ -80,7 +85,7 @@ class TableRowViewItem:
     def height(self, value: int) -> None:
         self._height = value
         width, _ = self._store.dimensions_for_row(self.row_idx)
-        self._store.row_dimensions[self.row_idx] = (width, value)
+        self._store._set_row_dimensions(self.row_idx, (width, value))
 
     @property
     def size(self) -> int:
@@ -125,6 +130,7 @@ class TableRowStore:
     folder_rows: dict[str, tuple[int, ...]]
     folder_children: dict[str, tuple[BrowseQueryFolderEntry, ...]]
     row_dimensions: list[tuple[int, int] | None]
+    known_dimensions: int
     paths_disambiguated: bool
     source_in_path: bool
     size_overrides: dict[int, int] = field(default_factory=dict)
@@ -156,6 +162,13 @@ class TableRowStore:
         if slot is None:
             raise FileNotFoundError(row_idx)
         return slot
+
+    def fork(self) -> TableRowStore:
+        """Share the scan and its indexes, keeping subsequent measurements local."""
+        store = copy(self)
+        store.row_dimensions = self.row_dimensions.copy()
+        store.size_overrides = self.size_overrides.copy()
+        return store
 
     def row_index_for_path(self, path: str) -> int | None:
         normalized = normalize_item_path(path)
@@ -234,19 +247,27 @@ class TableRowStore:
             raise FileNotFoundError(path)
         return self.dimensions_for_row(row_idx)
 
+    def _set_row_dimensions(self, row_idx: int, dims: tuple[int, int]) -> None:
+        # Health checks read coverage without walking every image on each reconnect.
+        previous = self.row_dimensions[row_idx]
+        if previous != dims:
+            self.row_dimensions[row_idx] = dims
+            self.known_dimensions += _has_dimensions(dims) - _has_dimensions(previous)
+
     def update_dimensions(
         self,
         path: str,
         dims: tuple[int, int],
         *,
         size: int | None = None,
-    ) -> None:
+    ) -> int:
         row_idx = self.row_index_for_path(path)
         if row_idx is None:
             raise FileNotFoundError(path)
-        self.row_dimensions[row_idx] = dims
+        self._set_row_dimensions(row_idx, dims)
         if size is not None:
             self.size_overrides[row_idx] = size
+        return row_idx
 
     def update_size(self, path: str, size: int) -> None:
         row_idx = self.row_index_for_path(path)
@@ -394,6 +415,7 @@ def build_table_row_store(
     row_dimensions: list[tuple[int, int] | None] = [None] * row_count
     local_dimension_keys: list[str | None] | None = None
     shapes: dict[tuple[int, int], tuple[int, int]] = {}
+    known_dimensions = 0
 
     progress = ProgressTicker(
         total=table.row_count,
@@ -417,7 +439,6 @@ def build_table_row_store(
             dims = shapes.setdefault(dims, dims)
         else:
             dims = shapes.get(dims, dims)
-        width, height = dims
         if row.local_key is not None:
             if local_dimension_keys is None:
                 local_dimension_keys = [None] * row_count
@@ -439,7 +460,9 @@ def build_table_row_store(
         mtimes.append(row.mtime or 0.0)
         urls.append(row.source if row.kind == "http" else None)
         row_dimensions[row_idx] = dims
-        if policy.probe_remote_dimensions and row.kind != "local" and (width == 0 or height == 0):
+        if _has_dimensions(dims):
+            known_dimensions += 1
+        elif policy.probe_remote_dimensions and row.kind != "local":
             remote_tasks.append(RemoteDimensionTask(path, row.source, row.name))
 
     progress.finish()
@@ -464,6 +487,7 @@ def build_table_row_store(
         folder_rows=folder_rows,
         folder_children=folder_children,
         row_dimensions=row_dimensions,
+        known_dimensions=known_dimensions,
         paths_disambiguated=bool(row_paths.next_suffix),
         source_in_path=table.source_kind == "http" and table.path_column in (None, table.source_column),
     )

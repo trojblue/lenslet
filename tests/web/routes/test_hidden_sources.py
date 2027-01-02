@@ -152,7 +152,7 @@ async def test_hidden_signed_urls_use_the_proxy_across_redirects(
     async def check(app: FastAPI, path: str) -> None:
         async with app_client(app, headers=query_headers("visibility")) as client:
             storage = get_app_context(app).storage
-            state = storage.ensure_sidecar(path)
+            state = storage.get_sidecar_readonly(path)
             storage.set_sidecar(path, {**state, "source_url": source, "notes": "reviewed"})
             await _verify_hidden(client, path, "frame.jpg", "backend_proxy_required", "private-token")
             assert len(await _query(client, text_query="reviewed")) == 1
@@ -182,5 +182,8 @@ async def test_hidden_signed_urls_use_the_proxy_across_redirects(
             if mode == "dataset":
                 app = create_app_from_datasets(datasets, options=DatasetAppOptions(show_source=False))
             else:
-                app = create_app_from_storage(DatasetStorage(datasets), options=StorageAppOptions(show_source=False))
+                original = DatasetStorage(datasets)
+                app = create_app_from_storage(original, options=StorageAppOptions(show_source=False))
             await check(app, "/Run/frame.jpg")
+            if mode == "prebuilt-dataset":
+                assert original.sidecar_items() == []

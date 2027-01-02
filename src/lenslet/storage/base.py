@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
 from .image_media import ImageMime
@@ -21,6 +21,19 @@ class SidecarState(TypedDict, total=False):
     source_path: str
     url: str
     source_url: str
+
+
+class _PersistedSidecarRecordRequired(TypedDict):
+    tags: list[str]
+    notes: str
+    star: int | None
+    version: int
+    updated_at: str
+    updated_by: str
+
+
+class PersistedSidecarRecord(_PersistedSidecarRecordRequired, total=False):
+    metrics: dict[str, float]
 
 
 class _SidecarPayloadRequired(TypedDict):
@@ -158,10 +171,6 @@ class SidecarStateStorage(Protocol):
         """Return a detached annotation snapshot without reading the media."""
         ...
 
-    def ensure_sidecar(self, path: str) -> SidecarState:
-        """Return mutable sidecar state for the requested item, creating cache state when needed."""
-        ...
-
     def set_sidecar(self, path: str, sidecar: SidecarState) -> None:
         ...
 
@@ -226,6 +235,10 @@ class SidecarInventoryStorage(SidecarStateStorage, Protocol):
         paths: Iterable[str],
     ) -> dict[str, SidecarState]:
         """Return a canonicalized sidecar snapshot limited to the supplied logical paths."""
+        ...
+
+    def restore_sidecars(self, records: Mapping[str, PersistedSidecarRecord]) -> None:
+        """Restore committed annotations before serving requests."""
         ...
 
     def replace_sidecars(self, sidecars: dict[str, SidecarState]) -> None:

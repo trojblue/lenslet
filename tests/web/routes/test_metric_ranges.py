@@ -50,7 +50,7 @@ def _storage(
     for path, score in zip(paths, scores, strict=True):
         if score is not None:
             item = "/" + path
-            storage.set_sidecar(item, {**storage.ensure_sidecar(item), "metrics": {"score": score}})
+            storage.set_sidecar(item, {**storage.get_sidecar_readonly(item), "metrics": {"score": score}})
     return storage
 
 
@@ -256,7 +256,7 @@ async def test_missing_values_filter_known_fields_before_scoring_and_applied_sco
             assert (await post(clause, derived_metric=spec))["filtered_total"] == 0
 
         path = "/gallery/image2.jpg"
-        previous = storage.ensure_sidecar(path)
+        previous = storage.get_sidecar_readonly(path)
         storage.set_sidecar(path, {**previous, "metrics": {"score": 0}})
         assert (await post(derived))["filtered_total"] == 2
         assert (await post(raw, route="facets"))["total_items"] == 2
@@ -356,7 +356,7 @@ async def test_combined_sort_uses_unprojected_values_and_reorders_after_peer_edi
     paths = [f"/gallery/image{i}.jpg" for i in range(8)]
 
     def update(i: int, star: int, blur: int, rating: int) -> None:
-        sidecar = storage.ensure_sidecar(paths[i])
+        sidecar = storage.get_sidecar_readonly(paths[i])
         metrics = {**(sidecar.get("metrics") or {}), "blur": blur, "rating": rating}
         storage.set_sidecar(paths[i], {**sidecar, "star": star, "metrics": metrics})
 

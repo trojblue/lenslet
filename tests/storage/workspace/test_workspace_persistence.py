@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from lenslet.web.app.factory import create_app
-from lenslet.web.sync.labels import _load_label_state
+from lenslet.web.sync.labels import _read_label_state
 from lenslet.workspace import Workspace
 from tests.helpers import app_client, make_image
 
@@ -196,15 +196,8 @@ def test_unreadable_snapshot_is_not_an_empty_workspace(workspace: Workspace, dam
     invalid = workspace.read_labels_snapshot_result()
     assert invalid.status == "invalid" and invalid.value is None
 
-    class _Storage:
-        def ensure_sidecar(self, _path: str) -> dict:
-            return {"version": 1}
-
-        def set_sidecar(self, _path: str, _meta: dict) -> None:
-            return None
-
     with pytest.raises(RuntimeError, match="workspace labels snapshot is unreadable"):
-        _load_label_state(_Storage(), workspace)
+        _read_label_state(workspace)
     assert path.read_bytes() == damaged
 
 

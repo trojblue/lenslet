@@ -51,7 +51,7 @@ def search_gallery(request: pytest.FixtureRequest, tmp_path: Path) -> SearchGall
         rows = [{"path": path, "source": file} for path, file in zip(paths, files, strict=True)]
         storage = table_storage(rows)
 
-    sidecar = storage.ensure_sidecar(cat_path)
+    sidecar = storage.get_sidecar_readonly(cat_path)
     sidecar.update(tags=["feline", "portrait"], notes="night scout")
     storage.set_sidecar(cat_path, sidecar)
     return storage, cat_path
@@ -98,7 +98,7 @@ def test_memory_search_optional_source_like_sidecar_fields(tmp_path: Path) -> No
     storage = MemoryStorage(str(tmp_path))
     storage.load_index("/gallery")
     path = "gallery/local.jpg"
-    sidecar_state = storage.ensure_sidecar(path)
+    sidecar_state = storage.get_sidecar_readonly(path)
     sidecar_state["source"] = "s3://bucket/source-token/local.jpg"
     sidecar_state["url"] = "https://cdn.example.com/media/local.jpg"
     storage.set_sidecar(path, sidecar_state)
@@ -196,7 +196,7 @@ def test_search_finishing_after_a_source_switch_cannot_cache_names_on_the_new_co
     storage = table_storage([{
         "path": "run/a.jpg", "source": "https://img.test/first.jpg", "other": "https://img.test/second.jpg",
     }], source_column="source", path_column="path", include_source_in_search=False)
-    store = storage._require_row_store()
+    store = storage._row_store
     read_name = type(store).name_for_row
 
     def switch_while_reading(owner, row):
@@ -231,8 +231,8 @@ def test_table_search_treats_auto_http_path_as_source_alias() -> None:
     storage = table_storage(table, source_column="s3key", include_source_in_search=True)
 
     assert storage._path_column == "path"
-    assert storage._require_row_store().source_in_path
-    assert storage._index_context.table.path_column is None
+    assert storage._row_store.source_in_path
+    assert storage._media.context.table.path_column is None
     assert "img.metanomaly.co/r2/one" in _result_paths(storage.search(query="https://img.metanomaly.co/r2/one"))
     assert "img.metanomaly.co/r2/two" in _result_paths(storage.search(query="img.metanomaly.co/r2/two"))
 

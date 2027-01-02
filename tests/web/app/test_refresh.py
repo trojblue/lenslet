@@ -28,7 +28,7 @@ def _prime_cache(storage: MemoryStorage, **annotations: object) -> None:
     path = "/a/one.jpg"
     storage.get_or_build_thumbnail(path)
     storage.load_dimensions(path)
-    sidecar = storage.ensure_sidecar(path)
+    sidecar = storage.get_sidecar_readonly(path)
     sidecar.update(annotations)
     storage.set_sidecar(path, sidecar)
 
@@ -62,7 +62,7 @@ def test_invalidate_subtree_can_preserve_sidecar_state(tmp_path: Path) -> None:
     storage.invalidate_subtree("/a", clear_sidecars=False)
 
     assert storage.get_cached_thumbnail("/a/one.jpg") is None
-    preserved = storage.ensure_sidecar("/a/one.jpg")
+    preserved = storage.get_sidecar_readonly("/a/one.jpg")
     assert preserved["notes"] == "keep me"
     assert preserved["tags"] == ["tagged"]
     assert preserved["star"] == 4
@@ -225,7 +225,7 @@ def test_refresh_swaps_health_index_og_and_views_from_current_context(
         [{"path": "/shots/first.jpg", "source": str(first_image)}],
         options=TableStorageOptions(root=None, skip_dimension_probe=True),
     )
-    transferred_sidecar = storage_a.ensure_sidecar("/shots/first.jpg")
+    transferred_sidecar = storage_a.get_sidecar_readonly("/shots/first.jpg")
     transferred_sidecar.update({"notes": "transferred", "version": 2})
     storage_a.set_sidecar("/shots/first.jpg", transferred_sidecar)
     storage_b = TableStorage(

@@ -54,31 +54,22 @@ from tests.storage.table.fixtures import gallery_storage
 
 
 def _scope_rows(storage: TableStorage) -> tuple[int, ...]:
-    row_store = storage._require_row_store()
+    row_store = storage._row_store
     return row_store.rows_in_scope("gallery")
 
 
 def _generic_records(storage: TableStorage) -> list[BrowseQueryRecord[int]]:
-    row_store = storage._require_row_store()
+    row_store = storage._row_store
     records: list[BrowseQueryRecord[int]] = []
     for row_id in _scope_rows(storage):
-        path, name, _mime, width, height, _size, mtime, url, source = (
-            row_store.item_fields_for_row(row_id)
-        )
+        fields = row_store.item_fields_for_row(row_id)
+        path, name, _mime, width, height, _size, mtime, url, source = fields
         canonical = f"/{normalize_item_path(path)}"
         sidecar = storage.get_sidecar_readonly(path)
-        tags = sidecar.get("tags", [])
-        if not isinstance(tags, list):
-            tags = []
+        tags = sidecar.get("tags")
         sidecar_source, sidecar_url = sidecar_source_fields(sidecar)
         row_source = source if storage._include_source_in_search else None
         row_url = url if storage._include_source_in_search else None
-        search_source = " ".join(
-            value for value in (row_source, sidecar_source) if value
-        ) or None
-        search_url = " ".join(
-            value for value in (row_url, sidecar_url) if value
-        ) or None
         metrics = row_store.columns.metrics_for_row(row_id)
         metrics.update(normalize_metric_mapping(sidecar.get("metrics")) or {})
         records.append(BrowseQueryRecord(
@@ -86,11 +77,7 @@ def _generic_records(storage: TableStorage) -> list[BrowseQueryRecord[int]]:
             stable_identity=canonical,
             path=canonical,
             name=name,
-            added_at=(
-                datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
-                if mtime > 0
-                else None
-            ),
+            added_at=datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat() if mtime > 0 else None,
             width=width,
             height=height,
             source=source,
@@ -102,14 +89,11 @@ def _generic_records(storage: TableStorage) -> list[BrowseQueryRecord[int]]:
             search_text=build_search_haystack(
                 logical_path=canonical,
                 name=name,
-                tags=tags,
+                tags=tags if isinstance(tags, list) else [],
                 notes=sidecar.get("notes", ""),
-                source=search_source,
-                url=search_url,
-                include_source_fields=(
-                    storage._include_source_in_search
-                    or bool(sidecar_source or sidecar_url)
-                ),
+                source=" ".join(filter(None, (row_source, sidecar_source))) or None,
+                url=" ".join(filter(None, (row_url, sidecar_url))) or None,
+                include_source_fields=storage._include_source_in_search or bool(sidecar_source or sidecar_url),
             ),
         ))
     return records
@@ -154,7 +138,7 @@ def _parity_rows(count: int = 80) -> list[dict[str, object]]:
 def _annotate_parity_rows(storage: TableStorage) -> None:
     for index in range(0, len(storage.query_engine.columns.row_ids), 5):
         path = f"/gallery/batch-{index % 4}/image-{index:03}.jpg"
-        sidecar = storage.ensure_sidecar(path)
+        sidecar = storage.get_sidecar_readonly(path)
         sidecar["star"] = index % 6
         sidecar["notes"] = "blue target" if index % 10 == 0 else "ordinary note"
         sidecar["tags"] = ["tag-needle"] if index % 15 == 0 else []
@@ -175,7 +159,7 @@ def test_metric_anchor_uses_logarithmic_reads_on_a_cached_order(ties: tuple[Sort
     assert engine.window_key(order, seek) != engine.window_key(order, base)
 
     first_max = next(i for i, row in enumerate(order.ordered_row_ids) if rows[row]["q1"] == 9)
-    store = storage._require_row_store()
+    store = storage._row_store
     initial = store.materialized_item_count
     with patch.object(engine, "_analysis_metric_value", wraps=engine._analysis_metric_value) as read:
         page = storage.query_browse_scope_from_analysis(seek, analysis, order)
@@ -211,7 +195,7 @@ def test_filter_order_and_window_keys_invalidate_only_their_semantic_layer() -> 
     ) != first_window
     assert engine.window_key(order, base, metric_keys=("q1", "q2")) != first_window
 
-    sidecar = storage.ensure_sidecar("/gallery/batch-0/image-000.jpg")
+    sidecar = storage.get_sidecar_readonly("/gallery/batch-0/image-000.jpg")
     sidecar["star"] = 5
     storage.set_sidecar("/gallery/batch-0/image-000.jpg", sidecar)
     assert engine.filter_key(base) == base_filter_key
@@ -345,7 +329,7 @@ def test_rating_change_refreshes_counts_and_only_invalidates_dependent_filters_a
     previous = [(request, engine.analyze_filter(rows, request)) for request in filters]
 
     path = "/gallery/batch-0/image-000.jpg"
-    storage.set_sidecar(path, {**storage.ensure_sidecar(path), "star": 5})
+    storage.set_sidecar(path, {**storage.get_sidecar_readonly(path), "star": 5})
     assert engine.filter_key(spec) == before.key
     refreshed = engine.refresh_analysis(before, spec)
     assert refreshed.row_ids is before.row_ids
@@ -364,7 +348,7 @@ def test_rating_change_refreshes_counts_and_only_invalidates_dependent_filters_a
             engine.refresh_analysis(analysis, request)
         assert 0 not in engine.analyze_filter(rows, request).row_ids
 
-    storage.set_sidecar(path, {**storage.ensure_sidecar(path), "notes": "done"})
+    storage.set_sidecar(path, {**storage.get_sidecar_readonly(path), "notes": "done"})
     with pytest.raises(TableQueryStale):
         engine.refresh_analysis(refreshed, spec)
 
@@ -555,7 +539,7 @@ def test_column_store_normalizes_once_with_stable_rows_and_bounded_buffers() -> 
         for index in range(2_000)
     ]
     storage = gallery_storage(rows)
-    row_store = storage._require_row_store()
+    row_store = storage._row_store
     metric_calls: Counter[int] = Counter()
     categorical_calls: Counter[int] = Counter()
     metric_keys = tuple(f"q{index}" for index in range(300))
@@ -609,7 +593,7 @@ def test_sidecar_updates_change_only_relevant_dependency_generations() -> None:
         "unknown": engine.dependency_stamp(unknown_spec),
     }
 
-    sidecar = storage.ensure_sidecar(path)
+    sidecar = storage.get_sidecar_readonly(path)
     sidecar["version"] = 2
     storage.set_sidecar(path, sidecar)
     assert engine.dependency_stamp(name_spec) == baseline["name"]
@@ -718,7 +702,7 @@ def test_text_search_source_toggle_and_sidecar_source_match_generic_evaluator() 
     assert storage.query_engine.analyze_filter(_scope_rows(storage), spec).row_ids == ()
 
     path = "/gallery/batch-0/image-000.jpg"
-    sidecar = storage.ensure_sidecar(path)
+    sidecar = storage.get_sidecar_readonly(path)
     sidecar["source"] = "sidecar-only-token"
     storage.set_sidecar(path, sidecar)
     sidecar_spec = replace(spec, text_query="sidecar-only-token")
@@ -970,7 +954,7 @@ def test_secondary_edits_and_direction_change_only_reuse_compatible_results() ->
         storage.query_browse_scope_from_analysis(reverse, before, order)
 
     path = "/gallery/batch-3/image-003.jpg"
-    storage.set_sidecar(path, {**storage.ensure_sidecar(path), "star": 5})
+    storage.set_sidecar(path, {**storage.get_sidecar_readonly(path), "star": 5})
     refreshed = engine.refresh_analysis(before, spec)
     assert refreshed.row_ids is before.row_ids
     assert engine.order_key(refreshed, spec) != order.key
@@ -978,7 +962,7 @@ def test_secondary_edits_and_direction_change_only_reuse_compatible_results() ->
     with pytest.raises(ValueError, match="order analysis"):
         storage.query_browse_scope_from_analysis(spec, refreshed, order)
 
-    storage.set_sidecar(path, {**storage.ensure_sidecar(path), "metrics": {"q2": 2.0}})
+    storage.set_sidecar(path, {**storage.get_sidecar_readonly(path), "metrics": {"q2": 2.0}})
     with pytest.raises(TableQueryStale):
         engine.refresh_analysis(refreshed, spec)
     current = engine.analyze_filter(scope, spec)
@@ -1041,7 +1025,7 @@ def test_table_metric_ranges_preserve_population_scores_bins_and_stable_order() 
     _assert_query_parity(storage, narrowed)
 
     source = "/gallery/batch-1/image-001.jpg"
-    previous = storage.ensure_sidecar(source)
+    previous = storage.get_sidecar_readonly(source)
     previous.update(notes="Changed", star=4)
     storage.set_sidecar(source, previous)
     assert engine.filter_key(spec) == analysis.key
@@ -1177,7 +1161,7 @@ def test_histogram_tracks_projected_edits_without_reordering_a_different_metric(
     reverse = replace(spec, sort=MetricSortSpec("q1", "desc"))
     with_ties = replace(reverse, sort=MetricSortSpec("q1", "desc", (SortTerm("metric", "q2", "asc"),)))
     path = "/gallery/batch-0/image-000.jpg"
-    annotation = storage.ensure_sidecar(path)
+    annotation = storage.get_sidecar_readonly(path)
     with patch.object(engine, "_numeric_values", wraps=engine._numeric_values) as read:
         for request in (reverse, with_ties):
             same = engine.refresh_analysis(analysis, request)

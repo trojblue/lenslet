@@ -5,6 +5,7 @@ import os
 from io import BytesIO
 from pathlib import Path
 from threading import Event
+from unittest.mock import patch
 
 import httpx
 import pyarrow as pa
@@ -27,6 +28,7 @@ from lenslet.server import (
 )
 from lenslet.storage.source.media import MediaReadService
 from lenslet.storage.table import TableStorage
+from lenslet.storage.table import storage as table_module
 from lenslet.storage.table.launch import TableLaunchRequest, prepare_table_launch
 from lenslet.storage.thumbnail_cache import (
     ReadThumbnail,
@@ -362,6 +364,22 @@ async def test_delayed_edits_expire_when_the_same_column_returns(photo_pair: Pat
 
 
 @pytest.mark.anyio
+async def test_failed_table_projection_leaves_the_original_revision_retryable(photo_pair: Path) -> None:
+    app = _same_path_table(photo_pair, writable=True)
+    async with local_client(app, origin=ORIGIN) as client:
+        params = {"path": "/photo.png"}
+        before = (await client.get("/item", params=params)).json()
+        edit = {"base_version": before["version"], "set_notes": "new note"}
+        headers = {"Idempotency-Key": "retry"}
+        with patch("lenslet.storage.table.query_columns._sidecar_columns", side_effect=ValueError("rejected")):
+            with pytest.raises(ValueError, match="rejected"):
+                await client.patch("/item", params=params, json=edit, headers=headers)
+        assert (await client.get("/item", params=params)).json() == before
+        saved = await client.patch("/item", params=params, json=edit, headers=headers)
+        assert saved.status_code == 200 and saved.json()["sidecar"]["notes"] == "new note"
+
+
+@pytest.mark.anyio
 async def test_patch_checks_only_edited_fields_even_if_a_revision_is_reused(photo_pair: Path) -> None:
     app = _same_path_table(photo_pair, writable=True)
     async with local_client(app, origin=ORIGIN) as client:
@@ -574,6 +592,31 @@ async def test_denied_column_leaves_the_live_table_intact_during_and_after_the_p
         assert (await client.post("/table/source-column", json=payload)).status_code == 403
         assert (await client.get("/table/source-columns")).json()["current"] == "original"
         await check_current()
+
+
+@pytest.mark.anyio
+async def test_health_counts_follow_one_source_during_a_switch() -> None:
+    photo = "https://images.example.test/a.jpg"
+    app = create_app_from_table(
+        [{"source": photo, "alt": photo, "path": "a.jpg"}, {"source": photo, "alt": None, "path": "b.jpg"}],
+        options=TableAppOptions(source_column="source", path_column="path", skip_dimension_probe=True),
+    )
+    storage = get_app_context(app).storage
+    build = table_module.build_original_media_policy
+
+    def switch(*args: object, **kwargs: object) -> object:
+        storage.switch_source_column("alt")
+        return build(*args, **kwargs)
+
+    async with app_client(app) as client:
+        with patch.object(table_module, "build_original_media_policy", side_effect=switch):
+            original = (await client.get("/health")).raise_for_status().json()
+        current = (await client.get("/health")).raise_for_status().json()
+    for health, column, count in ((original, "source", 2), (current, "alt", 1)):
+        report = health["table_launch_status"]
+        assert report["source_column"] == column
+        assert health["total_images"] == report["gallery_rows"] == report["dimension_coverage"]["total"] == count
+        assert report["skipped_rows"]["total"] == 2 - count
 
 
 def test_health_exposes_redacted_table_launch_status(tmp_path: Path) -> None:

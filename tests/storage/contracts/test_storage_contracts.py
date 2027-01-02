@@ -12,7 +12,7 @@ from lenslet.server import (
     create_app_from_datasets,
     create_app_from_table,
 )
-from lenslet.storage.base import SidecarState, SidecarStateStorage, Storage
+from lenslet.storage.base import PersistedSidecarRecord, SidecarState, SidecarStateStorage, Storage
 from lenslet.storage.dataset import DatasetStorage
 from lenslet.storage.local import LocalStorage
 from lenslet.storage.memory import MemoryStorage
@@ -59,7 +59,7 @@ def storage(request: pytest.FixtureRequest, tmp_path: Path, photo: Path) -> Stor
 
 
 def _save_review(storage: SidecarStateStorage, path: str) -> None:
-    sidecar = storage.ensure_sidecar(path)
+    sidecar = storage.get_sidecar_readonly(path)
     sidecar.update(notes="persisted", tags=["kept"], metrics={"score": 0.75})
     storage.set_sidecar(path, sidecar)
 
@@ -118,10 +118,26 @@ def test_get_sidecar_readonly_returns_detached_snapshot(gallery: Gallery) -> Non
     readonly["tags"].append("mutated")
     readonly["metrics"]["score"] = 0.1
 
-    stored = storage.ensure_sidecar(item_path)
+    stored = storage.get_sidecar_readonly(item_path)
     assert stored["notes"] == "persisted"
     assert stored["tags"] == ["kept"]
     assert stored["metrics"] == {"score": 0.75}
+
+
+def test_restoring_saved_reviews_is_detached_and_keeps_later_edits(gallery: Gallery) -> None:
+    storage, path = gallery
+    _save_review(storage, path)
+    saved: PersistedSidecarRecord = {
+        "tags": ["initial"], "notes": "restored", "star": 5, "version": 2, "updated_at": "", "updated_by": "server",
+    }
+    storage.restore_sidecars({path: saved})
+    saved["tags"].append("other")
+    state = storage.get_sidecar_readonly(path)
+    assert state["tags"] == ["initial"] and state["metrics"] == {"score": 0.75}
+    assert state["star"] == 5 and state["notes"] == "restored"
+    storage.set_sidecar(path, {**state, "version": 3, "notes": "latest"})
+    storage.restore_sidecars({path: saved})
+    assert storage.get_sidecar_readonly(path)["notes"] == "latest"
 
 
 def test_memory_sidecar_snapshot_accepts_path_iterables(memory: MemoryStorage) -> None:
@@ -134,7 +150,7 @@ def test_memory_sidecar_snapshot_accepts_path_iterables(memory: MemoryStorage) -
 
     assert set(snapshot) == {"/gallery/a.jpg"}
     assert snapshot["/gallery/a.jpg"]["notes"] == "persisted"
-    stored = memory.ensure_sidecar(item_path)
+    stored = memory.get_sidecar_readonly(item_path)
     assert stored["tags"] == ["kept"]
     assert stored["metrics"] == {"score": 0.75}
 

@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 
 from ..browse.ratings import normalize_rating
 from ..metrics import normalize_metric_mapping
-from .base import SidecarState
+from .base import PersistedSidecarRecord, SidecarState
 
 
-def copy_sidecar_state(sidecar: SidecarState) -> SidecarState:
+def copy_sidecar_state(sidecar: SidecarState | PersistedSidecarRecord) -> SidecarState:
     copied = dict(sidecar)
     if isinstance(copied.get("tags"), list):
         copied["tags"] = list(copied["tags"])
@@ -48,6 +48,8 @@ def ensure_sidecar_fields(sidecar: SidecarState) -> SidecarState:
 
 
 class SidecarStateMixin:
+    # Replace stored records on commit. Readers and editors get detached
+    # values, so independent galleries can share unchanged records safely.
     _sidecars: dict[str, SidecarState]
 
     def _sidecar_snapshot_key(self, path: str) -> str:
@@ -62,15 +64,6 @@ class SidecarStateMixin:
 
     def sidecar_enrichment_for_path(self, path: str) -> dict[str, Any]:
         return {}
-
-    def ensure_sidecar(self, path: str) -> SidecarState:
-        """Get or create the writable in-memory state for one image."""
-        key = self._sidecar_snapshot_key(path)
-        sidecar = self._sidecars.get(key)
-        if sidecar is None:
-            sidecar = default_sidecar_state()
-            self._sidecars[key] = sidecar
-        return sidecar
 
     def set_sidecar(self, path: str, sidecar: SidecarState) -> None:
         key = self._sidecar_snapshot_key(path)
@@ -99,6 +92,21 @@ class SidecarStateMixin:
             if metrics := state.get("metrics"):
                 keys.update(normalize_metric_mapping(metrics) or ())
         return keys
+
+    def restore_sidecars(self, records: Mapping[str, PersistedSidecarRecord]) -> None:
+        """Keep newer edits on a retry and preserve fields outside the journal."""
+        merged = self._sidecars
+        for path, record in records.items():
+            key = self._sidecar_snapshot_key(path)
+            previous = merged.get(key)
+            # A preloaded review may already have values at revision one.
+            if record["version"] <= (sidecar_version(previous) if previous is not None else 0):
+                continue
+            if merged is self._sidecars:
+                merged = self._sidecars.copy()
+            state = copy_sidecar_state(record)
+            merged[key] = {**previous, **state} if previous else state
+        self._sidecars = merged
 
     def replace_sidecars(self, sidecars: dict[str, SidecarState]) -> None:
         self._sidecars = {

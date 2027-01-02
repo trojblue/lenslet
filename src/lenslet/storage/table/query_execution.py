@@ -38,7 +38,7 @@ def query_context(
     spec: BrowseQuerySpec,
 ) -> tuple[str, tuple[int, ...], tuple[BrowseQueryFolderEntry, ...]]:
     norm = normalize_item_path(spec.path)
-    row_store = storage._require_row_store()
+    row_store = storage._row_store
     rows = row_store.rows_in_scope(norm) if spec.recursive else row_store.direct_rows(norm)
     folders = row_store.folder_entries(norm)
     if not rows and not folders and norm:
@@ -75,7 +75,7 @@ def query_scope_from_analysis(
     if ordered.key != storage.table_order_key(spec, analysis):
         raise ValueError("order analysis does not match query")
     result_metric_keys, categorical_keys = _query_fields(storage, spec, analysis, spec.projection)
-    row_store = storage._require_row_store()
+    row_store = storage._row_store
     anchor_row_id = (
         row_store.row_index_for_path(spec.anchor_path)
         if spec.anchor_path is not None
@@ -110,7 +110,7 @@ def query_scope_from_analysis(
         items = tuple(snapshots if convert is None else map(convert, snapshots))
     return BrowseQueryResult(
         path=_canonical_path(norm),
-        generated_at=storage._generated_at,
+        generated_at=storage._media.generated_at,
         generation_token=_generation_token(storage.browse_generation(), analysis.dependency_stamp),
         order_token=ordered.order_token,
         adjusted_order_token=adjusted_token,
@@ -143,7 +143,7 @@ def facets_from_analysis(
         engine=storage.query_engine,
         analysis=analysis,
         scope_total=len(rows),
-        generated_at=storage._generated_at,
+        generated_at=storage._media.generated_at,
         canonical_path=_canonical_path(norm),
         metric_keys=metric_keys,
         categorical_keys=categorical_keys,

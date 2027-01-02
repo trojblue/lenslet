@@ -40,14 +40,11 @@ from ...browse.query import (
     derived_metric_score,
     is_derived_metric_key,
     missing_fields_available,
-    normalize_filter_ast,
-    normalize_query_text,
     parse_query_date_bound,
     prepare_derived_metric,
     random_order_key,
     sort_by_terms,
     sort_terms,
-    split_derived_metric_filters,
     validate_sort_metrics,
 )
 from ...browse.ratings import rating_counts
@@ -207,9 +204,9 @@ class _SourceOrder(NamedTuple):
     slots: pa.Array
 
 
-class _EditedMetric(NamedTuple):
+class _EditedColumn(NamedTuple):
     revision: object
-    key: str
+    key: str | int
     slots: pa.Array | None
     values: pa.Array
 
@@ -234,7 +231,7 @@ class TableQueryEngine:
         # Keep four edited fields at 250k rows. Limit double buffers to
         # 8 MiB, or one column if the source is larger than that.
         self._edited_limit = max(1, min(4, (1 << 20) // max(1, len(columns.row_ids))))
-        self._edited_metrics: tuple[_EditedMetric, ...] = ()
+        self._edited_columns: tuple[_EditedColumn, ...] = ()
         self._distributions = DistributionIndex(columns)
         self._histograms: dict[tuple[object, object, str, int, HistogramDomain | None], MetricHistogram] = {}
         if sidecars:
@@ -272,8 +269,8 @@ class TableQueryEngine:
     def update_sidecar(self, path: str, sidecar: SidecarState) -> bool:
         return self._mutable.update(path, sidecar)
 
-    def update_dimensions(self, path: str, dimensions: tuple[int, int]) -> bool:
-        return self._mutable.update_dimensions(path, dimensions)
+    def update_dimensions(self, row: int, dimensions: tuple[int, int]) -> None:
+        self._mutable.update_dimensions(row, dimensions)
 
     def replace_sidecars(self, sidecars: Mapping[str, SidecarState]) -> None:
         self._mutable.replace(sidecars)
@@ -469,18 +466,25 @@ class TableQueryEngine:
         self._name_ranks[mode] = ranks
         return ranks if slots is None else pc.take(ranks, slots)
 
-    def _metric_column(
-        self, slots: pa.Array | None, key: str, mutable: MutableSnapshot, check: Callable[[], None] | None = None,
+    def _column_values(
+        self, slots: pa.Array | None, key: str | int, mutable: MutableSnapshot,
+        check: Callable[[], None] | None = None,
     ) -> pa.Array:
-        """Read in the requested order. None means the entire source column."""
-        column = self.columns.metrics.get(key)
+        """Read a numeric field or dimension axis, in source or selected order."""
         population = len(self.columns.row_ids)
         count = population if slots is None else len(slots)
-        if key not in mutable.dynamic_keys:
-            return column.take(slots) if column else query_numeric.float_values(array("d", [math.nan]) * count)
+        if isinstance(key, int):
+            column = self.columns.widths if key == 0 else self.columns.heights
+            edits = mutable.dimension_overrides
+            if not edits.size:
+                return column.take(slots)
+        else:
+            column = self.columns.metrics.get(key)
+            if key not in mutable.dynamic_keys:
+                return column.take(slots) if column else query_numeric.float_values(array("d", [math.nan]) * count)
+            edits = mutable.dynamic_metrics
 
-        edits = mutable.dynamic_metrics
-        recent = self._edited_metrics
+        recent = self._edited_columns
         for prior in recent:
             if prior.revision is not edits.identity or prior.key != key:
                 continue
@@ -494,23 +498,31 @@ class TableQueryEngine:
         selected = None if slots is None or edits.use_source_order(count, population) else slots
         size = population if selected is None else count
         values = column.copy_values(selected) if column else array("d", [math.nan]) * size
-        remaining = 0
-        for index, entries in edits.selected(selected):
-            if check is not None:
-                if not remaining:
+        if isinstance(key, int):
+            for index, dims in mutable.dimension_overrides.selected(selected):
+                if check is not None:
                     check()
-                    remaining = CHECKPOINT_ROWS
-                remaining -= 1
-            for candidate, value in entries:
-                if candidate == key:
-                    values[index] = value
-                    break
+                if dims is not None:
+                    values[index] = dims[key] or math.nan
+        else:
+            remaining = 0
+            for index, entries in mutable.dynamic_metrics.selected(selected):
+                if check is not None:
+                    if not remaining:
+                        check()
+                        remaining = CHECKPOINT_ROWS
+                    remaining -= 1
+                for candidate, value in entries:
+                    if candidate == key:
+                        values[index] = value
+                        break
         result = query_numeric.float_values(values)
         # Publish a complete snapshot. Concurrent requests may replace
         # entries but cannot change a reader's values or slot order.
-        current = _EditedMetric(edits.identity, key, selected, result)
-        others = (item for item in recent if item.revision is edits.identity and item.key != key)
-        self._edited_metrics = (current, *others)[:self._edited_limit]
+        current = _EditedColumn(edits.identity, key, selected, result)
+        revisions = (mutable.dimension_overrides.identity, mutable.dynamic_metrics.identity)
+        others = (item for item in recent if item.key != key and item.revision in revisions)
+        self._edited_columns = (current, *others)[:self._edited_limit]
         return pc.take(result, slots) if selected is None and slots is not None else result
 
     def _numeric_values(
@@ -522,7 +534,7 @@ class TableQueryEngine:
             if isinstance(scores, query_numeric.ScoreColumn):
                 return scores.take(analysis._slots)
             return query_numeric.float_values(array("d", (scores.get(row, math.nan) for row in analysis.row_ids)))
-        return self._metric_column(analysis._slots, key, analysis._mutable, check)
+        return self._column_values(analysis._slots, key, analysis._mutable, check)
 
     def metric_histogram(
         self, analysis: TableFilterAnalysis, key: str, bins: int, domain: HistogramDomain | None,
@@ -559,7 +571,7 @@ class TableQueryEngine:
         if isinstance(clause, DimensionFilter):
             checkpoint.force()
             axis = 0 if isinstance(clause, WidthCompareFilter) else 1
-            values = mutable.dimension_values(self.columns, axis, slots, checkpoint.scan_step)
+            values = self._column_values(slots, axis, mutable, checkpoint.scan_step)
             return query_numeric.dimension_mask(values, clause)
         if isinstance(clause, DateRangeFilter):
             checkpoint.force()
@@ -625,7 +637,7 @@ class TableQueryEngine:
             ):
                 break
             checkpoint.force()
-            values = self._metric_column(None, clause.key, mutable, checkpoint.force)
+            values = self._column_values(None, clause.key, mutable, checkpoint.force)
             if start is not None:
                 values = values.slice(start, len(slots))
             mask = query_numeric.metric_mask(values, clause)
@@ -671,7 +683,7 @@ class TableQueryEngine:
                 continue
             assert isinstance(clause, MetricFilter)
             if scores is None:
-                values = self._metric_column(slots, clause.key, mutable, checkpoint.force)
+                values = self._column_values(slots, clause.key, mutable, checkpoint.force)
             elif clause.key == score_key:
                 values = scores.take(slots)
             else:
@@ -711,6 +723,24 @@ class TableQueryEngine:
         selected = query_numeric.int64_values(kept)
         return self.columns.source_rows(selected), selected
 
+    @staticmethod
+    def _partition_filters(
+        filters: BrowseFilterAst,
+    ) -> tuple[BrowseFilterAst, BrowseFilterAst, BrowseFilterAst]:
+        # Keep the stable scope separate from interactive ranges. A score
+        # condition is applied only after the population has been measured.
+        if not filters.and_clauses:
+            return filters, filters, filters
+        fixed, ranges, derived = [], [], []
+        for clause in filters.and_clauses:
+            if isinstance(clause, MetricFilter) and is_derived_metric_key(clause.key):
+                derived.append(clause)
+            elif isinstance(clause, (MetricFilter, StarsFilter)):
+                ranges.append(clause)
+            else:
+                fixed.append(clause)
+        return BrowseFilterAst(tuple(fixed)), BrowseFilterAst(tuple(ranges)), BrowseFilterAst(tuple(derived))
+
     def analyze_filter(
         self,
         row_ids: Iterable[int],
@@ -721,19 +751,13 @@ class TableQueryEngine:
     ) -> TableFilterAnalysis:
         checkpoint = _CancellationCheckpoint(cancel, self._clock)
         checkpoint.force()
-        filters = normalize_filter_ast(spec.filters)
-        base_filters, derived_filters = split_derived_metric_filters(filters)
-        text_query = normalize_query_text(spec.text_query)
         mutable = self._mutable.snapshot(spec)
         key = self._filter_key(spec, mutable.dependency_stamp)
         if expected_key is not None and key != expected_key:
             raise TableQueryStale("table query dependencies changed")
-        packed = (MetricFilter, StarsFilter)
-        clauses = base_filters.and_clauses
-        conditions = BrowseFilterAst(tuple(c for c in clauses if not isinstance(c, packed)))
-        ranges = BrowseFilterAst(tuple(c for c in clauses if isinstance(c, packed)))
+        conditions, ranges, derived_filters = self._partition_filters(spec.filters)
         scope = self._scope_rows(
-            checkpoint.collect(row_ids), conditions, text_query, mutable, checkpoint,
+            checkpoint.collect(row_ids), conditions, spec.text_query, mutable, checkpoint,
         )
         base_filtered, slots = self._select_rows(
             scope.rows, scope.slots, ranges, mutable, checkpoint, start=scope.contiguous_start,
@@ -903,7 +927,7 @@ class TableQueryEngine:
     ) -> TableFilterKey:
         # A rating filter is the only way a star edit can change membership.
         if stamp.star_generation:
-            clauses = normalize_filter_ast(spec.filters).and_clauses
+            clauses = spec.filters.and_clauses
             if not any(isinstance(clause, StarsFilter) for clause in clauses):
                 stamp = replace(stamp, star_generation=0)
         return TableFilterKey(
@@ -981,7 +1005,7 @@ class TableQueryEngine:
                     return prior.scores, prior.status
                 stats = prior.status.z_stats
             values, z_stats = query_numeric.score_rows(
-                spec, lambda key: self._metric_column(slots, key, mutable, checkpoint.force),
+                spec, lambda key: self._column_values(slots, key, mutable, checkpoint.force),
                 lambda key, value: self._category_matches(slots, key, value, checkpoint),
                 stats, checkpoint.force, CHECKPOINT_ROWS,
             )

@@ -95,7 +95,7 @@ def _normalize_fixture_payload(value: Any, root: Path) -> Any:
 
 
 def _storage_counts(storage: TableStorage) -> dict[str, int]:
-    store = storage._require_row_store()
+    store = storage._row_store
     return {
         "indexed_rows": store.total_rows(),
         "folder_row_refs": sum(map(len, store.folder_rows.values())),
@@ -142,7 +142,7 @@ def _row_store_profile(store: TableRowStore) -> dict[str, Any]:
 
 
 def _storage_profile(storage: TableStorage) -> dict[str, Any]:
-    store = storage._require_row_store()
+    store = storage._row_store
     data = storage._data
     cache = storage._thumbnails
     return {

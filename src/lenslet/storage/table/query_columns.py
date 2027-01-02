@@ -321,32 +321,56 @@ class _ColumnBatch(Generic[_Value]):
 
 
 class _PagedColumn(Generic[_Value]):
-    """Publish new immutable pages under the owning table's write lock."""
+    """Copy a page only on its first edit after the last snapshot."""
 
     def __init__(self, count: int, default: _Value) -> None:
         pages = (MappingProxyType({}),) * ((count + _PAGE_ROWS - 1) // _PAGE_ROWS)
-        self.view = _ColumnView(pages, default)
+        self._view = _ColumnView(pages, default)
+        self._edits: dict[int, dict[int, _Value]] = {}
+
+    def batch(self) -> _ColumnBatch[_Value]:
+        return _ColumnBatch(self._view)
+
+    def at(self, slot: int) -> _Value:
+        index = slot // _PAGE_ROWS
+        page = self._edits.get(index, self._view.pages[index])
+        return page.get(slot, self._view.default)
 
     def update(self, slot: int, value: _Value) -> bool:
-        if self.view.at(slot) == value:
+        index = slot // _PAGE_ROWS
+        page = self._edits.get(index)
+        default = self._view.default
+        if page is None:
+            previous = self._view.pages[index]
+            if previous.get(slot, default) == value:
+                return False
+            self._edits[index] = page = previous.copy()
+        elif page.get(slot, default) == value:
             return False
-        page = slot // _PAGE_ROWS
-        pages = self.view.pages
-        changed = pages[page].copy()
-        if value == self.view.default:
-            del changed[slot]
+        if value == default:
+            del page[slot]
         else:
-            changed[slot] = value
-        current = pages[:page] + (MappingProxyType(changed),) + pages[page + 1:]
-        size = self.view.size + len(changed) - len(pages[page])
-        self.view = _ColumnView(current, self.view.default, size)
+            page[slot] = value
         return True
+
+    @property
+    def view(self) -> _ColumnView[_Value]:
+        # Called under the table lock. Published pages never change again.
+        if self._edits:
+            pages = list(self._view.pages)
+            size = self._view.size
+            for index, page in self._edits.items():
+                size += len(page) - len(pages[index])
+                pages[index] = MappingProxyType(page)
+            self._view = _ColumnView(tuple(pages), self._view.default, size)
+            self._edits.clear()
+        return self._view
 
     def replace(self, batch: _ColumnBatch[_Value]) -> bool:
         view = batch.finish()
         if self.view == view:
             return False
-        self.view = view
+        self._view = view
         return True
 
 
@@ -378,24 +402,6 @@ class MutableSnapshot:
     def rating_buckets(self, slots: pa.Array) -> pa.Array:
         selected = pc.take(query_numeric.byte_values(self.stars), slots)
         return pc.take(query_numeric.byte_values(_RATING_BUCKETS), selected)
-
-    def dimension_values(
-        self, columns: TableColumnStore, axis: int, slots: pa.Array, step: Callable[[], None] | None,
-    ) -> pa.Array:
-        source = columns.widths if axis == 0 else columns.heights
-        if not self.dimension_overrides.size:
-            return source.take(slots)
-        # A thumbnail may have corrected a missing or inaccurate source size.
-        edits = self.dimension_overrides
-        selection = None if edits.use_source_order(len(slots), len(columns.row_ids)) else slots
-        values = source.copy_values(selection)
-        for i, dims in edits.selected(selection):
-            if step is not None:
-                step()
-            if dims is not None:
-                values[i] = dims[axis] or math.nan
-        result = query_numeric.float_values(values)
-        return result if selection is not None else pc.take(result, slots)
 
     def dynamic_metric_value(self, slot: int, key: str) -> float | None:
         for candidate, value in self.dynamic_metrics.at(slot):
@@ -451,28 +457,33 @@ class MutableColumns:
                 self._snapshot = None
         return True
 
-    def update_dimensions(self, path: str, dimensions: tuple[int, int]) -> bool:
-        slot = self._store.slot_for_path(path)
-        if slot is None:
-            return False
-        values = (_finite_dimension(dimensions[0]), _finite_dimension(dimensions[1]))
-        static = (self._store.widths.value(slot), self._store.heights.value(slot))
-        override = None if values == static else values
+    def update_dimensions(self, row: int, dimensions: tuple[int, int]) -> None:
+        slots = self._store.row_to_slot
+        slot = row if slots is None else slots[row]
+        width, height = dimensions
+        # Keep the measured pair itself for positive, exactly representable
+        # pixels. The query index stores double precision numbers.
+        values = (
+            dimensions if 0 < width < 2**53 and 0 < height < 2**53
+            else (_finite_dimension(width), _finite_dimension(height))
+        )
+        override = values
+        if self._store.widths.value(slot) == values[0] and self._store.heights.value(slot) == values[1]:
+            override = None
         with self._lock:
             if self._dimension_overrides.update(slot, override):
                 self._dimension_generation += 1
                 self._mutation_generation += 1
                 self._snapshot = None
-        return True
 
     def replace(self, sidecars: Mapping[str, SidecarState]) -> None:
         count = len(self._store.row_ids)
-        versions = _ColumnBatch(self._versions.view)
+        versions = self._versions.batch()
         stars = bytearray([_MISSING_STAR]) * count
-        notes = _ColumnBatch(self._notes.view)
-        tags = _ColumnBatch(self._tags.view)
-        search_text = _ColumnBatch(self._search_overrides.view)
-        metrics = _ColumnBatch(self._dynamic_metrics.view)
+        notes = self._notes.batch()
+        tags = self._tags.batch()
+        search_text = self._search_overrides.batch()
+        metrics = self._dynamic_metrics.batch()
         for path, sidecar in sidecars.items():
             slot = self._store.slot_for_path(path)
             if slot is None:
@@ -567,7 +578,7 @@ class MutableColumns:
         slot: int,
         metrics: _MetricValues,
     ) -> bool:
-        previous = self._dynamic_metrics.view.at(slot)
+        previous = self._dynamic_metrics.at(slot)
         if not self._dynamic_metrics.update(slot, metrics):
             return False
         previous_map = dict(previous)
@@ -599,9 +610,9 @@ def _dimension_number(value: int) -> float:
         return math.nan
 
 
-def _finite_dimension(value: object) -> float | None:
-    number = coerce_finite_metric_value(value)
-    return number if number is not None and number > 0 else None
+def _finite_dimension(value: int) -> float | None:
+    number = _dimension_number(value)
+    return number if number > 0 and math.isfinite(number) else None
 
 
 def _sidecar_columns(

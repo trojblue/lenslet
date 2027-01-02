@@ -7,8 +7,7 @@ from typing import Any, TypedDict
 
 from ...browse.ratings import normalize_rating
 from ...metrics import coerce_finite_metric_value
-from ...storage.base import SidecarInventoryStorage, SidecarState
-from ...storage.sidecar_state import ensure_sidecar_fields
+from ...storage.base import PersistedSidecarRecord, SidecarInventoryStorage, SidecarState
 from ...workspace import LabelLog, Workspace, WorkspaceReadResult
 from ..paths import canonical_path
 from .events import MutationResult
@@ -16,19 +15,6 @@ from .events import MutationResult
 
 class LabelPersistenceError(RuntimeError):
     """Raised when a label mutation cannot be admitted or made durable."""
-
-
-class _PersistedSidecarRecordRequired(TypedDict):
-    tags: list[str]
-    notes: str
-    star: int | None
-    version: int
-    updated_at: str
-    updated_by: str
-
-
-class PersistedSidecarRecord(_PersistedSidecarRecordRequired, total=False):
-    metrics: dict[str, float]
 
 
 class LabelsSnapshotPayload(TypedDict):
@@ -101,39 +87,6 @@ def should_persist_sidecar(sidecar: SidecarState) -> bool:
     return _coerce_metrics(sidecar.get("metrics")) is not None
 
 
-def _apply_persisted_record(
-    storage: SidecarInventoryStorage,
-    path: str,
-    record: Mapping[str, object],
-) -> bool:
-    sidecar = ensure_sidecar_fields(storage.ensure_sidecar(path))
-    incoming_version = record.get("version", sidecar.get("version", 1))
-    if not isinstance(incoming_version, int):
-        incoming_version = sidecar.get("version", 1)
-    if incoming_version <= sidecar.get("version", 1):
-        return False
-    if "tags" in record:
-        sidecar["tags"] = _coerce_tags(record.get("tags"))
-    if "notes" in record:
-        notes = record.get("notes")
-        sidecar["notes"] = notes if isinstance(notes, str) else ""
-    if "star" in record:
-        sidecar["star"] = normalize_rating(record.get("star"))
-    if "metrics" in record:
-        metrics = _coerce_metrics(record.get("metrics"))
-        if metrics is not None:
-            sidecar["metrics"] = metrics
-    sidecar["version"] = incoming_version
-    updated_at = record.get("updated_at")
-    if isinstance(updated_at, str):
-        sidecar["updated_at"] = updated_at
-    updated_by = record.get("updated_by")
-    if isinstance(updated_by, str) and updated_by:
-        sidecar["updated_by"] = updated_by
-    storage.set_sidecar(path, sidecar)
-    return True
-
-
 def _coerce_tags(value: object) -> list[str]:
     if not isinstance(value, list):
         return []
@@ -191,7 +144,7 @@ def coerce_durable_mutation_result(value: object) -> MutationResult | None:
     }
 
 
-def load_label_state(storage: SidecarInventoryStorage, workspace: Workspace) -> LoadedLabelState:
+def _read_label_state(workspace: Workspace) -> LoadedLabelState:
     max_event_id = 0
     last_snapshot_id = 0
     durable_items: dict[str, PersistedSidecarRecord] = {}
@@ -240,16 +193,15 @@ def load_label_state(storage: SidecarInventoryStorage, workspace: Workspace) -> 
         mutation_result = coerce_durable_mutation_result(entry.get("mutation_result"))
         if isinstance(mutation_id, str) and mutation_result is not None:
             durable_mutations[mutation_id] = mutation_result
-    # A caller retrying startup may already have these revisions in memory.
-    # Skipping a redundant update must never drop it from the next snapshot.
-    for path, record in durable_items.items():
-        _apply_persisted_record(storage, path, record)
     return LoadedLabelState(max_event_id, durable_items, durable_mutations)
 
 
-def _load_label_state(storage: SidecarInventoryStorage, workspace: Workspace) -> int:
-    """Return the durable event watermark for focused workspace callers."""
-    return load_label_state(storage, workspace).last_event_id
+def load_label_state(storage: SidecarInventoryStorage, workspace: Workspace) -> LoadedLabelState:
+    # Release decoded snapshot and journal records before indexing the edits.
+    loaded = _read_label_state(workspace)
+    if loaded.items:
+        storage.restore_sidecars(loaded.items)
+    return loaded
 
 
 def _raise_for_workspace_state(label: str, result: WorkspaceReadResult[Any]) -> None:

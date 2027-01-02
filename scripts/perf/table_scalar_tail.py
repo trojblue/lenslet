@@ -38,7 +38,7 @@ def run_profile(*, row_count: int, repetitions: int) -> dict[str, Any]:
         raise ValueError("rows and repetitions must be positive")
     storage = _build_storage(row_count)
     engine = storage.query_engine
-    scope = storage._require_row_store().rows_in_scope("gallery")
+    scope = storage._row_store.rows_in_scope("gallery")
     base_spec = BrowseQuerySpec("/gallery", True, 0, row_count)
     analysis = engine.analyze_filter(scope, base_spec)
     date_spec = BrowseQuerySpec(

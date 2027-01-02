@@ -78,7 +78,7 @@ def _build_result(table: TableInput, options: TableStorageOptions) -> IndexBuild
     start = time.perf_counter()
     storage = TableStorage(table, options=options)
     elapsed = time.perf_counter() - start
-    store = storage._require_row_store()
+    store = storage._row_store
     unresolved = 0
     if not options.skip_dimension_probe:
         unresolved = sum(

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timezone
 import hashlib
 import json
@@ -163,12 +163,19 @@ class DerivedMetricNumericTerm:
     missing: DerivedMetricNumericMissingPolicy
     z_normalize: bool = False
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "key", self.key.strip())
+
 
 @dataclass(frozen=True, slots=True)
 class DerivedMetricCategoricalTerm:
     key: str
     value: str
     weight: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "key", self.key.strip())
+        object.__setattr__(self, "value", self.value.strip())
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +185,24 @@ class DerivedMetricSpec:
     intercept: float
     numeric_terms: tuple[DerivedMetricNumericTerm, ...] = ()
     categorical_terms: tuple[DerivedMetricCategoricalTerm, ...] = ()
+    valid: bool = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        # Validate once. Both the evaluators and the cache keys need the
+        # original identity even when the formula cannot be applied.
+        object.__setattr__(self, "id", self.id.strip())
+        valid = (
+            bool(DERIVED_METRIC_ID_RE.fullmatch(self.id))
+            and math.isfinite(self.intercept)
+            and all(
+                term.key and not is_derived_metric_key(term.key) and math.isfinite(term.weight)
+                for term in (*self.numeric_terms, *self.categorical_terms)
+            )
+            and all(term.missing in {"zero", "invalid"} for term in self.numeric_terms)
+            and all(term.value for term in self.categorical_terms)
+        )
+        object.__setattr__(self, "name", self.name.strip() or ("Derived score" if valid else ""))
+        object.__setattr__(self, "valid", valid)
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +347,16 @@ class BrowseQuerySpec:
     window_paths: tuple[str, ...] = ()
     order_check: tuple[OrderEdit, ...] = ()
 
+    def __post_init__(self) -> None:
+        # The filter key, dependency list and row evaluator must agree.
+        if self.filters.and_clauses:
+            clauses = (clause for raw in self.filters.and_clauses if (clause := _normalize_clause(raw)) is not None)
+            object.__setattr__(self, "filters", BrowseFilterAst(tuple(clauses)))
+        if self.text_query is not None:
+            object.__setattr__(self, "text_query", normalize_query_text(self.text_query))
+        if self.unsupported_metric_intent is not None:
+            object.__setattr__(self, "unsupported_metric_intent", normalize_query_text(self.unsupported_metric_intent))
+
 
 @dataclass(frozen=True, slots=True)
 class QueryDependencyManifest:
@@ -392,14 +427,6 @@ class BrowseQueryResult(Generic[T]):
     adjusted_order_token: str | None = None
 
 
-def normalize_filter_ast(ast: BrowseFilterAst) -> BrowseFilterAst:
-    if not ast.and_clauses:
-        return ast
-    return BrowseFilterAst(tuple(
-        clause for raw in ast.and_clauses if (clause := _normalize_clause(raw)) is not None
-    ))
-
-
 def evaluate_browse_records(
     records: tuple[BrowseQueryRecord[T], ...] | list[BrowseQueryRecord[T]],
     spec: BrowseQuerySpec,
@@ -416,21 +443,15 @@ def evaluate_browse_records(
             if source_keys is None:
                 source_keys = _normalized_key_set({key for record in records for key in record.metrics or ()})
             validate_sort_metrics(spec.sort, source_keys)
-        normalized = replace(
-            spec,
-            filters=normalize_filter_ast(spec.filters),
-            text_query=normalize_query_text(spec.text_query),
-            derived_metric=normalize_derived_metric_spec(spec.derived_metric),
-        )
-        base_filters, derived_filters = split_derived_metric_filters(normalized.filters)
+        base_filters, derived_filters = split_derived_metric_filters(spec.filters)
         filtered = (
-            _filter_records(records, base_filters, normalized.text_query)
+            _filter_records(records, base_filters, spec.text_query)
             if missing_fields_available(base_filters, source_keys or ()) else []
         )
         derived_metric_status = DerivedMetricStatus()
-        if normalized.derived_metric is not None or query_references_derived_metric(normalized):
+        if spec.derived_metric is not None or query_references_derived_metric(spec):
             result = evaluate_derived_metric_for_records(
-                filtered, normalized.derived_metric,
+                filtered, spec.derived_metric,
                 metric_keys=source_keys, categorical_keys=categorical_keys,
             )
             filtered = result.records
@@ -440,7 +461,7 @@ def evaluate_browse_records(
         elif derived_filters.and_clauses:
             filtered = _filter_records(filtered, derived_filters)
     with request_phase("ordering"):
-        ordered = sort_browse_records(filtered, normalized.sort, random_seed=normalized.random_seed)
+        ordered = sort_browse_records(filtered, spec.sort, random_seed=spec.random_seed)
     with request_phase("projection"):
         # Generic backends lack per-field revisions. When an edit can affect
         # membership or order, identify the actual positions before slicing.
@@ -448,32 +469,32 @@ def evaluate_browse_records(
         order_token = ""
         adjusted_token = None
         if (
-            normalized.text_query or normalized.filters.and_clauses
-            or normalized.sort.then_by or isinstance(normalized.sort, MetricSortSpec) or normalized.sort.key == "rating"
+            spec.text_query or spec.filters.and_clauses
+            or spec.sort.then_by or isinstance(spec.sort, MetricSortSpec) or spec.sort.key == "rating"
         ):
             paths = list(paths)
             order_token = _query_payload_token("rows", {"paths": paths})
-            if normalized.order_check:
-                parts = adjusted_order_segments(paths, normalized.order_check, lambda path: path)
+            if spec.order_check:
+                parts = adjusted_order_segments(paths, spec.order_check, lambda path: path)
                 if parts:
                     adjusted_token = _query_payload_token("rows", {"paths": [p for part in parts for p in part]})
         positions: tuple[int, ...] = ()
-        if normalized.window_paths:
-            positions = selected_window_positions(paths, set(normalized.window_paths), normalized.limit)
+        if spec.window_paths:
+            positions = selected_window_positions(paths, set(spec.window_paths), spec.limit)
             start = 0
             window = tuple(ordered[index] for index in positions)
         else:
             anchor_index = None
-            if normalized.anchor_path is not None:
-                anchor_index = next((i for i, path in enumerate(paths) if path == normalized.anchor_path), None)
-            elif normalized.anchor_value is not None and isinstance(normalized.sort, MetricSortSpec):
+            if spec.anchor_path is not None:
+                anchor_index = next((i for i, path in enumerate(paths) if path == spec.anchor_path), None)
+            elif spec.anchor_value is not None and isinstance(spec.sort, MetricSortSpec):
                 anchor_index = nearest_metric_index(
-                    ordered, normalized.anchor_value,
-                    descending=normalized.sort.direction == "desc",
-                    score=lambda record: _record_metric(record, normalized.sort.key),
+                    ordered, spec.anchor_value,
+                    descending=spec.sort.direction == "desc",
+                    score=lambda record: _record_metric(record, spec.sort.key),
                 )
-            start = resolve_browse_window_offset(normalized, len(ordered), anchor_index)
-            window = tuple(ordered[start:start + max(0, normalized.limit)])
+            start = resolve_browse_window_offset(spec, len(ordered), anchor_index)
+            window = tuple(ordered[start:start + max(0, spec.limit)])
     return BrowseQueryEvaluation(
         filtered_total=len(ordered),
         window=window,
@@ -523,16 +544,14 @@ def evaluate_derived_metric_for_records(
 
 
 def prepare_derived_metric(
-    raw: DerivedMetricSpec, population: int, *,
+    spec: DerivedMetricSpec, population: int, *,
     metric_keys: Collection[str], categorical_keys: Collection[str],
 ) -> DerivedMetricSpec | DerivedMetricStatus:
     """Return a score ready to evaluate, or the reason it cannot be applied."""
-    spec = normalize_derived_metric_spec(raw)
-    if spec is None:
-        raw_id = normalize_query_text(raw.id)
+    if not spec.valid:
         return DerivedMetricStatus(
-            key=derived_metric_key(raw_id) if raw_id and DERIVED_METRIC_ID_RE.fullmatch(raw_id) else None,
-            display_name=normalize_query_text(raw.name),
+            key=derived_metric_key(spec) if DERIVED_METRIC_ID_RE.fullmatch(spec.id) else None,
+            display_name=spec.name or None,
             status="invalid",
             score_population_count=population,
             invalid_count=population,
@@ -596,41 +615,6 @@ def is_derived_metric_key(key: str | None) -> bool:
     )
 
 
-def normalize_derived_metric_spec(spec: DerivedMetricSpec | None) -> DerivedMetricSpec | None:
-    if spec is None:
-        return None
-    metric_id = spec.id.strip()
-    if not DERIVED_METRIC_ID_RE.fullmatch(metric_id):
-        return None
-    if not math.isfinite(spec.intercept):
-        return None
-    numeric_terms: list[DerivedMetricNumericTerm] = []
-    for term in spec.numeric_terms:
-        key = normalize_query_text(term.key)
-        if key is None or is_derived_metric_key(key):
-            return None
-        if not math.isfinite(term.weight) or term.missing not in {"zero", "invalid"}:
-            return None
-        numeric_terms.append(replace(term, key=key))
-    categorical_terms: list[DerivedMetricCategoricalTerm] = []
-    for term in spec.categorical_terms:
-        key = normalize_query_text(term.key)
-        value = normalize_query_text(term.value)
-        if key is None or value is None or is_derived_metric_key(key):
-            return None
-        if not math.isfinite(term.weight):
-            return None
-        categorical_terms.append(replace(term, key=key, value=value))
-    name = spec.name.strip() or "Derived score"
-    return DerivedMetricSpec(
-        id=metric_id,
-        name=name,
-        intercept=spec.intercept,
-        numeric_terms=tuple(numeric_terms),
-        categorical_terms=tuple(categorical_terms),
-    )
-
-
 def query_dependency_manifest(
     spec: BrowseQuerySpec,
     *,
@@ -643,9 +627,9 @@ def query_dependency_manifest(
         fields.add("star")
     metric_keys = {key for key in facet_metric_keys if key}
     categorical_keys = {key for key in facet_categorical_keys if key}
-    unknown = bool(normalize_query_text(spec.unsupported_metric_intent))
+    unknown = bool(spec.unsupported_metric_intent)
 
-    for clause in normalize_filter_ast(spec.filters).and_clauses:
+    for clause in spec.filters.and_clauses:
         if isinstance(clause, ScalarFilter):
             fields.update(clause.dependencies)
         elif isinstance(clause, MetricFilter):
@@ -655,7 +639,7 @@ def query_dependency_manifest(
         else:
             unknown = True
 
-    if normalize_query_text(spec.text_query):
+    if spec.text_query:
         fields.update(("name", "path", "tags", "notes", "source", "url"))
 
     for term in sort_terms(spec.sort):
@@ -670,10 +654,10 @@ def query_dependency_manifest(
         elif term.key not in ("row", "random"):
             unknown = True
 
-    derived = normalize_derived_metric_spec(spec.derived_metric)
-    if spec.derived_metric is not None and derived is None:
+    derived = spec.derived_metric
+    if derived is not None and not derived.valid:
         unknown = True
-    if derived is not None:
+    elif derived is not None:
         metric_keys.update(term.key for term in derived.numeric_terms)
         categorical_keys.update(term.key for term in derived.categorical_terms)
 
@@ -782,6 +766,8 @@ def query_references_derived_metric(spec: BrowseQuerySpec) -> bool:
 def split_derived_metric_filters(
     filters: BrowseFilterAst,
 ) -> tuple[BrowseFilterAst, BrowseFilterAst]:
+    if not filters.and_clauses:
+        return filters, filters
     base: list[BrowseFilterClause] = []
     derived: list[BrowseFilterClause] = []
     for clause in filters.and_clauses:
@@ -789,6 +775,8 @@ def split_derived_metric_filters(
             derived.append(clause)
         else:
             base.append(clause)
+    if not derived:
+        return filters, BrowseFilterAst()
     return BrowseFilterAst(tuple(base)), BrowseFilterAst(tuple(derived))
 
 
@@ -943,8 +931,11 @@ def browse_facet_request_token(spec: BrowseQuerySpec) -> str:
     )
 
 
+_encode_token = json.JSONEncoder(sort_keys=True, separators=(",", ":")).encode
+
+
 def _query_payload_token(prefix: str, payload: Mapping[str, object]) -> str:
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    raw = _encode_token(payload)
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
     return f"{prefix}_{digest}"
 
@@ -967,11 +958,11 @@ def _filter_query_payload(spec: BrowseQuerySpec) -> dict[str, object]:
         "path": spec.path,
         "recursive": spec.recursive,
         "filters": [
-            _clause_token(clause) for clause in normalize_filter_ast(spec.filters).and_clauses
+            _clause_token(clause) for clause in spec.filters.and_clauses
         ],
-        "text_query": normalize_query_text(spec.text_query),
+        "text_query": spec.text_query,
         "derived_metric": _derived_metric_token(spec.derived_metric),
-        "unsupported_metric_intent": normalize_query_text(spec.unsupported_metric_intent),
+        "unsupported_metric_intent": spec.unsupported_metric_intent,
     }
 
 
@@ -1242,22 +1233,23 @@ def _clause_token(clause: BrowseFilterClause) -> dict[str, object]:
 
 
 def _sort_token(sort: BrowseSortSpec) -> dict[str, object]:
-    primary, *rest = sort_terms(sort)
-    payload: dict[str, object] = {"kind": primary.kind, "key": primary.key, "dir": primary.direction}
-    if rest:
-        payload["thenBy"] = [{"kind": term.kind, "key": term.key, "dir": term.direction} for term in rest]
+    kind = "metric" if isinstance(sort, MetricSortSpec) else "builtin"
+    payload: dict[str, object] = {"kind": kind, "key": sort.key, "dir": sort.direction}
+    if sort.then_by:
+        payload["thenBy"] = [{"kind": term.kind, "key": term.key, "dir": term.direction} for term in sort.then_by]
     return payload
 
 
 def _derived_metric_token(spec: DerivedMetricSpec | None) -> dict[str, object] | None:
-    normalized = normalize_derived_metric_spec(spec)
-    if normalized is None:
+    if spec is None:
         return None
+    if not spec.valid:
+        return {"invalid": True, "id": spec.id, "name": spec.name}
     return {
         "version": 1,
-        "id": normalized.id,
-        "name": normalized.name,
-        "intercept": normalized.intercept,
+        "id": spec.id,
+        "name": spec.name,
+        "intercept": spec.intercept,
         "numericTerms": [
             {
                 "key": term.key,
@@ -1265,10 +1257,10 @@ def _derived_metric_token(spec: DerivedMetricSpec | None) -> dict[str, object] |
                 "missing": term.missing,
                 "zNormalize": term.z_normalize,
             }
-            for term in normalized.numeric_terms
+            for term in spec.numeric_terms
         ],
         "categoricalTerms": [
             {"key": term.key, "value": term.value, "weight": term.weight}
-            for term in normalized.categorical_terms
+            for term in spec.categorical_terms
         ],
     }

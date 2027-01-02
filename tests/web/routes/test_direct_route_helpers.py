@@ -22,6 +22,7 @@ import lenslet.web.routes.og as og_routes
 import lenslet.web.routes.views as views
 import lenslet.web.sidecars as sidecars
 import lenslet.web.sync.labels as label_sync
+from lenslet.storage.dataset import DatasetStorage
 from lenslet.storage.sidecar_state import copy_sidecar_state
 from lenslet.web.cache import signals
 from lenslet.web.models import BrowseItemPayload, SidecarPatch
@@ -154,31 +155,11 @@ def test_label_sync_metric_payloads_omit_nonfinite_values() -> None:
     assert label_sync.should_persist_sidecar(invalid_only) is True
     assert label_sync.persistable_sidecar(invalid_only)["metrics"] == {}
 
-    class _Storage:
-        def __init__(self) -> None:
-            self.sidecar = {
-                "tags": [],
-                "notes": "",
-                "star": None,
-                "version": 1,
-                "metrics": {"stale_score": 0.9},
-            }
-
-        def ensure_sidecar(self, _path: str) -> dict[str, object]:
-            return dict(self.sidecar)
-
-        def set_sidecar(self, _path: str, sidecar_state: dict) -> None:
-            self.sidecar = dict(sidecar_state)
-
-    storage = _Storage()
-    applied = label_sync._apply_persisted_record(
-        storage,
-        "/cat.jpg",
-        {"version": 2, "metrics": {"nan_score": math.nan, "infinite_score": math.inf}},
-    )
-
-    assert applied is True
-    assert storage.sidecar["metrics"] == {}
+    storage = DatasetStorage({})
+    storage.set_sidecar("/cat.jpg", {"version": 1, "metrics": {"stale_score": 0.9}})
+    saved = label_sync.persistable_sidecar({**invalid_only, "version": 2})
+    storage.restore_sidecars({"/cat.jpg": saved})
+    assert storage.get_sidecar_readonly("/cat.jpg")["metrics"] == {}
 
 
 def test_common_route_helpers_collect_folder_paths() -> None:

@@ -47,7 +47,7 @@ def test_chart_counts_follow_equal_length_shifts_and_changed_scales() -> None:
         source_column="source", path_column="path", categorical_columns=("label",), skip_dimension_probe=True,
     ))
     engine = storage.query_engine
-    scope = storage._require_row_store().rows_in_scope("")
+    scope = storage._row_store.rows_in_scope("")
     # Lose the last valid observation, widen to recover it, then change most
     # members and finally alter a single scale while leaving the others alone.
     for lo, hi in ((0, 1999), (20, 2019), (0, 2150), (1200, 3099), (1220, 3099)):

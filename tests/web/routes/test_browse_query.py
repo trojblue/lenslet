@@ -213,7 +213,7 @@ async def test_table_query_builds_one_lean_payload_per_returned_row(
     app = _six_row_table(tmp_path)
     storage = get_app_context(app).storage
     assert isinstance(storage, TableStorage)
-    rows = storage._require_row_store()
+    rows = storage._row_store
     rows.materialized_item_count = 0
 
     async with _browse_client(app) as client:
@@ -274,7 +274,7 @@ async def test_rating_facet_counts_all_matches_independently_of_window(
     else:
         paths = [f"/gallery/img{i}.jpg" for i in range(6)]
         storage = _browse_storage(tmp_path, "folder", paths)
-        storage.set_sidecar(paths[1], {**storage.ensure_sidecar(paths[1]), "star": 4})
+        storage.set_sidecar(paths[1], {**storage.get_sidecar_readonly(paths[1]), "star": 4})
         app = create_app_from_storage(storage)
     session = "browse-query-tests" if table else "rating-tests"
     async with _browse_client(app, session) as client:
@@ -315,7 +315,7 @@ async def test_note_filter_rechecks_off_page_picks_after_equal_size_membership_c
     paths = [f"/gallery/img{i}.jpg" for i in range(4)]
     storage = _browse_storage(tmp_path, kind, paths)
     for path in paths[:3]:
-        storage.set_sidecar(path, {**storage.ensure_sidecar(path), "notes": "keep"})
+        storage.set_sidecar(path, {**storage.get_sidecar_readonly(path), "notes": "keep"})
     app = create_app_from_storage(storage)
 
     body = {**GALLERY, "limit": 1, "text_query": "keep", "sort": NAME_SORT}
@@ -326,7 +326,7 @@ async def test_note_filter_rechecks_off_page_picks_after_equal_size_membership_c
         assert selected["window_positions"] == [2]
         assert selected["generation_token"] == before["generation_token"]
         for path, note in ((paths[2], "done"), (paths[3], "keep")):
-            storage.set_sidecar(path, {**storage.ensure_sidecar(path), "notes": note})
+            storage.set_sidecar(path, {**storage.get_sidecar_readonly(path), "notes": note})
         after = await query()
         assert before["filtered_total"] == after["filtered_total"] == 3
         assert before["items"] == after["items"]
@@ -342,7 +342,7 @@ async def test_rating_order_and_sparse_selection_follow_edits_across_pages(
     paths = [f"/gallery/{name}" for name in names]
     storage = _browse_storage(tmp_path, kind, paths)
     for path, star in zip(paths, [5, 5, 1, 0, None], strict=True):
-        storage.set_sidecar(path, {**storage.ensure_sidecar(path), "star": star})
+        storage.set_sidecar(path, {**storage.get_sidecar_readonly(path), "star": star})
     app = create_app_from_storage(storage)
 
     async with app_client(app, headers=query_headers("rating-order")) as client:
@@ -360,12 +360,12 @@ async def test_rating_order_and_sparse_selection_follow_edits_across_pages(
         assert before["generation_token"] == other_page["generation_token"]
         assert before["order_token"] == other_page["order_token"]
         # One star becomes two, still behind the two five-star photos.
-        storage.set_sidecar(paths[2], {**storage.ensure_sidecar(paths[2]), "star": 2})
+        storage.set_sidecar(paths[2], {**storage.get_sidecar_readonly(paths[2]), "star": 2})
         assert before["order_token"] == (await query(**sparse))["order_token"]
         by_name = await query("name")
         unrated = {"filters": {"and": [{"starsIn": {"values": [0]}}]}}
         filtered = await query("name", **unrated)
-        storage.set_sidecar(paths[4], {**storage.ensure_sidecar(paths[4]), "star": 4})
+        storage.set_sidecar(paths[4], {**storage.get_sidecar_readonly(paths[4]), "star": 4})
         after = await query(**sparse)
         assert after["window_positions"] == [2, 3]
         assert [item["path"] for item in after["items"]] == [paths[4], paths[2]]
@@ -375,8 +375,8 @@ async def test_rating_order_and_sparse_selection_follow_edits_across_pages(
         assert filtered["generation_token"] != (await query("name", **unrated))["generation_token"]
 
         # Malformed imports and explicitly cleared ratings are both unrated.
-        storage.set_sidecar(paths[3], {**storage.ensure_sidecar(paths[3]), "star": True})
-        storage.set_sidecar(paths[4], {**storage.ensure_sidecar(paths[4]), "star": None})
+        storage.set_sidecar(paths[3], {**storage.get_sidecar_readonly(paths[3]), "star": True})
+        storage.set_sidecar(paths[4], {**storage.get_sidecar_readonly(paths[4]), "star": None})
         cleared = await query(**unrated)
         assert [(row["path"], row["star"]) for row in cleared["items"]] == [
             (paths[3], None), (paths[4], None),
@@ -394,7 +394,7 @@ async def test_order_check_distinguishes_own_removals_from_an_unseen_peer_swap(
 
     def rate(index: int, stars: int) -> None:
         path = paths[index]
-        storage.set_sidecar(path, {**storage.ensure_sidecar(path), "star": stars})
+        storage.set_sidecar(path, {**storage.get_sidecar_readonly(path), "star": stars})
 
     body = {
         **GALLERY,
@@ -530,7 +530,7 @@ async def test_concurrent_tabs_share_one_filter_and_only_matching_projections() 
             client.post("/folders/query", json=with_ratings),
             client.post("/folders/facets", json=body),
         )
-        assert storage._require_row_store().materialized_item_count == 40
+        assert storage._row_store.materialized_item_count == 40
         path = query.json()["items"][0]["path"]
         storage.set_sidecar(path, {"star": 5})
         with patch.object(storage, "order_table_analysis", side_effect=AssertionError("redundant metric sort")):
@@ -743,6 +743,18 @@ RUBRIC_QUERY = {
 }
 
 
+async def test_clearing_or_renaming_an_invalid_score_updates_the_cached_status(
+    table_client: httpx.AsyncClient,
+) -> None:
+    for name in ("First", "Second", None, "First"):
+        score = {**RUBRIC_QUERY["derived_metric"], "id": "bad id", "name": name} if name else None
+        result = await post_folder(table_client, PAGE, derived_metric=score)
+        status = result["derived_metric_status"]
+        assert status["status"] == ("invalid" if name else "none")
+        assert status.get("display_name") == name
+        assert result["filtered_total"] == 6
+
+
 async def test_browse_query_accepts_derived_metric_for_backend_sort_and_filter(
     table_client: httpx.AsyncClient,
 ) -> None:
@@ -809,7 +821,7 @@ async def test_browse_query_text_search_includes_sidecar_source_fields(tmp_path:
     make_image(image_path)
     storage = MemoryStorage(str(tmp_path))
     storage.load_index("/")
-    sidecar = storage.ensure_sidecar("/cat.jpg")
+    sidecar = storage.get_sidecar_readonly("/cat.jpg")
     sidecar["source"] = "source-token"
     sidecar["tags"] = ["Pale sky", "portrait"]
     storage.set_sidecar("/cat.jpg", sidecar)
@@ -859,7 +871,7 @@ async def test_query_projection_uses_the_same_annotation_snapshot_as_membership(
 
     def mutate_after_analysis(*args, **kwargs):
         ordered = original_order(*args, **kwargs)
-        sidecar = storage.ensure_sidecar("/gallery/img0.jpg")
+        sidecar = storage.get_sidecar_readonly("/gallery/img0.jpg")
         sidecar["star"] = 5
         storage.set_sidecar("/gallery/img0.jpg", sidecar)
         return ordered

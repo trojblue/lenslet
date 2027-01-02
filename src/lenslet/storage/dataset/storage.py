@@ -104,6 +104,7 @@ class DatasetStorage(SourceBackedStorageBase[DatasetBrowseItem]):
         if not self.show_source:
             return self
         view = copy(self)
+        view._sidecars = self._sidecars.copy()
         view.show_source = False
         view._include_source_in_search = False
         return view

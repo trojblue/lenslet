@@ -208,7 +208,7 @@ def test_table_storage_startup_and_counts_do_not_materialize_row_items() -> None
     assert row_store is not None
     assert row_store.materialized_item_count == 0
     assert storage._items == {}
-    assert storage._indexes == {}
+    assert not getattr(storage, "_indexes", {})
     assert storage.count_in_scope("/gallery") == 25
     assert row_store.materialized_item_count == 0
 
@@ -467,7 +467,7 @@ def test_auto_source_detection_prefers_image_url_over_page_source_url(
 
     storage = table_storage(rows, allow_local=False)
 
-    assert storage._source_column == "image_url"
+    assert storage.table_source_column_state().current == "image_url"
     assert storage.count_in_scope("/") == 2
     assert [item.source for item in storage.items_in_scope("/")] == [
         "https://images.example.test/a.webp",
@@ -495,7 +495,7 @@ def test_auto_source_detection_samples_before_falling_back_from_bad_extensionles
     monkeypatch.setattr(TableStorage, "_source_header_is_image", fail_probe)
     storage = table_storage(source_candidates, allow_local=False)
 
-    assert storage._source_column == "candidate"
+    assert storage.table_source_column_state().current == "candidate"
     assert storage.count_in_scope("/") == 2
     state = storage.table_source_column_state()
     selected = next(column for column in state.columns if column.selected)

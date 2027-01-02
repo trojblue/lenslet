@@ -264,7 +264,7 @@ async def test_similarity_projects_ranked_browse_items_across_folders(
 
     async with app_client(app) as client:
         storage = get_app_context(app).storage
-        sidecar = storage.ensure_sidecar("/Lake/high.jpg")
+        sidecar = storage.get_sidecar_readonly("/Lake/high.jpg")
         sidecar.update(star=4, notes="Keep", tags=["blue"], metrics={"review": 7.5})
         storage.set_sidecar("/Lake/high.jpg", sidecar)
         reply = await client.post("/embeddings/search", json={

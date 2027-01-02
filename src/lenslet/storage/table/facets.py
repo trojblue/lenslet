@@ -7,7 +7,6 @@ from ...browse.query import (
     BrowseQuerySpec,
     browse_analysis_query_key,
     derived_metric_key,
-    normalize_derived_metric_spec,
 )
 from ...diagnostics import request_phase
 from ...metrics import MetricHistogram
@@ -19,8 +18,8 @@ def metric_keys_for_query_spec(
     metric_keys: Iterable[str],
 ) -> list[str]:
     result = list(metric_keys)
-    normalized = normalize_derived_metric_spec(spec.derived_metric)
-    if normalized is not None and (key := derived_metric_key(normalized)) not in result:
+    derived = spec.derived_metric
+    if derived is not None and derived.valid and (key := derived_metric_key(derived)) not in result:
         result.append(key)
     return result
 

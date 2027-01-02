@@ -10,13 +10,12 @@ from heapq import nlargest
 from typing import BinaryIO, Literal, TypedDict
 from uuid import uuid4
 
-from ...storage.base import SidecarInventoryStorage
+from ...storage.base import PersistedSidecarRecord, SidecarInventoryStorage
 from ...workspace import LabelLog, Workspace, encode_label_event
 from .events import EventBroker, IdempotencyCache, MutationResult
 from .labels import (
     LabelPersistenceError,
     LoadedLabelState,
-    PersistedSidecarRecord,
     SnapshotWriter,
     coerce_durable_mutation_result,
     load_label_state,
@@ -187,6 +186,10 @@ class LabelWriteBuffer:
         self._pending: deque[_PendingLabelEvent] = deque()
         self._pending_bytes = 0
         self._durable_event_id = loaded.last_event_id
+        # Storage already owns the restored reviews. A reader has no
+        # checkpoints to write and needs only the journal position.
+        if not workspace.can_write:
+            loaded = LoadedLabelState(loaded.last_event_id, {}, {})
         self._durable_items = dict(loaded.items)
         self._durable_mutations = OrderedDict(loaded.mutations)
         self._failure: str | None = None

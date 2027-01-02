@@ -102,7 +102,7 @@ def test_cli_browse_invocation_still_routes_to_existing_factory(gallery: Path) -
 def test_normalize_browse_args_disables_cache_write_for_no_write(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    args = cli_browse._parse_browse_args_or_exit([
+    args = cli_browse_args._parse_browse_args_or_exit([
         "/tmp/gallery", "--thumb-size", "256", "--no-write", "--write-source-dimensions",
     ])
     normalized = cli_browse._normalize_browse_args(args)

@@ -6,8 +6,8 @@ import pytest
 
 import lenslet.cli.browse_args as cli_browse_args
 import lenslet.cli.common as cli_common
-import lenslet.cli.rank as cli_rank
 import lenslet.degraded as degraded
+from lenslet.cli.main import main
 from tests.api.import_probe import run_import_probe
 
 
@@ -30,7 +30,7 @@ def test_thumbnail_cache_budget_is_explicit_and_bounded() -> None:
 
 def test_browse_cli_import_keeps_optional_runtime_dependencies_lazy() -> None:
     run_import_probe(
-        "import lenslet.cli.browse as browse\nassert callable(browse._main_browse)",
+        "import lenslet.cli.browse as browse\nassert callable(browse._run_browse)",
         "PIL", "huggingface_hub", "boto3", "uvicorn", "watchfiles", "pyarrow",
         "lenslet.web.serve", "lenslet.embeddings.embedder",
         "lenslet.storage.local.preindex", "lenslet.web.og.rendering",
@@ -100,7 +100,7 @@ def test_rank_cli_exits_before_server_start_for_missing_dataset(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     with pytest.raises(SystemExit) as exc_info:
-        cli_rank._main_rank(["/definitely/missing/ranking.json"])
+        main(["rank", "/definitely/missing/ranking.json"])
 
     assert exc_info.value.code == 1
     assert "dataset file does not exist" in capsys.readouterr().err

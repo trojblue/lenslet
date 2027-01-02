@@ -3,16 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import sys
 from pathlib import Path
 from socket import socket
 
 from .common import CliError, _find_available_port, _listen, _run_with_reload
-from ..ranking import app as ranking_app
-from ..ranking.dataset import RankingDatasetError
-from ..ranking.persistence import RankingPersistenceError
 from ..terminal_banner import banner_row, server_banner
-from ..web.auth import trusted_write_origins_for_host
 
 DEFAULT_RANK_PORT = 7070
 
@@ -21,7 +16,7 @@ class RankCliError(CliError):
     """Raised for ranking CLI setup failures before the server starts."""
 
 
-def _main_rank(argv: list[str] | None = None) -> None:
+def _run_rank(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
         prog="lenslet rank",
         description="Lenslet ranking mode server",
@@ -57,19 +52,15 @@ def _main_rank(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
-    try:
-        dataset_path = _resolve_dataset_path(args.dataset_json)
-        port = _resolve_rank_port(args.host, args.port)
-        if args.reload:
-            with _listen(args.host, port) as listener:
-                _run_with_reload(
-                    _launch_rank_server, dataset_path, args.results_path, args.host, port, listener,
-                )
-        else:
-            _launch_rank_server(dataset_path, args.results_path, args.host, port)
-    except CliError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        raise SystemExit(1) from exc
+    dataset_path = _resolve_dataset_path(args.dataset_json)
+    port = _resolve_rank_port(args.host, args.port)
+    if args.reload:
+        with _listen(args.host, port) as listener:
+            _run_with_reload(
+                _launch_rank_server, dataset_path, args.results_path, args.host, port, listener,
+            )
+    else:
+        _launch_rank_server(dataset_path, args.results_path, args.host, port)
 
 
 def _launch_rank_server(
@@ -80,6 +71,8 @@ def _launch_rank_server(
     listener: socket | None = None,
 ) -> None:
     import uvicorn
+
+    from ..web.auth import trusted_write_origins_for_host
 
     app = _create_rank_app(
         dataset_path,
@@ -140,6 +133,10 @@ def _create_rank_app(
     *,
     trusted_write_origins: tuple[str, ...],
 ) -> object:
+    from ..ranking import app as ranking_app
+    from ..ranking.dataset import RankingDatasetError
+    from ..ranking.persistence import RankingPersistenceError
+
     try:
         return ranking_app.create_ranking_app(
             dataset_path,

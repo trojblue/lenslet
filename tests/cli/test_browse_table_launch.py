@@ -9,6 +9,7 @@ import pytest
 
 import lenslet.cli.browse as cli_browse
 import lenslet.web.app.local as local_app
+from lenslet.cli.browse_args import _parse_browse_args_or_exit
 from lenslet.cli.hf_table import RemoteTableLoadResult
 from lenslet.server import TableAppOptions
 from lenslet.storage.table.launch import TableLaunchNotice, TableLaunchRequest, TableLaunchResult
@@ -18,7 +19,7 @@ _BANNER_BORDER_WIDTH = terminal_cell_width("┌───────────
 
 
 def _browse_args(directory: str | Path = "/tmp/gallery", *flags: str) -> cli_browse.BrowseCliArgs:
-    return cli_browse._parse_browse_args_or_exit(
+    return _parse_browse_args_or_exit(
         [str(directory), "--thumb-size", "256", "--no-og-preview", *flags]
     )
 

@@ -15,6 +15,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from lenslet.cli import browse
+from lenslet.cli.browse_args import _parse_browse_args_or_exit
 from lenslet.cli.main import main
 from lenslet.storage.source.media import MediaReadService, RemoteImage
 from lenslet.storage.table.launch import TableLaunchRequest, prepare_table_launch
@@ -94,7 +95,7 @@ async def test_offline_window_matches_the_reopened_gallery(
 
     # Use the normal app and its actual query order. An untrusted origin sees
     # a read-only gallery and the same thumbnails as a local writer.
-    args = browse._parse_browse_args_or_exit([*argv, "--port", "7070"])
+    args = _parse_browse_args_or_exit([*argv, "--port", "7070"])
     app = browse._create_browse_app_or_exit(browse._plan_browse_launch_or_exit(args))
 
     async with app_client(
@@ -359,7 +360,7 @@ def test_invalid_preparation_options_are_rejected_before_launch() -> None:
     )
     for options in invalid:
         with pytest.raises(SystemExit) as exc:
-            browse._parse_browse_args_or_exit([".", *options])
+            _parse_browse_args_or_exit([".", *options])
         assert exc.value.code == 2
 
 

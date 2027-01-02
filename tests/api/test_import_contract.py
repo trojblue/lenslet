@@ -139,10 +139,36 @@ def test_server_facade_import_does_not_load_optional_rendering_stack() -> None:
     )
 
 
+def test_workspace_and_cli_information_load_without_a_server() -> None:
+    run_import_probe(
+        """
+        import lenslet
+        from lenslet.workspace import Workspace
+        from lenslet.cli.main import main
+
+        assert Workspace.for_dataset(None, can_write=False).load_views()["views"] == []
+        for args in (["--help"], ["--version"], ["rank", "--help"]):
+            try:
+                main(args)
+            except SystemExit as exc:
+                assert exc.code == 0
+            else:
+                raise AssertionError(args)
+        """,
+        "lenslet.api", "lenslet.server", "lenslet.web", "lenslet.ranking.app",
+        "fastapi", "uvicorn", "pyarrow", "PIL",
+    )
+
+
 def test_programmatic_api_import_promotes_server_dependencies_without_rendering_stack() -> None:
     run_import_probe(
         """
+        import lenslet
+        assert set(lenslet.__all__) <= set(dir(lenslet))
+        from lenslet import LaunchOptions, TableLaunchOptions, launch, launch_table
         import lenslet.api as api
+        assert LaunchOptions is api.LaunchOptions and TableLaunchOptions is api.TableLaunchOptions
+        assert launch is api.launch and launch_table is api.launch_table
         assert callable(api.launch) and callable(api.launch_table)
         assert "lenslet.server" in sys.modules
         """,

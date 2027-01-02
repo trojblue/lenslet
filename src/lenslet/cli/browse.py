@@ -12,7 +12,7 @@ from socket import socket
 from tempfile import TemporaryFile
 from urllib.parse import urlparse
 
-from .browse_args import BrowseCliArgs, _normalize_browse_args, _parse_browse_args_or_exit
+from .browse_args import BrowseCliArgs, _normalize_browse_args
 from .common import CliError, _find_available_port, _listen, _run_with_reload
 from .hf_table import RemoteTableLoadResult, is_hf_table_uri, load_hf_parquet_table
 from .share import ShareTunnelOptions, _start_share_tunnel
@@ -799,11 +799,3 @@ def _run_browse(args: BrowseCliArgs) -> None:
             _run_with_reload(_launch_browse_server, plan, listener)
     else:
         _launch_browse_server(plan)
-
-
-def _main_browse(argv: list[str] | None = None) -> None:
-    try:
-        _run_browse(_parse_browse_args_or_exit(argv))
-    except CliError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        raise SystemExit(1) from exc

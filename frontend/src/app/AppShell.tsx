@@ -805,13 +805,7 @@ export default function AppShell({
     similarityActive,
   })
 
-  const connecting = connectionStatus === 'connecting' || connectionStatus === 'idle'
-  const isUnstable = connectionStatus === 'reconnecting' || pollingEnabled || !!syncIssue || longSync
-  const indicatorState = connecting && !isUnstable ? 'connecting' : deriveIndicatorState({
-    isOffline: connectionStatus === 'offline',
-    isUnstable,
-    recentEditActive: presence.recentEditActive,
-  })
+  const indicatorState = deriveIndicatorState(connectionStatus, pollingEnabled || !!syncIssue || longSync)
   const handleSearchChange = (nextQuery: string) => {
     searchChanged(nextQuery, selectedPaths.length > 0)
     if (nextQuery) setQuery(nextQuery)

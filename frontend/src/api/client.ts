@@ -118,6 +118,7 @@ function notifyPolling(next: boolean) {
 
 function clearReconnectTimer() {
   if (reconnectTimer == null) return
+  window.removeEventListener('online', openEventSource)
   window.clearTimeout(reconnectTimer)
   reconnectTimer = null
 }
@@ -137,14 +138,14 @@ function scheduleReconnect(): void {
   } else {
     notifyStatus('reconnecting')
   }
-  reconnectTimer = window.setTimeout(() => {
-    reconnectTimer = null
-    openEventSource()
-  }, delay)
+  // A network hint can shorten this wait. Only an open stream ends polling.
+  window.addEventListener('online', openEventSource)
+  reconnectTimer = window.setTimeout(openEventSource, delay)
 }
 
 function openEventSource(): void {
   if (!reconnectEnabled || !canUseEventSource()) return
+  clearReconnectTimer()
   if (eventSource && eventSource.readyState === EventSource.CLOSED) {
     eventSource.close()
     eventSource = null
@@ -194,8 +195,6 @@ export function connectEvents(initialEventId: number, epoch?: string): void {
   // Only this page knows which events were reflected in its first reads.
   eventCursor ??= { id: initialEventId, epoch }
   reconnectEnabled = true
-  if (!canUseEventSource()) return
-  clearReconnectTimer()
   openEventSource()
 }
 

@@ -161,7 +161,7 @@ interface VirtualGridProps {
   onOpenItemActions?: (path: string, anchor: ContextMenuAnchor) => void
   menuPath?: string
   highlight?: string
-  recentlyUpdated?: Map<string, string>
+  recentlyUpdated?: ReadonlySet<string>
   onVisiblePathsChange?: (paths: Set<string>) => void
   onPositionChange?: (anchor: GridScrollAnchor) => void
   syncScroll?: React.MutableRefObject<(() => void) | null>

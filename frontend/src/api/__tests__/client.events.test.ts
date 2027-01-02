@@ -80,7 +80,7 @@ describe('event stream reconnect lifecycle', () => {
     expect(client.getEventStatus()).toBe('offline')
   })
 
-  it('switches to offline + polling mode after max reconnect attempts', () => {
+  it('uses polling during long outages and retries on network recovery until the stream opens', () => {
     client.connectEvents(0)
     expect(FakeEventSource.instances).toHaveLength(1)
 
@@ -96,7 +96,27 @@ describe('event stream reconnect lifecycle', () => {
     expect(client.getEventStatus()).toBe('offline')
     expect(client.getPollingStatus()).toBe(true)
 
+    // A network hint can arrive before this server is reachable.
+    const online = () => window.dispatchEvent(new Event('online'))
+    online()
+    online()
+    expect(FakeEventSource.instances).toHaveLength(6)
+    expect(client.getEventStatus()).toBe('reconnecting')
+    expect(client.getPollingStatus()).toBe(true)
+    FakeEventSource.latest().emitError()
+    vi.advanceTimersByTime(16_000)
+    expect(FakeEventSource.instances).toHaveLength(6)
+
+    online()
+    expect(FakeEventSource.instances).toHaveLength(7)
+    FakeEventSource.latest().emitOpen()
+    expect(client.getEventStatus()).toBe('live')
+    expect(client.getPollingStatus()).toBe(false)
+    FakeEventSource.latest().emitError()
     client.disconnectEvents()
+    online()
+    vi.runAllTimers()
+    expect(FakeEventSource.instances).toHaveLength(7)
   })
 
   it('starts at the boot snapshot and resumes at the last event received by this page', () => {

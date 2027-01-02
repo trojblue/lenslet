@@ -33,6 +33,15 @@ describe('SyncIndicator stable text slots', () => {
     expect(html).toContain('data-active="false"')
   })
 
+  it('keeps the viewer count beside people when recent edits take priority', () => {
+    const recent = renderToStaticMarkup(<SyncIndicator {...BASE_PROPS} viewerCount={3} />)
+    const compact = renderToStaticMarkup(<SyncIndicator {...BASE_PROPS} viewerCount={3} isNarrow />)
+    expect(recent).toContain('3 viewing with edit access, Recent edits')
+    expect(recent).toContain('lucide-users-round sync-state-recent')
+    expect(compact).toContain('lucide-history sync-state-recent')
+    expect(compact).not.toContain('sync-indicator-count')
+  })
+
   it('reserves the draft slot when saved', () => {
     const html = renderToStaticMarkup(<SyncIndicator {...BASE_PROPS} />)
 

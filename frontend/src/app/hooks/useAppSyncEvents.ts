@@ -73,7 +73,7 @@ export function createBoundedRetryScheduler(
 type UseAppSyncEventsParams = {
   initialEventId: number
   initialEpoch?: string
-  markRecentActivity: (path: string, eventId: number | null) => void
+  markRecentActivity: (path: string) => void
   markRecentTouch: (path: string, updatedAt?: string | null) => void
 }
 
@@ -232,7 +232,7 @@ export function useAppSyncEvents({
       // A read can refresh the revision without editing the photo.
       if (eventId === null && payload.changed_fields?.length === 0) return
       if ((eventId !== null || payload.mutation_id) && !isLocalSidecarMutation(payload.mutation_id)) {
-        markRecentActivity(payload.path, eventId)
+        markRecentActivity(payload.path)
       }
       markRecentTouch(payload.path, payload.updated_at)
     }

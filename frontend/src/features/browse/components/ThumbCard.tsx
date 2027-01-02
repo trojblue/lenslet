@@ -16,7 +16,6 @@ interface ThumbCardProps {
   name: string
   selected?: boolean
   highlighted?: boolean
-  highlightKey?: string | null
   selectionOrder?: number | null
   tabIndex: number
   onReveal: (size?: ImageDimensions) => void
@@ -34,7 +33,6 @@ export default function ThumbCard({
   name,
   selected,
   highlighted,
-  highlightKey,
   selectionOrder = null,
   tabIndex,
   onReveal,
@@ -114,7 +112,6 @@ export default function ThumbCard({
   return (
     <div 
       ref={hostRef} 
-      data-highlight-key={highlightKey ?? undefined}
       className={cardClassName}
       data-media-state={retrying ? 'retrying' : error ? 'error' : mediaState}
       aria-busy={!decoded && !visibleError || undefined}

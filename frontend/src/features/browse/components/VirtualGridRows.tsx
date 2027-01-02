@@ -36,7 +36,7 @@ type VirtualGridRowsProps = CellActions & {
   menuPath?: string
   selectedSet: ReadonlySet<string>
   selectionOrderByPath: ReadonlyMap<string, number>
-  recentlyUpdated?: ReadonlyMap<string, string>
+  recentlyUpdated?: ReadonlySet<string>
   highlight?: string
   pauseThumbnails: boolean
   multiSelectMode: boolean
@@ -195,7 +195,7 @@ export default function VirtualGridRows({
                     selected={isVisuallySelected}
                     menuOpen={menuPath === item.path}
                     selectionOrder={selectionOrder}
-                    recentUpdateKey={recentlyUpdated?.get(item.path) ?? null}
+                    recentlyUpdated={recentlyUpdated?.has(item.path) ?? false}
                     tabStop={tabStopPath === item.path ? tabStop : undefined}
                     pauseThumbnails={pauseThumbnails}
                     demandThumbnail={target}

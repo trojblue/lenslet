@@ -59,8 +59,10 @@ def exercise_presence(page: Any, timeout_ms: float) -> dict[str, Any]:
           const count = JSON.parse(event.data);
           if (count.gallery_id === '/scope_a') trace.viewing = count.viewing;
         });
-        trace.edit = path => this.dispatchEvent(new MessageEvent('item-updated', {
+        trace.edit = (path, id = '') => this.dispatchEvent(new MessageEvent('item-updated', {
+          lastEventId: id,
           data: JSON.stringify({
+            mutation_id: id ? 'probe-' + path : undefined,
             path, star: 3, changed_fields: ['star'], updated_at: new Date(Date.now() - 320_000).toISOString(),
           })
         }));
@@ -133,4 +135,18 @@ def exercise_presence(page: Any, timeout_ms: float) -> dict[str, Any]:
     if frames[-1][:2] != ["/scope_a", "2"]:
         raise SmokeFailure(f"Late move reply replaced the newer viewer count: {frames!r}")
     _check_recent_edits(page)
-    return {"states": frames}
+    # Two different edits can use the same event number after a restart.
+    # Both visible photos need a highlight on the first changed frame.
+    highlights = page.evaluate("""async () => {
+      const cards = [...document.querySelectorAll('.gallery-cell')];
+      for (const cell of cards) window.__lensletSurfaceController.edit(decodeURIComponent(cell.id.slice(5)), '90');
+      for (let i = 0; i < 6; i++) {
+        await new Promise(requestAnimationFrame);
+        const active = cards.filter(cell => cell.querySelector('.thumb-updated-ring'));
+        if (active.length) return active.map(cell => decodeURIComponent(cell.id.slice(5)));
+      }
+      return [];
+    }""")
+    if len(set(highlights)) != 2 or not page.locator(".sync-indicator-button .lucide-users-round").count():
+        raise SmokeFailure(f"Reviewer count or updated photos lost after event number reuse: {highlights!r}")
+    return {"states": frames, "highlights": highlights}

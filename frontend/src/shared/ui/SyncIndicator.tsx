@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Check, CloudOff, CloudAlert, Cloud, Copy, UsersRound, Pencil, History, LockKeyhole } from 'lucide-react'
 import { type SyncStatus, useSyncStatus } from '../../api/items'
+import { RECENT_EDIT_FLASH_MS } from '../../lib/constants'
 import { recentEditRows, type RecentEdit } from '../../lib/recentEdits'
 import { usePopoverDismiss } from '../hooks/usePopoverDismiss'
 import { ClipboardFallback, useClipboardCopy } from './toolbar/clipboard'
 import { useToolbarPanel } from './toolbar/useToolbarPanel'
 
-export type SyncIndicatorState = 'connecting' | 'offline' | 'unstable' | 'recent' | 'live'
+export type SyncIndicatorState = 'connecting' | 'offline' | 'unstable' | 'live'
 
 export type SyncIndicatorData = {
   state: SyncIndicatorState
@@ -108,7 +109,7 @@ function RecentEdits({ entries: recent }: { entries: RecentEdit[] }) {
 }
 
 export default function SyncIndicator({
-  state,
+  state: connection,
   viewerCount,
   reviewAfter,
   readOnly,
@@ -140,17 +141,31 @@ export default function SyncIndicator({
     reviewButton.current = button
   }, [panelProps.ref])
 
+  // Expiring the recent-edit cue only changes the toolbar.
+  const newest = recentTouches[0]
+  const [expired, setExpired] = useState<RecentEdit>()
+  useEffect(() => {
+    if (!newest) return
+    const id = window.setTimeout(() => setExpired(newest), RECENT_EDIT_FLASH_MS)
+    return () => window.clearTimeout(id)
+  }, [newest])
+
+  const state = connection === 'live' && newest && newest !== expired ? 'recent' : connection
   const syncStatus = useSyncStatus(reviewAfter)
   const syncLabel = saveLabel(syncStatus, hasDraft, readOnly)
   const showDraft = hasDraft && state !== 'unstable' && state !== 'offline'
   const showLock = readOnly && state !== 'offline' && state !== 'unstable'
-  const StatusIcon = showDraft ? Pencil : showLock ? LockKeyhole : STATUS_ICON[state]
+  // The number beside the icon always counts people, even during an edit.
+  const showingCount = !isNarrow && !readOnly && viewerCount != null
+  const icon = state === 'recent' && showingCount ? UsersRound : STATUS_ICON[state]
+  const StatusIcon = showDraft ? Pencil : showLock ? LockKeyhole : icon
   const viewing = viewerCount && !readOnly ? `${viewerCount} viewing with edit access` : undefined
   const summary = [
     syncLabel,
     readOnly && syncLabel !== 'Read-only' && 'Read-only',
     connectionLabel,
     viewing,
+    state === 'recent' && !showLock && !showDraft && 'Recent edits',
   ].filter(Boolean).join(', ')
 
   usePopoverDismiss(open, rootRef, () => setOpen(false))

@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ITEM_HIGHLIGHT_MIN_VISIBLE_MS, RECENT_EDIT_FLASH_MS } from '../lib/constants'
+import { ITEM_HIGHLIGHT_MIN_VISIBLE_MS } from '../lib/constants'
 import { rememberEdit, type RecentEdit } from '../lib/recentEdits'
 import { parseTimestampMs } from '../lib/util'
 
-const MAX_HIGHLIGHT_EVENT_IDS = 2048
 const MAX_OFF_VIEW_ACTIVITY = 6
 const MAX_RECENT_TOUCHES = 10
 
 function pruneVisibleEntries(activity: RecentEdit[], visiblePaths: Set<string>): RecentEdit[] {
+  if (!activity.length) return activity
   const next = activity.filter((entry) => !visiblePaths.has(entry.path))
   return next.length === activity.length ? activity : next
 }
@@ -15,27 +15,16 @@ function pruneVisibleEntries(activity: RecentEdit[], visiblePaths: Set<string>):
 export function usePresenceActivity(visibleItemPaths: string[]) {
   const [offViewActivity, setOffViewActivity] = useState<RecentEdit[]>([])
   const [recentTouches, setRecentTouches] = useState<RecentEdit[]>([])
-  const [expired, setExpired] = useState<RecentEdit>()
-  const newest = recentTouches[0]
-  const [highlightedPaths, setHighlightedPaths] = useState(() => new Map<string, string>())
-  const highlightTimersRef = useRef<Map<string, number>>(new Map())
-  const seenHighlightEventIdsRef = useRef<Set<number>>(new Set())
+  const [highlightedPaths, setHighlightedPaths] = useState(() => new Set<string>())
+  const highlightTimersRef = useRef(new Map<string, number>())
   const visibleFilteredPathsRef = useRef(visibleItemPaths)
   const visibleViewportPathsRef = useRef<Set<string>>(new Set())
 
   useEffect(() => {
-    if (!newest) return
-    const id = window.setTimeout(() => setExpired(newest), RECENT_EDIT_FLASH_MS)
-    return () => window.clearTimeout(id)
-  }, [newest])
-
-  useEffect(() => {
+    const timers = highlightTimersRef.current
     return () => {
-      for (const timeoutId of highlightTimersRef.current.values()) {
-        window.clearTimeout(timeoutId)
-      }
-      highlightTimersRef.current.clear()
-      seenHighlightEventIdsRef.current.clear()
+      for (const timeout of timers.values()) window.clearTimeout(timeout)
+      timers.clear()
     }
   }, [])
 
@@ -46,49 +35,12 @@ export function usePresenceActivity(visibleItemPaths: string[]) {
     )
   }, [visibleItemPaths])
 
-  const markHighlight = useCallback((path: string, eventId: number | null) => {
-    if (eventId != null) {
-      const seen = seenHighlightEventIdsRef.current
-      if (seen.has(eventId)) return
-      seen.add(eventId)
-      if (seen.size > MAX_HIGHLIGHT_EVENT_IDS) {
-        const oldestId = seen.values().next().value
-        if (oldestId != null) seen.delete(oldestId)
-      }
-    }
-
-    const highlightKey = eventId != null
-      ? `event:${eventId}`
-      : `event:${path}:${Date.now()}`
-
-    setHighlightedPaths((previous) => {
-      if (previous.get(path) === highlightKey) return previous
-      const next = new Map(previous)
-      next.set(path, highlightKey)
-      return next
-    })
-
-    const timers = highlightTimersRef.current
-    const existing = timers.get(path)
-    if (existing != null) window.clearTimeout(existing)
-    const timeoutId = window.setTimeout(() => {
-      setHighlightedPaths((previous) => {
-        if (previous.get(path) !== highlightKey) return previous
-        const next = new Map(previous)
-        next.delete(path)
-        return next
-      })
-      timers.delete(path)
-    }, ITEM_HIGHLIGHT_MIN_VISIBLE_MS)
-    timers.set(path, timeoutId)
-  }, [])
-
   const onVisiblePathsChange = useCallback((paths: Set<string>) => {
     visibleViewportPathsRef.current = paths
     setOffViewActivity((previous) => pruneVisibleEntries(previous, paths))
   }, [])
 
-  const markRecentActivity = useCallback((path: string, eventId: number | null) => {
+  const markRecentActivity = useCallback((path: string) => {
     const now = Date.now()
     const inVisibleViewport =
       visibleViewportPathsRef.current.has(path) &&
@@ -98,8 +50,21 @@ export function usePresenceActivity(visibleItemPaths: string[]) {
         rememberEdit(previous, path, now, MAX_OFF_VIEW_ACTIVITY),
       )
     }
-    markHighlight(path, eventId)
-  }, [markHighlight])
+
+    // Only accepted edits reach here. Server event numbers can repeat
+    // after a restart, and another edit renews the same photo's highlight.
+    const timers = highlightTimersRef.current
+    window.clearTimeout(timers.get(path))
+    setHighlightedPaths(previous => previous.has(path) ? previous : new Set(previous).add(path))
+    timers.set(path, window.setTimeout(() => {
+      timers.delete(path)
+      setHighlightedPaths(previous => {
+        const next = new Set(previous)
+        next.delete(path)
+        return next
+      })
+    }, ITEM_HIGHLIGHT_MIN_VISIBLE_MS))
+  }, [])
 
   const markRecentTouch = useCallback((path: string, updatedAt?: string | null) => {
     const now = Date.now()
@@ -114,7 +79,6 @@ export function usePresenceActivity(visibleItemPaths: string[]) {
   return {
     offViewActivity,
     recentTouches,
-    recentEditActive: newest !== expired,
     highlightedPaths,
     onVisiblePathsChange,
     markRecentActivity,

@@ -57,7 +57,7 @@ type GalleryCellProps = {
   selected: boolean
   menuOpen?: boolean
   selectionOrder: number | null
-  recentUpdateKey: string | null
+  recentlyUpdated: boolean
   tabStop?: GridTabStop
   pauseThumbnails: boolean
   demandThumbnail: boolean
@@ -76,7 +76,7 @@ function PendingPhoto({ id }: { id: string }) {
 }
 
 export default React.memo(function GalleryCell({
-  item, label, displayW, displayH, size, fit, adaptive, selected, menuOpen = false, selectionOrder, recentUpdateKey,
+  item, label, displayW, displayH, size, fit, adaptive, selected, menuOpen = false, selectionOrder, recentlyUpdated,
   tabStop, pauseThumbnails, demandThumbnail,
   highlight, multiSelectMode, captionOrder, showMagnifier, actions,
 }: GalleryCellProps) {
@@ -177,8 +177,7 @@ export default React.memo(function GalleryCell({
             path={item.path}
             name={label}
             selected={selected}
-            highlighted={recentUpdateKey != null}
-            highlightKey={recentUpdateKey}
+            highlighted={recentlyUpdated}
             selectionOrder={selectionOrder}
             tabIndex={tabIndex}
             onReveal={onReveal}

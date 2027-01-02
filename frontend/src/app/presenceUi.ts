@@ -1,14 +1,8 @@
+import type { ConnectionStatus } from '../api/client'
 import type { SyncIndicatorState } from '../shared/ui/SyncIndicator'
 
-export type IndicatorStateOptions = {
-  isOffline: boolean
-  isUnstable: boolean
-  recentEditActive: boolean
-}
-
-export function deriveIndicatorState(options: IndicatorStateOptions): SyncIndicatorState {
-  if (options.isOffline) return 'offline'
-  if (options.isUnstable) return 'unstable'
-  if (options.recentEditActive) return 'recent'
-  return 'live'
+export function deriveIndicatorState(connection: ConnectionStatus, degraded: boolean): SyncIndicatorState {
+  if (connection === 'offline') return 'offline'
+  if (degraded || connection === 'reconnecting') return 'unstable'
+  return connection === 'live' ? 'live' : 'connecting'
 }

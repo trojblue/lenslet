@@ -50,7 +50,6 @@ export function useAppPresenceSync({
     connectionStatus,
     connectionLabel: getConnectionLabel(connectionStatus),
     viewerCount,
-    recentEditActive: activity.recentEditActive,
     ...health,
     highlightedPaths: activity.highlightedPaths,
     onVisiblePathsChange: activity.onVisiblePathsChange,

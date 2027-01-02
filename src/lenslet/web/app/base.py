@@ -28,9 +28,9 @@ def create_api_app(*, description: str, workspace_id: str) -> FastAPI:
             content={"error": "table_source_changed", "message": str(exc)},
         )
 
-    # Starlette compresses on the event loop. Maximum compression on wide
-    # gallery pages delays other tabs for little reduction in transfer size.
-    app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=6)
+    # Static files arrive in 64 KiB chunks. Compress them off the event
+    # loop so a new tab cannot delay another reviewer's edits.
+    app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=6, thread_minimum_size=32 * 1024)
     app.add_middleware(RequestIdentityMiddleware)
     app.add_middleware(WorkspaceScopeMiddleware, workspace_id=workspace_id)
     return app

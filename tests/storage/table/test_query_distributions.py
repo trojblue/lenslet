@@ -4,11 +4,31 @@ from __future__ import annotations
 from array import array
 from collections import Counter
 import math
-from unittest.mock import patch
+import sys
+from unittest.mock import Mock, patch
+
+import pytest
 
 from lenslet.browse.query import BrowseFilterAst, BrowseQuerySpec, MetricRangeFilter
-from lenslet.metrics import histogram_summary
+from lenslet.metrics import histogram_summary, z_score_stats
 from lenslet.storage.table import TableStorage, TableStorageOptions, query_numeric
+from lenslet.storage.table.query_engine import TableQueryStale
+
+
+def test_ordered_statistics_respect_offsets_extreme_values_and_cancellation() -> None:
+    largest, smallest = sys.float_info.max, math.ulp(0.0)
+    for values in (
+        [math.nan, math.inf, -math.inf],
+        [smallest, 2 * smallest, smallest],
+        [largest, -largest, 1.0, math.nan, largest],
+        [1e16, 1e16 + 2.0, 1e16],
+    ):
+        column = query_numeric.float_values(array("d", [13.0, *values, -21.0])).slice(1, len(values))
+        check = Mock()
+        assert query_numeric._moments(column, check, 2) == z_score_stats(values)
+        assert check.call_count == math.ceil(len(values) / 2)
+        with pytest.raises(TableQueryStale):
+            query_numeric._moments(column, Mock(side_effect=[None, TableQueryStale()]), 2)
 
 
 def test_arrow_chart_codes() -> None:

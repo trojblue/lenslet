@@ -55,7 +55,7 @@ def test_declined_png_returns_the_original_stream_to_pillow(
 def test_native_png_matches_encoded_photos_and_headers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    native = pytest.importorskip("lenslet_png")
+    native = pytest.importorskip("lenslet_native")
     data = _sample()
     path = tmp_path / "photo.png"
     path.write_bytes(data)

@@ -1,8 +1,6 @@
 //! Decode one immutable PNG into packed RGB bytes, optionally averaging
 //! 2–5 input rows per output row before the caller's final Lanczos pass.
 
-#![forbid(unsafe_code)]
-
 use png::{BitDepth, ColorType, Decoder};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 use std::io::Cursor;
@@ -122,7 +120,7 @@ fn decode(input: &[u8], size: (usize, usize), factor: usize, out: &mut [u8]) -> 
 /// Return packed RGB pixels for one non-interlaced RGB8 PNG.
 /// ValueError means the caller should use the regular Pillow path.
 #[pyfunction(signature=(data,size,factor=1))]
-fn decode_rgb8<'py>(
+pub(super) fn decode_rgb8<'py>(
     py: Python<'py>,
     data: &[u8],
     size: (usize, usize),
@@ -137,9 +135,4 @@ fn decode_rgb8<'py>(
         py.detach(|| decode(data, size, factor, output))
             .ok_or_else(rejected)
     })
-}
-
-#[pymodule]
-fn lenslet_png(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(decode_rgb8, m)?)
 }

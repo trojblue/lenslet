@@ -1,12 +1,13 @@
 [package]
-name = "lenslet-png"
+name = "lenslet-native"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 publish = false
 
 [lib]
-name = "lenslet_png"
+name = "lenslet_native"
 crate-type = ["cdylib"]
 
 [dependencies]

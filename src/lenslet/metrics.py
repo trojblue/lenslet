@@ -52,6 +52,21 @@ class DerivedMetricZStat:
             return 0.0
         return (value / self.scale - self.origin - self.offset) / self.deviation
 
+    @classmethod
+    def from_moments(
+        cls, count: int, scale: float, origin: float, offset: float, m2: float,
+    ) -> DerivedMetricZStat | None:
+        if not count:
+            return None
+        deviation = math.sqrt(max(0.0, m2) / count)
+        # A first-row outlier can erase small differences when subtracted
+        # from every score. Recenter once, keeping the mean's rounding error
+        # so adjacent large values still straddle an unrepresentable midpoint.
+        center = origin + offset
+        shift = center - origin
+        residual = (origin - (center - shift)) + (offset - shift)
+        return cls(count, scale, center, residual, deviation)
+
 
 def z_score_stats(values: Iterable[float | None]) -> DerivedMetricZStat | None:
     """Compute population statistics in traversal order, skipping missing observations."""
@@ -83,16 +98,7 @@ def z_score_stats(values: Iterable[float | None]) -> DerivedMetricZStat | None:
         offset += delta / count
         m2 += delta * (centered - offset)
 
-    if not count:
-        return None
-    deviation = math.sqrt(max(0.0, m2) / count)
-    # A first-row outlier can erase small differences when subtracted
-    # from every score. Recenter once, keeping the mean's rounding error
-    # so adjacent large values still straddle an unrepresentable midpoint.
-    center = origin + offset
-    shift = center - origin
-    residual = (origin - (center - shift)) + (offset - shift)
-    return DerivedMetricZStat(count, scale, center, residual, deviation)
+    return DerivedMetricZStat.from_moments(count, scale, origin, offset, m2)
 
 
 def derived_metric_key(spec: DerivedMetricSpec | str) -> str:

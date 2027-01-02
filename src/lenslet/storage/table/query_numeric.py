@@ -14,6 +14,11 @@ from types import MappingProxyType
 import pyarrow as pa
 import pyarrow.compute as pc
 
+try:
+    from lenslet_native import ordered_moments
+except ImportError:
+    ordered_moments = None
+
 from ...browse.query import (
     DimensionFilter,
     MetricFilter,
@@ -248,7 +253,11 @@ def _moments(
             check()
             yield raw[start:start + batch]
 
-    return z_score_stats(chain.from_iterable(batches()))
+    if ordered_moments is None:
+        return z_score_stats(chain.from_iterable(batches()))
+    # Hand over immutable blocks so both paths check for cancellation at
+    # exactly the same rows, even for nonzero or unaligned Arrow offsets.
+    return DerivedMetricZStat.from_moments(*ordered_moments(chunk.tobytes() for chunk in batches()))
 
 
 def _normalized(values: pa.Array, stats: DerivedMetricZStat | None) -> pa.Array:

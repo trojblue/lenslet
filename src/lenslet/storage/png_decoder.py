@@ -13,10 +13,10 @@ if TYPE_CHECKING:
 decode_rgb8 = None
 if os.getenv("LENSLET_NATIVE_PNG") == "1":
     try:
-        from lenslet_png import decode_rgb8
+        from lenslet_native import decode_rgb8
     except ImportError:
         logging.getLogger(__name__).warning(
-            "LENSLET_NATIVE_PNG is enabled but lenslet_png could not load. Using Pillow."
+            "LENSLET_NATIVE_PNG is enabled but lenslet_native could not load. Using Pillow."
         )
 
 

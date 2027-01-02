@@ -350,9 +350,9 @@ For HTTP and S3 tables with a live event stream, the grid also accounts for the 
 
 Four consecutive expensive reads trigger a smaller lookahead on any protocol. Each must take at least 150 ms of server work and 60% of the total request time on the server, with at least one taking 350 ms. During fast scrolling the grid lets current requests finish and keeps one incoming thumbnail in flight. When scrolling settles it loads visible rows at normal priority and prefetches one row ahead. A cache hit or a fast response restores the usual lookahead. Keyboard jumps and explicit image requests keep their priority.
 
-### Optional PNG acceleration
+### Optional acceleration for normalized scores and PNGs
 
-When large RGB PNGs dominate the first visit to a folder, a [source checkout](native/png/README.md) includes a separate Rust extension. Install it in Lenslet's environment with `python -m pip install ./native/png` and start the server with `LENSLET_NATIVE_PNG=1`. This is opt-in. The standard Lenslet wheel and source distribution have no Rust build step. Other formats, transparency and animated PNGs use Pillow as usual. Cached thumbnails can be reused in either mode.
+The standard Lenslet package runs without Rust. In a source checkout, install the [optional extension](native/README.md) into Lenslet's environment with `python -m pip install ./native`. Restart Lenslet to use the faster calculation of population statistics for normalized table metrics. The extension also includes a PNG decoder. Set `LENSLET_NATIVE_PNG=1` at launch to enable that decoder for large RGB PNGs. Other formats, transparency and animated PNGs still use Pillow. Both modes use the same thumbnail cache.
 
 ## Gallery reads and live updates
 

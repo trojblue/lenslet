@@ -3,9 +3,9 @@ requires = ["maturin==1.16.0"]
 build-backend = "maturin"
 
 [project]
-name = "lenslet-png"
+name = "lenslet-native"
 requires-python = ">=3.11,<3.14"
-description = "Optional RGB8 PNG decoder for Lenslet"
+description = "Optional Lenslet acceleration for table statistics and RGB PNG previews"
 dynamic = ["version"]
 
 [tool.maturin]

@@ -116,7 +116,10 @@ describe('virtual grid thumb prefetch paths', () => {
       'visible', 'adjacent', 'prefetch', 'prefetch', 'incoming', 'incoming', undefined,
     ])
     expect(priorities(up).reverse()).toEqual(priorities(down))
-    expect(move(steps.slice(1), true).lead).toBeUndefined()
+    const short = { direction: 'forward', priority: 'incoming', extended: false }
+    expect(move(steps.slice(1), true).lead).toEqual(short)
+    // One frame can be shorter than the wheel interval during steady scrolling.
+    expect(move(steps.concat(steps), true, 33, 724).lead).toEqual(short)
     expect(move([...steps, -160], true).lead).toBeUndefined()
     expect(move([...steps, 800], true).lead).toBeUndefined()
     expect(move([...steps, 0, 160], true).lead).toBeUndefined()

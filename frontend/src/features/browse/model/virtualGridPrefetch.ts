@@ -11,7 +11,7 @@ export type VisibleRowRange = { startIndex: number; endIndex: number; lead?: Lea
 // During expensive decodes a fling can cover a screen in one read.
 export const PREFETCH_ROWS = 2
 export const FAST_ROWS = 6
-const FAST_VIEWPORT_MS = 150
+const FAST_VIEWPORT_MS = 110
 const LOOKAHEAD_MS = 650
 
 export type ThumbnailMotion = {
@@ -22,9 +22,8 @@ export type ThumbnailMotion = {
   lead?: Lead
 }
 
-// A single jump or reversal gives no evidence about the next viewport.
-// While local decoders are busy, let them finish the first screens of a
-// short swipe before spending their slots on photos farther away.
+// Two steps in one direction can borrow the next row. Keep the longer
+// lead for a fast pass over at least two screens of slow local images.
 export function thumbnailMotion(
   previous: ThumbnailMotion, delta: number, time: number, height: number, busy = false,
 ): ThumbnailMotion {
@@ -39,12 +38,12 @@ export function thumbnailMotion(
   const prior = previous.direction === direction && previous.pageStep === pageStep ? previous.distance : 0
   const distance = prior + step
   const next: ThumbnailMotion = { time, distance, direction, pageStep }
-  if (!prior || (busy && distance < 2 * height)) return next
+  if (!prior) return next
 
   const elapsed = time - previous.time
   if (step * LOOKAHEAD_MS > height * elapsed) {
     const fast = elapsed > 0 && step * FAST_VIEWPORT_MS > height * elapsed
-    const extended = busy && (fast || previous.lead?.extended === true)
+    const extended = busy && distance >= 2 * height && (fast || previous.lead?.extended === true)
     next.lead = { direction, priority: 'incoming', extended }
   } else if (previous.lead) {
     // Keep the extra row subscribed when a swipe slows down.

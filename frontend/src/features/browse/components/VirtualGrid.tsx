@@ -1007,6 +1007,7 @@ export default function VirtualGrid({
     }
   }, [tracking, visiblePaths, orderKey])
 
+  // In WebKit a percentage height here can expand to the virtual spacer and mount every row.
   const grid = (
     <div
       role="grid"
@@ -1014,7 +1015,7 @@ export default function VirtualGrid({
       aria-description={multiSelectMode
         ? 'Use arrows to move and Space to select images.'
         : `Use ${platformModifier()} and arrows to move without changing the selection. Space toggles an image.`}
-      className={`gallery-grid relative h-full overflow-auto scrollbar-thin ${hasPreview ? 'cursor-zoom-in' : ''}`}
+      className={`gallery-grid absolute inset-0 overflow-auto scrollbar-thin ${hasPreview ? 'cursor-zoom-in' : ''}`}
       ref={parentRef}
       tabIndex={tabStop ? -1 : 0}
       aria-multiselectable="true"

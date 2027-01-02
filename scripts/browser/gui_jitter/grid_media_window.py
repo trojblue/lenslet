@@ -133,6 +133,7 @@ def _check_pending_photo(page: Any, base_url: str) -> dict[str, Any]:
         page.goto(f"{base_url}?sort=builtin:row:asc", wait_until="domcontentloaded")
     cell = page.locator(".gallery-cell").first
     cell.evaluate("""cell => {
+      const grid = cell.closest('[role=grid]');
       const caption = cell.querySelector('.thumb-caption');
       const actions = cell.querySelector('[data-grid-action]');
       const top = caption.getBoundingClientRect().top;
@@ -145,10 +146,12 @@ def _check_pending_photo(page: Any, base_url: str) -> dict[str, Any]:
           const disabled = cell.matches('[aria-disabled=true]');
           const hidden = getComputedStyle(caption).visibility === 'hidden';
           const blocked = getComputedStyle(actions).visibility === 'hidden';
-          const rows = [...cell.closest('[role=grid]').querySelectorAll('[role=row]:not([data-grid-state])')];
+          const rows = [...grid.querySelectorAll('[role=row]:not([data-grid-state])')];
           const origin = rows[0].getBoundingClientRect().top;
           probe.rows = rows.length;
-          if (rows.some(row => {
+          if (grid.clientHeight > grid.parentElement.clientHeight || grid.scrollHeight <= grid.clientHeight) {
+            probe.failure = 'gallery expanded to its contents instead of scrolling inside the viewport';
+          } else if (rows.some(row => {
             const delta = (row.getBoundingClientRect().top - origin) * devicePixelRatio;
             return Math.abs(delta - Math.round(delta)) > 0.03;
           })) {

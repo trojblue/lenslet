@@ -133,7 +133,8 @@ export function useVirtualGrid(
   if (!visibleRange && from < to) {
     const startIndex = virtualRows[from].index
     const endIndex = virtualRows[to - 1].index
-    const next = rowVirtualizer.isScrolling ? travel : undefined
+    const next = rowVirtualizer.isScrolling || (order.localOnly && travel?.priority === 'adjacent')
+      ? travel : undefined
     visibleRange = { startIndex, endIndex, lead: next, slowDirection: hasSlowThumbnails() ? direction : undefined }
   }
 

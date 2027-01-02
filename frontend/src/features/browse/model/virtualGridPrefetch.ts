@@ -4,7 +4,7 @@ import type { AdaptiveLayoutLike, VirtualRowLike } from './virtualGridSession'
 
 export type ThumbnailPriority = RequestPriority
 export type Direction = 'forward' | 'backward'
-type Lead = { direction: Direction; priority: 'incoming' | 'prefetch'; extended?: boolean }
+type Lead = { direction: Direction; priority: 'incoming' | 'adjacent' | 'prefetch'; extended?: boolean }
 export type VisibleRowRange = { startIndex: number; endIndex: number; lead?: Lead; slowDirection?: Direction }
 
 // Two rows on either side, with one extra in the direction of travel.
@@ -28,7 +28,12 @@ export function thumbnailMotion(
   previous: ThumbnailMotion, delta: number, time: number, height: number, busy = false,
 ): ThumbnailMotion {
   const step = Math.abs(delta)
-  if (!step) return { time, distance: 0, direction: previous.direction }
+  if (!step) {
+    const { direction, lead } = previous
+    const rest: ThumbnailMotion = { time, distance: 0, direction }
+    if (busy && lead?.extended) rest.lead = { direction: lead.direction, priority: 'adjacent' }
+    return rest
+  }
 
   const direction = delta > 0 ? 'forward' : 'backward'
   const pageStep = step >= height
@@ -38,7 +43,12 @@ export function thumbnailMotion(
   const prior = previous.direction === direction && previous.pageStep === pageStep ? previous.distance : 0
   const distance = prior + step
   const next: ThumbnailMotion = { time, distance, direction, pageStep }
-  if (!prior) return next
+  if (!prior) {
+    // Hold the same window through the first small step after a pause.
+    const lead = previous.lead
+    if (busy && !pageStep && lead?.priority === 'adjacent' && lead.direction === direction) next.lead = lead
+    return next
+  }
 
   const elapsed = time - previous.time
   if (step * LOOKAHEAD_MS > height * elapsed) {
@@ -69,7 +79,14 @@ export function rowThumbnailPriority(
   const side = index > visible.endIndex ? 'forward' : 'backward'
   if (visible.slowDirection) return side === visible.slowDirection && distance === 1 ? 'prefetch' : undefined
   const { lead } = visible
-  if (lead?.direction === side) {
+  const ahead = lead?.direction === side
+  // After a fling, prepare three rows ahead and one behind. Finishing the
+  // closest row first keeps a short follow-up scroll responsive.
+  if (lead?.priority === 'adjacent') {
+    if (distance > (ahead ? PREFETCH_ROWS + 1 : PREFETCH_ROWS - 1)) return
+    return ahead && distance === 1 ? 'adjacent' : 'prefetch'
+  }
+  if (ahead) {
     const rows = lead.extended ? FAST_ROWS : PREFETCH_ROWS + 1
     // At speed the near rows can pass before a slow decode finishes.
     // Keep them subscribed but give the outer pair the incoming slots.

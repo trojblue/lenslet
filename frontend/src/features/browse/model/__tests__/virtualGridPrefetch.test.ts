@@ -122,7 +122,9 @@ describe('virtual grid thumb prefetch paths', () => {
     expect(move(steps.concat(steps), true, 33, 724).lead).toEqual(short)
     expect(move([...steps, -160], true).lead).toBeUndefined()
     expect(move([...steps, 800], true).lead).toBeUndefined()
-    expect(move([...steps, 0, 160], true).lead).toBeUndefined()
+    expect(move([...steps, 0, 160], true).lead).toEqual({ direction: 'forward', priority: 'adjacent' })
+    expect(move([...steps, 0, 800], true).lead).toBeUndefined()
+    expect(move([...steps, 0, 160, 0], true).lead).toBeUndefined()
     expect(priorities(move([...steps, 80], true).lead)).toEqual(priorities(down))
     expect(thumbnailMotion(pass, 160, pass.time + 25, 640, false).lead?.extended).toBe(false)
     expect(rowThumbnailPriority(19, { ...range, lead: down }, false)).toBeUndefined()
@@ -133,6 +135,23 @@ describe('virtual grid thumb prefetch paths', () => {
     expect(move([800, 800], false, 100).lead).toBeUndefined()
     expect(move([800, -800], true, 100).lead).toBeUndefined()
     expect(move([800, 1280, 800], true, 100).lead).toBeUndefined()
+  })
+
+  it('finishes the next row first when local decoders are busy after a fling', () => {
+    const priorities = (direction: 'forward' | 'backward') => {
+      const step = direction === 'forward' ? 320 : -320
+      const settled = move([step, step, step, step, 0], true)
+      const { lead } = settled
+      expect(thumbnailMotion(settled, step / 4, settled.time + 80, 640, true).lead).toEqual(lead)
+      expect(thumbnailMotion(settled, -step / 4, settled.time + 80, 640, true).lead).toBeUndefined()
+      const range = { startIndex: 10, endIndex: 12, lead }
+      return [6, 7, 8, 9, 10, 12, 13, 14, 15, 16].map(i => rowThumbnailPriority(i, range, true))
+    }
+    expect(move([1800, 0], true).lead).toBeUndefined()
+    expect(priorities('forward')).toEqual([
+      undefined, undefined, undefined, 'prefetch', 'visible', 'visible', 'adjacent', 'prefetch', 'prefetch', undefined,
+    ])
+    expect(priorities('backward').reverse()).toEqual(priorities('forward'))
   })
 
   it('keeps the return trip ready at either end of a gallery', () => {

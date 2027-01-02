@@ -5,7 +5,13 @@ import type { AdaptiveLayoutLike, VirtualRowLike } from './virtualGridSession'
 export type ThumbnailPriority = RequestPriority
 export type Direction = 'forward' | 'backward'
 type Lead = { direction: Direction; priority: 'incoming' | 'adjacent' | 'prefetch'; extended?: boolean }
-export type VisibleRowRange = { startIndex: number; endIndex: number; lead?: Lead; slowDirection?: Direction }
+export type VisibleRowRange = {
+  startIndex: number
+  endIndex: number
+  rowCount?: number
+  lead?: Lead
+  slowDirection?: Direction
+}
 
 // Two rows on either side, with one extra in the direction of travel.
 // During expensive decodes a fling can cover a screen in one read.
@@ -93,10 +99,12 @@ export function rowThumbnailPriority(
     return ahead && distance === 1 ? 'adjacent' : 'prefetch'
   }
   if (ahead) {
-    const rows = lead.extended ? FAST_ROWS : PREFETCH_ROWS + 1
-    // At speed the near rows can pass before a slow decode finishes.
-    // Keep them subscribed but give the outer pair the incoming slots.
-    if (lead.extended && distance <= FAST_ROWS - PREFETCH_ROWS) {
+    const remaining = side === 'forward'
+      ? (visible.rowCount ?? Infinity) - visible.endIndex - 1 : visible.startIndex
+    const rows = lead.extended ? Math.min(FAST_ROWS, remaining) : PREFETCH_ROWS + 1
+    // Keep the outer pair in the incoming slots until they enter view.
+    // Near either end of the gallery, the window itself gets shorter.
+    if (lead.extended && distance <= rows - PREFETCH_ROWS) {
       return distance === 1 ? 'adjacent' : 'prefetch'
     }
     if (distance <= rows) return lead.priority

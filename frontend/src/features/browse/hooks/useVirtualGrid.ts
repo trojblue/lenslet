@@ -92,8 +92,9 @@ export function useVirtualGrid(
   const rangeExtractor = useMemo<typeof defaultRangeExtractor>(() =>
     range => galleryRange(targetRange ? { ...range, ...targetRange } : range, fast),
   [targetRange, fast])
+  const count = rowCount(layout)
   const rowVirtualizer = useVirtualizer({
-    count: rowCount(layout),
+    count,
     getScrollElement: () => containerRef.current,
     observeElementOffset: (instance, callback) => {
       notifyOffset.current = callback
@@ -135,7 +136,10 @@ export function useVirtualGrid(
     const endIndex = virtualRows[to - 1].index
     const next = rowVirtualizer.isScrolling || (order.localOnly && travel?.priority === 'adjacent')
       ? travel : undefined
-    visibleRange = { startIndex, endIndex, lead: next, slowDirection: hasSlowThumbnails() ? direction : undefined }
+    visibleRange = {
+      startIndex, endIndex, rowCount: count, lead: next,
+      slowDirection: hasSlowThumbnails() ? direction : undefined,
+    }
   }
 
   // A new count already invalidated the virtualizer's measurements. Only
@@ -144,12 +148,12 @@ export function useVirtualGrid(
   useLayoutEffect(() => {
     const last = measured.current
     measured.current = layout
-    if (rowCount(last) !== rowCount(layout)) return
+    if (rowCount(last) !== count) return
     const changed = layout.mode === 'grid'
       ? last.mode !== 'grid' || layout.rowH !== last.rowH
       : last.mode !== 'adaptive' || layout.rows.some((row, i) => row.height !== last.rows[i]?.height)
     if (changed) rowVirtualizer.measure()
-  }, [layout, rowVirtualizer])
+  }, [count, layout, rowVirtualizer])
   
   return {
     geometry, rowVirtualizer, virtualRows, restoreOffset,

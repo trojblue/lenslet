@@ -142,6 +142,17 @@ describe('virtual grid thumb prefetch paths', () => {
     expect(rowThumbnailPriority(19, { ...range, lead: down }, false)).toBeUndefined()
   })
 
+  it('keeps the last two available rows incoming as a fast pass nears either edge', () => {
+    const range = { startIndex: 4, endIndex: 7, rowCount: 12 }
+    const priorities = (step: number, rows: number[]) => {
+      const { lead } = move([step, step, step, step], true)
+      return rows.map(i => rowThumbnailPriority(i, { ...range, lead }, true))
+    }
+    const expected = ['visible', 'adjacent', 'prefetch', 'incoming', 'incoming']
+    expect(priorities(320, [7, 8, 9, 10, 11])).toEqual(expected)
+    expect(priorities(-320, [4, 3, 2, 1, 0])).toEqual(expected)
+  })
+
   it('recognizes repeated wheel steps over a screen while keeping isolated jumps local', () => {
     expect(move([800, 800], true, 100).lead?.extended).toBe(true)
     expect(move([800, 800], false, 100).lead).toBeUndefined()

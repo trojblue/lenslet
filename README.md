@@ -60,5 +60,6 @@ Start Lenslet with only the files you intend to share. A link to a filtered view
 - [Reviewing images](https://github.com/trojblue/lenslet/blob/main/docs/review.md) covers shortcuts, large galleries, score formulas, conflicts and exports.
 - [Command line](https://github.com/trojblue/lenslet/blob/main/docs/cli.md) covers local files, S3, HTTP, Hugging Face, similarity search and ranking.
 - [Development](https://github.com/trojblue/lenslet/blob/main/DEVELOPMENT.md) covers installation from source, the gallery API, tests and releases.
+- [Performance study](https://github.com/trojblue/lenslet/tree/main/docs/performance) compares filtering, image loading and saving edits across Lenslet 0.4 through 0.6.0.
 
 Lenslet is available under the MIT License.

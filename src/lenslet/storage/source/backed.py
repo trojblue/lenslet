@@ -57,7 +57,6 @@ class SourceBackedServices:
     is_http_url: Callable[[str], bool]
     resolve_local_source: Callable[[str], str]
     read_dimensions_from_bytes: HeaderDimensionReader
-    progress: Callable[[int, int, str], None]
 
 
 class SourceBackedStorageBase(ConfiguredThumbnails, SidecarStateMixin, StorageProgressMixin, Generic[ItemT]):
@@ -134,7 +133,7 @@ class SourceBackedStorageBase(ConfiguredThumbnails, SidecarStateMixin, StoragePr
             get_header_info=lambda task: self._media_reads.remote_header_info(
                 task.source, task.name, path=task.path,
             ),
-            progress=self._source_services.progress,
+            progress=self._progress,
         )
 
     def _probe_remote_dimensions(

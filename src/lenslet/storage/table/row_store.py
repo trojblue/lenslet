@@ -18,11 +18,7 @@ from ..source.media import MediaReadService
 from ..source.probe import RemoteDimensionTask
 from ..source.paths import derive_http_logical_path, normalize_item_path
 from .index import IndexColumns, metric_map_values
-from .row_scan import (
-    LocalSkipCounts,
-    ScannedRow,
-    scan_rows,
-)
+from .row_scan import ScannedRow, TableSkippedRowCounts, scan_rows
 from .index_types import TableIndexInput
 from .row_paths import RowPaths
 
@@ -360,10 +356,7 @@ class TableRowStore:
 class TableRowStoreBuildResult:
     store: TableRowStore
     remote_tasks: list[RemoteDimensionTask]
-    skipped_local_disabled: int
-    skipped_local_outside_root: int
-    skipped_local_resolved_outside_root: int
-    skipped_local_missing: int
+    skipped_rows: TableSkippedRowCounts
     local_dimension_keys: list[str | None] | None = None
 
 
@@ -401,7 +394,7 @@ def build_table_row_store(
     table = context.table
     policy = context.policy
     row_count = table.row_count
-    skipped = LocalSkipCounts()
+    skipped: dict[str, int] = {}
     remote_tasks: list[RemoteDimensionTask] = []
 
     paths: list[str] = []
@@ -428,7 +421,8 @@ def build_table_row_store(
         if (row_idx + 1) % batch == 0:
             progress.step(batch)
         if not isinstance(row, ScannedRow):
-            skipped.record(row)
+            if row is not None:
+                skipped[row] = skipped.get(row, 0) + 1
             continue
 
         path = row.logical_path
@@ -495,10 +489,7 @@ def build_table_row_store(
         store=store,
         local_dimension_keys=local_dimension_keys,
         remote_tasks=remote_tasks,
-        skipped_local_disabled=skipped.disabled,
-        skipped_local_outside_root=skipped.outside_root,
-        skipped_local_resolved_outside_root=skipped.resolved_outside_root,
-        skipped_local_missing=skipped.missing,
+        skipped_rows=TableSkippedRowCounts(other=row_count - len(paths) - sum(skipped.values()), **skipped),
     )
 
 

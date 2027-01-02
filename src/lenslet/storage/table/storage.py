@@ -10,10 +10,8 @@ from datetime import datetime, timezone
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from io import BytesIO
-from itertools import islice
 from threading import RLock
 from typing import Any, Callable, TypeVar
-from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
 logger = logging.getLogger(__name__)
@@ -35,6 +33,7 @@ from ..source.probe import RemoteDimensionTask, probe_remote_sources
 from .categoricals import infer_categorical_columns, normalize_categorical_value
 from .dimension_cache import InspectedDimensions, local_dimension_key
 from .facets import build_table_query_facet_summary
+from .image_columns import ImageColumns, TableSourceColumnState, TableSourceColumnStatus
 from .index import build_index_columns, extract_row_display_fields
 from .index_types import (
     TableCachedRowDimensions,
@@ -67,8 +66,6 @@ from ..source.paths import (
     is_supported_image,
     normalize_item_path,
     normalize_path,
-    resolve_local_source,
-    resolve_local_source_lexical,
 )
 from .row_paths import has_image_references, http_path_alias, path_prefixes, source_kind, source_path_order
 from .schema import (
@@ -81,11 +78,12 @@ from .schema import (
     resolve_source_column,
 )
 from .source_detection import (
+    EXTENSIONLESS_IMAGE_SOURCE_COLUMNS,
     TABLE_IMAGE_EXTS,
+    TableSourcePaths,
+    allows_extensionless_source_image,
+    extensionless_source_scope,
     is_remote_source,
-    normalized_source_text,
-    score_source_column_values,
-    source_column_name_priority,
 )
 from .source_refresh import TableSourceRefreshStatus, TableSourceRefreshTracker
 from .pyarrow_runtime import row_field_read_errors
@@ -98,6 +96,7 @@ from .query_engine import (
     TableOrderKey,
     TableQueryEngine,
 )
+from .row_scan import TableSkippedRowCounts
 from .row_store import (
     TableRowStore,
     TableRowStoreBuildResult,
@@ -106,7 +105,6 @@ from .row_store import (
 )
 
 
-SOURCE_COLUMN_SAMPLE_SIZE = 100
 _Item = TypeVar("_Item")
 
 
@@ -161,51 +159,6 @@ class TableStorageOptions:
 
 
 @dataclass(frozen=True, slots=True)
-class TableSourceColumnStatus:
-    name: str
-    selected: bool
-    sample_total: int
-    sample_loadable: int
-    sample_usable: int
-    score: float
-
-    @property
-    def warning(self) -> str | None:
-        if self.selected and self.sample_total > 0 and self.sample_usable == 0:
-            return "The selected source column has no image-like values in the startup sample."
-        return None
-
-
-@dataclass(frozen=True, slots=True)
-class TableSourceColumnState:
-    enabled: bool
-    current: str | None
-    columns: tuple[TableSourceColumnStatus, ...]
-    warning: str | None = None
-    source_column_id: str | None = None
-    source_publication: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class TableSkippedRowCounts:
-    local_disabled: int = 0
-    local_outside_root: int = 0
-    local_resolved_outside_root: int = 0
-    local_missing: int = 0
-    other: int = 0
-
-    @property
-    def total(self) -> int:
-        return (
-            self.local_disabled
-            + self.local_outside_root
-            + self.local_resolved_outside_root
-            + self.local_missing
-            + self.other
-        )
-
-
-@dataclass(frozen=True, slots=True)
 class TableDimensionCoverage:
     known: int
     missing: int
@@ -234,14 +187,16 @@ class TableLaunchStatus:
     source_publication: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _TableMedia:
     """One published image column, including the owners of delayed reads."""
     context: TableIndexInput
     row_store: TableRowStore
     query_engine: TableQueryEngine
-    warning: str | None
+    images: ImageColumns
+    selected: TableSourceColumnStatus
     skipped_rows: TableSkippedRowCounts
+    opened_sources: frozenset[str]
     thumbnails: ThumbnailMemoryCache = field(default_factory=ThumbnailMemoryCache)
     generated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     # Unlike the stable column ID used for links, this changes each time
@@ -250,7 +205,19 @@ class _TableMedia:
 
     @property
     def source_column(self) -> str:
-        return self.context.table.source_column
+        return self.selected.name
+
+    @property
+    def warning(self) -> str | None:
+        if not self.row_store.total_rows():
+            return "The selected source column produced no loadable gallery entries."
+        return self.selected.warning
+
+    @cached_property
+    def options(self) -> tuple[TableSourceColumnStatus, ...]:
+        # These are publication samples. Reopening the picker or joining a
+        # review should not walk the same files on shared storage again.
+        return self.images.statuses(self.selected, self.opened_sources)
 
 
 class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
@@ -260,7 +227,6 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
     """
 
     IMAGE_EXTS = TABLE_IMAGE_EXTS
-    EXTENSIONLESS_IMAGE_SOURCE_COLUMNS = frozenset({"s3key"})
     REMOTE_HEADER_BYTES = 65536
     REMOTE_DIM_WORKERS = 16  # baseline concurrency for remote header probing
     REMOTE_DIM_WORKERS_MAX = 128  # avoid unbounded thread creation on huge hosts
@@ -276,7 +242,12 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
     ):
         options = options or TableStorageOptions()
         self.root = os.path.abspath(options.root) if options.root else None
-        self._root_real = os.path.realpath(self.root) if self.root else None
+        # Views may outlive the gallery that created them. A resolver
+        # needs only the original path policy, never the table or its index.
+        self._files = TableSourcePaths(
+            self.root, os.path.realpath(self.root) if self.root else None,
+            options.allow_local, options.skip_local_realpath_validation,
+        )
         self._options = replace(
             options,
             table_field_columns=tuple(options.table_field_columns),
@@ -297,13 +268,10 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
                 canonical_sidecar_key=canonical_sidecar_key,
                 is_s3_uri=is_s3_uri,
                 is_http_url=is_http_url,
-                resolve_local_source=self._resolve_local_source,
+                resolve_local_source=self._files.resolve,
                 read_dimensions_from_bytes=read_dimensions_from_bytes,
-                progress=self._progress,
             ),
         )
-        self.sample_size = options.sample_size
-        self.loadable_threshold = options.loadable_threshold
         self._row_field_provider = options.row_field_provider
         self._row_field_provider_error_logged = False
         self._inspected_dimensions = InspectedDimensions()
@@ -331,22 +299,17 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
 
         source_column = resolve_source_column(
             columns, data, options.source_column,
-            loadable_threshold=self.loadable_threshold,
-            sample_size=self.sample_size,
+            loadable_threshold=options.loadable_threshold,
+            sample_size=options.sample_size,
             allow_local=options.allow_local,
-            is_loadable_value=self._is_loadable_value,
+            is_loadable_value=self._files.is_loadable,
         )
-        # The launch choice must remain selectable even if all its early rows are empty.
-        self._named_source_columns = frozenset(
-            name for name in columns if name == source_column or source_column_name_priority(name) > 0
-        )
-        source_column = self._source_column_with_sample_fallback(
-            source_column,
-            explicit=options.source_column is not None,
-        )
+        self._images = ImageColumns(columns, data, self._display, self._files, source_column)
+        if options.source_column is None:
+            source_column = self._images.preferred()
         self._metadata_source_column = source_column
         self.show_source = options.show_source
-        self._hidden_source_columns = frozenset() if options.show_source else self._image_columns()
+        self._hidden_source_columns = frozenset() if options.show_source else self._private_columns()
         initial = self._rebuild_for_source_column(source_column, initial=True, scanned_paths=_scanned_paths)
         self._launch_dimension_keys = initial.local_dimension_keys
 
@@ -362,10 +325,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         if result.remote_tasks:
             self._probe_row_remote_dimensions(result.store, result.remote_tasks)
         engine = self._build_query_engine(context.table, result.store)
-        status = self._source_column_status(source_column, selected=True, context=context)
-        warning = status.warning if result.store.total_rows() else (
-            "The selected source column produced no loadable gallery entries."
-        )
+        status = self._images.status(source_column, selected=True, context=context)
         # Include edits made while the new source was being read and indexed.
         with self._source_lock:
             if self._sidecars:
@@ -374,10 +334,13 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
                 self._hidden_source_columns |= {source_column}
             if not initial:
                 self._media_reads = self._media_reads.for_new_generation()
+            # A column opened explicitly can be empty throughout the startup sample.
+            opened = frozenset() if initial else self._media.opened_sources
             self._media = _TableMedia(
-                context, result.store, engine, warning, self._skipped_rows_from_build_result(result),
+                context, result.store, engine, self._images, status, result.skipped_rows,
+                opened | {source_column},
             )
-        self._report_row_store_skips(result)
+        result.skipped_rows.report(self.root)
         return result
 
     def _build_query_engine(self, table: TableIndexData, store: TableRowStore) -> TableQueryEngine:
@@ -398,6 +361,10 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             show_source=self.show_source,
         )
 
+    def _private_columns(self) -> frozenset[str]:
+        projected = {*self._options.table_field_columns, *self._options.categorical_columns}
+        return self._images.hidden(self._metadata_source_column, projected)
+
     def with_hidden_sources(self) -> TableStorage:
         """Restrict an already-built table without re-reading images or changing its caller."""
         if not self.show_source:
@@ -408,16 +375,18 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             media = self._media
             store = media.row_store.fork()
         view._source_lock = RLock()
+        view._progress_bar = ProgressBar()
         view.show_source = False
         view._include_source_in_search = False
-        view._hidden_source_columns = view._image_columns() | {media.source_column}
+        view._hidden_source_columns = view._private_columns() | media.opened_sources
         table = replace(media.context.table, categorical_columns=view._source_categories(media.source_column))
         engine = view._build_query_engine(table, store)
         if view._sidecars:
             engine.replace_sidecars(view._sidecars)
         view._media_reads = view._media_reads.for_new_generation()
         view._media = _TableMedia(
-            replace(media.context, table=table), store, engine, media.warning, media.skipped_rows,
+            replace(media.context, table=table, progress=view._progress_bar.update),
+            store, engine, view._images, media.selected, media.skipped_rows, media.opened_sources,
         )
         return view
 
@@ -434,19 +403,6 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         with self._source_lock:
             return copy(self)
 
-    def _source_column_with_sample_fallback(self, source_column: str, *, explicit: bool) -> str:
-        if explicit:
-            return source_column
-        current_status = self._source_column_status(source_column, selected=True)
-        if current_status.sample_usable > 0 or current_status.sample_total == 0:
-            return source_column
-        for status in self._source_column_statuses(selected=source_column):
-            if status.name == source_column:
-                continue
-            if status.sample_usable > 0:
-                return status.name
-        return source_column
-
     def _ensure_python_column(self, column: str) -> None:
         values = self._data.get(column)
         if values is None or isinstance(values, list):
@@ -455,133 +411,22 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         if callable(to_pylist):
             self._data[column] = _startup_column_values(values)
 
-    def _sample_column_values(self, column: str, sample_size: int = SOURCE_COLUMN_SAMPLE_SIZE) -> list[Any]:
-        values = self._data.get(column)
-        if values is None:
-            return []
-        if isinstance(values, list):
-            return values[:sample_size]
-        sliced = values
-        if hasattr(sliced, "slice"):
-            try:
-                sliced = sliced.slice(0, sample_size)
-            except Exception:
-                sliced = values
-        to_pylist = getattr(sliced, "to_pylist", None)
-        if callable(to_pylist):
-            try:
-                return list(to_pylist())
-            except Exception:
-                return []
-        try:
-            return list(islice(values, sample_size))
-        except TypeError:
-            return []
-
-    def _sample_dimension_present(self, row_idx: int) -> bool:
-        width_column, height_column = self._display.width, self._display.height
-        if width_column is None or height_column is None:
-            return False
-        try:
-            width = self._data[width_column][row_idx]
-            height = self._data[height_column][row_idx]
-        except (IndexError, KeyError, TypeError):
-            return False
-        return coerce_dimension(width) > 0 and coerce_dimension(height) > 0
-
-    def _source_column_status(
-        self, column: str, *, selected: bool, context: TableIndexInput | None = None,
-    ) -> TableSourceColumnStatus:
-        priority = source_column_name_priority(column)
-
-        def allow_extensionless(row: int, value: str) -> bool:
-            if not is_remote_source(value):
-                return False
-            if column.lower() in self.EXTENSIONLESS_IMAGE_SOURCE_COLUMNS:
-                return True
-            if context and column == context.table.source_column and (
-                context.source_resolver.allows_extensionless_source_image(value)
-            ):
-                return True
-            return priority >= 80 and self._sample_dimension_present(row)
-
-        score = score_source_column_values(
-            column,
-            self._sample_column_values(column),
-            is_loadable_value=self._is_loadable_value,
-            loadable_threshold=0.0,
-            allow_extensionless=allow_extensionless,
-        )
-        if score is None:
-            return TableSourceColumnStatus(column, selected, 0, 0, 0, 0.0)
-        return TableSourceColumnStatus(column, selected, score.total, score.matches, score.usable, score.score)
-
-    @cached_property
-    def _source_column_choices(self) -> tuple[str, ...]:
-        # The table is a snapshot. Use the same bounded startup sample for
-        # the picker and shared links without probing files on health polls.
-        return tuple(
-            name for name in self._columns
-            if name in self._named_source_columns or any(
-                (value := normalized_source_text(raw)) is not None and self._is_loadable_value(value)
-                for raw in self._sample_column_values(name)
-            )
-        )
-
-    def _source_column_id(self, name: str) -> str | None:
-        # Two named choices let health skip sampling unrelated table fields.
-        if len(self._named_source_columns) < 2 and len(self._source_column_choices) < 2:
+    def _source_column_id(self, media: _TableMedia) -> str | None:
+        # Opening a sparse alternative must never change the launch column's
+        # identity. Both saved drafts and journal retries use this same key.
+        if media.source_column == self._metadata_source_column and not self._images.multiple:
             return None
-        # An identity check for links and media reads, never an access credential.
-        return hashlib.blake2s(name.encode(), digest_size=8).hexdigest()
-
-    def _image_columns(self) -> frozenset[str]:
-        # Keep ordinary metadata, including links to non-image documents.
-        # Named image fields can be sparse or lazily loaded from Parquet.
-        hidden = {self._metadata_source_column}
-        projected = {*self._options.table_field_columns, *self._options.categorical_columns}
-        hidden.update(name for name in projected if name not in self._data and source_column_name_priority(name) >= 80)
-        for name in set(self._source_column_choices) - hidden:
-            named = source_column_name_priority(name) >= 80
-            sample = [value for raw in self._sample_column_values(name) if (value := normalized_source_text(raw))]
-            if (named and not sample) or any(
-                is_supported_image(extract_name(value), TABLE_IMAGE_EXTS) or (named and is_remote_source(value))
-                for value in sample
-            ):
-                hidden.add(name)
-        return frozenset(hidden)
-
-    def _source_column_statuses(
-        self, *, selected: str, context: TableIndexInput | None = None,
-    ) -> tuple[TableSourceColumnStatus, ...]:
-        statuses = (
-            self._source_column_status(name, selected=name == selected, context=context)
-            for name in self._source_column_choices
-        )
-        return tuple(sorted(
-            statuses,
-            key=lambda status: (
-                status.name != selected,
-                -status.sample_usable,
-                -status.score,
-                status.name.lower(),
-            ),
-        ))
+        return hashlib.blake2s(media.source_column.encode(), digest_size=8).hexdigest()
 
     def table_source_column_state(self) -> TableSourceColumnState:
         media = self._media
-        statuses = self._source_column_statuses(selected=media.source_column, context=media.context)
-        warning = media.warning
-        if warning is None:
-            selected_status = next((status for status in statuses if status.selected), None)
-            warning = selected_status.warning if selected_status is not None else None
         return TableSourceColumnState(
             enabled=True,
             current=media.source_column,
-            source_column_id=self._source_column_id(media.source_column),
+            source_column_id=self._source_column_id(media),
             source_publication=media.generation.hex,
-            columns=statuses,
-            warning=warning,
+            columns=media.options,
+            warning=media.warning,
         )
 
     def switch_source_column(self, source_column: str) -> TableSourceColumnState:
@@ -597,7 +442,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
         earlier = [name for name in self._columns if source_path_order(name) < rank]
         if not earlier:
             return ()
-        candidates = set(self._source_column_choices)
+        candidates = set(self._images.choices)
         return tuple(
             name for name in sorted(earlier, key=source_path_order)
             if name in candidates or has_image_references(self._data[name], self.IMAGE_EXTS)
@@ -636,7 +481,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             # Rooted gallery names for remote images have no filesystem prefix.
             # Check the same candidate set regardless of the active column.
             sibling_kinds = {
-                source_kind(self._data[name]) for name in self._source_column_choices if name != index_path_column
+                source_kind(self._data[name]) for name in self._images.choices if name != index_path_column
             } - {None}
             if sibling_kinds and sibling_kinds <= {"http", "s3"}:
                 local_prefix = None
@@ -684,47 +529,12 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             ),
             source_resolver=TableSourceResolver(
                 guess_mime=guess_image_mime,
-                allows_extensionless_source_image=lambda source: self._allows_extensionless_source_image(source, scope),
-                resolve_local_source=self._resolve_local_source,
-                resolve_local_source_lexical=self._resolve_local_source_lexical,
+                allows_extensionless_source_image=lambda source: allows_extensionless_source_image(source, scope),
+                resolve_local_source=self._files.resolve,
+                resolve_local_source_lexical=self._files.resolve_lexical,
             ),
-            progress=self._progress,
+            progress=self._progress_bar.update,
         )
-
-    def _skipped_rows_from_build_result(self, result: TableRowStoreBuildResult) -> TableSkippedRowCounts:
-        local = TableSkippedRowCounts(
-            local_disabled=result.skipped_local_disabled,
-            local_outside_root=result.skipped_local_outside_root,
-            local_resolved_outside_root=result.skipped_local_resolved_outside_root,
-            local_missing=result.skipped_local_missing,
-        )
-        other = max(0, self._row_count - result.store.total_rows() - local.total)
-        return replace(local, other=other)
-
-    def _report_row_store_skips(self, result: TableRowStoreBuildResult) -> None:
-        if result.skipped_local_disabled:
-            print(
-                f"[lenslet] Skipped {result.skipped_local_disabled} local path(s): local filesystem "
-                "access from this table is disabled. This protects you from remote parquet/HF datasets "
-                "that reference files on your machine. If you trust the remote table and truly want "
-                "Lenslet to read those local paths, rerun with --trust-remote-paths; use --base-dir "
-                "to constrain local reads when possible."
-            )
-        if result.skipped_local_outside_root:
-            boundary = self.root or "(unset)"
-            print(
-                f"[lenslet] Skipped {result.skipped_local_outside_root} local path(s) outside "
-                f"base_dir boundary: {boundary}"
-            )
-        if result.skipped_local_resolved_outside_root:
-            boundary = self.root or "(unset)"
-            print(
-                f"[lenslet] Skipped {result.skipped_local_resolved_outside_root} local path(s) that are "
-                f"inside base_dir but resolve outside it: {boundary}. "
-                "This commonly means symlinks point outside the launched directory."
-            )
-        if result.skipped_local_missing:
-            print(f"[lenslet] Skipped {result.skipped_local_missing} missing local path(s).")
 
     @property
     def _row_store(self) -> TableRowStore:
@@ -780,26 +590,8 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
                     digest.update(repr((key, value)).encode("utf-8"))
         return digest.hexdigest()
 
-    def _sample_local_path(self, value: str) -> str | None:
-        if not self._options.allow_local:
-            return None
-        try:
-            if self._options.skip_local_realpath_validation:
-                return self._resolve_local_source_lexical(value)
-            return self._resolve_local_source(value)
-        except ValueError:
-            return None
-
-    def _is_loadable_value(self, value: str) -> bool:
-        if is_remote_source(value):
-            return True
-        if os.path.isabs(value):
-            return self._options.allow_local and os.path.exists(value)
-        resolved = self._sample_local_path(value) if self.root else None
-        return resolved is not None and os.path.exists(resolved)
-
     def _selected_extensionless_source_trust_scope(self, source_column: str) -> str | None:
-        if source_column.lower() in self.EXTENSIONLESS_IMAGE_SOURCE_COLUMNS:
+        if source_column.lower() in EXTENSIONLESS_IMAGE_SOURCE_COLUMNS:
             return "*"
         for source in iter_sample(self._data.get(source_column, [])):
             if is_supported_image(extract_name(source), TABLE_IMAGE_EXTS):
@@ -812,26 +604,9 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
                     "Use a column with image file extensions or prepare thumbnails on a running server."
                 )
             if self._source_header_is_image(source):
-                return self._extensionless_source_scope(source)
+                return extensionless_source_scope(source)
             return None
         return None
-
-    def _allows_extensionless_source_image(self, source: str, scope: str | None) -> bool:
-        return scope == "*" or (scope is not None and scope == self._extensionless_source_scope(source))
-
-    def _extensionless_source_scope(self, source: str) -> str | None:
-        if is_s3_uri(source):
-            parsed = urlparse(source)
-            return f"s3://{parsed.netloc.lower()}" if parsed.netloc else None
-        if is_http_url(source):
-            parsed = urlparse(source)
-            if parsed.username or parsed.password or not parsed.hostname:
-                return None
-            if parsed.port not in {None, 80, 443}:
-                return None
-            port = parsed.port or (443 if parsed.scheme == "https" else 80)
-            return f"{parsed.scheme}://{parsed.hostname.lower()}:{port}"
-        return "local"
 
     def _source_header_is_image(self, source: str) -> bool:
         name = extract_name(source)
@@ -847,7 +622,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             dims, _total = self._get_safe_remote_header_info(source, name)
             return dims is not None
 
-        resolved = self._sample_local_path(source)
+        resolved = self._files.sample(source)
         if resolved is None:
             return False
         try:
@@ -981,21 +756,6 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
                     break
         return results
 
-    def _resolve_local_source(self, source: str) -> str:
-        return resolve_local_source(
-            source,
-            root=self.root,
-            root_real=self._root_real,
-            allow_local=self._options.allow_local,
-        )
-
-    def _resolve_local_source_lexical(self, source: str) -> str:
-        return resolve_local_source_lexical(
-            source,
-            root=self.root,
-            allow_local=self._options.allow_local,
-        )
-
     def exists(self, path: str) -> bool:
         return self._row_store.exists(path)
 
@@ -1017,7 +777,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
 
     @property
     def source_column_id(self) -> str | None:
-        return self._source_column_id(self._media.source_column)
+        return self._source_column_id(self._media)
 
     @property
     def source_generation(self) -> UUID:
@@ -1334,7 +1094,7 @@ class TableStorage(SourceBackedStorageBase[TableRowViewItem]):
             warnings.append(media.warning)
         return TableLaunchStatus(
             source_column=media.source_column,
-            source_column_id=self._source_column_id(media.source_column),
+            source_column_id=self._source_column_id(media),
             source_publication=media.generation.hex,
             path_column=self._path_column,
             path_mode=path_mode,

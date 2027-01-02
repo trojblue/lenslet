@@ -4,9 +4,13 @@ import os
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
-from ..source.paths import extract_name, is_supported_image
+from ..source.paths import (
+    extract_name, is_http_url, is_s3_uri, is_supported_image, resolve_local_source, resolve_local_source_lexical,
+)
 
+EXTENSIONLESS_IMAGE_SOURCE_COLUMNS = frozenset({"s3key"})
 TABLE_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 
 
@@ -182,3 +186,63 @@ def best_source_column_name(
 def _normalized_column_name(name: str) -> str:
     split_camel = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(name))
     return re.sub(r"[^a-z0-9]+", "_", split_camel.lower()).strip("_")
+
+
+def allows_extensionless_source_image(source: str, scope: str | None) -> bool:
+    return scope == "*" or (scope is not None and scope == extensionless_source_scope(source))
+
+
+def extensionless_source_scope(source: str) -> str | None:
+    if is_s3_uri(source):
+        parsed = urlparse(source)
+        return f"s3://{parsed.netloc.lower()}" if parsed.netloc else None
+    if is_http_url(source):
+        parsed = urlparse(source)
+        if parsed.username or parsed.password or not parsed.hostname:
+            return None
+        if parsed.port not in {None, 80, 443}:
+            return None
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return f"{parsed.scheme}://{parsed.hostname.lower()}:{port}"
+    return "local"
+
+
+@dataclass(frozen=True, slots=True)
+class TableSourcePaths:
+    root: str | None
+    root_real: str | None
+    allow_local: bool
+    skip_realpath_validation: bool
+
+    def resolve(self, source: str) -> str:
+        return resolve_local_source(
+            source,
+            root=self.root,
+            root_real=self.root_real,
+            allow_local=self.allow_local,
+        )
+
+    def resolve_lexical(self, source: str) -> str:
+        return resolve_local_source_lexical(
+            source,
+            root=self.root,
+            allow_local=self.allow_local,
+        )
+
+    def sample(self, value: str) -> str | None:
+        if not self.allow_local:
+            return None
+        try:
+            if self.skip_realpath_validation:
+                return self.resolve_lexical(value)
+            return self.resolve(value)
+        except ValueError:
+            return None
+
+    def is_loadable(self, value: str) -> bool:
+        if is_remote_source(value):
+            return True
+        if os.path.isabs(value):
+            return self.allow_local and os.path.exists(value)
+        resolved = self.sample(value) if self.root else None
+        return resolved is not None and os.path.exists(resolved)

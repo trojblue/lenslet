@@ -28,32 +28,55 @@ from .source_detection import normalized_source_text, table_path_text
 _MAX_REPEATED_FILES = 512
 
 
-@dataclass(slots=True)
-class LocalSkipCounts:
-    disabled: int = 0
-    outside_root: int = 0
-    resolved_outside_root: int = 0
-    missing: int = 0
+LocalSkip = Literal["local_disabled", "local_outside_root", "local_resolved_outside_root", "local_missing"]
 
-    def record(self, reason: str | None) -> None:
-        if reason is None:
-            return
-        if reason == "disabled":
-            self.disabled += 1
-        elif reason == "outside_root":
-            self.outside_root += 1
-        elif reason == "resolved_outside_root":
-            self.resolved_outside_root += 1
-        elif reason == "missing":
-            self.missing += 1
-        else:
-            raise ValueError(f"unknown local source skip reason: {reason}")
 
+@dataclass(frozen=True, slots=True)
+class TableSkippedRowCounts:
+    local_disabled: int = 0
+    local_outside_root: int = 0
+    local_resolved_outside_root: int = 0
+    local_missing: int = 0
+    other: int = 0
+
+    @property
+    def total(self) -> int:
+        return (
+            self.local_disabled
+            + self.local_outside_root
+            + self.local_resolved_outside_root
+            + self.local_missing
+            + self.other
+        )
+
+    def report(self, base_dir: str | None) -> None:
+        if self.local_disabled:
+            print(
+                f"[lenslet] Skipped {self.local_disabled} local path(s): local filesystem "
+                "access from this table is disabled. This protects you from remote parquet/HF datasets "
+                "that reference files on your machine. If you trust the remote table and truly want "
+                "Lenslet to read those local paths, rerun with --trust-remote-paths; use --base-dir "
+                "to constrain local reads when possible."
+            )
+        boundary = base_dir or "(unset)"
+        if self.local_outside_root:
+            print(
+                f"[lenslet] Skipped {self.local_outside_root} local path(s) outside "
+                f"base_dir boundary: {boundary}"
+            )
+        if self.local_resolved_outside_root:
+            print(
+                f"[lenslet] Skipped {self.local_resolved_outside_root} local path(s) that are "
+                f"inside base_dir but resolve outside it: {boundary}. "
+                "This commonly means symlinks point outside the launched directory."
+            )
+        if self.local_missing:
+            print(f"[lenslet] Skipped {self.local_missing} missing local path(s).")
 
 @dataclass(frozen=True, slots=True)
 class LocalSourceResolution:
     resolved_path: str | None
-    skip_reason: str | None = None
+    skip_reason: LocalSkip | None = None
     stat: os.stat_result | None = None
 
     def dimension_key(self) -> str | None:
@@ -151,7 +174,7 @@ def _resolve_local_source(
     policy = context.policy
     resolver = context.source_resolver
     if not policy.allow_local:
-        return LocalSourceResolution(resolved_path=None, skip_reason="disabled")
+        return LocalSourceResolution(resolved_path=None, skip_reason="local_disabled")
     try:
         # A regular file checked during this scan must still have the very
         # same lexical path. Links and unmatched rows require full validation.
@@ -165,14 +188,14 @@ def _resolve_local_source(
             resolved = resolver.resolve_local_source(source)
     except LocalSourcePathError as exc:
         if exc.reason == "resolved_outside_root":
-            return LocalSourceResolution(resolved_path=None, skip_reason="resolved_outside_root")
-        return LocalSourceResolution(resolved_path=None, skip_reason="outside_root")
+            return LocalSourceResolution(resolved_path=None, skip_reason="local_resolved_outside_root")
+        return LocalSourceResolution(resolved_path=None, skip_reason="local_outside_root")
     if policy.skip_local_realpath_validation:
         return LocalSourceResolution(resolved_path=resolved)
     try:
         stat = os.stat(resolved)
     except (OSError, ValueError):
-        return LocalSourceResolution(resolved_path=None, skip_reason="missing")
+        return LocalSourceResolution(resolved_path=None, skip_reason="local_missing")
     return LocalSourceResolution(resolved_path=resolved, stat=stat)
 
 
@@ -228,7 +251,7 @@ def scan_rows(
     context: TableIndexInput,
     columns: IndexColumns,
     paths: RowPaths,
-) -> Iterator[ScannedRow | str | None]:
+) -> Iterator[ScannedRow | LocalSkip | None]:
     """Return one media row, local skip reason or unsupported marker per input."""
     if context.table.trusted_http:
         return _trusted_http_rows(context, columns, paths)
@@ -259,7 +282,7 @@ def scan_rows(
 
     remote = LocalSourceResolution(resolved_path=None)
 
-    def read(task: tuple[int, ScannedRow | None]) -> ScannedRow | str | None:
+    def read(task: tuple[int, ScannedRow | None]) -> ScannedRow | LocalSkip | None:
         idx, identity = task
         if identity is None:
             return None

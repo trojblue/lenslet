@@ -92,7 +92,6 @@ class DatasetStorage(SourceBackedStorageBase[DatasetBrowseItem]):
                 is_http_url=is_http_url,
                 resolve_local_source=self._resolve_local_source,
                 read_dimensions_from_bytes=read_dimensions_from_bytes,
-                progress=self._progress,
             ),
         )
         self._progress_bar = ProgressBar()
@@ -117,10 +116,12 @@ class DatasetStorage(SourceBackedStorageBase[DatasetBrowseItem]):
                 digest.update(source.encode("utf-8"))
         return digest.hexdigest()
 
-    def _normalize_item_path(self, path: str) -> str:
+    @staticmethod
+    def _normalize_item_path(path: str) -> str:
         return "/" + normalize_item_path(path)
 
-    def _resolve_local_source(self, source: str) -> str:
+    @staticmethod
+    def _resolve_local_source(source: str) -> str:
         if not source:
             raise ValueError("empty path")
         return os.path.abspath(source)

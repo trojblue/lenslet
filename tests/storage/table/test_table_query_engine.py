@@ -57,8 +57,7 @@ from tests.storage.table.fixtures import gallery_storage
 
 
 def _scope_rows(storage: TableStorage) -> tuple[int, ...]:
-    row_store = storage._row_store
-    return row_store.rows_in_scope("gallery")
+    return storage._row_store.rows_in_scope("gallery")
 
 
 def _generic_records(storage: TableStorage) -> list[BrowseQueryRecord[int]]:
@@ -466,27 +465,6 @@ def test_partial_table_keeps_source_rows_for_text_categories_and_derived_scores(
         assert missing not in analysis.derived_scores
         with pytest.raises(KeyError):
             columns.slots_for_rows((*analysis.row_ids, missing))
-
-
-def test_row_order_tracks_physical_rows_through_gaps_and_interleaved_folders() -> None:
-    paths = ["b/frame5", "a/missing", "a/frame3", "a/out", "b/frame2", "a/frame8"]
-    storage = gallery_storage([
-        {
-            "source": None if i == 1 else f"https://example.test/{7 - i}.jpg",
-            "path": f"gallery/{path}.jpg",
-            "mtime": 1_700_000_000 - i,
-        }
-        for i, path in enumerate(paths)
-    ])
-    spec = replace(GALLERY, limit=2, filters=all_of(NameContainsFilter("frame")))
-    for direction, expected in (("asc", [0, 2, 4, 5]), ("desc", [5, 4, 2, 0])):
-        ordered = replace(spec, sort=BuiltinSortSpec("row", direction))
-        pages = [storage.query_browse_scope(replace(ordered, offset=offset)) for offset in (0, 2)]
-        assert [item.row_idx for page in pages for item in page.items] == expected
-        selected = replace(ordered, window_paths=("/gallery/a/frame8.jpg", "/gallery/a/frame3.jpg"))
-        sparse = storage.query_browse_scope(selected)
-        assert [item.row_idx for item in sparse.items] == [row for row in expected if row in {2, 5}]
-        assert sparse.window_positions == tuple(i for i, row in enumerate(expected) if row in {2, 5})
 
 
 def test_malformed_date_filter_bounds_match_no_table_rows() -> None:
@@ -1049,9 +1027,19 @@ def test_table_metric_ranges_preserve_population_scores_bins_and_stable_order() 
     _assert_query_parity(storage, spec)
     updated = engine.analyze_filter(population, spec)
     assert updated.derived_scores[1] != analysis.derived_scores[1]
+    before = analysis.derived_metric_status.z_stats
+    after = updated.derived_metric_status.z_stats
+    assert before["q2"] != after["q2"]
+    assert all(before[name] is after[name] for name in ("q1", "q3", "q4"))
     storage.set_sidecar(source, {**previous, "metrics": {}})
     restored = engine.analyze_filter(population, narrowed)
     assert restored.derived_scores[1] == analysis.derived_scores[1]
+    assert restored.derived_metric_status.z_stats == before
+    storage.set_sidecar(source, {**previous, "metrics": {"q1": 0.0}})
+    smaller = engine.analyze_filter(population, spec)
+    assert 1 not in smaller.derived_scores
+    assert smaller.derived_metric_status.z_stats["q2"].count == before["q2"].count - 1
+    _assert_query_parity(storage, spec)
     empty = replace(spec, filters=all_of(MetricRangeFilter("q1", 100.0)))
     _assert_query_parity(storage, empty)
 

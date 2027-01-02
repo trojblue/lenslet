@@ -113,11 +113,10 @@ def test_row_source_adapter_reads_media_and_uses_overlays_without_item_map(tmp_p
             is_http_url=is_http_url,
             resolve_local_source=lambda raw_source: str(tmp_path / raw_source),
             read_dimensions_from_bytes=read_dimensions_from_bytes,
-            progress=lambda _done, _total, _label: None,
         ),
     )
 
-    assert result.skipped_local_missing == 0
+    assert result.skipped_rows.local_missing == 0
     assert adapter.exists("/gallery/cat.jpg")
     assert adapter.get_source_path("gallery/cat.jpg") == source
     assert adapter.read_bytes("/gallery/cat.jpg") == image_path.read_bytes()

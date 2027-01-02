@@ -197,6 +197,15 @@ class _ScoredPopulation:
     scores: Mapping[int, float]
     status: DerivedMetricStatus
 
+    def unchanged_stats(self, generations: tuple[tuple[str, int], ...]) -> Mapping[str, DerivedMetricZStat]:
+        if generations == self.metric_generations:
+            return self.status.z_stats
+        previous, current = dict(self.metric_generations), dict(generations)
+        return {
+            key: stats for key, stats in self.status.z_stats.items()
+            if previous.get(key) == current.get(key)
+        }
+
 
 class _SourceOrder(NamedTuple):
     sort: BrowseSortSpec
@@ -998,12 +1007,15 @@ class TableQueryEngine:
             # Ratings can change that population, but updating a count alone
             # cannot change a score. Only metric overrides change input values.
             generations = mutable.dependency_stamp.metric_generations
+            if generations:
+                inputs = {term.key for term in spec.numeric_terms}
+                generations = tuple(entry for entry in generations if entry[0] in inputs)
             prior = self._last_scores
             stats: Mapping[str, DerivedMetricZStat] = {}
-            if prior is not None and prior.metric_generations == generations and prior.rows == row_ids:
-                if prior.spec == spec:
+            if prior is not None and prior.rows == row_ids:
+                if prior.spec == spec and prior.metric_generations == generations:
                     return prior.scores, prior.status
-                stats = prior.status.z_stats
+                stats = prior.unchanged_stats(generations)
             values, z_stats = query_numeric.score_rows(
                 spec, lambda key: self._column_values(slots, key, mutable, checkpoint.force),
                 lambda key, value: self._category_matches(slots, key, value, checkpoint),

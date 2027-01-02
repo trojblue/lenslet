@@ -131,8 +131,8 @@ Backend paths below are relative to `src/lenslet/`. Start at the public interfac
 | App setup | `web/app/factory.py` selects the directory, table, dataset or storage builder. `web/app/builder.py` and `web/app/base.py` assemble the app. `web/runtime.py` creates the broker, label writer, caches and work queues. `web/lifecycle.py` manages startup and shutdown. |
 | Requests | `web/routes/common.py` registers the folder, search, export, item, media, table settings and event routes. Other modules in `web/routes/` handle presence, views, embeddings, the app shell and link previews. Check `web/auth.py` and `web/permissions.py` for write access. |
 | Folders and tables | `storage/base.py` defines storage protocols. `storage/local/` and `storage/memory/` serve directories. `storage/dataset/` handles named lists. `storage/source/` shares path resolution, catalogs, probes and media reads between datasets and tables. |
-| Parquet launch | `storage/table/launch.py`, `launch_sources.py`, `schema.py` and `pyarrow_runtime.py` select sources and prepare the schema. `index.py`, `row_scan.py` and `row_store.py` build the browse index. |
-| Ordered results | Start in `web/routes/folders.py`. Under `storage/table/`, follow requests through `query_coordinator.py`, `query_engine.py` and `query_execution.py`. Numeric filters and distributions live in `query_numeric.py` and `query_distributions.py`. |
+| Parquet launch | `storage/table/launch.py`, `launch_sources.py`, `schema.py` and `pyarrow_runtime.py` prepare the table. `image_columns.py` samples the image choices. `index.py`, `row_scan.py` and `row_store.py` build the browse index. |
+| Ordered results | Start in `web/routes/folders.py`. Under `storage/table/`, follow requests through `query_coordinator.py`, `query_engine.py` and `query_execution.py`. Numeric filters and distributions live in `query_numeric.py` and `query_distributions.py`. `lenslet.metrics` defines derived scores and their population statistics. |
 | Media | `web/media.py`, `web/thumbs.py` and `web/preview.py` serve originals, thumbnails and display copies. `web/metadata.py` reads metadata. `web/cache/`, `web/export/` and `web/og/` handle caches, comparisons and link previews. |
 | Shared reviews | `workspace.py` owns workspace paths and saved views. In `web/sync/`, `labels.py` and `persistence.py` handle the annotation log and snapshots. `events.py` and `presence.py` handle replay and presence. |
 | Optional workflows | `embeddings/` handles feature vectors, search and optional dependencies. `ranking/` owns ranking sessions, validation, persistence and export. |
@@ -155,7 +155,7 @@ The React 18 source is under `frontend/src/`. Vite packages it for the Python se
   - Recursive mode uses `recursive=1` and returns the full recursive payload in one response.
   - `count_only=1` returns the recursive count without materializing the item payload.
   - The active folder query contract is `path`, `recursive`, and `count_only`.
-- `GET /table/source-columns` - Read the active image column and available choices. Check `table_launch_status.can_switch_source` in `GET /health` before offering a change.
+- `GET /table/source-columns` - Read the active image column and available choices. Sample counts describe the current source publication and refresh on a column change. Check `table_launch_status.can_switch_source` in `GET /health` before offering a change.
 - `POST /table/source-column` - Set `source_column` for everyone viewing this table. Workspace editors and browsers matching a configured `trusted_write_origins` entry can switch. This lets local notebook owners choose images while annotations stay read-only.
 - `GET /item?path=<path>` - Read an image’s annotations, metadata and current `version`.
   - Only the read includes `table_fields`, `exif`, `hash` and `original_position`. PATCH and PUT replies, conflicts and saved retries contain the annotation revision. Keep image details from the matching path and source column. Use `GET /item/detail` for dimensions when indexing skipped the initial probe.
@@ -191,6 +191,8 @@ Use `Workspace.views_path` to locate a saved gallery without starting the server
 | Browser document | Send `X-Lenslet-Client-Session` and `X-Lenslet-Query-Revision` together on folder queries and facets. Generate a new owner per document and use a separate owner for each independent analysis. Keep the revision for pages of the same query and increment it when the criteria change. |
 | Annotation | `request_actor_id` sets `updated_by` on a write. It records the last editing session. Tabs can share that session, so the field cannot identify an individual reviewer or attribute each rating separately. |
 | Live connection | A presence lease tracks one page. A restart can invalidate it. Rejoin without the old lease after `invalid_lease`. Event streams follow the broker across folder refreshes and release the previous index. |
+
+For a storage backend, return a detached annotation from `get_sidecar_readonly(path)`. Apply a replacement with `set_sidecar(path, sidecar)`. At startup, `restore_sidecars(records)` loads committed `PersistedSidecarRecord` values together. These methods update memory. Send live edits through `PATCH /item` for conflict checks, journal writes and notifications.
 
 #### Protecting edits across column changes and restarts
 

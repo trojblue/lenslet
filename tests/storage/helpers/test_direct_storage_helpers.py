@@ -249,7 +249,6 @@ def test_source_backed_base_provides_common_item_lookup_methods() -> None:
             is_http_url=lambda source: source.startswith("http://") or source.startswith("https://"),
             resolve_local_source=lambda source: source,
             read_dimensions_from_bytes=lambda _raw, _name, **_: None,
-            progress=lambda _done, _total, _label: None,
         ),
     )
 

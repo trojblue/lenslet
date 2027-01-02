@@ -14,6 +14,7 @@ from lenslet.browse.query import (
     BuiltinSortSpec,
     MetricRangeFilter,
     MetricSortSpec,
+    NameContainsFilter,
     NotesContainsFilter,
     SortTerm,
     StarsInFilter,
@@ -237,6 +238,27 @@ def test_ratings_and_filename_share_natural_order_across_interval_changes() -> N
         for direction, ids in (("asc", expected), ("desc", expected[::-1])):
             ordered = engine.order(current, BuiltinSortSpec("name", direction))
             assert list(ordered.ordered_row_ids) == ids
+
+
+def test_row_order_tracks_physical_rows_through_gaps_and_interleaved_folders() -> None:
+    paths = ["b/frame5", "a/missing", "a/frame3", "a/out", "b/frame2", "a/frame8"]
+    storage = gallery_storage([
+        {
+            "source": None if i == 1 else f"https://example.test/{7 - i}.jpg",
+            "path": f"gallery/{path}.jpg",
+            "mtime": 1_700_000_000 - i,
+        }
+        for i, path in enumerate(paths)
+    ])
+    spec = replace(GALLERY, limit=2, filters=all_of(NameContainsFilter("frame")))
+    for direction, expected in (("asc", [0, 2, 4, 5]), ("desc", [5, 4, 2, 0])):
+        ordered = replace(spec, sort=BuiltinSortSpec("row", direction))
+        pages = [storage.query_browse_scope(replace(ordered, offset=offset)) for offset in (0, 2)]
+        assert [item.row_idx for page in pages for item in page.items] == expected
+        selected = replace(ordered, window_paths=("/gallery/a/frame8.jpg", "/gallery/a/frame3.jpg"))
+        sparse = storage.query_browse_scope(selected)
+        assert [item.row_idx for item in sparse.items] == [row for row in expected if row in {2, 5}]
+        assert sparse.window_positions == tuple(i for i, row in enumerate(expected) if row in {2, 5})
 
 
 def test_table_query_centers_a_large_initial_window_on_an_anchor() -> None:

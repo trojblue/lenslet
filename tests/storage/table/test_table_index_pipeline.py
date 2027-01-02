@@ -13,6 +13,7 @@ from lenslet.storage.source.paths import (
     resolve_local_source_lexical,
 )
 from lenslet.storage.table import TableStorage
+from lenslet.storage.table.source_detection import TableSourcePaths
 from lenslet.storage.table.row_store import TableRowViewItem
 from tests.helpers import make_image
 from tests.storage.table.fixtures import table_storage
@@ -243,10 +244,10 @@ def strict_resolver_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
     image = tmp_path / "one.jpg"
     make_image(image, (12, 9), (60, 90, 120))
 
-    def fail(self: TableStorage, source: str) -> str:
+    def fail(self: TableSourcePaths, source: str) -> str:
         raise AssertionError("strict local resolver called")
 
-    monkeypatch.setattr(TableStorage, "_resolve_local_source", fail)
+    monkeypatch.setattr(TableSourcePaths, "resolve", fail)
     return image
 
 
@@ -304,10 +305,10 @@ def test_unexpected_local_resolver_value_error_is_not_converted_to_boundary_skip
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail_resolver(self: TableStorage, _source: str) -> str:
+    def fail_resolver(self: TableSourcePaths, _source: str) -> str:
         raise ValueError("unexpected resolver failure")
 
-    monkeypatch.setattr(TableStorage, "_resolve_local_source", fail_resolver)
+    monkeypatch.setattr(TableSourcePaths, "resolve", fail_resolver)
     with pytest.raises(ValueError, match="unexpected resolver failure"):
         _local_table(tmp_path, "one.jpg")
 

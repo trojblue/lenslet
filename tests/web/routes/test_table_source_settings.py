@@ -90,6 +90,58 @@ def test_single_image_column_needs_no_link_identifier(tmp_path: Path) -> None:
     assert client.get("/table/source-columns").json()["source_column_id"] is None
 
 
+def test_source_samples_stay_with_their_publication(tmp_path: Path) -> None:
+    for name in ("red.png", "blue.png"):
+        make_image(tmp_path / name)
+    with TestClient(_same_path_table(tmp_path, writable=True), headers={"Origin": ORIGIN}) as client:
+        original = client.get("/table/source-columns").json()
+        assert next(col for col in original["columns"] if col["name"] == "alternate")["sample_loadable"] == 1
+        (tmp_path / "blue.png").unlink()
+        assert client.get("/table/source-columns").json() == original
+        alternate = client.post("/table/source-column", json={"source_column": "alternate"}).json()
+        assert alternate["source_publication"] != original["source_publication"]
+        assert alternate["columns"][0]["name"] == "alternate"
+        assert alternate["columns"][0]["sample_loadable"] == 0
+        assert client.get("/table/source-columns").json() == alternate
+
+
+def test_sparse_alternate_stays_in_the_picker_without_changing_earlier_edit_keys(tmp_path: Path) -> None:
+    rows = [
+        {"source": f"https://a.test/{i}.jpg", "comparison": "https://b.test/last.jpg" if i == 124 else None}
+        for i in range(125)
+    ]
+    app = create_app_from_table(
+        rows,
+        options=TableAppOptions(
+            source_column="source", allow_local=False, skip_dimension_probe=True, trusted_write_origins=(ORIGIN,),
+            workspace=Workspace.for_dataset(str(tmp_path), can_write=True),
+        ),
+    )
+    with TestClient(app, headers={"Origin": ORIGIN}) as client:
+        path = get_app_context(app).storage.items_in_scope("/")[0].path
+
+        def save() -> str:
+            result = client.patch(
+                "/item", params={"path": path}, headers={"Idempotency-Key": "first-save"},
+                json={"base_version": 1, "set_notes": "First view"},
+            )
+            assert result.status_code == 200
+            return result.json()["mutation_id"]
+
+        original = save()
+        for name in ("comparison", "source"):
+            changed = client.post("/table/source-column", json={"source_column": name})
+            assert changed.status_code == 200
+            state = client.get("/table/source-columns").json()
+            assert state == changed.json()
+            assert sorted(option["name"] for option in state["columns"]) == ["comparison", "source"]
+            assert [option["name"] for option in state["columns"] if option["selected"]] == [name]
+            health = client.get("/health").json()["table_launch_status"]
+            assert health.get("source_column_id") == state["source_column_id"]
+            assert bool(state["source_column_id"]) == (name == "comparison")
+        assert save() == original
+
+
 def test_health_can_identify_named_image_choices_without_sampling_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -101,7 +153,7 @@ def test_health_can_identify_named_image_choices_without_sampling_metadata(
         ),
     )
     storage = get_app_context(app).storage
-    monkeypatch.setattr(storage, "_sample_column_values", lambda name: pytest.fail(f"Sampled {name} on health"))
+    monkeypatch.setattr(type(storage._images), "sample", lambda self, name: pytest.fail(f"Sampled {name} on health"))
     assert TestClient(app).get("/health").json()["table_launch_status"]["source_column_id"]
 
 
@@ -636,6 +688,7 @@ def test_health_exposes_redacted_table_launch_status(tmp_path: Path) -> None:
                     "width": 0,
                     "height": 0,
                 },
+                {"source": None, "path": "empty.jpg", "width": 0, "height": 0},
             ],
             options=TableAppOptions(
                 base_dir=str(tmp_path),
@@ -656,10 +709,11 @@ def test_health_exposes_redacted_table_launch_status(tmp_path: Path) -> None:
     assert status["path_mode"] == "explicit"
     assert status["root_policy"] == "base-dir"
     assert status["base_dir"] == "[local path]"
-    assert status["source_table_rows"] == 2
+    assert status["source_table_rows"] == 3
     assert status["gallery_rows"] == 1
-    assert status["skipped_rows"]["total"] == 1
+    assert status["skipped_rows"]["total"] == 2
     assert status["skipped_rows"]["local_missing"] == 1
+    assert status["skipped_rows"]["other"] == 1
     assert status["dimension_coverage"] == {"known": 1, "missing": 0, "total": 1}
     assert status["original_media_policy"]["mode"] == "local_streaming"
     assert status["original_media_policy"]["source_kind"] == "local"

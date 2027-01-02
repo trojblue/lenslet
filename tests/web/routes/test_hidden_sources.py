@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import gc
+import weakref
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -104,6 +106,10 @@ async def test_hidden_table_image_columns_keep_gallery_names_and_legitimate_fiel
     if prebuilt:
         assert storage.table_source_column_state().current == "source"
         assert storage.search("private-location")
+        owner = weakref.ref(storage)
+        del storage
+        gc.collect()
+        assert owner() is None  # The open app needs only the hidden index.
 
 
 async def test_hidden_table_keeps_sparse_image_fields_private_without_hiding_document_links() -> None:
@@ -187,3 +193,7 @@ async def test_hidden_signed_urls_use_the_proxy_across_redirects(
             await check(app, "/Run/frame.jpg")
             if mode == "prebuilt-dataset":
                 assert original.sidecar_items() == []
+                owner = weakref.ref(original)
+                del original
+                gc.collect()
+                assert owner() is None
